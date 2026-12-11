@@ -4442,5 +4442,16 @@
   "No sessions currently eligible": "目前沒有符合條件的工作階段",
   "{count} sessions ready (~{size} reclaimable)": "{count} 個工作階段待處理（預估可釋放約 {size}）",
   "Run lifecycle sweep?": "立即執行生命週期清理？",
-  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "將歸檔冷會話並永久裁剪 {count} 個符合條件會話的陳年工具軌跡（預計可釋放約 {size}）。對話內容仍可直接搜尋。"
+  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "將歸檔冷會話並永久裁剪 {count} 個符合條件會話的陳年工具軌跡（預計可釋放約 {size}）。對話內容仍可直接搜尋。",
+  "Copy document text": "複製文件文字",
+  "Could not open the link.": "無法開啟連結。",
+  "Word document preview": "Word 文件預覽",
+  "{words} words": "{words} 字",
+  "{paragraphs} paragraphs": "{paragraphs} 段",
+  "Truncated": "已截斷",
+  "This Word document has no readable text.": "此 Word 文件沒有可讀取的文字。",
+  "This Word document was truncated for preview. Open in the default app to view the full document.": "此 Word 文件預覽已截斷。請在預設應用程式中開啟以檢視完整文件。",
+  "This Word document is password-protected or encrypted and cannot be previewed.": "此 Word 文件已加密或受密碼保護，無法預覽。",
+  "This Word document is too large to preview safely. Open it in the default app instead.": "此 Word 文件過大，無法安全預覽。請改用預設應用程式開啟。",
+  "This Word document appears to be corrupted or unreadable. Try opening it in the default app.": "此 Word 文件可能已損毀或無法讀取，請嘗試在預設應用程式中開啟。"
 }

@@ -58,7 +58,7 @@ pub enum FileRangeCapture {
     },
 }
 
-enum ExternalTarget {
+pub(super) enum ExternalTarget {
     Absent,
     Unsupported { file_kind: FileKind },
     Regular { canonical_path: PathBuf },
@@ -224,7 +224,7 @@ impl Directory {
         })
     }
 
-    fn file_range_version(
+    pub(super) fn file_range_version(
         &self,
         directory: &Self,
         path: &WorkspacePath,
@@ -341,7 +341,7 @@ fn capture_external_file_range<F: FnOnce()>(
     }))
 }
 
-fn inspect_external_target(path: &Path) -> io::Result<ExternalTarget> {
+pub(super) fn inspect_external_target(path: &Path) -> io::Result<ExternalTarget> {
     let link_meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(ExternalTarget::Absent),
@@ -432,7 +432,7 @@ fn validate_limit(limit: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn cap_file_kind(meta: &Metadata) -> FileKind {
+pub(super) fn cap_file_kind(meta: &Metadata) -> FileKind {
     if meta.file_type().is_symlink() {
         FileKind::Symlink
     } else if meta.is_dir() {
@@ -513,7 +513,7 @@ fn sniff_range_mime(header: &[u8]) -> &'static str {
     maka_agent_facts::attachment::sniff_mime(header).unwrap_or(DEFAULT_BINARY_MIME)
 }
 
-fn external_file_range_version(
+pub(super) fn external_file_range_version(
     canonical_path: &Path,
     meta: &std::fs::Metadata,
 ) -> io::Result<String> {
@@ -538,7 +538,7 @@ fn external_file_range_version(
     ))
 }
 
-fn same_std_version(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+pub(super) fn same_std_version(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
     if !left.is_file() || !right.is_file() || left.len() != right.len() {
         return false;
     }

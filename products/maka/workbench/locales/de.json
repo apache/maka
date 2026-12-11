@@ -4442,5 +4442,16 @@
   "No sessions currently eligible": "Derzeit keine Sitzungen geeignet",
   "{count} sessions ready (~{size} reclaimable)": "{count} Sitzungen bereit (~{size} freigebbar)",
   "Run lifecycle sweep?": "Lebenszyklus-Bereinigung ausführen?",
-  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Kalte Sitzungen archivieren und veraltete Tool-Traces in {count} berechtigten Sitzungen dauerhaft entfernen (~{size} freigebbar). Gesprächsnachrichten bleiben durchsuchbar."
+  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Kalte Sitzungen archivieren und veraltete Tool-Traces in {count} berechtigten Sitzungen dauerhaft entfernen (~{size} freigebbar). Gesprächsnachrichten bleiben durchsuchbar.",
+  "Copy document text": "Dokumenttext kopieren",
+  "Could not open the link.": "Der Link konnte nicht geöffnet werden.",
+  "Word document preview": "Word-Dokumentvorschau",
+  "{words} words": "{words} Wörter",
+  "{paragraphs} paragraphs": "{paragraphs} Absätze",
+  "Truncated": "Gekürzt",
+  "This Word document has no readable text.": "Dieses Word-Dokument enthält keinen lesbaren Text.",
+  "This Word document was truncated for preview. Open in the default app to view the full document.": "Dieses Word-Dokument wurde für die Vorschau gekürzt. Öffnen Sie es in der Standard-App, um das vollständige Dokument anzuzeigen.",
+  "This Word document is password-protected or encrypted and cannot be previewed.": "Dieses Word-Dokument ist passwortgeschützt oder verschlüsselt und kann nicht in der Vorschau angezeigt werden.",
+  "This Word document is too large to preview safely. Open it in the default app instead.": "Dieses Word-Dokument ist zu groß für eine sichere Vorschau. Öffnen Sie es stattdessen in der Standard-App.",
+  "This Word document appears to be corrupted or unreadable. Try opening it in the default app.": "Dieses Word-Dokument scheint beschädigt oder unlesbar zu sein. Versuchen Sie, es in der Standard-App zu öffnen."
 }

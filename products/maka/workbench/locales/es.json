@@ -4442,5 +4442,16 @@
   "No sessions currently eligible": "No hay sesiones elegibles actualmente",
   "{count} sessions ready (~{size} reclaimable)": "{count} sesiones listas (~{size} recuperables)",
   "Run lifecycle sweep?": "¿Ejecutar limpieza del ciclo de vida?",
-  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Archivar sesiones inactivas y podar permanentemente trazas antiguas de herramientas en {count} sesión(es) elegible(s) (~{size} recuperables). Los mensajes de conversación siguen siendo buscables."
+  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Archivar sesiones inactivas y podar permanentemente trazas antiguas de herramientas en {count} sesión(es) elegible(s) (~{size} recuperables). Los mensajes de conversación siguen siendo buscables.",
+  "Copy document text": "Copiar texto del documento",
+  "Could not open the link.": "No se pudo abrir el enlace.",
+  "Word document preview": "Vista previa del documento de Word",
+  "{words} words": "{words} palabras",
+  "{paragraphs} paragraphs": "{paragraphs} párrafos",
+  "Truncated": "Truncado",
+  "This Word document has no readable text.": "Este documento de Word no contiene texto legible.",
+  "This Word document was truncated for preview. Open in the default app to view the full document.": "Este documento de Word se truncó para la vista previa. Ábrelo en la aplicación predeterminada para ver el documento completo.",
+  "This Word document is password-protected or encrypted and cannot be previewed.": "Este documento de Word está protegido con contraseña o cifrado y no se puede previsualizar.",
+  "This Word document is too large to preview safely. Open it in the default app instead.": "Este documento de Word es demasiado grande para previsualizarlo de forma segura. Ábrelo en la aplicación predeterminada.",
+  "This Word document appears to be corrupted or unreadable. Try opening it in the default app.": "Este documento de Word parece estar dañado o ilegible. Intenta abrirlo en la aplicación predeterminada."
 }

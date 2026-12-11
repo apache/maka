@@ -4442,5 +4442,16 @@
   "No sessions currently eligible": "Подходящих сессий сейчас нет",
   "{count} sessions ready (~{size} reclaimable)": "Готово сессий: {count} (освободится ~{size})",
   "Run lifecycle sweep?": "Запустить очистку жизненного цикла?",
-  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Архивировать неактивные сессии и безвозвратно удалить устаревшие трассировки инструментов в {count} подходящих сессиях (~{size} можно освободить). Сообщения диалогов останутся доступными для поиска."
+  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Архивировать неактивные сессии и безвозвратно удалить устаревшие трассировки инструментов в {count} подходящих сессиях (~{size} можно освободить). Сообщения диалогов останутся доступными для поиска.",
+  "Copy document text": "Копировать текст документа",
+  "Could not open the link.": "Не удалось открыть ссылку.",
+  "Word document preview": "Предпросмотр документа Word",
+  "{words} words": "{words} сл.",
+  "{paragraphs} paragraphs": "{paragraphs} абз.",
+  "Truncated": "Обрезано",
+  "This Word document has no readable text.": "В этом документе Word нет читаемого текста.",
+  "This Word document was truncated for preview. Open in the default app to view the full document.": "Этот документ Word был обрезан для предпросмотра. Откройте его в приложении по умолчанию, чтобы увидеть полностью.",
+  "This Word document is password-protected or encrypted and cannot be previewed.": "Этот документ Word защищён паролем или зашифрован и не может быть показан в предпросмотре.",
+  "This Word document is too large to preview safely. Open it in the default app instead.": "Этот документ Word слишком велик для безопасного предпросмотра. Откройте его в приложении по умолчанию.",
+  "This Word document appears to be corrupted or unreadable. Try opening it in the default app.": "Этот документ Word повреждён или не читается. Попробуйте открыть его в приложении по умолчанию."
 }

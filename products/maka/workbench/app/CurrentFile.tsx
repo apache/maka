@@ -107,6 +107,12 @@ import {
 import { CsvTableView } from './viewers/CsvTableView';
 import { isCsvFileName } from './viewers/csvParser';
 import {
+  DocxDocumentView,
+  isDocxFileName,
+  type DocxErrorView,
+  type DocxFileView,
+} from './viewers/DocxDocumentView';
+import {
   isWorkspacePath,
   type WorkspaceFileAnchor,
   type WorkspaceFileTarget,
@@ -118,12 +124,13 @@ const AUTO_FORMAT_MARKDOWN_BYTES = 2 * 1024 * 1024;
 const AUTO_TABLE_CSV_BYTES = 2 * 1024 * 1024;
 
 type TextFile = Extract<FileView, { kind: 'text' }>;
+type PreviewFile = FileView | DocxFileView | DocxErrorView;
 type FileBuffer = { view: TextFile; version: string; original: string; text: string };
 type FileState =
-  | FileView
+  | PreviewFile
   | { kind: 'idle' }
-  | { kind: 'loading'; previous: FileView | null }
-  | { kind: 'error'; message: UiText; previous: FileView | null };
+  | { kind: 'loading'; previous: PreviewFile | null }
+  | { kind: 'error'; message: UiText; previous: PreviewFile | null };
 
 export type CurrentFileModel = {
   target: WorkspaceFileTarget;
@@ -174,7 +181,7 @@ type Watching = {
 };
 type Reading = { stream: FileSubscription | null };
 
-const captured = (state: FileState): FileView | null =>
+const captured = (state: FileState): PreviewFile | null =>
   state.kind === 'idle'
     ? null
     : state.kind === 'loading' || state.kind === 'error'
@@ -190,6 +197,7 @@ const close = async (resource: { stream: { close(): Promise<void> } | null } | n
 export function createCurrentFile(host: Host, target: WorkspaceFileTarget): CurrentFileModel {
   const externalPath = isWorkspacePath(target.path) ? undefined : target.path.absolute;
   const isExternal = externalPath !== undefined;
+  const isDocx = isDocxFileName(target.title);
   const state = signal<FileState>({ kind: 'idle' });
   const buffer = signal<FileBuffer | null>(null);
   const saving = signal(false);
@@ -240,6 +248,57 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     void (async () => {
       await close(previous);
       if (!ownsRead(request, watch)) return;
+      if (isDocx) {
+        const raw = await host.query('agent', 'readDocxPreview', {
+          sessionId: target.sessionId,
+          path: target.path,
+        });
+        if (!ownsRead(request, watch)) return;
+        let result: PreviewFile;
+        switch (raw.kind) {
+          case 'ready':
+            result = {
+              kind: 'docx',
+              version: raw.version,
+              bytes: raw.bytes,
+              markdown: raw.markdown,
+              title: raw.title ?? undefined,
+              author: raw.author ?? undefined,
+              paragraphCount: raw.paragraphCount,
+              wordCount: raw.wordCount,
+              truncated: raw.truncated,
+            };
+            break;
+          case 'absent':
+            result = { kind: 'absent' };
+            break;
+          case 'changed':
+            result = { kind: 'changed' };
+            break;
+          case 'unsupported':
+            result = { kind: 'unsupported', fileKind: raw.fileKind };
+            break;
+          case 'encrypted':
+            result = { kind: 'docx_error', errorKind: 'encrypted', bytes: raw.bytes };
+            break;
+          case 'invalid':
+            result = {
+              kind: 'docx_error',
+              errorKind: 'invalid',
+              bytes: raw.bytes,
+              reason: raw.reason,
+            };
+            break;
+        }
+        const prev = captured(state());
+        if (result.kind !== 'docx' || prev?.kind !== 'docx' || prev.version !== result.version) {
+          revision.set(revision() + 1);
+        }
+        buffer.set(null);
+        stale.set((watch !== null && watch.changes !== changes) || result.kind === 'changed');
+        state.set(result);
+        return;
+      }
       const opened: FileSubscription = await host.readFile({
         sessionId: target.sessionId,
         path: target.path,
@@ -379,7 +438,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
   const localDesktop = host.localFolderPicker && platform.idiom === 'desktop';
   const model: CurrentFileModel = {
     target,
-    readOnly: isExternal,
+    readOnly: isExternal || isDocx,
     externalPath,
     anchor,
     reveal: localDesktop
@@ -521,7 +580,7 @@ export function CurrentFile(props: {
   };
   const readable = () => {
     const value = view();
-    return value?.kind === 'image' || value?.kind === 'text';
+    return value?.kind === 'image' || value?.kind === 'text' || value?.kind === 'docx';
   };
   const emptyHeight = signal(0);
   const error = () => {
@@ -540,6 +599,20 @@ export function CurrentFile(props: {
         return tr('Binary file · {bytes} bytes. A text preview is unavailable.', {
           bytes: value.bytes,
         });
+      case 'docx_error':
+        if (value.errorKind === 'encrypted') {
+          return tr(
+            'This Word document is password-protected or encrypted and cannot be previewed.',
+          );
+        }
+        if (value.reason === 'xml_too_large') {
+          return tr(
+            'This Word document is too large to preview safely. Open it in the default app instead.',
+          );
+        }
+        return tr(
+          'This Word document appears to be corrupted or unreadable. Try opening it in the default app.',
+        );
       case 'unsupported':
         return tr('This {kind} cannot be previewed.', {
           kind:
@@ -559,6 +632,7 @@ export function CurrentFile(props: {
     const value = model.state();
     return (
       value.kind === 'binary' ||
+      value.kind === 'docx_error' ||
       (value.kind === 'unsupported' &&
         (value.fileKind === 'directory' || (model.readOnly && value.fileKind === 'symlink')))
     );
@@ -566,7 +640,9 @@ export function CurrentFile(props: {
   const emptyOpenDefault = () => {
     const value = model.state();
     return (
-      value.kind === 'binary' || (value.kind === 'unsupported' && value.fileKind === 'directory')
+      value.kind === 'binary' ||
+      value.kind === 'docx_error' ||
+      (value.kind === 'unsupported' && value.fileKind === 'directory')
     );
   };
   const emptyMessage = () => {
@@ -685,7 +761,7 @@ export function CurrentFile(props: {
       </If>
       <Each
         of={readable() && view() ? [view()!] : []}
-        key={(value) => (value.kind === 'text' ? 'editor' : value)}
+        key={(value) => (value.kind === 'text' ? 'editor' : value.kind === 'docx' ? 'docx' : value)}
       >
         {(value) => {
           const snapshot = value();
@@ -697,6 +773,18 @@ export function CurrentFile(props: {
                 copyAction={copyAction}
                 copied={copied}
                 navigation={props.navigation}
+              />
+            );
+          if (snapshot.kind === 'docx')
+            return (
+              <DocxDocumentView
+                view={() => value() as DocxFileView}
+                onRefresh={inputAction(model.refresh, null)}
+                openInDefaultApp={model.openInDefaultApp}
+                statusBanner={<CapturedFileStatus model={model} />}
+                externalPathLabel={<ExternalPathLabel path={model.externalPath} />}
+                revealButton={<RevealFile model={model} />}
+                openExternalButton={<OpenExternalFile model={model} />}
               />
             );
           if (snapshot.kind === 'image')

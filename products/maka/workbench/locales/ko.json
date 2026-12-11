@@ -4442,5 +4442,16 @@
   "No sessions currently eligible": "현재 해당하는 세션이 없습니다",
   "{count} sessions ready (~{size} reclaimable)": "{count}개 세션 대상 (약 {size} 확보 가능)",
   "Run lifecycle sweep?": "수명 주기 정리를 실행할까요?",
-  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "대상 세션 {count}개의 콜드 아카이브 및 오래된 도구 기록 영구 정리를 실행합니다(약 {size} 확보 예상). 대화 메시지는 계속 검색할 수 있습니다."
+  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "대상 세션 {count}개의 콜드 아카이브 및 오래된 도구 기록 영구 정리를 실행합니다(약 {size} 확보 예상). 대화 메시지는 계속 검색할 수 있습니다.",
+  "Copy document text": "문서 텍스트 복사",
+  "Could not open the link.": "링크를 열 수 없습니다.",
+  "Word document preview": "Word 문서 미리보기",
+  "{words} words": "{words}단어",
+  "{paragraphs} paragraphs": "{paragraphs}문단",
+  "Truncated": "잘림",
+  "This Word document has no readable text.": "이 Word 문서에는 읽을 수 있는 텍스트가 없습니다.",
+  "This Word document was truncated for preview. Open in the default app to view the full document.": "미리보기를 위해 이 Word 문서의 일부만 표시됩니다. 전체 문서를 보려면 기본 앱에서 여세요.",
+  "This Word document is password-protected or encrypted and cannot be previewed.": "이 Word 문서는 암호로 보호되거나 암호화되어 있어 미리 볼 수 없습니다.",
+  "This Word document is too large to preview safely. Open it in the default app instead.": "이 Word 문서는 너무 커서 안전하게 미리 볼 수 없습니다. 대신 기본 앱에서 여세요.",
+  "This Word document appears to be corrupted or unreadable. Try opening it in the default app.": "이 Word 문서가 손상되었거나 읽을 수 없는 것 같습니다. 기본 앱에서 열어 보세요."
 }
