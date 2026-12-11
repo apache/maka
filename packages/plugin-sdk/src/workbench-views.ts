@@ -111,7 +111,7 @@ export interface ConversationSessionHandle {
   title(): string | null;
   kind(sessionId: string): Promise<AgentSessionKind>;
   leave(): Promise<boolean>;
-  /** Finds or creates the Maka Bot conversation and returns its id. */
+  /** Finds or creates the Baka conversation and returns its id. */
   openBot(): Promise<string>;
   /** Sidebar controls for the global top chrome bar. */
   sidebar?: SidebarControl;
@@ -129,6 +129,7 @@ export interface ConversationSessionHandle {
 
 export type QuickIcon =
   | 'app'
+  | 'baka'
   | 'calculator'
   | 'camera'
   | 'clipboard'

@@ -63,7 +63,7 @@
   "pkg.maka.file-search.displayName": "文件搜索",
   "pkg.maka.notes.description": "Agent 原生实时文档，支持富媒体、交互块与工作区 Markdown 统一编辑。",
   "pkg.maka.notes.displayName": "笔记",
-  "pkg.maka.quick-chat.description": "在快捷启动器里与 Maka Bot 对话、继续近期会话，或按角色快速开启新对话。",
+  "pkg.maka.quick-chat.description": "在快捷启动器里与 Baka 对话、继续近期会话，或按角色快速开启新对话。",
   "pkg.maka.quick-chat.displayName": "快速对话",
   "pkg.maka.quick-library.description": "在设置里管理文本片段和快捷链接，在快捷启动器里随时搜索。",
   "pkg.maka.quick-library.displayName": "快捷资料",
@@ -111,7 +111,7 @@
   "title.Network": "网络",
   "title.New conversation": "新建对话",
   "title.Notes": "笔记",
-  "title.Open Bot": "打开 Bot",
+  "title.Open Baka": "打开 Baka",
   "title.Open live notes in the right stage": "在右侧舞台打开实时笔记",
   "title.Plugins": "插件",
   "title.Quick Links": "快捷链接",
@@ -142,5 +142,5 @@
   "title.Web search": "网页搜索",
   "title.WeChat iLink": "微信 iLink",
   "title.Write note": "写入笔记",
-  "title.Your persistent Bot conversation, created on first use": "常驻的 Bot 对话，首次使用时创建"
+  "title.Your persistent Baka conversation, created on first use": "常驻的 Baka 对话，首次使用时创建"
 }

@@ -1337,7 +1337,7 @@ const commandIcons: Partial<Record<string, IconName>> = {
   resume: 'conversation',
   find: 'search',
   new: 'plus',
-  bot: 'bot',
+  bot: 'baka',
   workspace: 'folder',
   model: 'thinking',
   settings: 'settings',

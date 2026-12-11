@@ -1109,7 +1109,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const optionalFeatures = computed<
     Array<{
       id: SidebarFeature;
-      icon: 'bot' | 'activity' | 'rooms' | 'globe';
+      icon: 'baka' | 'activity' | 'rooms' | 'globe';
       label: string;
       disabled: boolean;
       open(): void;
@@ -1119,8 +1119,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       ? [
           {
             id: 'bot' as const,
-            icon: 'bot' as const,
-            label: tr('Maka Bot'),
+            icon: 'baka' as const,
+            label: tr('Baka'),
             disabled: props.switching(),
             open: () => {
               setMoreFeaturesOpen(false);
@@ -1337,7 +1337,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         </Button>
         <If when={showBotNav()}>
           <Button
-            accessibilityLabel={tr('Maka Bot')}
+            accessibilityLabel={tr('Baka')}
             disabled={props.switching()}
             onPress={inputAction(
               (origin: string | null) => props.openBot?.(origin),
@@ -1363,8 +1363,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             }
             disabledStyle={controlDisabledStyle}
           >
-            <Icon name="bot" color={botSelected() ? C.text : C.secondary} filled={botSelected()} />
-            <Text style={selectedNavText(botSelected())}>{tr('Maka Bot')}</Text>
+            <Icon name="baka" color={botSelected() ? C.text : C.secondary} filled={botSelected()} />
+            <Text style={selectedNavText(botSelected())}>{tr('Baka')}</Text>
           </Button>
           <Each of={shownBotWorkers()} key={(worker) => worker.id}>
             {(worker) => (
@@ -1420,7 +1420,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             <View style={{ height: navigationRowHeight(), paddingLeft: nestInset }}>
               <GuideLine last={() => true} height={navigationRowHeight} />
               <Button
-                accessibilityLabel={tr('{count} more in Maka Bot', { count: moreBotWorkers() })}
+                accessibilityLabel={tr('{count} more in Baka', { count: moreBotWorkers() })}
                 disabled={props.switching()}
                 onPress={inputAction(
                   (origin: string | null) => props.openBot?.(origin),
@@ -3071,7 +3071,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                       return parentLabel
                                         ? tr('From {title}', { title: parentLabel })
                                         : botWorker()
-                                          ? tr('From {title}', { title: tr('Maka Bot') })
+                                          ? tr('From {title}', { title: tr('Baka') })
                                           : undefined;
                                     })
                               }
@@ -3155,7 +3155,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   </Text>
                                 </If>
                                 <If when={platform.idiom !== 'terminal' && botWorker()}>
-                                  <Icon name="bot" color={C.muted} />
+                                  <Icon name="baka" color={C.muted} />
                                 </If>
                                 <If when={platform.idiom === 'terminal' && session()?.hasUnread}>
                                   <Icon name="unread" color={C.accentText} />

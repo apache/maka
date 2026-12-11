@@ -59,8 +59,8 @@ export function BotRestart(props: { restart(): Promise<void> }) {
   return (
     <>
       <Button
-        accessibilityLabel={tr('Start the Bot over')}
-        tooltip={textTooltip(() => tr('Start the Bot over'))}
+        accessibilityLabel={tr('Start Baka over')}
+        tooltip={textTooltip(() => tr('Start Baka over'))}
         onPress={inputAction(() => asking.set(true), null)}
         style={{ ...toolbarControlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
         focusStyle={quietFocusStyle()}
@@ -70,14 +70,14 @@ export function BotRestart(props: { restart(): Promise<void> }) {
       <If when={asking()}>
         <ModalDialog size="alert" onCancel={cancel}>
           <DialogHeader
-            title={tr('Start the Bot over?')}
+            title={tr('Start Baka over?')}
             detail={tr(
-              'This opens a new Bot. The current Bot and its sub-conversations are archived. Its checklist and scheduled tasks are not carried over.',
+              'This opens a new Baka. The current Baka and its sub-conversations are archived. Its checklist and scheduled tasks are not carried over.',
             )}
           />
           <If when={error() !== null}>
             <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>
-              {renderText(errorText(error(), 'Could not restart Maka Bot.'))}
+              {renderText(errorText(error(), 'Could not restart Baka.'))}
             </Text>
           </If>
           <DialogFooter>

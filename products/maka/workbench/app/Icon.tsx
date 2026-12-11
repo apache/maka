@@ -61,6 +61,8 @@ const icons = {
   lock: { material: 'lock', glyph: '▣' },
   activity: { material: 'schedule', glyph: '◌' },
   bot: { material: 'smart_toy', glyph: '◌' },
+  // Drawn as a custom rounded Makka-style glyph below; the Material smart_toy is only its fallback.
+  baka: { material: 'smart_toy', glyph: '◌' },
   conversation: { material: 'chat_bubble', glyph: '▱' },
   user: { material: 'person', glyph: '●' },
   inbox: { material: 'inbox', glyph: '?' },
@@ -128,6 +130,14 @@ const alwaysFilled = new Set<string>(['play', 'stop', 'pause']);
 
 /** Stroke width matching Material Symbols weight 500 (about 68/960) on Lucide's 24-point grid. */
 const lucideLineWidth = 1.7;
+
+/** Rounded three-nub alien head (24-point grid) for Baka, with CCW eye cutouts for nonzero fill. */
+const bakaOutlinePath =
+  'M 12 2.55 C 13.75 2.55 14.95 3.75 14.95 5.25 C 14.95 6.20 14.60 6.95 14.70 7.50 C 17.35 7.80 18.95 9.15 19.25 10.90 C 20.95 10.80 22.05 11.95 22.05 13.55 C 22.05 15.15 20.85 16.30 19.05 16.15 C 18.25 19.25 15.50 21.10 12.00 21.10 C 8.50 21.10 5.75 19.25 4.95 16.15 C 3.15 16.30 1.95 15.15 1.95 13.55 C 1.95 11.95 3.05 10.80 4.75 10.90 C 5.05 9.15 6.65 7.80 9.30 7.50 C 9.40 6.95 9.05 6.20 9.05 5.25 C 9.05 3.75 10.25 2.55 12.00 2.55 Z';
+const bakaEyesPath =
+  'M 9.05 12.83 C 9.69 12.83 10.20 13.51 10.20 14.35 C 10.20 15.19 9.69 15.87 9.05 15.87 C 8.41 15.87 7.90 15.19 7.90 14.35 C 7.90 13.51 8.41 12.83 9.05 12.83 Z M 14.95 12.83 C 15.59 12.83 16.10 13.51 16.10 14.35 C 16.10 15.19 15.59 15.87 14.95 15.87 C 14.31 15.87 13.80 15.19 13.80 14.35 C 13.80 13.51 14.31 12.83 14.95 12.83 Z';
+const bakaFilledPath =
+  'M 12 2.55 C 13.75 2.55 14.95 3.75 14.95 5.25 C 14.95 6.20 14.60 6.95 14.70 7.50 C 17.35 7.80 18.95 9.15 19.25 10.90 C 20.95 10.80 22.05 11.95 22.05 13.55 C 22.05 15.15 20.85 16.30 19.05 16.15 C 18.25 19.25 15.50 21.10 12.00 21.10 C 8.50 21.10 5.75 19.25 4.95 16.15 C 3.15 16.30 1.95 15.15 1.95 13.55 C 1.95 11.95 3.05 10.80 4.75 10.90 C 5.05 9.15 6.65 7.80 9.30 7.50 C 9.40 6.95 9.05 6.20 9.05 5.25 C 9.05 3.75 10.25 2.55 12.00 2.55 Z M 9.05 12.71 C 8.36 12.71 7.81 13.44 7.81 14.35 C 7.81 15.26 8.36 15.99 9.05 15.99 C 9.74 15.99 10.29 15.26 10.29 14.35 C 10.29 13.44 9.74 12.71 9.05 12.71 Z M 14.95 12.71 C 14.26 12.71 13.71 13.44 13.71 14.35 C 13.71 15.26 14.26 15.99 14.95 15.99 C 15.64 15.99 16.19 15.26 16.19 14.35 C 16.19 13.44 15.64 12.71 14.95 12.71 Z';
 
 const paths = new Map<string, Path2D>();
 function path(d: string): Path2D {
@@ -243,6 +253,22 @@ export function Icon(props: { name: IconName; color: string; size?: number; fill
           cx.lineJoin = 'round';
           cx.stroke(path('M18 6 7 17l-5-5'));
           cx.stroke(path('m22 10-7.5 7.5L13 16'));
+          return;
+        }
+        if (props.name === 'baka') {
+          cx.scale(size / 24, size / 24);
+          if (props.filled) {
+            cx.translate(12, 12);
+            cx.scale(1.042, 1.042);
+            cx.translate(-12, -12);
+            cx.fill(path(bakaFilledPath));
+          } else {
+            cx.lineWidth = lucideLineWidth;
+            cx.lineCap = 'round';
+            cx.lineJoin = 'round';
+            cx.stroke(path(bakaOutlinePath));
+            cx.fill(path(bakaEyesPath));
+          }
           return;
         }
         const spec = icons[props.name];

@@ -63,7 +63,7 @@
   "pkg.maka.file-search.displayName": "Búsqueda de archivos",
   "pkg.maka.notes.description": "Documentos interactivos nativos para agentes con multimedia enriquecida, bloques interactivos y Markdown del espacio de trabajo unificado.",
   "pkg.maka.notes.displayName": "Notas",
-  "pkg.maka.quick-chat.description": "Chatea con Maka Bot, retoma sesiones recientes o inicia una nueva conversación con un rol desde el lanzador rápido.",
+  "pkg.maka.quick-chat.description": "Chatea con Baka, retoma sesiones recientes o inicia una nueva conversación con un rol desde el lanzador rápido.",
   "pkg.maka.quick-chat.displayName": "Chat rápido",
   "pkg.maka.quick-library.description": "Fragmentos y enlaces gestionados en Configuración, a una búsqueda de distancia en el lanzador rápido.",
   "pkg.maka.quick-library.displayName": "Biblioteca rápida",
@@ -111,7 +111,7 @@
   "title.Network": "Red",
   "title.New conversation": "Nueva conversación",
   "title.Notes": "Notas",
-  "title.Open Bot": "Abrir Bot",
+  "title.Open Baka": "Abrir Baka",
   "title.Open live notes in the right stage": "Abrir notas en vivo en el panel derecho",
   "title.Plugins": "Plugins",
   "title.Quick Links": "Enlaces rápidos",
@@ -142,5 +142,5 @@
   "title.Web search": "Búsqueda web",
   "title.WeChat iLink": "WeChat iLink",
   "title.Write note": "Escribir nota",
-  "title.Your persistent Bot conversation, created on first use": "Tu conversación persistente con Bot, creada en el primer uso"
+  "title.Your persistent Baka conversation, created on first use": "Tu conversación persistente con Baka, creada en el primer uso"
 }

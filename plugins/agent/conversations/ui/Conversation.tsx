@@ -4685,7 +4685,7 @@ export function Conversation(props: ConversationProps) {
       return {
         kind: 'draft',
         message: tr(
-          'This is a Bot that was replaced. It is read-only; restore it in Sessions to use it as a conversation.',
+          'This is a Baka that was replaced. It is read-only; restore it in Sessions to use it as a conversation.',
         ),
       };
     if (archived())
@@ -6802,7 +6802,7 @@ export function Conversation(props: ConversationProps) {
               />
             );
           if (initial.kind === 'botNote')
-            return <BotNote text={() => tr('The Bot did not reply this time')} />;
+            return <BotNote text={() => tr('Baka did not reply this time')} />;
           if (initial.kind === 'bot') {
             const worker = () => {
               const latest = entry();

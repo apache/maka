@@ -225,9 +225,9 @@ export function BotWorkerPills(props: {
   const barLabel = () => {
     const hasPinned = pinned().length > 0;
     const hasWorkers = props.workers().length > 0;
-    if (hasPinned && hasWorkers) return tr('Bot shortcuts and active tasks');
+    if (hasPinned && hasWorkers) return tr('Baka shortcuts and active tasks');
     if (hasPinned) return tr('Pinned prompt shortcuts');
-    return tr('Active bot tasks');
+    return tr('Active Baka tasks');
   };
 
   const hiddenCount = () => Math.max(0, props.workers().length - DEFAULT_VISIBLE_WORKER_PILLS);

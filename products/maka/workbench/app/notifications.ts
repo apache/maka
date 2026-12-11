@@ -318,7 +318,7 @@ export function watchNotifications(props: {
         if (connected && head.through > (prior?.through ?? 0)) {
           pending.set(head.sessionId, {
             kind: 'ready',
-            title: tr('Maka Bot'),
+            title: tr('Baka'),
             body: head.preview,
           });
         } else if (queued.has(head.sessionId)) {

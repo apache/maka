@@ -63,7 +63,7 @@
   "pkg.maka.file-search.displayName": "파일 검색",
   "pkg.maka.notes.description": "리치 미디어, 인터랙티브 블록 및 워크스페이스 Markdown 통합 편집을 지원하는 Agent 네이티브 라이브 문서.",
   "pkg.maka.notes.displayName": "노트",
-  "pkg.maka.quick-chat.description": "빠른 실행기에서 Maka Bot과 대화하고, 최근 세션을 이어가거나 역할로 새 대화를 시작할 수 있습니다.",
+  "pkg.maka.quick-chat.description": "빠른 실행기에서 Baka와 대화하고, 최근 세션을 이어가거나 역할로 새 대화를 시작할 수 있습니다.",
   "pkg.maka.quick-chat.displayName": "빠른 채팅",
   "pkg.maka.quick-library.description": "설정에서 관리하는 스니펫과 링크를 빠른 실행기에서 바로 검색합니다.",
   "pkg.maka.quick-library.displayName": "빠른 라이브러리",
@@ -111,7 +111,7 @@
   "title.Network": "네트워크",
   "title.New conversation": "새 대화",
   "title.Notes": "메모",
-  "title.Open Bot": "Bot 열기",
+  "title.Open Baka": "Baka 열기",
   "title.Open live notes in the right stage": "오른쪽 스테이지에서 라이브 노트 열기",
   "title.Plugins": "플러그인",
   "title.Quick Links": "빠른 링크",
@@ -142,5 +142,5 @@
   "title.Web search": "웹 검색",
   "title.WeChat iLink": "WeChat iLink",
   "title.Write note": "노트 작성",
-  "title.Your persistent Bot conversation, created on first use": "처음 사용할 때 생성되는 상시 Bot 대화"
+  "title.Your persistent Baka conversation, created on first use": "처음 사용할 때 생성되는 상시 Baka 대화"
 }
