@@ -36,7 +36,8 @@ use maka_workbench::{
 use nsh_engine::JsonValue;
 use nsh_platform_macos::{
     AppOptions,
-    objc2::{ClassType, MainThreadMarker, runtime::NSObjectProtocol},
+    objc2::{ClassType, MainThreadMarker, rc::Retained, runtime::NSObjectProtocol},
+    objc2_app_kit::NSWindow,
     quit_app, run_app_with_config, with_running_view,
 };
 use std::{
@@ -183,11 +184,9 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
     }
 }
 
-/// Returns the frame of a visible standard workbench window (excluding the
+/// Finds a visible standard workbench window (excluding the
 /// hidden host window, panels, and AppKit's status-bar tray window).
-fn visible_main_frame(
-    host_window: Option<&objc2_app_kit::NSWindow>,
-) -> Option<objc2_foundation::NSRect> {
+fn visible_main_window(host_window: Option<&NSWindow>) -> Option<Retained<NSWindow>> {
     let mtm = MainThreadMarker::new()?;
     let windows = objc2_app_kit::NSApplication::sharedApplication(mtm).windows();
     let mut fallback = None;
@@ -200,11 +199,10 @@ fn visible_main_frame(
         {
             continue;
         }
-        let frame = window.frame();
         if window.isKeyWindow() || window.isMainWindow() {
-            return Some(frame);
+            return Some(window);
         }
-        fallback.get_or_insert(frame);
+        fallback.get_or_insert(window);
     }
     fallback
 }
@@ -283,8 +281,12 @@ async fn follow(
                                 });
                             });
                         }
-                        with_running_view(move |_| {
-                            if alive.load(Ordering::Acquire) { permissions::open(request, alive, &storage); }
+                        with_running_view(move |view| {
+                            if alive.load(Ordering::Acquire) {
+                                let host_window = view.view().window();
+                                let workbench = visible_main_window(host_window.as_deref());
+                                permissions::open(request, alive, &storage, workbench.as_deref());
+                            }
                         });
                     } else { accepting_windows = false; }
                 }
@@ -303,7 +305,8 @@ async fn follow(
         with_running_view(move |view| {
             permissions::close_all();
             let host_window = view.view().window();
-            let visible_frame = visible_main_frame(host_window.as_deref());
+            let visible_frame =
+                visible_main_window(host_window.as_deref()).map(|window| window.frame());
             view.stop();
             key_mapping::clear_all();
             status_items::clear_all();
@@ -473,7 +476,7 @@ fn handle_reload(request: Request, config: &nsh_engine::EngineConfig, alive: &Ar
                 if !alive.load(Ordering::Acquire) {
                     return;
                 }
-                let visible = visible_main_frame(view.view().window().as_deref()).is_some();
+                let visible = visible_main_window(view.view().window().as_deref()).is_some();
                 let mut params = config.host.params();
                 if visible {
                     params.remove("startHidden");

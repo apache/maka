@@ -116,6 +116,7 @@ pub(super) fn open(
     request: SystemPermissionWindow,
     alive: Arc<AtomicBool>,
     parent: &ParentStorage,
+    workbench: Option<&NSWindow>,
 ) {
     let key = request.key().to_owned();
     if WINDOWS.with(|windows| {
@@ -267,7 +268,7 @@ pub(super) fn open(
     window.setContentMinSize(NSSize::new(400.0, 320.0));
     let view = AppView::new(mtm, options);
     window.setContentView(Some(&view.view()));
-    crate::permission_window::configure(&window);
+    crate::permission_window::configure(&window, workbench);
     view.load_with_config(config);
     window.makeKeyAndOrderFront(None);
     if let Some(root) = view.view().subviews().firstObject() {
