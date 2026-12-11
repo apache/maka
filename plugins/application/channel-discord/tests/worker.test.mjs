@@ -151,6 +151,7 @@ function createHarness(options = {}) {
   const outboxQueue = options.outboxQueue ?? [];
   const feedbackQueue = options.feedbackQueue ?? [];
   const httpCalls = [];
+  let outboxPulls = 0;
 
   const runtime = {
     listWorkerAccounts: async () => accounts,
@@ -170,6 +171,7 @@ function createHarness(options = {}) {
         : { outcome: 'accepted', sequence: inbounds.length, feedbackStage: 'accepted' };
     },
     pullOutbox: async () => {
+      outboxPulls += 1;
       const items = outboxQueue.splice(0, 20);
       const feedback = feedbackQueue.splice(0, 20);
       return { kind: 'ready', items, feedback };
@@ -241,6 +243,9 @@ function createHarness(options = {}) {
     outboxQueue,
     feedbackQueue,
     secrets,
+    get outboxPulls() {
+      return outboxPulls;
+    },
   };
 }
 
@@ -990,8 +995,8 @@ test('Accepted inbound wakes idle outbox poll immediately without truncating act
     });
     await waitFor(() => h.statuses.some((s) => s.status === 'connected'));
 
-    // Let the initial empty pullOutbox park in the 5s outboxPollSleeps wait.
-    await new Promise((r) => setTimeout(r, 25));
+    await waitFor(() => h.outboxPulls >= 1);
+    await Promise.resolve();
 
     h.outboxQueue.push({
       id: 91,

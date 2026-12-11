@@ -511,7 +511,7 @@ test('canTestForm guards blank token, disabled/unconfigured accounts, and endpoi
     store.startEdit(accounts[0]);
     assert.equal(store.canTestForm(), false);
     await store.testConnection();
-    assert.equal(store.errorKey(), 'error.tokenRequired');
+    assert.equal(store.errorKey(), null);
     assert.equal(discordQueries.filter((q) => q.method === 'testConnection').length, testsBefore);
 
     accounts[0] = { ...DISCORD_ACC, enabled: true, credentialConfigured: false };

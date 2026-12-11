@@ -427,12 +427,6 @@ export class DiscordAccountWorker {
     }
   }
 
-  async waitForExit(): Promise<void> {
-    if (this.runPromise) {
-      await this.runPromise;
-    }
-  }
-
   private clearHeartbeatTimer(): void {
     if (this.heartbeatTimer !== null) {
       this.timers.clearTimeout(this.heartbeatTimer);
