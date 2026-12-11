@@ -1,6 +1,6 @@
 ---
 name: maka-theme
-description: Make a theme (colors, corners, lines, shadow, font) for the Maka app from what the person describes, or change one, as a maka-theme block they can apply. Use when the person asks for a theme, a color scheme, a look, a palette, dark or light colors, or how Maka looks.
+description: Make a theme (colors, contrast, button color, corners, button shape, lines, depth, shadow, font) for the Maka app from what the person describes, or change one, as a maka-theme block they can apply. Use when the person asks for a theme, a color scheme, a look, a palette, dark or light colors, or how Maka looks.
 license: Apache-2.0
 ---
 
@@ -31,7 +31,7 @@ The block holds one JSON object, with no comments:
   "cssVars": {
     "light": { "background": "#f3ebe0", "foreground": "#2b211b", "primary": "#9a4a2a" },
     "dark": { "background": "#1c1714", "foreground": "#eadfd3", "primary": "#d08a5c" },
-    "theme": { "radius": 10, "shadow-y": 2, "shadow-blur": 12, "shadow-opacity": 0.08 }
+    "theme": { "radius": 10, "depth": "lifted" }
   }
 }
 ```
@@ -50,13 +50,14 @@ Values that are not valid are left out, and the card says so. Keep to the names 
 | `base` | Character |
 | --- | --- |
 | `default` | Cool, nearly colorless neutrals with ink actions and a blue accent, rounded |
-| `mono` | Black and white, no accent color |
-| `paper` | Warm paper, red ink, serif, slightly spaced letters |
-| `morandi` | Muted gray-green, soft shadow, round corners |
+| `mono` | Black and white, no accent color, flat |
+| `paper` | Warm paper, red ink, serif, slightly spaced letters, flat, rounded controls |
+| `morandi` | Muted gray-green, lifted, round corners |
 | `terminal` | Retro amber and green, monospace, square, green glow |
-| `blueprint` | Blue paper, monospace |
-| `bauhaus` | Off-white, black lines 2 pt, red or yellow accent, geometric font, square |
-| `brutalist` | Cream, black lines 2 pt, yellow accent, hard offset shadow |
+| `blueprint` | Blue paper, monospace, flat, rounded controls |
+| `bauhaus` | Off-white, black lines 2 pt, red or yellow accent on its buttons, geometric font, square, flat |
+| `brutalist` | Cream, black lines 2 pt, yellow accent on its buttons, hard offset shadow, rounded controls |
+| `contrast` | High contrast: black and white, strong lines, a blue accent |
 
 ## Colors
 
@@ -82,6 +83,10 @@ optional colors. Use `null` for an optional color to use its derived value or a 
 | `radius` | 0 to 20 (corner radius of a control, pt) | 8 |
 | `border-width` | 1, 1.5, 2 or 3 (pt) | 1 |
 | `letter-spacing` | -0.5 to 1.5 (pt) | 0 |
+| `control-shape` | `"pill"` or `"rounded"` (buttons, chips and fields as rectangles with the corner radius) | `"pill"` |
+| `contrast` | `"standard"` or `"high"` (stronger lines, hover and selection; secondary text at 7:1) | `"standard"` |
+| `button-fill` | `"ink"` or `"accent"`: what the main buttons (Send, a dialog's confirm) are filled with; their label is picked to read on it | `"ink"` |
+| `depth` | `"flat"` (lines alone) or `"lifted"` (messages, the composer and menus raised with a soft shadow); applies when there is no shadow | `"lifted"` |
 | `shadow-x`, `shadow-y` | -12 to 12 (pt) | 0 |
 | `shadow-blur` | 0 to 32 (pt) | 0 |
 | `shadow-spread` | -8 to 8 (pt) | 0 |
@@ -96,8 +101,9 @@ Use one of these font lists when choosing a font:
 - Monospace: `Menlo, Consolas, "PingFang SC", monospace`
 - Geometric: `Futura, "Century Gothic", "PingFang SC", sans-serif`
 
-Be restrained. A soft shadow is about `"shadow-y": 2, "shadow-blur": 12, "shadow-opacity": 0.08`;
-a hard one is `"shadow-x": 4, "shadow-y": 4, "shadow-opacity": 1` with no blur.
+Be restrained. For a soft look use `"depth": "lifted"` and for a flat one `"depth": "flat"`; write
+shadow values only for a hard offset shadow (`"shadow-x": 4, "shadow-y": 4, "shadow-opacity": 1`
+with no blur) or a glow.
 
 ## Changing a theme
 

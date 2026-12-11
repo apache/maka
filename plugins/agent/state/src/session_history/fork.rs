@@ -26,8 +26,7 @@ use std::collections::BTreeMap;
 
 impl SessionHistory {
     pub async fn fork_cut(&self, position: ForkPosition) -> Result<HistoryCut, StoreError> {
-        self.data
-            .query(ForkCut(self.namespace.clone(), position))
+        self.query_hot(ForkCut(self.namespace.clone(), position))
             .await
     }
 }
@@ -100,8 +99,9 @@ pub(in crate::session_history) fn ranges(
     )?;
     let mut rows = statement.query(params![namespace_id])?;
     let mut last = c.prepare_cached(
-        "SELECT max(sequence) FROM agent_session_history INDEXED BY agent_session_history_run
-         WHERE run=? AND namespace_id=? AND kind<>?",
+        "SELECT max(h.sequence) FROM agent_facts f INDEXED BY agent_facts_run_sequence
+         JOIN agent_session_history h ON h.sequence=f.sequence
+         WHERE f.run=? AND h.namespace_id=? AND h.kind<>?",
     )?;
     let mut ranges = vec![];
     while let Some(row) = rows.next()? {
@@ -242,12 +242,16 @@ impl<S: Statement> Statement for GuardedFork<S> {
     }
     fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         self.guard.validate(c)?;
+        let owner = serde_json::to_string(&self.history.owner)?;
+        let thawed = crate::cold_archive::ensure_thawed_in_tx(c, &owner, &self.history.session)?;
         if let Some(marker) = self.baseline {
             validate_baseline(c, &self.history, &self.cut, marker)?;
         } else {
             validate_current(c, &self.history, &self.cut)?;
         }
-        self.statement.execute(c)
+        let mut prepared = self.statement.execute(c)?;
+        prepared.changed |= thawed;
+        Ok(prepared)
     }
     fn committed(value: Self::Value) -> Self::Output {
         S::committed(value)

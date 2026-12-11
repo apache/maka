@@ -106,7 +106,7 @@ export function SidebarUpdateButton() {
             style={{
               width: 28,
               height: 28,
-              borderRadius: 14,
+              borderRadius: radius(PILL),
               flexShrink: 0,
               alignItems: 'center',
               justifyContent: 'center',

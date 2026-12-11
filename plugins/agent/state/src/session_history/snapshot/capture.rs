@@ -30,6 +30,7 @@ impl Statement for Capture {
     type Output = ContentRef;
     fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let owner = serde_json::to_string(&self.0.owner)?;
+        crate::cold_archive::ensure_thawed_in_tx(c, &owner, &self.0.session)?;
         let original:Option<(String,String,String,u64)>=c.query_row("SELECT s.request_json,s.owner,b.content_sha256,COALESCE(b.logical_bytes,length(b.payload)) FROM agent_history_snapshots s JOIN contents b ON b.id=s.manifest_content_id WHERE s.snapshot=?",[self.1.id.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,read_u64(r,3)?))).optional()?;
         if let Some((request, original_owner, digest, bytes)) = original {
             if original_owner != owner
@@ -189,7 +190,7 @@ impl Statement for Capture {
                     admitted.3 = true;
                 }
                 prefix = super::super::sql::chain(&prefix, sequence, &body.digest)?;
-                if prefix != row.get::<_, String>(8)? {
+                if prefix != super::super::sql::read_prefix_digest(row, 8)? {
                     return Err(invalid(
                         "snapshot source prefix index is incomplete; explicit history rebuild required",
                     ));

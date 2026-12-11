@@ -911,4 +911,403 @@ mod tests {
             "focus must have moved off the sibling pane on enter()"
         );
     }
+
+    #[test]
+    fn link_context_menu_copies_and_opens_links_across_chat_room_bot_and_sources() {
+        use nsh_core::{
+            Size,
+            platform::{Environment, Os},
+            prelude::px,
+        };
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut registry = crate::bindings::ui_registry();
+        registry.value("host", || nsh_core::element::Instance::new(ExportTestHost));
+        let sets = vec![nsh_base::registry(), registry];
+        let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+            entry: manifest_dir
+                .join("tests/fixtures/link-context-copy.tsx")
+                .canonicalize()
+                .unwrap(),
+            minify: false,
+            split: false,
+            ui_sets: sets
+                .iter()
+                .flat_map(nsh_core::element::Registry::sets)
+                .map(Into::into)
+                .collect(),
+            asset_root_from: Some(manifest_dir.join("../../..")),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig {
+            viewport: Size::new(px(800.0), px(900.0)),
+            environment: Environment {
+                os: Os::Windows,
+                idiom: nsh_core::platform::Idiom::Desktop,
+                ..Environment::default()
+            },
+            ui_sets: sets,
+            ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
+        })
+        .unwrap();
+
+        let menu_labels = |app: &nsh_testing::Headless| -> Vec<String> {
+            app.menu()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|entry| entry.label)
+                .collect()
+        };
+
+        app.wait_for("Apache Maka").unwrap();
+        app.wait_for("Room Guide").unwrap();
+        app.wait_for("Bot Docs").unwrap();
+        app.wait_for("Apache Source Link").unwrap();
+
+        // 1. Ordinary link in Chat MessageRow: Copy link copies exact URL + toast; Open link triggers openLink.
+        app.right_click("Apache Maka").unwrap();
+        assert_eq!(menu_labels(&app), ["Open link", "Copy link"]);
+        app.choose_menu_item("Copy link").unwrap();
+        app.wait_for("text:opened:none|toast:info:Link copied")
+            .unwrap();
+        assert_eq!(
+            app.screen().clipboard(),
+            Some("https://github.com/apache/maka")
+        );
+        app.right_click("Apache Maka").unwrap();
+        app.choose_menu_item("Open link").unwrap();
+        app.wait_for("text:opened:https://github.com/apache/maka|toast:info:Link copied")
+            .unwrap();
+
+        // 2. Link containing nested strong + code elements copies its exact URL.
+        app.right_click("bold and code docs").unwrap();
+        assert_eq!(menu_labels(&app), ["Open link", "Copy link"]);
+        app.choose_menu_item("Copy link").unwrap();
+        assert_eq!(
+            app.screen().clipboard(),
+            Some("https://example.com/nested?a=1&b=2")
+        );
+
+        // 2b. With active text selection in MessageRow, right-clicking a link offers Copy selection
+        //     alongside Open link & Copy link, and both actions copy their respective targets.
+        app.drag(
+            "text:/Plain chat intro/",
+            nsh_core::Point::new(px(90.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.right_click("Apache Maka").unwrap();
+        assert_eq!(
+            menu_labels(&app),
+            ["Copy selection", "Open link", "Copy link"]
+        );
+        app.choose_menu_item("Copy selection").unwrap();
+        let copied_sel = app.screen().clipboard().unwrap_or_default().to_owned();
+        assert!(
+            !copied_sel.is_empty() && copied_sel != "https://github.com/apache/maka",
+            "Copy selection must copy selected text, got: {copied_sel:?}"
+        );
+        app.right_click("Apache Maka").unwrap();
+        app.choose_menu_item("Copy link").unwrap();
+        assert_eq!(
+            app.screen().clipboard(),
+            Some("https://github.com/apache/maka")
+        );
+
+        // 3. Blank href link in TextView does not open the link copy menu.
+        app.right_click("blank link").unwrap();
+        assert!(
+            app.menu().is_none(),
+            "blank href links must not open the link context menu"
+        );
+        // Dismiss any outer message ContextMenu that caught the fallback right click.
+        app.press_key("escape").unwrap();
+
+        // 4. Plain non-link text in MessageRow keeps the message ContextMenu without Copy link.
+        app.right_click("text:/Plain chat intro/").unwrap();
+        app.wait_for("role:menuitem[Copy message]").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Copy link]").unwrap(),
+            "non-link message text must not show Copy link"
+        );
+        app.press_key("escape").unwrap();
+
+        // 5. RoomMessageRow and BotReply links both offer localized Copy link.
+        app.right_click("Room Guide").unwrap();
+        assert_eq!(menu_labels(&app), ["Open link", "Copy link"]);
+        app.choose_menu_item("Copy link").unwrap();
+        assert_eq!(
+            app.screen().clipboard(),
+            Some("https://example.com/room-guide")
+        );
+
+        app.right_click("Bot Docs").unwrap();
+        assert_eq!(menu_labels(&app), ["Open link", "Copy link"]);
+        app.choose_menu_item("Copy link").unwrap();
+        assert_eq!(
+            app.screen().clipboard(),
+            Some("https://example.com/bot-docs")
+        );
+
+        // 6. Non-TextView AnswerSourceList link opens Maka ContextMenu with Copy link & Open link,
+        //    and whitespace-only source link disables its context menu.
+        app.right_click("role:link[Apache Source Link]").unwrap();
+        app.wait_for("role:menuitem[Open link]").unwrap();
+        app.wait_for("role:menuitem[Copy link]").unwrap();
+        app.press("role:menuitem[Copy link]").unwrap();
+        assert_eq!(
+            app.screen().clipboard(),
+            Some("https://apache.org/licenses/LICENSE-2.0")
+        );
+
+        app.right_click("role:link[Blank Source Link]").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Copy link]").unwrap(),
+            "whitespace-only source links must not open Copy link context menu"
+        );
+    }
+
+    #[test]
+    fn bot_reply_selection_toolbar_context_menu_footer_marks_and_active_turn_guard() {
+        use nsh_core::prelude::px;
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/Bot apple banana/").unwrap();
+        app.wait_for("text:bot-side:idle|opened=none|active=false")
+            .unwrap();
+
+        // 1. SideNotes under BotReply: unmatched & unread side questions show; idle matched mark
+        //    is underlined in TextView and omitted from SideNotes.
+        app.press("role:button[Toggle bot side notes]").unwrap();
+        app.wait_for("role:button[Side question: Whole Bot side]")
+            .unwrap();
+        app.wait_for("role:button[Side question: Unread Bot side]")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:button[Side question: Matched Bot side]")
+                .unwrap(),
+            "idle side question whose quote matched in TextView should be underlined rather than duplicated in SideNotes"
+        );
+        app.press("role:button[Side question: Whole Bot side]")
+            .unwrap();
+        app.wait_for("text:bot-side:idle|opened=side-unmatched|active=false")
+            .unwrap();
+
+        // 2. Selecting text in BotReply reveals floating SelectionToolbar (Quote / Comment / Ask beside)
+        //    and scrollTick dismisses the floating overlay.
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Quote]").unwrap();
+        app.wait_for("role:button[Comment]").unwrap();
+        assert!(
+            app.screen().matches("role:button[Ask beside]").unwrap(),
+            "SelectionToolbar must show Ask beside for finished Bot turns"
+        );
+        app.press("role:button[Bump bot scroll tick]").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Comment]").unwrap(),
+            "scrollTick must dismiss floating SelectionToolbar on BotReply"
+        );
+
+        // 3. SelectionToolbar actions: Comment and Ask beside.
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Comment]").unwrap();
+        app.press("role:button[Comment]").unwrap();
+        app.wait_for(r"text:/bot-side:comment:[^|]+\|opened=side-unmatched/")
+            .unwrap();
+
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Ask beside] >> nth=0").unwrap();
+        // Verify context menu coexistence with Quick Q&A, Comment on selection…, and Ask about the selection beside.
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
+        app.wait_for("role:menuitem[Quote selection]").unwrap();
+        app.wait_for("role:menuitem[Comment on selection…]")
+            .unwrap();
+        app.wait_for("role:menuitem[Ask about the selection beside]")
+            .unwrap();
+        app.press("role:menuitem[Ask about the selection beside]")
+            .unwrap();
+        app.wait_for(r"text:/bot-side:ask:[A-Za-z][^|]*\|opened=side-unmatched/")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("text:bot-side:ask:whole|opened=side-unmatched|active=false")
+                .unwrap(),
+            "context menu Ask about the selection beside must pass the selected passage, not whole"
+        );
+
+        // 4. Right-click without selection offers Quote message & Ask beside (no Comment on selection…).
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Quote message]").unwrap();
+        app.wait_for("role:menuitem[Ask beside]").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:menuitem[Comment on selection…]")
+                .unwrap(),
+            "Comment on selection… must only appear when text is selected"
+        );
+        app.press("role:menuitem[Ask beside]").unwrap();
+        app.wait_for("text:bot-side:ask:whole|opened=side-unmatched|active=false")
+            .unwrap();
+
+        // 5. Bottom hover bar buttons: Quote message and Ask beside (plus bindPress preserving selection).
+        app.press("role:button[Ask beside]").unwrap();
+        app.wait_for("text:bot-side:ask:whole|opened=side-unmatched|active=false")
+            .unwrap();
+
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Ask about the selection beside]")
+            .unwrap();
+        app.press("role:button[Ask about the selection beside]")
+            .unwrap();
+        app.wait_for(r"text:/bot-side:ask:[A-Za-z][^|]*\|opened=side-unmatched/")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("text:bot-side:ask:whole|opened=side-unmatched|active=false")
+                .unwrap(),
+            "bottom Ask about the selection beside button must preserve selected passage via bindPress"
+        );
+
+        // 6. Active Turn guard: while active, Ask beside disappears from footer, context menu, and toolbar.
+        app.press("role:button[Toggle bot active turn]").unwrap();
+        app.wait_for("text:/active=true/").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Ask beside]").unwrap(),
+            "bottom Ask beside button must be hidden during an active Bot turn"
+        );
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Quote message]").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Ask beside]").unwrap(),
+            "context menu Ask beside must be hidden during an active Bot turn"
+        );
+        app.press_key("escape").unwrap();
+
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Quote]").unwrap();
+        app.wait_for("role:button[Comment]").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Ask beside]").unwrap(),
+            "SelectionToolbar must omit Ask beside during an active Bot turn"
+        );
+
+        // Quoting from the active Bot turn puts the quote into DraftQuotes, whose Ask beside
+        // button must stay hidden rather than falling back to the earlier finished turn t0.
+        app.press("role:button[Quote]").unwrap();
+        app.wait_for("role:button[Remove quote]").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Ask beside]").unwrap(),
+            "DraftQuotes Ask beside must stay disabled while quoting from an active Bot turn"
+        );
+
+        // Finishing the active turn restores Ask beside on both BotReply and DraftQuotes,
+        // and DraftQuotes Ask beside anchors to the newly finished turn t1 (fact bf2), not t0.
+        app.press("role:button[Toggle bot active turn]").unwrap();
+        app.wait_for("text:/active=false/").unwrap();
+        app.wait_for("role:button[Ask beside] >> nth=1").unwrap();
+        app.press("role:button[Ask beside] >> nth=1").unwrap();
+        app.wait_for("text:bot-side:draft-ask:bf2|opened=side-unmatched|active=false")
+            .unwrap();
+    }
+
+    #[test]
+    fn final_actions_and_message_row_respect_running_draft_quote_and_keep_selection_on_reject() {
+        use nsh_core::prelude::px;
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:/Bot apple banana/").unwrap();
+
+        // Enable side questions on assistantRow (FinalActions + MessageRow SelectionToolbar).
+        app.press("role:button[Toggle assistant side]").unwrap();
+        app.press("role:button[Toggle reject assistant ask]")
+            .unwrap();
+
+        // 1. Selecting text in assistantRow and triggering FinalActions Ask when side.ask returns
+        //    false (e.g. Too many quotes) must preserve the user's text selection.
+        app.drag(
+            "text:/Alpha beta gamma/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Ask about the selection beside]")
+            .unwrap();
+        app.press("role:button[Ask about the selection beside]")
+            .unwrap();
+        app.right_click("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        app.wait_for("role:menuitem[Ask about the selection beside]")
+            .unwrap();
+        app.press_key("escape").unwrap();
+
+        // 2. When an active Bot turn is quoted into DraftQuotes, Ask beside must hide consistently
+        //    across assistantRow (FinalActions footer + context menu + SelectionToolbar), BotReply,
+        //    and DraftQuotes, then return once the active turn finishes.
+        app.press("role:button[Toggle bot active turn]").unwrap();
+        app.wait_for("text:/active=true/").unwrap();
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Quote]").unwrap();
+        app.press("role:button[Quote]").unwrap();
+        app.wait_for("role:button[Remove quote]").unwrap();
+
+        assert!(
+            !app.screen().matches("role:button[Ask beside]").unwrap(),
+            "running draft quote must hide Ask beside across FinalActions, BotReply, and DraftQuotes"
+        );
+        app.right_click("text:/Alpha beta gamma/").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Ask beside]").unwrap(),
+            "running draft quote must hide Ask beside in FinalActions context menu"
+        );
+        app.press_key("escape").unwrap();
+
+        app.drag(
+            "text:/Alpha beta gamma/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Quote]").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Ask beside]").unwrap(),
+            "running draft quote must hide Ask beside in MessageRow SelectionToolbar"
+        );
+
+        // Finishing the active turn restores Ask beside across all three surfaces.
+        app.press("role:button[Toggle bot active turn]").unwrap();
+        app.wait_for("text:/active=false/").unwrap();
+        app.wait_for("role:button[Ask beside] >> nth=2").unwrap();
+    }
 }

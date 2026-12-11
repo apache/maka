@@ -18,7 +18,8 @@
  */
 
 import { createText, errorText, errorMessage, isObservationCancelled, UiError } from './text';
-import { batch, cleanup, platform, signal } from 'nsh';
+import { batch, cleanup, computed, platform, signal } from 'nsh';
+import { updateMountedCatalogStatus } from './catalogStatus';
 import type { Host } from './host';
 import type { SessionGroup, SessionGroupsView } from './sessionGroups';
 import type {
@@ -84,9 +85,22 @@ type CatalogRead = {
   ready(): void;
 };
 
-const uniqueSessions = (items: BrowserSession[]) => [
-  ...new Map(items.map((session) => [session.id, session])).values(),
-];
+function mountedCatalog() {
+  const mounted = signal(new Map<string, BrowserSession>(), { equals: false });
+  return {
+    sessions: computed(() => [...mounted().values()]),
+    replace: mounted.set,
+    append(incoming: readonly BrowserSession[]) {
+      const rows = mounted();
+      for (const row of incoming) rows.set(row.id, row);
+      mounted.set(rows);
+    },
+    publishStatus(page: SessionPage) {
+      const rows = mounted();
+      if (updateMountedCatalogStatus(rows, page.sessions)) mounted.set(rows);
+    },
+  };
+}
 
 // One mounted read projection serves the workspace browser and session picker.
 // Host revisions own paging; these snapshots grant no mutation authority.
@@ -98,8 +112,10 @@ export function createBrowsing(
   const enableSessionGroups = kind === 'agent' && Boolean(options?.sessionGroups);
   const scope = signal<BrowserScope>({ kind: 'all' });
   const filter = signal<AgentSessionFilter>('all');
-  const sessions = signal<BrowserSession[]>([]);
-  const groupedSessions = signal<BrowserSession[]>([]);
+  const catalog = mountedCatalog();
+  const groupedCatalog = mountedCatalog();
+  const sessions = catalog.sessions;
+  const groupedSessions = groupedCatalog.sessions;
   const needsYouCount = signal(0);
   const projects = signal<BrowserProject[]>([]);
   const sessionGroups = signal<BrowserSessionGroup[]>([]);
@@ -198,7 +214,7 @@ export function createBrowsing(
   const syncGroupedSessionsStream = (forceRestart = false) => {
     if (!alive || !enableSessionGroups || !groupedSessionsActive || sessionGroups().length === 0) {
       closeGroupedStream();
-      groupedSessions.set([]);
+      groupedCatalog.replace(new Map());
       groupedSessionsError.set('');
       return;
     }
@@ -243,8 +259,10 @@ export function createBrowsing(
             if (lastRevision === next.revision) continue;
             let tail = next;
             const rows = new Map(next.sessions.map((session) => [session.id, session]));
+            if (tail.after && groupedSessions().length === 0) groupedCatalog.replace(new Map(rows));
             try {
               while (tail.after) {
+                groupedCatalog.publishStatus(tail);
                 const pageNext: SessionPage = await host.query('agent', 'list', {
                   kind: 'agent',
                   filter: 'all',
@@ -267,7 +285,7 @@ export function createBrowsing(
             }
             lastRevision = next.revision;
             batch(() => {
-              groupedSessions.set([...rows.values()]);
+              groupedCatalog.replace(rows);
               groupedSessionsError.set('');
             });
           }
@@ -378,7 +396,7 @@ export function createBrowsing(
       waitingForRevision.set(false);
       error.set('');
       if (clear) {
-        sessions.set([]);
+        catalog.replace(new Map());
         hasMore.set(false);
         needsYouCount.set(0);
       }
@@ -426,9 +444,11 @@ export function createBrowsing(
             let boundary = through;
             try {
               if (boundary && !rows.has(boundary) && tail.after) {
+                catalog.publishStatus(tail);
                 const located = await list(read, { kind: 'at', cursor: boundary });
                 if (!owns(read)) return;
                 sameRevision(located, next.revision);
+                catalog.publishStatus(located);
                 // At returns the current successor window, or the last window if
                 // the old boundary was removed at the end. Do not parse its ID.
                 if (!located.sessions.some((session) => session.id === boundary))
@@ -442,6 +462,7 @@ export function createBrowsing(
                     : boundary !== through ||
                       (rows.has(through) && tail.sessions.at(-1)?.id !== through);
                 if ((reached && (!read.extend || extended)) || !tail.after) break;
+                catalog.publishStatus(tail);
                 tail = await after(read, tail);
                 if (!owns(read)) return;
                 for (const session of tail.sessions) rows.set(session.id, session);
@@ -453,18 +474,19 @@ export function createBrowsing(
               if (errorMessage(reason) === 'agent_catalog_changed') continue;
               throw reason;
             }
-            const snapshot = [...rows.values()];
             page = tail;
             continuation = null;
-            read.extent = tail !== next ? (snapshot.at(-1)?.id ?? null) : null;
             read.extend = false;
-            batch(() => {
-              sessions.set(snapshot);
+            const snapshot = batch(() => {
+              catalog.replace(rows);
+              const snapshot = sessions();
+              read.extent = tail !== next ? (snapshot.at(-1)?.id ?? null) : null;
               hasMore.set(tail.after !== null);
               needsYouCount.set(next.needsYouCount);
               loading.set(false);
               waitingForRevision.set(false);
               error.set('');
+              return snapshot;
             });
             syncMissingProjects(snapshot);
             read.ready();
@@ -527,13 +549,14 @@ export function createBrowsing(
     try {
       const next = await after(read, original);
       if (!owns(read) || continuation !== original) return 'waiting';
-      const snapshot = uniqueSessions([...sessions(), ...next.sessions]);
       page = next;
-      read.extent = snapshot.at(-1)?.id ?? null;
       read.extend = false;
-      batch(() => {
-        sessions.set(snapshot);
+      const snapshot = batch(() => {
+        catalog.append(next.sessions);
+        const snapshot = sessions();
+        read.extent = snapshot.at(-1)?.id ?? null;
         hasMore.set(next.after !== null);
+        return snapshot;
       });
       syncMissingProjects(snapshot);
       return 'advanced';

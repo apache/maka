@@ -328,7 +328,7 @@ fn check_source(
         c.query_row(
             "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
             params![ns_id, sqlite_integer(source.through_sequence)?],
-            |r| r.get::<_, String>(0),
+            |r| crate::session_history::read_prefix_digest(r, 0),
         )
         .optional()?
         .ok_or_else(|| invalid("lineage canonical source cut unavailable"))?

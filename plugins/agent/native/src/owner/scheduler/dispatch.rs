@@ -917,6 +917,17 @@ impl Retry {
         self.at
     }
 
+    pub(in crate::owner) fn delay(self) -> Duration {
+        self.delay
+    }
+
+    pub(in crate::owner) fn wake_now(self, now: Instant) -> Self {
+        Self {
+            at: self.at.min(now),
+            delay: self.delay,
+        }
+    }
+
     fn ready(self, now: Instant) -> bool {
         self.at <= now
     }

@@ -41,6 +41,8 @@ export interface RoomDirectory {
   searchAgents(rootId: string, query: string): Promise<AgentSession[]>;
   observeSession(rootId: string, sessionId: string): Promise<AgentSession>;
   openAgent(rootId: string, sessionId: string): Promise<boolean>;
+  botSessionId?(rootId: string): string | null;
+  openBot?(rootId: string): Promise<string | null>;
 }
 
 /** Routing and presentation operations owned by the selected workbench root. */
@@ -113,6 +115,12 @@ export interface ConversationSessionHandle {
   leave(): Promise<boolean>;
   /** Finds or creates the Maka Bot conversation and returns its id. */
   openBot(): Promise<string>;
+  /** Opens Automations inside this Root's surface, optionally filtered to one conversation. */
+  openAutomations?(sessionFilter?: string | null): void;
+  /** Closes Automations inside this Root's surface without changing the selected session. */
+  closeAutomations?(): void;
+  /** True while Automations is currently open inside this Root's surface. */
+  automationsOpen?(): boolean;
   /** Sidebar controls for the global top chrome bar. */
   sidebar?: SidebarControl;
   /** Floating mini-conversation and composer overlaid when the workspace stage is fullscreen. */

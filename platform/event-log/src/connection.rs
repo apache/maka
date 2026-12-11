@@ -1289,6 +1289,43 @@ impl OwnedConnection {
         self.closed.clone().await.map_err(StoreError::CloseFailed)?;
         Ok(connection)
     }
+    /// Wait until every SQLite reader thread has finished any read transaction
+    /// that started before this barrier was issued (QSBR reader barrier).
+    pub(crate) async fn wait_reader_barrier(&self) -> Result<(), StoreError> {
+        self.require_open()?;
+        if self.read_on_owner {
+            return Ok(());
+        }
+        let reader_count = self.admission.reads.reader_count();
+        if reader_count == 0 {
+            return Ok(());
+        }
+        let mut receivers = Vec::with_capacity(reader_count);
+        let mut jobs = Vec::with_capacity(reader_count);
+        for _ in 0..reader_count {
+            let (reply, receiver) = oneshot::channel();
+            receivers.push(receiver);
+            jobs.push(ReadJob {
+                open: false,
+                cancelled: None,
+                _custody: self.custody.clone(),
+                run: Box::new(move |_db, _valid| {
+                    (
+                        true,
+                        Box::new(move || {
+                            let _ = reply.send(());
+                        }),
+                    )
+                }),
+            });
+        }
+        self.admission.reads.enqueue_targeted_all(jobs)?;
+        for receiver in receivers {
+            let _ = receiver.await;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn read<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,

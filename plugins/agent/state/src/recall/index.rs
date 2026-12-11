@@ -231,6 +231,16 @@ pub(super) enum FtsMode {
 pub(crate) enum PendingFtsOp {
     Delete(i64),
     Insert { rowid: i64, folded: String },
+    PackRun { namespace_id: i64, run: String },
+}
+
+fn fts_unsealed_rowid(c: &Connection, rowid: i64) -> Result<i64, StoreError> {
+    let has_blocks: bool = c
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agent_recall_blocks')",
+        )?
+        .query_row([], |r| r.get(0))?;
+    Ok(if has_blocks { -rowid } else { rowid })
 }
 
 fn flush_pending_fts(c: &Connection, ops: &mut Vec<PendingFtsOp>) -> Result<(), StoreError> {
@@ -240,14 +250,19 @@ fn flush_pending_fts(c: &Connection, ops: &mut Vec<PendingFtsOp>) -> Result<(), 
     for op in ops.drain(..) {
         match op {
             PendingFtsOp::Delete(rowid) => {
+                let key = fts_unsealed_rowid(c, rowid)?;
                 c.prepare_cached("DELETE FROM agent_recall_terms WHERE rowid = ?1")?
-                    .execute([rowid])?;
+                    .execute([key])?;
             }
             PendingFtsOp::Insert { rowid, folded } => {
                 if !folded.is_empty() {
+                    let key = fts_unsealed_rowid(c, rowid)?;
                     c.prepare_cached("INSERT INTO agent_recall_terms(rowid,grams) VALUES(?,?)")?
-                        .execute(params![rowid, terms::grams(&folded)])?;
+                        .execute(params![key, terms::grams(&folded)])?;
                 }
+            }
+            PendingFtsOp::PackRun { namespace_id, run } => {
+                let _ = super::blocks::pack_terminated_run(c, namespace_id, &run)?;
             }
         }
     }
@@ -275,8 +290,9 @@ impl FtsSink<'_> {
     fn delete(&mut self, c: &Connection, rowid: i64) -> Result<(), StoreError> {
         match self {
             Self::Immediate => {
+                let key = fts_unsealed_rowid(c, rowid)?;
                 c.prepare_cached("DELETE FROM agent_recall_terms WHERE rowid = ?1")?
-                    .execute([rowid])?;
+                    .execute([key])?;
             }
             Self::Deferred => {}
             Self::Collect(ops) => ops.push(PendingFtsOp::Delete(rowid)),
@@ -290,11 +306,28 @@ impl FtsSink<'_> {
         }
         match self {
             Self::Immediate => {
+                let key = fts_unsealed_rowid(c, rowid)?;
                 c.prepare_cached("INSERT INTO agent_recall_terms(rowid,grams) VALUES(?,?)")?
-                    .execute(params![rowid, terms::grams(&folded)])?;
+                    .execute(params![key, terms::grams(&folded)])?;
             }
             Self::Deferred => {}
             Self::Collect(ops) => ops.push(PendingFtsOp::Insert { rowid, folded }),
+        }
+        Ok(())
+    }
+
+    fn pack_run(
+        &mut self,
+        c: &Connection,
+        namespace_id: i64,
+        run: String,
+    ) -> Result<(), StoreError> {
+        match self {
+            Self::Immediate => {
+                let _ = super::blocks::pack_terminated_run(c, namespace_id, &run)?;
+            }
+            Self::Deferred => {}
+            Self::Collect(ops) => ops.push(PendingFtsOp::PackRun { namespace_id, run }),
         }
         Ok(())
     }
@@ -930,12 +963,22 @@ fn supersede_completed_cell(
             .map(|s| i64::try_from(s).map_err(|_| invalid("body_ref_start overflow")))
             .transpose()?;
         let end_i64 = i64::try_from(ref_end).map_err(|_| invalid("body_ref_end overflow"))?;
-        c.prepare_cached(
-            "UPDATE agent_recall_messages
-             SET body = '', body_ref_sequence = ?2, body_ref_start = ?3, body_ref_end = ?4
-             WHERE id = ?1",
-        )?
-        .execute(params![row_id, number(outer_sequence)?, start_i64, end_i64])?;
+        if layout == MessageLayout::Current {
+            c.prepare_cached(
+                "UPDATE agent_recall_messages
+                 SET body = X'', body_encoding = 0, body_bytes = 0,
+                     body_ref_sequence = ?2, body_ref_start = ?3, body_ref_end = ?4
+                 WHERE id = ?1",
+            )?
+            .execute(params![row_id, number(outer_sequence)?, start_i64, end_i64])?;
+        } else {
+            c.prepare_cached(
+                "UPDATE agent_recall_messages
+                 SET body = '', body_ref_sequence = ?2, body_ref_start = ?3, body_ref_end = ?4
+                 WHERE id = ?1",
+            )?
+            .execute(params![row_id, number(outer_sequence)?, start_i64, end_i64])?;
+        }
         Ok(())
     };
 
@@ -950,10 +993,18 @@ fn supersede_completed_cell(
         if completed_len == 0 || completed_len > outer_body.len() {
             return Ok(());
         }
-        let completed: Option<(String, String)> = c
-            .prepare_cached("SELECT body, fields_json FROM agent_recall_messages WHERE id = ?1")?
+        let completed: Option<(String, String)> = if layout == MessageLayout::Current {
+            c.prepare_cached(
+                "SELECT maka_content_text(body, body_encoding), maka_content_text(fields_json, fields_encoding)
+                 FROM agent_recall_messages WHERE id = ?1",
+            )?
             .query_row([row_id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
+            .optional()?
+        } else {
+            c.prepare_cached("SELECT body, fields_json FROM agent_recall_messages WHERE id = ?1")?
+                .query_row([row_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?
+        };
         if let Some((completed_body, fields_json)) = completed
             && let Some((ref_start, ref_end)) = coverage_span(&completed_body, &fields_json)?
             && !is_protected_from_pruning(c, &owner_json, row_id, &fact_id, Some(state))?
@@ -968,7 +1019,9 @@ fn supersede_completed_cell(
                 return Ok(());
             };
             c.prepare_cached(
-                "SELECT d.id, h.fact_id, d.body, d.fields_json
+                "SELECT d.id, h.fact_id,
+                        maka_content_text(d.body, d.body_encoding),
+                        maka_content_text(d.fields_json, d.fields_encoding)
                  FROM agent_recall_messages d
                  JOIN agent_session_history h
                    ON h.namespace_id = d.namespace_id AND h.sequence = d.sequence
@@ -976,7 +1029,7 @@ fn supersede_completed_cell(
                    AND h.kind = 'cell' AND h.tool_use_id IS NULL
                    AND d.sequence < ?3 AND d.ordinal = 0
                    AND d.body_ref_sequence IS NULL
-                   AND d.references_json->>'$[1].digest' = ?4",
+                   AND maka_content_text(d.references_json, d.references_encoding)->>'$[1].digest' = ?4",
             )?
             .query_map(
                 params![
@@ -1055,12 +1108,25 @@ fn clear_superseded_local_return(
                              fts: &mut FtsSink<'_>|
      -> Result<(), StoreError> {
         fts.delete(c, row_id)?;
-        c.prepare_cached(
-            "UPDATE agent_recall_messages
-                 SET body = '', body_ref_sequence = ?2, body_ref_start = 0, body_ref_end = ?3
-                 WHERE id = ?1",
-        )?
-        .execute(params![row_id, acc_seq_i64, body_len_i64])?;
+        match layout {
+            MessageLayout::Current => {
+                c.prepare_cached(
+                    "UPDATE agent_recall_messages
+                         SET body = X'', body_encoding = 0, body_bytes = 0,
+                             body_ref_sequence = ?2, body_ref_start = 0, body_ref_end = ?3
+                         WHERE id = ?1",
+                )?
+                .execute(params![row_id, acc_seq_i64, body_len_i64])?;
+            }
+            MessageLayout::LegacyV58OwnerSession | MessageLayout::LegacyV55Folded => {
+                c.prepare_cached(
+                    "UPDATE agent_recall_messages
+                         SET body = '', body_ref_sequence = ?2, body_ref_start = 0, body_ref_end = ?3
+                         WHERE id = ?1",
+                )?
+                .execute(params![row_id, acc_seq_i64, body_len_i64])?;
+            }
+        }
         match layout {
             MessageLayout::Current => {
                 if let Some(ns_id) = crate::namespace::find_id(c, &owner_json, &spec.session_id)? {
@@ -1115,7 +1181,8 @@ fn clear_superseded_local_return(
                    ON d.namespace_id = h.namespace_id AND d.sequence = h.sequence AND d.ordinal = 0
                  WHERE h.namespace_id = ?1 AND h.tool_use_id = ?2
                    AND h.run = ?3 AND h.kind = 'local_tool_returned' AND h.sequence < ?4
-                   AND d.body_ref_sequence IS NULL AND d.body = ?5",
+                   AND d.body_ref_sequence IS NULL AND d.block_id IS NULL
+                   AND maka_content_text(d.body, d.body_encoding) = ?5",
             )?
             .query_map(
                 params![ns_id, tool_id, run.to_string(), acc_seq_i64, body],
@@ -1593,26 +1660,30 @@ pub(crate) fn resolve_body_ref(
         let len = end
             .checked_sub(start)
             .ok_or_else(|| invalid("corrupt body_ref span"))?;
-        let start_1based =
-            i64::try_from(start + 1).map_err(|_| invalid("body_ref_start exceeds SQLite range"))?;
-        let len_i64 = i64::try_from(len).map_err(|_| invalid("body_ref length overflow"))?;
-        let bytes: Vec<u8> = c
+        let target: (Vec<u8>, Option<i64>, Option<i64>) = c
             .prepare_cached(
-                "SELECT substr(CAST(body AS BLOB), ?3, ?4)
+                "SELECT maka_content_bytes(body, body_encoding), block_id, block_slot
                  FROM agent_recall_messages
                  WHERE namespace_id = ?1 AND sequence = ?2 AND ordinal = 0",
             )?
-            .query_row(params![ns_id, ref_sequence, start_1based, len_i64], |r| {
-                r.get(0)
+            .query_row(params![ns_id, ref_sequence], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .optional()?
             .ok_or_else(|| invalid("body_ref target row missing; explicit rebuild required"))?;
-        if bytes.len() != len {
+        let full: Vec<u8> = match (target.1, target.2) {
+            (Some(bid), Some(bslot)) => super::blocks::load_slot(c, bid, bslot)?.body.into_bytes(),
+            _ => target.0,
+        };
+        let slice = full
+            .get(start..end)
+            .ok_or_else(|| invalid("body_ref slice length mismatch; explicit rebuild required"))?;
+        if slice.len() != len {
             return Err(invalid(
                 "body_ref slice length mismatch; explicit rebuild required",
             ));
         }
-        return String::from_utf8(bytes)
+        return String::from_utf8(slice.to_vec())
             .map_err(|_| invalid("body_ref slice is not valid UTF-8; explicit rebuild required"));
     }
     let (run_str, fact_bytes): (String, Vec<u8>) = c
@@ -2064,30 +2135,114 @@ pub(crate) fn slice_sealed_external_segment(
     Ok(last_kept_ts.map(|ts| (body, ts)))
 }
 
+fn encode_recall_inline(raw: &str) -> Result<(Vec<u8>, i64), StoreError> {
+    if raw.len() < maka_event_log::content::DICT_MIN_BYTES {
+        return Ok((
+            raw.as_bytes().to_vec(),
+            maka_event_log::content::ENCODING_RAW,
+        ));
+    }
+    let encoded = maka_event_log::content::encode(raw.as_bytes())?;
+    Ok((encoded.payload.into_owned(), encoded.encoding))
+}
+
 pub(super) fn populate_all_fts_terms(c: &Connection) -> Result<(), StoreError> {
     use rusqlite::functions::FunctionFlags;
 
-    const FN_NAME: &str = "maka_v59_recall_grams";
-    c.create_scalar_function(
-        FN_NAME,
-        1,
-        FunctionFlags::SQLITE_UTF8
-            | FunctionFlags::SQLITE_DETERMINISTIC
-            | FunctionFlags::SQLITE_INNOCUOUS,
-        |ctx| {
-            let body = ctx.get_raw(0).as_str()?;
-            let folded = fold(body);
-            Ok(terms::grams(&folded))
-        },
-    )?;
-    let insert_res = c.execute(
-        "INSERT INTO agent_recall_terms(rowid, grams)
-         SELECT id, maka_v59_recall_grams(body)
-         FROM agent_recall_messages
-         WHERE body != ''",
+    let has_body_encoding: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_recall_messages') WHERE name = 'body_encoding')",
         [],
-    );
-    let remove_res = c.remove_function(FN_NAME, 1);
+        |r| r.get(0),
+    )?;
+    const FN_NAME: &str = "maka_v59_recall_grams";
+    let (arity, insert_res) = if has_body_encoding {
+        c.create_scalar_function(
+            FN_NAME,
+            2,
+            FunctionFlags::SQLITE_UTF8
+                | FunctionFlags::SQLITE_DETERMINISTIC
+                | FunctionFlags::SQLITE_INNOCUOUS,
+            |ctx| {
+                let enc = ctx.get::<i64>(1)?;
+                let body = maka_event_log::content::decode_inline_text(ctx.get_raw(0), enc)
+                    .map_err(|err| {
+                        rusqlite::Error::UserFunctionError(Box::new(std::io::Error::other(
+                            err.to_string(),
+                        )))
+                    })?;
+                let folded = fold(&body);
+                Ok(terms::grams(&folded))
+            },
+        )?;
+        let has_blocks: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agent_recall_blocks')",
+            [],
+            |r| r.get(0),
+        )?;
+        let res = if has_blocks {
+            // Pack terminated runs into solid blocks + positive FTS5 entries, then index
+            // any remaining live unsealed rows under negative -id rowids.
+            let terminated: Vec<(i64, String)> = {
+                let mut stmt = c.prepare(
+                    "SELECT DISTINCT m.namespace_id, m.run
+                     FROM agent_recall_messages m
+                     JOIN agent_runs r ON r.run = m.run
+                     WHERE m.block_id IS NULL AND r.terminal IS NOT NULL",
+                )?;
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            let mut pack_res = Ok(0usize);
+            for (ns_id, run) in terminated {
+                if let Err(err) = super::blocks::pack_terminated_run(c, ns_id, &run) {
+                    pack_res = Err(rusqlite::Error::UserFunctionError(Box::new(
+                        std::io::Error::other(err.to_string()),
+                    )));
+                    break;
+                }
+            }
+            pack_res.and_then(|_| {
+                c.execute(
+                    "INSERT INTO agent_recall_terms(rowid, grams)
+                     SELECT -id, maka_v59_recall_grams(body, body_encoding)
+                     FROM agent_recall_messages
+                     WHERE block_id IS NULL AND body_bytes > 0",
+                    [],
+                )
+            })
+        } else {
+            c.execute(
+                "INSERT INTO agent_recall_terms(rowid, grams)
+                 SELECT id, maka_v59_recall_grams(body, body_encoding)
+                 FROM agent_recall_messages
+                 WHERE body_bytes > 0",
+                [],
+            )
+        };
+        (2, res)
+    } else {
+        c.create_scalar_function(
+            FN_NAME,
+            1,
+            FunctionFlags::SQLITE_UTF8
+                | FunctionFlags::SQLITE_DETERMINISTIC
+                | FunctionFlags::SQLITE_INNOCUOUS,
+            |ctx| {
+                let body = ctx.get_raw(0).as_str()?;
+                let folded = fold(body);
+                Ok(terms::grams(&folded))
+            },
+        )?;
+        let res = c.execute(
+            "INSERT INTO agent_recall_terms(rowid, grams)
+             SELECT id, maka_v59_recall_grams(body)
+             FROM agent_recall_messages
+             WHERE body != ''",
+            [],
+        );
+        (1, res)
+    };
+    let remove_res = c.remove_function(FN_NAME, arity);
     insert_res?;
     remove_res?;
     Ok(())
@@ -2166,13 +2321,26 @@ fn insert_raw(
         .transpose()?;
     let internal = message.fields.iter().all(|f| f.internal);
     let id: i64 = match layout {
-        MessageLayout::Current => c
-            .prepare_cached(
-                "INSERT INTO agent_recall_messages(namespace_id,sequence,ordinal,run,turn,message,at,role,body,attachments,references_json,fields_json,origin_json,internal)
-                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        MessageLayout::Current => {
+            let body_bytes = i64::try_from(message.body.len())
+                .map_err(|_| invalid("Recall body exceeds SQLite range"))?;
+            let (body_blob, body_enc) = encode_recall_inline(&message.body)?;
+            let (fields_blob, fields_enc) = encode_recall_inline(&fields)?;
+            let (refs_blob, refs_enc) = encode_recall_inline(&references)?;
+            c.prepare_cached(
+                "INSERT INTO agent_recall_messages(
+                     namespace_id,sequence,ordinal,run,turn,message,at,role,
+                     body,body_encoding,body_bytes,
+                     attachments,references_json,references_encoding,
+                     fields_json,fields_encoding,origin_json,internal
+                 )
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT(namespace_id,sequence,ordinal) DO UPDATE SET
-                   message=excluded.message,body=excluded.body,attachments=excluded.attachments,
-                   references_json=excluded.references_json,fields_json=excluded.fields_json,
+                   message=excluded.message,
+                   body=excluded.body,body_encoding=excluded.body_encoding,body_bytes=excluded.body_bytes,
+                   attachments=excluded.attachments,
+                   references_json=excluded.references_json,references_encoding=excluded.references_encoding,
+                   fields_json=excluded.fields_json,fields_encoding=excluded.fields_encoding,
                    origin_json=excluded.origin_json,internal=excluded.internal
                  RETURNING id",
             )?
@@ -2186,15 +2354,20 @@ fn insert_raw(
                     message.message_id,
                     timestamp,
                     role,
-                    message.body,
+                    body_blob,
+                    body_enc,
+                    body_bytes,
                     attachments,
-                    references,
-                    fields,
+                    refs_blob,
+                    refs_enc,
+                    fields_blob,
+                    fields_enc,
                     origin,
                     internal,
                 ],
                 |r| r.get(0),
-            )?,
+            )?
+        }
         MessageLayout::LegacyV58OwnerSession => c
             .prepare_cached(
                 "INSERT INTO agent_recall_messages(owner,session,sequence,ordinal,run,turn,message,at,role,body,attachments,references_json,fields_json,origin_json,internal)
@@ -2404,6 +2577,12 @@ fn project(
                     rebuild_state.seal_run(c, &spec.owner, &spec.session_id, fact.run, layout)?;
                 } else {
                     seal_live_external_segments(c, spec, fact.run, None, None, layout, &mut fts)?;
+                    if layout == MessageLayout::Current
+                        && let Some(ns_id) =
+                            crate::namespace::find_owner_id(c, &spec.owner, &spec.session_id)?
+                    {
+                        fts.pack_run(c, ns_id.as_i64(), fact.run.to_string())?;
+                    }
                 }
             }
             _ => {}
@@ -3113,13 +3292,13 @@ fn head(
             c.query_row(
                 "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
                 params![ns_id, number(sequence)?],
-                |r| r.get(0),
+                |r| crate::session_history::read_prefix_digest(r, 0),
             )?
         }
         MessageLayout::LegacyV58OwnerSession | MessageLayout::LegacyV55Folded => c.query_row(
             "SELECT prefix_digest FROM agent_session_history WHERE owner=? AND session=? AND sequence=?",
             params![owner, spec.session_id, number(sequence)?],
-            |r| r.get(0),
+            |r| r.get::<_, String>(0),
         )?,
     };
     c.execute(
@@ -3573,14 +3752,38 @@ pub(super) fn rebuild_session(
     match layout {
         MessageLayout::Current => {
             if let Some(ns_id) = crate::namespace::find_id(c, owner, session)? {
-                c.execute(
-                    "DELETE FROM agent_recall_terms WHERE rowid IN(SELECT id FROM agent_recall_messages WHERE namespace_id=?)",
-                    [ns_id],
+                let has_blocks: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agent_recall_blocks')",
+                    [],
+                    |r| r.get(0),
                 )?;
-                c.execute(
-                    "DELETE FROM agent_recall_messages WHERE namespace_id=?",
-                    [ns_id],
-                )?;
+                if has_blocks {
+                    c.execute(
+                        "DELETE FROM agent_recall_terms WHERE rowid IN(SELECT -id FROM agent_recall_messages WHERE namespace_id=? AND block_id IS NULL)",
+                        [ns_id],
+                    )?;
+                    c.execute(
+                        "DELETE FROM agent_recall_terms WHERE rowid IN(SELECT id FROM agent_recall_blocks WHERE namespace_id=?)",
+                        [ns_id],
+                    )?;
+                    c.execute(
+                        "DELETE FROM agent_recall_messages WHERE namespace_id=?",
+                        [ns_id],
+                    )?;
+                    c.execute(
+                        "DELETE FROM agent_recall_blocks WHERE namespace_id=?",
+                        [ns_id],
+                    )?;
+                } else {
+                    c.execute(
+                        "DELETE FROM agent_recall_terms WHERE rowid IN(SELECT id FROM agent_recall_messages WHERE namespace_id=?)",
+                        [ns_id],
+                    )?;
+                    c.execute(
+                        "DELETE FROM agent_recall_messages WHERE namespace_id=?",
+                        [ns_id],
+                    )?;
+                }
             }
         }
         MessageLayout::LegacyV58OwnerSession | MessageLayout::LegacyV55Folded => {
@@ -3838,7 +4041,9 @@ fn catch_up_session_inner(
                 .prepare_cached(
                     "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
                 )?
-                .query_row(params![ns_id, seq], |r| r.get(0))
+                .query_row(params![ns_id, seq], |r| {
+                    crate::session_history::read_prefix_digest(r, 0)
+                })
                 .optional()?;
             if expected_digest.as_deref() != Some(digest.as_str()) {
                 return Err(invalid("Recall head digest mismatch; rebuild required"));

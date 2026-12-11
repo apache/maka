@@ -1941,3 +1941,539 @@ async fn migration_v87_archives_quiescent_former_bot_descendants_in_place() {
         .unwrap();
     assert_eq!(catalog_rev_after, catalog_rev_before + 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let side_request_seen = Arc::new(Mutex::new(None::<(String, bool, bool, bool)>));
+    let side_request_seen_mock = side_request_seen.clone();
+    let mock_nonce = nonce.clone();
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("gpt-4.1")],
+            ..Default::default()
+        })
+        .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
+            let last_user = request
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == NormalizedRole::User)
+                .map(|m| m.text.clone())
+                .unwrap_or_default();
+
+            if last_user.contains(&format!("bot-turn-{mock_nonce}")) {
+                let sent_user = request.messages.iter().any(|m| {
+                    m.role == NormalizedRole::Tool && m.tool_call_id.as_deref() == Some("send-1")
+                });
+                let slept = request.messages.iter().any(|m| {
+                    m.role == NormalizedRole::Tool && m.tool_call_id.as_deref() == Some("sleep-1")
+                });
+                if !sent_user {
+                    return TurnPlan::new()
+                        .with_response_id("bot-send")
+                        .push_tool_call(
+                            "send-1",
+                            "SendUser",
+                            json!({
+                                "messageId": format!("msg-{mock_nonce}"),
+                                "messages": [{ "text": format!("BOT_SEND_USER_PAYLOAD_{mock_nonce}") }]
+                            }),
+                        )
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::ToolCalls);
+                }
+                if !slept {
+                    return TurnPlan::new()
+                        .with_response_id("bot-sleep")
+                        .push_tool_call("sleep-1", "sleep", json!({}))
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::ToolCalls);
+                }
+                return TurnPlan::new()
+                    .with_response_id("bot-done")
+                    .push_text("done")
+                    .with_usage(Usage::new(5, 2))
+                    .finish(FinishReason::Stop);
+            }
+
+            if last_user.contains(&format!("side-question-{mock_nonce}"))
+                || last_user.contains(&format!("nested-fork-{mock_nonce}"))
+                || last_user.contains(&format!("restored-bot-{mock_nonce}"))
+            {
+                let system_text = request
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == NormalizedRole::System)
+                    .map(|m| m.text.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let has_bot_tool = request
+                    .tools
+                    .iter()
+                    .any(|t| t.name == "SendUser" || t.name == "sleep");
+                let raw = serde_json::to_string(&request.messages).unwrap_or_default();
+                let has_inherited_payload =
+                    raw.contains(&format!("BOT_SEND_USER_PAYLOAD_{mock_nonce}"));
+                let has_ordinary_note = system_text.contains("do not call SendUser or sleep");
+                *side_request_seen_mock.lock().unwrap() =
+                    Some((system_text, has_bot_tool, has_inherited_payload, has_ordinary_note));
+                return TurnPlan::new()
+                    .with_response_id("side-answer")
+                    .push_text("Plain side answer without SendUser")
+                    .with_usage(Usage::new(12, 6))
+                    .finish(FinishReason::Stop);
+            }
+
+            if last_user.contains(&format!("block-side-{mock_nonce}")) {
+                let asked = request.messages.iter().any(|m| {
+                    m.role == NormalizedRole::Tool
+                        && m.tool_call_id.as_deref() == Some("ask-side-busy")
+                });
+                if !asked {
+                    if !request.tools.iter().any(|t| t.name == "AskUserQuestion") {
+                        return TurnPlan::new()
+                            .with_response_id("side-busy-search")
+                            .push_tool_call(
+                                "side-busy-search-call",
+                                "tool_search",
+                                json!({ "query": "AskUserQuestion", "limit": 5 }),
+                            )
+                            .with_usage(Usage::new(10, 5))
+                            .finish(FinishReason::ToolCalls);
+                    }
+                    return TurnPlan::new()
+                        .with_response_id("side-busy-ask")
+                        .push_tool_call(
+                            "ask-side-busy",
+                            "AskUserQuestion",
+                            json!({
+                                "questions": [{
+                                    "question": "Hold side question open?",
+                                    "options": [{ "label": "Yes" }, { "label": "No" }],
+                                }]
+                            }),
+                        )
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::ToolCalls);
+                }
+                return TurnPlan::new()
+                    .with_response_id("side-busy-done")
+                    .push_text("side-unblocked")
+                    .with_usage(Usage::new(10, 5))
+                    .finish(FinishReason::Stop);
+            }
+
+            TurnPlan::new()
+                .with_response_id("idle")
+                .push_text("ok")
+                .with_usage(Usage::new(5, 2))
+                .finish(FinishReason::Stop)
+        })
+        .start()
+        .await
+        .unwrap();
+
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let connection = save_connection(&client, &server.base_url()).await;
+    let backend = json!({
+        "kind": "model",
+        "connectionId": connection,
+        "modelId": "gpt-4.1",
+        "thinkingLevel": null,
+    });
+
+    let open = call(
+        &client,
+        "agent",
+        "openBot",
+        json!({ "title": "Bot Side Archive" }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(open["kind"], "opened", "{open}");
+    let bot = open["sessionId"].as_str().unwrap().to_owned();
+
+    let sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": bot,
+            "message": format!("bot-turn-{nonce}"),
+            "delivery": "queue",
+            "backend": backend,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(sent["kind"], "queued", "{sent}");
+    wait_completed(&client, &bot, &sent["messageId"]).await;
+
+    let history = call(
+        &client,
+        "agent",
+        "history",
+        json!({
+            "sessionId": bot,
+            "through": null,
+            "position": { "kind": "tail" },
+            "includeThinking": false,
+            "view": "conversation",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(history["kind"], "ready", "{history}");
+    let position = history["chunks"]
+        .as_array()
+        .and_then(|chunks| chunks.last())
+        .map(|chunk| chunk["position"].clone())
+        .expect("bot turn must have a history row position");
+
+    let bot_obs = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({ "sessionId": bot }),
+        Attachments::new(),
+    )
+    .await;
+    let bot_rev = bot_obs["session"]["revision"].clone();
+
+    // 1. Fork a tucked side question (side: true) from MakaBot.
+    let forked_side = call(
+        &client,
+        "agent",
+        "fork",
+        json!({
+            "sessionId": bot,
+            "expectedRevision": bot_rev,
+            "position": { "kind": "through_source_turn", "position": position },
+            "title": "Bot side question",
+            "labels": [],
+            "side": true,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(forked_side["kind"], "forked", "{forked_side}");
+    assert_eq!(
+        forked_side["session"]["backend"], backend,
+        "forking a Bot with backend=None must inherit remembered_backend: {forked_side}"
+    );
+    let side_id = forked_side["session"]["id"].as_str().unwrap().to_owned();
+
+    // 2. Fork a standalone conversation (side: false) from MakaBot.
+    let forked_plain = call(
+        &client,
+        "agent",
+        "fork",
+        json!({
+            "sessionId": bot,
+            "expectedRevision": bot_rev,
+            "position": { "kind": "through_source_turn", "position": position },
+            "title": "Bot standalone fork",
+            "labels": [],
+            "side": false,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(forked_plain["kind"], "forked", "{forked_plain}");
+    assert_eq!(
+        forked_plain["session"]["backend"], backend,
+        "{forked_plain}"
+    );
+    let plain_fork_id = forked_plain["session"]["id"].as_str().unwrap().to_owned();
+
+    // 3. Send a question in the side question WITHOUT passing an explicit backend, proving
+    //    remembered_backend inheritance works end-to-end alongside inherited SendUser history.
+    let side_sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": side_id,
+            "message": format!("side-question-{nonce}"),
+            "delivery": "queue",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(side_sent["kind"], "queued", "{side_sent}");
+    wait_completed(&client, &side_id, &side_sent["messageId"]).await;
+
+    let (sys, has_bot_tool, has_inherited_payload, has_ordinary_note) = side_request_seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("side question must invoke model");
+    assert!(
+        !has_bot_tool,
+        "side question forked from Bot must not expose SendUser or sleep tools"
+    );
+    assert!(
+        has_inherited_payload,
+        "side question must inherit Bot SendUser conversation history"
+    );
+    assert!(
+        has_ordinary_note,
+        "side question forked from Bot must include direct-reply note; got system: {sys}"
+    );
+
+    // 4. Busy side question must atomically block Bot reset archive.
+    let busy_sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": side_id,
+            "message": format!("block-side-{nonce}"),
+            "delivery": "queue",
+            "backend": backend,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(busy_sent["kind"], "queued", "{busy_sent}");
+
+    let mut pending_request_id = None;
+    for _ in 0..200 {
+        let pending = call(
+            &client,
+            "agent",
+            "pendingInteractions",
+            json!({ "sessionId": side_id }),
+            Attachments::new(),
+        )
+        .await;
+        if let Some(req) = pending["entries"]
+            .as_array()
+            .and_then(|entries| entries.first())
+            .and_then(|entry| entry["requestId"].as_str())
+        {
+            pending_request_id = Some(req.to_owned());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let request_id = pending_request_id.expect("busy side question must reach AskUserQuestion");
+
+    let rejected = call(
+        &client,
+        "agent",
+        "changeSession",
+        json!({
+            "sessionId": bot,
+            "expectedRevision": bot_rev,
+            "action": "archive",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(rejected["kind"], "rejected", "{rejected}");
+    assert_eq!(rejected["reason"], "busy", "{rejected}");
+
+    // Unblock side question and let it complete.
+    let answered = call(
+        &client,
+        "agent",
+        "respond",
+        json!({
+            "sessionId": side_id,
+            "requestId": request_id,
+            "answer": { "kind": "question", "answers": ["Yes"] },
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(answered["kind"], "recorded", "{answered}");
+    wait_completed(&client, &side_id, &busy_sent["messageId"]).await;
+
+    // 5. Archiving the Bot now cascades to the side question, while leaving the standalone fork unarchived.
+    let archived = call(
+        &client,
+        "agent",
+        "changeSession",
+        json!({
+            "sessionId": bot,
+            "expectedRevision": bot_rev,
+            "action": "archive",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(archived["kind"], "changed", "{archived}");
+
+    let side_after = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({ "sessionId": side_id }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(
+        side_after["session"]["archived"], true,
+        "Bot reset must cascade-archive Lineage::Branch side questions: {side_after}"
+    );
+
+    let plain_after = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({ "sessionId": plain_fork_id }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(
+        plain_after["session"]["archived"], false,
+        "Bot reset must not archive non-side standalone forks: {plain_after}"
+    );
+
+    // 6. Nested fork (Bot -> standalone fork -> fork2) still walks lineage to Bot history
+    //    and receives direct-reply guidance without exposing Bot-only tools.
+    let plain_history = call(
+        &client,
+        "agent",
+        "history",
+        json!({
+            "sessionId": plain_fork_id,
+            "through": null,
+            "position": { "kind": "tail" },
+            "includeThinking": false,
+            "view": "conversation",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(plain_history["kind"], "ready", "{plain_history}");
+    let plain_pos = plain_history["chunks"]
+        .as_array()
+        .and_then(|chunks| chunks.last())
+        .map(|chunk| chunk["position"].clone())
+        .expect("standalone fork must carry snapshot history row");
+    let nested_fork = call(
+        &client,
+        "agent",
+        "fork",
+        json!({
+            "sessionId": plain_fork_id,
+            "expectedRevision": plain_after["session"]["revision"],
+            "position": { "kind": "through_source_turn", "position": plain_pos },
+            "title": "Nested fork of Bot fork",
+            "labels": [],
+            "side": false,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(nested_fork["kind"], "forked", "{nested_fork}");
+    let nested_id = nested_fork["session"]["id"].as_str().unwrap().to_owned();
+
+    *side_request_seen.lock().unwrap() = None;
+    let nested_sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": nested_id,
+            "message": format!("nested-fork-{nonce}"),
+            "delivery": "queue",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(nested_sent["kind"], "queued", "{nested_sent}");
+    wait_completed(&client, &nested_id, &nested_sent["messageId"]).await;
+    let (nested_sys, nested_has_bot_tool, nested_has_payload, nested_has_note) = side_request_seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("nested fork must invoke model");
+    assert!(
+        !nested_has_bot_tool,
+        "nested fork must not expose SendUser/sleep"
+    );
+    assert!(
+        nested_has_payload,
+        "nested fork must retain inherited Bot SendUser payload"
+    );
+    assert!(
+        nested_has_note,
+        "nested fork must inherit direct-reply note via bounded ancestor walk; got: {nested_sys}"
+    );
+
+    // 7. Open a fresh Bot B, then restore the archived former Bot A as an ordinary conversation:
+    //    it is no longer the active Bot, yet its own history used SendUser/sleep so it must
+    //    likewise receive direct-reply guidance and hide Bot-only tools.
+    let open_b = call(
+        &client,
+        "agent",
+        "openBot",
+        json!({ "title": "Bot B Replacement" }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(open_b["kind"], "opened", "{open_b}");
+    assert_ne!(open_b["sessionId"].as_str().unwrap(), bot);
+
+    let bot_archived_obs = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({ "sessionId": bot }),
+        Attachments::new(),
+    )
+    .await;
+    let restored = call(
+        &client,
+        "agent",
+        "changeSession",
+        json!({
+            "sessionId": bot,
+            "expectedRevision": bot_archived_obs["session"]["revision"],
+            "action": "restore",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(restored["kind"], "changed", "{restored}");
+
+    *side_request_seen.lock().unwrap() = None;
+    let restored_sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": bot,
+            "message": format!("restored-bot-{nonce}"),
+            "delivery": "queue",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(restored_sent["kind"], "queued", "{restored_sent}");
+    wait_completed(&client, &bot, &restored_sent["messageId"]).await;
+    let (restored_sys, restored_has_bot_tool, restored_has_payload, restored_has_note) =
+        side_request_seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("restored former Bot must invoke model");
+    assert!(
+        !restored_has_bot_tool,
+        "restored former Bot must not expose SendUser/sleep"
+    );
+    assert!(
+        restored_has_payload,
+        "restored former Bot must retain its prior SendUser history"
+    );
+    assert!(
+        restored_has_note,
+        "restored former Bot must receive direct-reply guidance; got: {restored_sys}"
+    );
+}

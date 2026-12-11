@@ -253,7 +253,11 @@ fn service_tool(name: &str, method: &str) -> Value {
 
 pub(crate) struct Boundary {
     services: NativeServices,
-    _host: Arc<Host>,
+    host: Arc<Host>,
+    root: Arc<RootOwner>,
+    revision: u64,
+    access: String,
+    bot: bool,
     pub(crate) config: Arc<ConfigurationStore>,
     pub(crate) connection_id: String,
     pub(crate) deployment: Uuid,
@@ -272,6 +276,20 @@ impl Boundary {
         bot: bool,
         access: &str,
         sandbox: Option<SandboxMode>,
+    ) -> Self {
+        Self::open_full(mock, bot, access, sandbox, None).await
+    }
+
+    pub(crate) async fn open_with_external(mock: MockAiServer, external: Option<Value>) -> Self {
+        Self::open_full(mock, false, "danger_full_access", None, external).await
+    }
+
+    async fn open_full(
+        mock: MockAiServer,
+        bot: bool,
+        access: &str,
+        sandbox: Option<SandboxMode>,
+        external: Option<Value>,
     ) -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
         let ws_dir = temp.path().join("workspace");
@@ -394,6 +412,33 @@ impl Boundary {
             CatalogMutationResult::Committed { .. }
         ));
 
+        let deployment = Uuid::new_v4();
+        let (host, services) =
+            Self::activate(root.clone(), deployment, 0, access, bot, external).await;
+        Self {
+            services,
+            host,
+            root,
+            revision: 1,
+            access: access.into(),
+            bot,
+            config,
+            connection_id: connection.connection_id,
+            deployment,
+            ws_path: ws_dir.to_string_lossy().into_owned(),
+            _mock: mock,
+            _temp: temp,
+        }
+    }
+
+    async fn activate(
+        root: Arc<RootOwner>,
+        deployment: Uuid,
+        expected_revision: u64,
+        access: &str,
+        bot: bool,
+        external: Option<Value>,
+    ) -> (Arc<Host>, NativeServices) {
         let mut migrations = ROOT_MIGRATIONS.to_vec();
         migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
         let store = Arc::new(
@@ -485,11 +530,13 @@ impl Boundary {
         if bot {
             values["bot"] = json!(true);
         }
-        let deployment = Uuid::new_v4();
+        if let Some(external) = external {
+            values["external"] = external;
+        }
         let source = store
             .commit_application(
                 deployment,
-                0,
+                expected_revision,
                 serde_json::from_value(json!({
                     "instances": {
                         "agent": {
@@ -522,8 +569,8 @@ impl Boundary {
                     "grant": {
                         "methods": [
                             "create", "sessionCreate", "openBot", "send", "work", "observe",
-                            "queue", "pendingInteractions", "interaction", "respond",
-                            "execution", "continueRun",
+                            "queue", "editQueue", "pendingInteractions",
+                            "interaction", "respond", "execution", "continueRun",
                             "quickToolsConnect", "quickToolsSync", "quickToolsApplyResult"
                         ],
                         "recovery": false
@@ -533,13 +580,15 @@ impl Boundary {
             .expect("endpoints"),
             product_methods: Default::default(),
         };
-        store
-            .select_committed_application_launch(
-                source,
-                serde_json::to_value(&configuration).expect("host config json"),
-            )
-            .await
-            .expect("select launch");
+        if expected_revision == 0 {
+            store
+                .select_committed_application_launch(
+                    source,
+                    serde_json::to_value(&configuration).expect("host config json"),
+                )
+                .await
+                .expect("select launch");
+        }
         let host = Host::open_with_options(
             store,
             deployment,
@@ -553,16 +602,23 @@ impl Boundary {
         )
         .await
         .expect("open host");
-        Self {
-            services: rx.await.expect("gateway services"),
-            _host: host,
-            config,
-            connection_id: connection.connection_id,
-            deployment,
-            ws_path: ws_dir.to_string_lossy().into_owned(),
-            _mock: mock,
-            _temp: temp,
-        }
+        (host, rx.await.expect("gateway services"))
+    }
+
+    pub(crate) async fn reactivate_external(&mut self, external: Option<Value>) {
+        self.host.shutdown().await.expect("shutdown prior host");
+        let (host, services) = Self::activate(
+            self.root.clone(),
+            self.deployment,
+            self.revision,
+            &self.access,
+            self.bot,
+            external,
+        )
+        .await;
+        self.revision += 1;
+        self.host = host;
+        self.services = services;
     }
 
     pub(crate) fn request(&self) -> NativeRequest {

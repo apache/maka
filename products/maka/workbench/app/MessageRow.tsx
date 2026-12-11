@@ -97,7 +97,8 @@ import { MessageQuote } from './MessageQuote';
 import { SelectionToolbar } from './SelectionToolbar';
 import type { ImagePreview } from './ImageThumbnail';
 import type { InlineEdit } from './MessageEdit';
-import { LoadingIndicator, ThinkingPeek } from './Loading';
+import { delayed } from './delayed';
+import { LOADING_DELAY_MS, LoadingIndicator, ThinkingPeek } from './Loading';
 import { useHost } from './host';
 import { roomRootLabel } from './roomMessage';
 import { createText, errorText } from './text';
@@ -161,10 +162,15 @@ function FullAgentMessage(props: {
       if (alive) failure.set(errorText(reason, 'Message is unavailable'));
     },
   );
+  const showLoading = delayed(() => body() === null && !failure(), LOADING_DELAY_MS);
   return (
     <If
       when={body() !== null || !!failure()}
-      else={<LoadingIndicator label={tr('Reading details…')} color={C.muted} />}
+      else={
+        <If when={showLoading()}>
+          <LoadingIndicator label={tr('Reading details…')} color={C.muted} />
+        </If>
+      }
     >
       <If
         when={!failure() && props.render}
@@ -231,6 +237,7 @@ export function MessageRow({
   quoteMessage,
   commentMessage,
   askSelection,
+  canAskSelection,
   scrollTick,
   editMessage,
   messageEditor,
@@ -283,6 +290,8 @@ export function MessageRow({
   commentMessage?(quote: QuoteRef): boolean;
   /** Starts a side question from a selected passage of an assistant reply. */
   askSelection?(row: Row, passage: string): boolean | void;
+  /** Whether a side question can currently be started from this assistant reply. */
+  canAskSelection?(row: Row): boolean;
   /** Monotonic counter bumped when the transcript scrolls, dismissing stale floating overlays. */
   scrollTick?(): number;
   /** An action on a user message, beside its copy button. */
@@ -1218,7 +1227,7 @@ export function MessageRow({
                     : undefined
                 }
                 onAsk={
-                  askSelection && row().role === 'assistant'
+                  askSelection && row().role === 'assistant' && canAskSelection?.(row()) !== false
                     ? (passage) => askSelection(row(), passage)
                     : undefined
                 }

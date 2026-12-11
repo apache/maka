@@ -361,6 +361,9 @@ fn is_contents_storage_object(name: &str) -> bool {
     name == "contents"
         || name.starts_with("sqlite_autoindex_contents")
         || name == "content_payload_sizes"
+        || name == "content_packs"
+        || name == "contents_pack_id"
+        || name == "content_pack_state"
 }
 
 fn should_measure_dbstat_table(name: &str) -> bool {
@@ -929,6 +932,14 @@ pub enum CleanupAction {
     RemoveOrphanPluginDir {
         dir_name: String,
     },
+    ApplyStorageLifecycle {
+        #[serde(default)]
+        policy: Option<maka_agent_facts::configuration::policy::StorageLifecyclePolicy>,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default)]
+        max_sessions: Option<usize>,
+    },
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1220,7 +1231,11 @@ pub async fn checkpoints(log: &RootStore, input: Value) -> Result<Value, String>
     .map_err(|_| "settings_storage_encode_failed".into())
 }
 
-pub async fn cleanup(log: &RootStore, input: Value) -> Result<Value, String> {
+pub async fn cleanup(
+    log: &RootStore,
+    store: &maka_config::ConfigurationStore,
+    input: Value,
+) -> Result<Value, String> {
     let req: CleanupInput =
         serde_json::from_value(input).map_err(|_| "settings_storage_input_invalid")?;
     let owner = log
@@ -1382,6 +1397,79 @@ pub async fn cleanup(log: &RootStore, input: Value) -> Result<Value, String> {
                 reclaimed_bytes: removed.unwrap_or(0),
                 removed_items: u64::from(removed.is_some()),
                 skipped_items: u64::from(removed.is_none()),
+            }
+        }
+        CleanupAction::ApplyStorageLifecycle {
+            policy,
+            dry_run,
+            max_sessions,
+        } => {
+            let effective = match policy {
+                Some(p) => {
+                    p.validate().map_err(|_| "settings_storage_input_invalid")?;
+                    p
+                }
+                None => {
+                    store
+                        .runtime_policy()
+                        .await
+                        .map_err(|_| "settings_storage_cleanup_failed")?
+                        .policy
+                        .storage_lifecycle
+                }
+            };
+            let writer = log
+                .data_writer()
+                .map_err(|_| "settings_storage_cleanup_failed")?;
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            let before_disk_bytes = if dry_run {
+                0
+            } else {
+                let path = root_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    let db = maka_event_log::root::ROOT_DATABASE;
+                    regular_file_bytes(&path.join(db))
+                        .saturating_add(regular_file_bytes(&path.join(format!("{db}-wal"))))
+                        .saturating_add(regular_file_bytes(&path.join(format!("{db}-shm"))))
+                })
+                .await
+                .map_err(|_| "settings_storage_cleanup_failed")?
+            };
+            let sweep = maka_agent_state::cold_archive::apply_storage_lifecycle(
+                &writer,
+                effective,
+                now_ms,
+                dry_run,
+                max_sessions,
+            )
+            .await
+            .map_err(|_| "settings_storage_cleanup_failed")?;
+            if dry_run {
+                CleanupResult {
+                    reclaimed_bytes: sweep.estimated_reclaimable_bytes,
+                    removed_items: sweep
+                        .eligible_to_freeze
+                        .saturating_add(sweep.eligible_to_prune),
+                    skipped_items: sweep.skipped_busy,
+                }
+            } else {
+                let reclaimed_bytes = if sweep.frozen_sessions > 0 || sweep.pruned_sessions > 0 {
+                    let compact = log
+                        .compact_storage()
+                        .await
+                        .map_err(|_| "settings_storage_cleanup_failed")?;
+                    before_disk_bytes.saturating_sub(compact.bytes_after)
+                } else {
+                    0
+                };
+                CleanupResult {
+                    reclaimed_bytes,
+                    removed_items: sweep.frozen_sessions.saturating_add(sweep.pruned_sessions),
+                    skipped_items: sweep.skipped_busy,
+                }
             }
         }
     };

@@ -24,6 +24,7 @@ import { ChangesStudio } from './ChangesStudio';
 import { useHost } from './host';
 import { Icon } from './Icon';
 import { LoadingState } from './Loading';
+import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
 import { tr } from './locale';
 import { settingsValue } from './settingsOperations';
 import {
@@ -893,7 +894,7 @@ export function PullRequestTab(props: {
                         style={{
                           height: 24,
                           paddingHorizontal: 8,
-                          borderRadius: 12,
+                          borderRadius: radius(PILL),
                           backgroundColor: `${statusBadge(detail()!).color}22`,
                           flexDirection: 'row',
                           alignItems: 'center',
@@ -955,6 +956,8 @@ export function PullRequestTab(props: {
                       <TextView
                         selectable
                         markdown={detail()!.body}
+                        contextMenu={textViewLinkContextMenu({ canOpen: false })}
+                        onContextMenuSelect={(event) => handleTextViewLinkContextMenuSelect(event)}
                         styles={{
                           root: { ...bodyTextStyle, color: C.text },
                           paragraph: bodyTextStyle,
@@ -1019,6 +1022,10 @@ export function PullRequestTab(props: {
                               <TextView
                                 selectable
                                 markdown={entry.body}
+                                contextMenu={textViewLinkContextMenu({ canOpen: false })}
+                                onContextMenuSelect={(event) =>
+                                  handleTextViewLinkContextMenuSelect(event)
+                                }
                                 styles={{
                                   root: { ...bodyTextStyle, color: C.text },
                                   paragraph: bodyTextStyle,

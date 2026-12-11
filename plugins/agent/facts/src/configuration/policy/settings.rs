@@ -123,6 +123,68 @@ impl ImageGenerationPolicy {
     }
 }
 
+pub const DEFAULT_COLD_ARCHIVE_AFTER_DAYS: u32 = 14;
+pub const DEFAULT_PRUNE_STALE_TRACES_AFTER_DAYS: u32 = 90;
+pub const MAX_STORAGE_LIFECYCLE_DAYS: u32 = 3650;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "StorageLifecyclePolicy")]
+pub struct StorageLifecyclePolicy {
+    #[serde(default = "default_cold_archive_after_days")]
+    pub cold_archive_after_days: Option<u32>,
+    #[serde(default = "default_archive_explicitly_archived")]
+    pub archive_explicitly_archived: bool,
+    #[serde(default = "default_prune_stale_traces_after_days")]
+    pub prune_stale_traces_after_days: Option<u32>,
+}
+
+fn default_cold_archive_after_days() -> Option<u32> {
+    Some(DEFAULT_COLD_ARCHIVE_AFTER_DAYS)
+}
+
+fn default_archive_explicitly_archived() -> bool {
+    true
+}
+
+fn default_prune_stale_traces_after_days() -> Option<u32> {
+    Some(DEFAULT_PRUNE_STALE_TRACES_AFTER_DAYS)
+}
+
+impl Default for StorageLifecyclePolicy {
+    fn default() -> Self {
+        Self {
+            cold_archive_after_days: Some(DEFAULT_COLD_ARCHIVE_AFTER_DAYS),
+            archive_explicitly_archived: true,
+            prune_stale_traces_after_days: Some(DEFAULT_PRUNE_STALE_TRACES_AFTER_DAYS),
+        }
+    }
+}
+
+impl StorageLifecyclePolicy {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(days) = self.cold_archive_after_days
+            && !(1..=MAX_STORAGE_LIFECYCLE_DAYS).contains(&days)
+        {
+            return Err(format!(
+                "storageLifecycle.coldArchiveAfterDays must be within 1..={MAX_STORAGE_LIFECYCLE_DAYS}"
+            ));
+        }
+        if let Some(days) = self.prune_stale_traces_after_days
+            && !(1..=MAX_STORAGE_LIFECYCLE_DAYS).contains(&days)
+        {
+            return Err(format!(
+                "storageLifecycle.pruneStaleTracesAfterDays must be within 1..={MAX_STORAGE_LIFECYCLE_DAYS}"
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "PromptTemplate")]

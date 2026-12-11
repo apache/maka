@@ -64,6 +64,7 @@ import {
   quietHoverStyle,
   radius,
   raisedShadow,
+  controlShadow,
   sheetStyle,
   stateLayer,
   textTooltip,
@@ -261,7 +262,7 @@ export function SettingsSection(props: {
                   <View
                     style={{
                       backgroundColor: C.raised,
-                      borderRadius: 4,
+                      borderRadius: radius(4),
                       paddingHorizontal: 6,
                       flexShrink: 1,
                     }}
@@ -514,18 +515,21 @@ export function SettingsSwitchControl(props: {
       hitSlop={terminal ? undefined : 6}
       style={{
         flexShrink: 0,
-        borderRadius: terminal ? 0 : 9999,
+        borderRadius: terminal ? 0 : radius(PILL),
         alignItems: 'center',
         justifyContent: 'center',
         cursor: props.disabled || terminal ? undefined : 'pointer',
       }}
-      trackClass="w-[32px] h-[16px] p-[3px] rounded-full flex-row items-center checked:justify-end"
+      trackClass="w-[32px] h-[16px] p-[3px] flex-row items-center checked:justify-end"
       trackStyle={{
+        borderRadius: radius(PILL),
         backgroundColor: props.checked && !props.disabled ? C.accent : C.pressed,
         ...interactiveTransition(),
       }}
-      thumbClass="size-[10px] rounded-full"
+      thumbClass="size-[10px]"
       thumbStyle={{
+        // Inside the track's 3pt padding, so the two corners stay concentric.
+        borderRadius: Math.max(0, radius(PILL) - 3),
         backgroundColor:
           props.checked && !props.disabled ? C.onAccent : isDark() ? C.secondary : C.background,
       }}
@@ -732,7 +736,7 @@ const fieldStyle = (disabled?: boolean, error?: boolean) => ({
   borderRadius: inputBorderRadius(),
   paddingHorizontal: terminal ? 0 : 10,
   paddingVertical: terminal ? 0 : 4,
-  ...raisedShadow(),
+  ...controlShadow(),
 });
 
 /** Two or three short choices shown side by side; each is a button named by its title. */
@@ -927,7 +931,7 @@ export function SettingsSearch(props: {
         borderWidth: lineWidth(),
         borderColor: focused() ? ink(isDark() ? 0.32 : 0.24) : C.line,
         borderRadius: inputBorderRadius(),
-        ...raisedShadow(),
+        ...controlShadow(),
         ...interactiveTransition(),
         ...(props.contained ? { flex: 1, minWidth: 160 } : {}),
       }}
@@ -1097,7 +1101,7 @@ export function SettingsInput(props: {
                     borderWidth: lineWidth(),
                     borderColor: props.error ? C.danger : focused() ? C.accent : C.line,
                     borderRadius: inputBorderRadius(),
-                    ...raisedShadow(),
+                    ...controlShadow(),
                   }
             }
           >

@@ -25,7 +25,7 @@ fn requires_rebuild() -> StoreError {
 }
 
 pub(super) fn tail(c: &Connection, run: &str) -> Result<Option<(i64, i64, u32)>, StoreError> {
-    Ok(c.prepare_cached("SELECT revision,sequence,schema_version FROM agent_facts INDEXED BY agent_facts_diagnostics_tail WHERE run=? ORDER BY revision DESC LIMIT 1")?
+    Ok(c.prepare_cached("SELECT revision,sequence,schema_version FROM agent_facts WHERE run=? ORDER BY revision DESC LIMIT 1")?
         .query_row([run], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?)
 }
 

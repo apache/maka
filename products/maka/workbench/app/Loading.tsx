@@ -45,7 +45,7 @@ import {
   strokeAt,
   thoughtTail,
 } from './thinkingMark';
-import { durations, easeOut, C, captionTextStyle } from './ui';
+import { durations, easeOut, C, captionTextStyle, radius } from './ui';
 import { Icon } from './Icon';
 
 export function LoadingIndicator(props: { label?: string; size?: number; color?: string }) {
@@ -240,6 +240,30 @@ export function SidebarListSkeleton(props?: { rows?: number; delay?: number; lab
   );
 }
 
+/** Lightweight non-spinner placeholder for lazy plugin panes and stage views. */
+export function PaneSkeleton(props?: { delay?: number; label?: string }) {
+  return (
+    <SkeletonGroup
+      delay={props?.delay}
+      label={props?.label ?? tr('Loading…')}
+      style={{
+        flex: 1,
+        width: '100%',
+        paddingHorizontal: 20,
+        paddingVertical: 18,
+        gap: 14,
+      }}
+    >
+      <SkeletonBlock width="42%" height={14} radius={4} />
+      <View style={{ gap: 10 }}>
+        <SkeletonBlock width="88%" height={12} radius={4} />
+        <SkeletonBlock width="76%" height={12} radius={4} />
+        <SkeletonBlock width="58%" height={12} radius={4} />
+      </View>
+    </SkeletonGroup>
+  );
+}
+
 export function ConversationSkeleton(props?: { delay?: number; label?: string }) {
   return (
     <SkeletonGroup
@@ -306,7 +330,7 @@ export function SettingsSkeleton(props?: {
           <View
             style={{
               backgroundColor: C.surface,
-              borderRadius: 12,
+              borderRadius: radius(12),
               overflow: 'hidden',
             }}
           >

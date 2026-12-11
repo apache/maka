@@ -1389,7 +1389,8 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                 let mut rows = stmt.query([]).unwrap();
                 while let Some(row) = rows.next().unwrap() {
                     let req_enc: i64 = row.get(1).unwrap();
-                    let req_raw = maka_event_log::content::decode_inline_text(
+                    let req_raw = maka_event_log::content::decode_inline_text_with_conn(
+                        &conn,
                         row.get_ref(0).unwrap(),
                         req_enc,
                     )
@@ -1705,12 +1706,21 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                         .unwrap();
                     assert!(exists, "v63 must add contents.{col} on {rel}");
                 }
+                let has_packs = versions.contains(&91);
                 let invalid_rows: i64 = conn
                     .query_row(
-                        "SELECT COUNT(*) FROM contents
-                         WHERE encoding NOT IN (0, 1, 2, 3)
-                            OR (encoding = 0 AND logical_bytes IS NOT NULL)
-                            OR (encoding IN (1, 2, 3) AND (logical_bytes IS NULL OR logical_bytes < 0))",
+                        if has_packs {
+                            "SELECT COUNT(*) FROM contents
+                             WHERE encoding NOT IN (0, 1, 2, 3, 4)
+                                OR (encoding = 0 AND (logical_bytes IS NOT NULL OR pack_id IS NOT NULL))
+                                OR (encoding IN (1, 2, 3) AND (logical_bytes IS NULL OR logical_bytes < 0 OR pack_id IS NOT NULL))
+                                OR (encoding = 4 AND (logical_bytes IS NULL OR logical_bytes < 0 OR pack_id IS NULL OR length(payload) != 20))"
+                        } else {
+                            "SELECT COUNT(*) FROM contents
+                             WHERE encoding NOT IN (0, 1, 2, 3)
+                                OR (encoding = 0 AND logical_bytes IS NOT NULL)
+                                OR (encoding IN (1, 2, 3) AND (logical_bytes IS NULL OR logical_bytes < 0))"
+                        },
                         [],
                         |row| row.get(0),
                     )
@@ -1749,6 +1759,104 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                 assert_eq!(
                     dict_decoded_ok, dict_total,
                     "v63 dictionary-compressed (encoding=3) rows must decode to logical_bytes on {rel}"
+                );
+                if has_packs {
+                    let packed_total: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM contents WHERE encoding = 4",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    let packed_decoded_ok: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM contents
+                             WHERE encoding = 4
+                               AND length(maka_content_bytes(payload, encoding)) = logical_bytes",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        packed_decoded_ok, packed_total,
+                        "v91 solid-packed (encoding=4) rows must decode to exact logical_bytes on {rel}"
+                    );
+                }
+            }
+            if has_runs > 0 && versions.contains(&90) {
+                for dropped in [
+                    "agent_memory_cell_tool",
+                    "agent_facts_diagnostics_tail",
+                    "agent_session_history_session",
+                ] {
+                    let exists: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?)",
+                            [dropped],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert!(!exists, "v90 must drop redundant index {dropped} on {rel}");
+                }
+                let dup_pins: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM agent_content_pins p
+                         WHERE EXISTS(SELECT 1 FROM agent_facts f WHERE f.run = p.run AND f.body_content_id = p.content_id)",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    dup_pins, 0,
+                    "v90 must deduplicate agent_facts.body_content_id from agent_content_pins on {rel}"
+                );
+                let non_blob_digests: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM agent_session_history
+                         WHERE typeof(prefix_digest) != 'blob' OR length(prefix_digest) != 32",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    non_blob_digests, 0,
+                    "v90 must store agent_session_history.prefix_digest as 32-byte binary BLOB on {rel}"
+                );
+                let bad_usage_origins: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM agent_usage_calls
+                         WHERE origin_encoding NOT IN (0, 1, 2, 3)
+                            OR NOT json_valid(maka_content_text(origin_json, origin_encoding))",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    bad_usage_origins, 0,
+                    "v90 agent_usage_calls.origin_json decode invariant violated on {rel}"
+                );
+            }
+            if has_runs > 0 && versions.contains(&92) {
+                let has_archives_table: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_session_archives')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    has_archives_table,
+                    "v92 must create agent_session_archives on {rel}"
+                );
+                let fk_violations: i64 = conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .query_map([], |_| Ok(()))
+                    .unwrap()
+                    .count() as i64;
+                assert_eq!(
+                    fk_violations, 0,
+                    "v92 foreign key integrity violated on {rel}"
                 );
             }
             if has_runs > 0 && versions.contains(&64) {
@@ -1793,11 +1901,16 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     ),
                     ("application_intents", "recovery_json", "recovery_encoding"),
                 ] {
+                    let allowed = if versions.contains(&91) {
+                        "(0, 1, 2, 3, 4)"
+                    } else {
+                        "(0, 1, 2, 3)"
+                    };
                     let invalid_json: i64 = conn
                         .query_row(
                             &format!(
                                 "SELECT COUNT(*) FROM {table}
-                                 WHERE {enc} NOT IN (0, 1, 2, 3)
+                                 WHERE {enc} NOT IN {allowed}
                                     OR NOT json_valid(maka_content_text({col}, {enc}))"
                             ),
                             [],

@@ -80,6 +80,69 @@ test('collectStartupPluginIdentities selects deduplicated first-screen chain and
   ]);
 });
 
+test('collectStartupPluginIdentities includes dedicated preview plugin while keeping workspace and settings lazy', () => {
+  const catalog = {
+    ui: { instance: ['workbench'], id: 'root' },
+    instances: [
+      {
+        instance: ['workbench'],
+        path: ['workbench'],
+        configuration: {
+          navigation: { path: ['conversations'], id: 'navigation' },
+          session: { path: ['conversations'], id: 'session' },
+          preview: { path: ['preview-plugin'], id: 'preview' },
+          settings: { path: ['settings'], id: 'settings' },
+        },
+        contributions: { root: { kind: 'root' } },
+      },
+      {
+        instance: ['conversations'],
+        path: ['conversations'],
+        configuration: {
+          composer: { path: ['composer'], id: 'composer' },
+        },
+        contributions: {
+          navigation: { kind: 'view' },
+          session: { kind: 'view' },
+        },
+      },
+      {
+        instance: ['preview-plugin'],
+        path: ['preview-plugin'],
+        configuration: {
+          workspace: { path: ['workspace-files'], id: 'workspace' },
+        },
+        contributions: { preview: { kind: 'view' } },
+      },
+      {
+        instance: ['composer'],
+        path: ['composer'],
+        configuration: {},
+        contributions: { composer: { kind: 'view' } },
+      },
+      {
+        instance: ['workspace-files'],
+        path: ['workspace-files'],
+        configuration: {},
+        contributions: { workspace: { kind: 'view' } },
+      },
+      {
+        instance: ['settings'],
+        path: ['settings'],
+        configuration: {},
+        contributions: { settings: { kind: 'view' } },
+      },
+    ],
+  };
+
+  assert.deepEqual(collectStartupPluginIdentities(catalog), [
+    JSON.stringify(['workbench']),
+    JSON.stringify(['conversations']),
+    JSON.stringify(['preview-plugin']),
+    JSON.stringify(['composer']),
+  ]);
+});
+
 test('collectStartupPluginIdentities tolerates missing root and configuration cycles', () => {
   assert.deepEqual(collectStartupPluginIdentities(null), []);
   assert.deepEqual(collectStartupPluginIdentities({ ui: null, instances: [] }), []);

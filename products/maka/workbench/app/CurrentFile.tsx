@@ -50,6 +50,7 @@ import {
 } from 'nsh/base';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import { MarkdownFileEditor } from 'maka/host';
+import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
 import { settingsValue } from './settingsOperations';
 import type { AgentFileChange } from '../../../../packages/plugin-sdk/src/index.js';
 import type { FileView, Host, Output } from './host';
@@ -1416,6 +1417,8 @@ function SourceEditorView(props: {
                 <View style={{ padding: 12 }}>
                   <TextView
                     markdown={fullText()}
+                    contextMenu={textViewLinkContextMenu({ canOpen: false })}
+                    onContextMenuSelect={(event) => handleTextViewLinkContextMenuSelect(event)}
                     styles={{
                       root: { ...bodyTextStyle, color: C.text },
                       paragraph: bodyTextStyle,
@@ -1635,6 +1638,8 @@ function SourceEditorView(props: {
             <Scroll style={{ maxHeight: 180 }}>
               <TextView
                 markdown={hoverCard()!.markdown}
+                contextMenu={textViewLinkContextMenu({ canOpen: false })}
+                onContextMenuSelect={(event) => handleTextViewLinkContextMenuSelect(event)}
                 styles={{
                   root: { ...captionTextStyle, color: C.text },
                   paragraph: captionTextStyle,

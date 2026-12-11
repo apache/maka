@@ -114,6 +114,13 @@ pub const ROOT_MIGRATIONS: &[crate::migration::Migration] = &[
         configure: Some(crate::content::register_sql_functions),
         data: Some(crate::applications::migrate_v85::migrate_remove_workspace_roots),
     },
+    crate::migration::Migration {
+        version: 91,
+        description: "add solid zstd content_packs storage for settled contents and application tables",
+        sql: include_str!("../migrations/0091_content_packs.sql"),
+        configure: Some(crate::content::register_sql_functions),
+        data: Some(crate::content::packs::migrate_v91_app_tables),
+    },
 ];
 
 /// Values written before `RunId` are invocation ids, not UUIDs, and cannot decode.
@@ -200,10 +207,11 @@ pub(crate) fn initialize_connection(
     if encoding != "UTF-8" {
         return Err(StoreError::UnsupportedDatabase);
     }
-    // A fresh file needs pointer-map pages before the migration runner creates its first table.
-    // Reclamation can then return space in small steps without a full VACUUM.
+    // A fresh file needs page_size and pointer-map pages before the migration runner creates
+    // its first table. 16 KiB pages cut B-tree/overflow slack on compressed content blobs,
+    // and INCREMENTAL allows returning freed space in small steps without a full VACUUM.
     if tables == 0 {
-        connection.execute("PRAGMA auto_vacuum = INCREMENTAL", rusqlite::params![])?;
+        connection.execute_batch("PRAGMA page_size = 16384; PRAGMA auto_vacuum = INCREMENTAL;")?;
     }
     // Establish Rust identity before the migration runner creates its migration ledger, so a
     // crash before migration 1 is distinguishable from an unrelated database.
@@ -212,7 +220,7 @@ pub(crate) fn initialize_connection(
     }
     crate::migration::run(connection, catalog)?;
     connection.execute_batch(
-        "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA temp_store = FILE; PRAGMA journal_size_limit = 16777216; PRAGMA wal_autocheckpoint = 4000;",
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA temp_store = FILE; PRAGMA journal_size_limit = 67108864; PRAGMA wal_autocheckpoint = 4000;",
     )?;
     Ok(())
 }

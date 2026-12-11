@@ -180,8 +180,7 @@ impl SourceTree {
         )
         .await?;
         history
-            .data
-            .query(BuildTree(HistoryDataSource::Live {
+            .query_hot(BuildTree(HistoryDataSource::Live {
                 history: history.clone(),
                 cut: cut.clone(),
             }))
@@ -380,8 +379,7 @@ impl SourceTree {
         let rows = match &section.source {
             HistoryDataSource::Live { history, cut } => {
                 if !history
-                    .data
-                    .query(queries::EventExists(
+                    .query_hot(queries::EventExists(
                         history.namespace.clone(),
                         cut.clone(),
                         sequence,

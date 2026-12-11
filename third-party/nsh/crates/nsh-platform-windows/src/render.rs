@@ -2708,6 +2708,9 @@ pub(crate) struct PopupFrame<'a> {
     /// Where the view's frame starts in the window, in points from its top
     /// left: the room left for what it draws outside its frame.
     pub(crate) inset: (f32, f32),
+    /// Host window currently painting this popup, if any, so device-lost
+    /// recovery feeds into that host's bounded retry schedule.
+    pub(crate) origin_hwnd: Option<windows::Win32::Foundation::HWND>,
 }
 
 /// What became of a popup's frame ([`popup_frame`]).
@@ -2718,7 +2721,10 @@ pub(crate) enum PopupDrawn {
     /// The swap chain has no room yet: it asks for `WM_NSH_PAINT` once it
     /// has, as the main window's ([`frame`]).
     Deferred,
-    /// Nothing was presented (no device, a lost one, a failed call): the
+    /// The graphics device was lost and torn down; callers should abort the
+    /// current popup pass and schedule a bounded retry.
+    DeviceLost,
+    /// Nothing was presented (no device or a non-device-lost error): the
     /// next frame tries again.
     Failed,
 }
@@ -2737,6 +2743,7 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
         size,
         scale,
         inset,
+        origin_hwnd,
     } = frame;
     let Ok(gfx) = gfx::get() else {
         return PopupDrawn::Failed;
@@ -2749,6 +2756,10 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
             Ok(s) => *swap = Some(s),
             Err(err) => {
                 log::error!("cannot create an overlay window's swap chain: {err}");
+                if is_device_lost(&err) {
+                    device_lost(surface, origin_hwnd);
+                    return PopupDrawn::DeviceLost;
+                }
                 return PopupDrawn::Failed;
             }
         }
@@ -2762,6 +2773,10 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
     if let Err(err) = chain.resize(&gfx, size) {
         log::error!("cannot resize an overlay window's swap chain: {err}");
         *swap = None;
+        if is_device_lost(&err) {
+            device_lost(surface, origin_hwnd);
+            return PopupDrawn::DeviceLost;
+        }
         return PopupDrawn::Failed;
     }
     if (target_scale.replace(scale) - scale).abs() > f32::EPSILON {
@@ -2771,6 +2786,11 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
         Ok(t) => t,
         Err(err) => {
             log::error!("cannot get an overlay window's back buffer: {err}");
+            if is_device_lost(&err) {
+                *swap = None;
+                device_lost(surface, origin_hwnd);
+                return PopupDrawn::DeviceLost;
+            }
             return PopupDrawn::Failed;
         }
     };
@@ -2779,15 +2799,19 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
             Ok(()) => PopupDrawn::Shown,
             Err(err) => {
                 log::warn!("present failed: {err}");
-                *swap = None;
-                device_lost(surface, None);
-                PopupDrawn::Failed
+                if is_device_lost(&err) {
+                    *swap = None;
+                    device_lost(surface, origin_hwnd);
+                    PopupDrawn::DeviceLost
+                } else {
+                    PopupDrawn::Failed
+                }
             }
         },
-        Err(err) if err.code() == D2DERR_RECREATE_TARGET => {
+        Err(err) if is_device_lost(&err) => {
             *swap = None;
-            device_lost(surface, None);
-            PopupDrawn::Failed
+            device_lost(surface, origin_hwnd);
+            PopupDrawn::DeviceLost
         }
         Err(err) => {
             log::error!("drawing an overlay's window failed: {err}");
