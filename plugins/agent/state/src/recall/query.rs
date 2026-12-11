@@ -795,7 +795,7 @@ fn search_inner(
         (
             ",CASE WHEN h.kind='operation_observed' THEN 1 WHEN h.kind='cell' AND NOT h.tool_start AND (SELECT json_extract(maka_content_text(b.payload,b.encoding),'$.fact.event.kind') FROM agent_facts f JOIN contents b ON b.id=f.body_content_id WHERE f.sequence=h.sequence)='child_observed' THEN 1 ELSE 0 END",
             format!(
-                " AND (h.sequence IS NULL OR (h.kind<>'model_interrupted'{}))",
+                " AND ((h.sequence IS NULL AND d.transcript_visible=1) OR (h.sequence IS NOT NULL AND h.kind<>'model_interrupted'{}))",
                 crate::session_history::source_tree::TRANSCRIPT_CELL_SQL
             ),
         )

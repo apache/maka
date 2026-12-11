@@ -515,6 +515,7 @@ async fn catch_up_session_batches(
     through: Option<u64>,
     stop: Option<&CancellationToken>,
 ) -> Result<(), StoreError> {
+    crate::cold_archive::ensure_thawed(data, owner, session).await?;
     loop {
         if let Some(stop) = stop {
             check(stop)?;

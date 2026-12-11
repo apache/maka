@@ -49,15 +49,9 @@ const MAX_ARCHIVE_UNCOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
 const MS_PER_DAY: u64 = 86_400_000;
 const DEFAULT_SWEEP_MAX_SESSIONS: usize = 64;
 
-const PRUNABLE_TRACE_KINDS: &[&str] = &[
-    "cell",
-    "external_effect",
-    "model_private_partial_captured",
-    "attempt_recovery_recorded",
-    "model_cleanup_observed",
-    "model_first_token_observed",
-    "budget_charged",
-];
+// Only strictly informational telemetry facts whose removal leaves fold::RunView replay
+// and live continuation 100% state-machine equivalent.
+const PRUNABLE_TRACE_KINDS: &[&str] = &["model_first_token_observed", "budget_charged"];
 
 const TOOL_OUTPUT_KINDS: &[&str] = &["local_tool_returned", "host_tool_result_recorded"];
 
@@ -364,7 +358,7 @@ struct EncodedArchive {
     compressed_bytes: i64,
 }
 
-fn encode_archive(archive: &DecodedArchive) -> Result<EncodedArchive, StoreError> {
+fn encode_archive(archive: &DecodedArchive) -> Result<Option<EncodedArchive>, StoreError> {
     let meta_bytes = serde_json::to_vec(&archive.meta)?;
     let meta_len = u32::try_from(meta_bytes.len())
         .map_err(|_| invalid("cold archive metadata exceeds u32 length"))?;
@@ -376,7 +370,7 @@ fn encode_archive(archive: &DecodedArchive) -> Result<EncodedArchive, StoreError
         total_est = total_est.saturating_add(2 + blob.sha256.len() + 4 + blob.bytes.len());
     }
     if total_est > MAX_ARCHIVE_UNCOMPRESSED_BYTES {
-        return Err(invalid("cold archive exceeds maximum safe encode size"));
+        return Ok(None);
     }
     let mut raw = Vec::with_capacity(total_est);
     raw.extend_from_slice(&meta_len.to_le_bytes());
@@ -408,11 +402,11 @@ fn encode_archive(archive: &DecodedArchive) -> Result<EncodedArchive, StoreError
     let compressed_bytes =
         i64::try_from(payload.len()).map_err(|_| invalid("cold archive compressed overflow"))?;
 
-    Ok(EncodedArchive {
+    Ok(Some(EncodedArchive {
         payload,
         uncompressed_bytes,
         compressed_bytes,
-    })
+    }))
 }
 
 fn decode_archive(payload: &[u8]) -> Result<DecodedArchive, StoreError> {
@@ -1162,19 +1156,28 @@ fn commit_freeze_in_tx(
         return Ok(FreezeOutcome::SkippedBusy);
     }
 
-    // Preserve fact_id on Recall rows before dropping hot agent_session_history so
-    // cross-session RecallStore::search reads archived sessions without thawing.
-    c.prepare_cached(
+    // Preserve fact_id and transcript_only visibility on Recall rows before dropping hot
+    // agent_session_history so cross-session RecallStore::search reads archived sessions
+    // without thawing and matches live transcript_only semantics.
+    let freeze_recall_sql = format!(
         "UPDATE agent_recall_messages
-         SET fact_id = (
-             SELECT h.fact_id FROM agent_session_history h
-             WHERE h.namespace_id = agent_recall_messages.namespace_id
-               AND h.sequence = agent_recall_messages.sequence
-               AND h.run = agent_recall_messages.run
-         )
-         WHERE namespace_id = ?1 AND fact_id IS NULL",
-    )?
-    .execute([ns_id])?;
+         SET fact_id = COALESCE(fact_id, (
+                 SELECT h.fact_id FROM agent_session_history h
+                 WHERE h.namespace_id = agent_recall_messages.namespace_id
+                   AND h.sequence = agent_recall_messages.sequence
+                   AND h.run = agent_recall_messages.run
+             )),
+             transcript_visible = CASE WHEN EXISTS(
+                 SELECT 1 FROM agent_session_history h
+                 WHERE h.namespace_id = agent_recall_messages.namespace_id
+                   AND h.sequence = agent_recall_messages.sequence
+                   AND h.run = agent_recall_messages.run
+                   AND h.kind <> 'model_interrupted'{}
+             ) THEN 1 ELSE 0 END
+         WHERE namespace_id = ?1",
+        crate::session_history::source_tree::TRANSCRIPT_CELL_SQL
+    );
+    c.prepare_cached(&freeze_recall_sql)?.execute([ns_id])?;
 
     // Enqueue all content IDs referenced by these runs for deferred GC (shared blobs survive
     // because content_references still tracks other live runs, artifacts, and snapshots).
@@ -1292,7 +1295,9 @@ pub fn freeze_session_sync(
     let Some(snap) = capture_freeze_snapshot(c, owner_json, session)? else {
         return Ok(FreezeOutcome::SkippedIneligible);
     };
-    let encoded = encode_archive(&snap.archive)?;
+    let Some(encoded) = encode_archive(&snap.archive)? else {
+        return Ok(FreezeOutcome::SkippedIneligible);
+    };
     commit_freeze_in_tx(
         c,
         snap.ns_id,
@@ -1922,6 +1927,15 @@ fn prune_tool_return_json(bytes: &[u8], min_blob_bytes: u64) -> Option<Vec<u8>> 
     if version != u64::from(maka_agent_facts::durable::SCHEMA_VERSION) {
         return None;
     }
+    // Never rewrite a ToolReturn that carries published artifacts; durable artifact
+    // provenance verifies source_digest against the original ToolReturn blob.
+    if obj
+        .get("artifacts")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        return None;
+    }
     let body = obj.get_mut("body")?;
     if !prune_large_strings_in_value(body, min_blob_bytes) {
         return None;
@@ -1959,8 +1973,10 @@ fn prune_decoded_archive(
 
     // Protect any fact referenced by durable artifact bindings, continuations, snapshots, or steering.
     let mut protected_fact_ids: HashSet<String> = HashSet::new();
+    let mut protected_source_digests: HashSet<String> = HashSet::new();
     for b in &archive.meta.artifact_run_bindings {
         protected_fact_ids.insert(b.fact.clone());
+        protected_source_digests.insert(b.source_digest.clone());
     }
     for cs in &archive.meta.continuation_successors {
         protected_fact_ids.insert(cs.admission.clone());
@@ -2020,6 +2036,9 @@ fn prune_decoded_archive(
         let Some(blob) = archive.blobs.get(r.blob as usize) else {
             continue;
         };
+        if protected_source_digests.contains(&blob.sha256) {
+            continue;
+        }
         let orig_len = blob.bytes.len() as u64;
         if orig_len < min_blob_bytes {
             continue;
@@ -2348,20 +2367,54 @@ pub fn prune_archive_traces_sync(
         return Ok(PruneOutcome::AlreadyPruned);
     }
     let decoded = decode_archive(&payload)?;
+    let min_blob_i64 = i64::try_from(min_blob_bytes).unwrap_or(i64::MAX);
     let Some(pruned) = prune_decoded_archive(decoded, min_blob_bytes)? else {
+        mark_prune_checked_in_tx(c, ns_id, &expected, min_blob_i64)?;
         return Ok(PruneOutcome::NoOp);
     };
-    let encoded = encode_archive(&pruned.archive)?;
+    let Some(encoded) = encode_archive(&pruned.archive)? else {
+        mark_prune_checked_in_tx(c, ns_id, &expected, min_blob_i64)?;
+        return Ok(PruneOutcome::NoOp);
+    };
     commit_prune_in_tx(
         c,
         ns_id,
         owner_json,
         session,
         &expected,
+        min_blob_i64,
         before_compressed,
         &pruned,
         &encoded,
     )
+}
+
+fn mark_prune_checked_in_tx(
+    c: &Connection,
+    ns_id: i64,
+    expected: &ArchiveVersion,
+    min_blob_i64: i64,
+) -> Result<bool, StoreError> {
+    let changed = c
+        .prepare_cached(
+            "UPDATE agent_session_archives
+             SET pruned_checked_min_blob_bytes = MIN(
+                 COALESCE(pruned_checked_min_blob_bytes, ?2),
+                 ?2
+             )
+             WHERE namespace_id = ?1
+               AND tail_sequence = ?3
+               AND tail_prefix_digest = ?4
+               AND pruned_trace_facts = 0
+               AND pruned_blob_bytes = 0",
+        )?
+        .execute(params![
+            ns_id,
+            min_blob_i64,
+            expected.tail_sequence,
+            expected.tail_prefix_digest.as_slice(),
+        ])?;
+    Ok(changed > 0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2371,6 +2424,7 @@ fn commit_prune_in_tx(
     owner_json: &str,
     session: &str,
     expected: &ArchiveVersion,
+    min_blob_i64: i64,
     before_compressed: i64,
     pruned: &PrunedArchiveResult,
     encoded: &EncodedArchive,
@@ -2405,11 +2459,12 @@ fn commit_prune_in_tx(
          SET fact_count=?2,
              pruned_trace_facts=?3,
              pruned_blob_bytes=?4,
-             uncompressed_bytes=?5,
-             compressed_bytes=?6,
-             tail_sequence=?7,
-             tail_prefix_digest=?8,
-             payload=?9
+             pruned_checked_min_blob_bytes=?5,
+             uncompressed_bytes=?6,
+             compressed_bytes=?7,
+             tail_sequence=?8,
+             tail_prefix_digest=?9,
+             payload=?10
          WHERE namespace_id=?1",
     )?
     .execute(params![
@@ -2417,6 +2472,7 @@ fn commit_prune_in_tx(
         kept_facts,
         i64::try_from(pruned.pruned_trace_facts).unwrap_or(i64::MAX),
         i64::try_from(pruned.pruned_blob_bytes).unwrap_or(i64::MAX),
+        min_blob_i64,
         encoded.uncompressed_bytes,
         encoded.compressed_bytes,
         pruned.tail_sequence,
@@ -2542,9 +2598,12 @@ pub async fn freeze_session(
         return Ok(FreezeOutcome::SkippedIneligible);
     };
     let archive = snap.archive;
-    let encoded = tokio::task::spawn_blocking(move || encode_archive(&archive))
+    let Some(encoded) = tokio::task::spawn_blocking(move || encode_archive(&archive))
         .await
-        .map_err(|e| invalid(format!("cold archive compress task failed: {e}")))??;
+        .map_err(|e| invalid(format!("cold archive compress task failed: {e}")))??
+    else {
+        return Ok(FreezeOutcome::SkippedIneligible);
+    };
     data.write(CommitFreeze {
         ns_id: snap.ns_id,
         owner_json: snap.owner,
@@ -2590,11 +2649,35 @@ impl Query for ReadPruneTarget {
     }
 }
 
+struct MarkPruneChecked {
+    ns_id: i64,
+    expected: ArchiveVersion,
+    min_blob_i64: i64,
+}
+
+impl Statement for MarkPruneChecked {
+    type Value = ();
+    type Output = ();
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let changed = mark_prune_checked_in_tx(c, self.ns_id, &self.expected, self.min_blob_i64)?;
+        Ok(Prepared {
+            value: (),
+            notification: Default::default(),
+            changed,
+        })
+    }
+    fn committed(_: ()) {}
+    fn isolated_rejection(_: &StoreError) -> bool {
+        false
+    }
+}
+
 struct CommitPrune {
     ns_id: i64,
     owner_json: String,
     session: String,
     expected: ArchiveVersion,
+    min_blob_i64: i64,
     before_compressed: i64,
     pruned: PrunedArchiveResult,
     encoded: EncodedArchive,
@@ -2610,6 +2693,7 @@ impl Statement for CommitPrune {
             &self.owner_json,
             &self.session,
             &self.expected,
+            self.min_blob_i64,
             self.before_compressed,
             &self.pruned,
             &self.encoded,
@@ -2648,19 +2732,28 @@ pub async fn prune_archive_traces(
     if expected.pruned_trace_facts > 0 || expected.pruned_blob_bytes > 0 {
         return Ok(PruneOutcome::AlreadyPruned);
     }
+    let min_blob_i64 = i64::try_from(min_blob_bytes).unwrap_or(i64::MAX);
     let work = tokio::task::spawn_blocking(
         move || -> Result<Option<(PrunedArchiveResult, EncodedArchive)>, StoreError> {
             let decoded = decode_archive(&payload)?;
             let Some(pruned) = prune_decoded_archive(decoded, min_blob_bytes)? else {
                 return Ok(None);
             };
-            let encoded = encode_archive(&pruned.archive)?;
+            let Some(encoded) = encode_archive(&pruned.archive)? else {
+                return Ok(None);
+            };
             Ok(Some((pruned, encoded)))
         },
     )
     .await
     .map_err(|e| invalid(format!("cold archive prune task failed: {e}")))??;
     let Some((pruned, encoded)) = work else {
+        data.write(MarkPruneChecked {
+            ns_id,
+            expected,
+            min_blob_i64,
+        })
+        .await?;
         return Ok(PruneOutcome::NoOp);
     };
     data.write(CommitPrune {
@@ -2668,6 +2761,7 @@ pub async fn prune_archive_traces(
         owner_json,
         session,
         expected,
+        min_blob_i64,
         before_compressed,
         pruned,
         encoded,
@@ -2748,15 +2842,20 @@ impl Query for FindLifecycleCandidates {
         let mut to_prune = Vec::new();
         if let Some(prune_cutoff) = prune_cutoff_ms {
             let cutoff_i64 = i64::try_from(prune_cutoff).unwrap_or(i64::MAX);
+            let min_blob_i64 = i64::try_from(self.policy.prune_min_blob_bytes).unwrap_or(i64::MAX);
             let mut stmt = c.prepare_cached(
                 "SELECT owner, session, compressed_bytes
                  FROM agent_session_archives
-                 WHERE pruned_trace_facts = 0 AND pruned_blob_bytes = 0 AND last_activity_ms <= ?1
+                 WHERE pruned_trace_facts = 0
+                   AND pruned_blob_bytes = 0
+                   AND (pruned_checked_min_blob_bytes IS NULL OR pruned_checked_min_blob_bytes > ?2)
+                   AND last_activity_ms <= ?1
                  ORDER BY last_activity_ms ASC
-                 LIMIT ?2",
+                 LIMIT ?3",
             )?;
             let mut rows = stmt.query(params![
                 cutoff_i64,
+                min_blob_i64,
                 i64::try_from(self.limit).unwrap_or(i64::MAX),
             ])?;
             while let Some(r) = rows.next()? {

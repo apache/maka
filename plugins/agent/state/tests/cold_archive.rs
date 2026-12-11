@@ -951,6 +951,29 @@ async fn tier2_preserves_tool_return_json_updates_accepted_envelope_and_keeps_ex
     data.query(VerifyThawedContract(run.to_string()))
         .await
         .unwrap();
+
+    // Verify the Tier-2 pruned completed model run replays cleanly via Store::load (fold::RunView)
+    // and can live-continue on the same session without failure.
+    let loaded = fx.store.find_run(run).await.unwrap().expect("replayed run");
+    assert_eq!(loaded.terminal, Some(Terminal::Completed));
+    let (_run2, head2, claim2) = fx.admit_at(session, now_ms + 1000).await;
+    fx.store
+        .append(
+            &claim2,
+            head2,
+            vec![Change::new(
+                Fact::RunTerminated {
+                    terminal: Terminal::Completed,
+                    diagnostic: None,
+                },
+                UnixMillis((now_ms + 2000) as i64),
+            )],
+            vec![],
+        )
+        .await
+        .unwrap();
+    let continued = history.capture().await.unwrap();
+    assert!(continued.through_sequence > cut.through_sequence);
 }
 
 #[tokio::test]

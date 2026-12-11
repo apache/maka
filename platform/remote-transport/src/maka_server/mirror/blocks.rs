@@ -163,7 +163,7 @@ pub(super) fn upsert_history_parts(
         // Only decode blocks overlapping incoming parts or the truncation boundary;
         // blocks strictly past truncate_after are deleted directly by id without decompressing.
         let max_decode_seq = match (max_part_seq, truncate_after) {
-            (Some(m), Some(cut)) => m.min(cut),
+            (Some(_), Some(cut)) => cut,
             (Some(m), None) => m,
             (None, Some(cut)) => cut,
             (None, None) => min_touched,
@@ -399,15 +399,54 @@ pub(super) fn delete_policy_sessions_fts(
     Ok(())
 }
 
-/// Return a snippet only when a single message part actually matches every query term,
-/// preventing false positives where different messages in the same compressed block hold
-/// separate terms of an AND query.
-pub(super) fn snippet_from_parts(parts: &[StoredPart], terms: &[String]) -> Option<String> {
-    if terms.is_empty() {
+fn sqlite_unicode61_matches(text: &str, fts_query: &str) -> bool {
+    use std::cell::RefCell;
+    thread_local! {
+        static MATCHER: RefCell<Option<Connection>> = const { RefCell::new(None) };
+    }
+    MATCHER.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.is_none() {
+            if let Ok(conn) = Connection::open_in_memory()
+                && conn
+                    .execute_batch(
+                        "CREATE VIRTUAL TABLE msg_match USING fts5(body, tokenize='unicode61');",
+                    )
+                    .is_ok()
+            {
+                *guard = Some(conn);
+            }
+        }
+        let Some(conn) = guard.as_ref() else {
+            return false;
+        };
+        let _ = conn.execute("DELETE FROM msg_match", []);
+        if conn
+            .execute("INSERT INTO msg_match(body) VALUES (?1)", [text])
+            .is_err()
+        {
+            return false;
+        }
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM msg_match WHERE msg_match MATCH ?1)",
+            [fts_query],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    })
+}
+
+/// Return a snippet only when a single logical message actually matches the FTS5 query
+/// under SQLite's exact `unicode61` tokenizer (including diacritic folding), preventing
+/// false positives where different messages in the same block hold separate AND terms.
+pub(super) fn snippet_from_parts(
+    parts: &[StoredPart],
+    terms: &[String],
+    fts_query: &str,
+) -> Option<String> {
+    if terms.is_empty() || fts_query.is_empty() {
         return parts.first().map(|p| build_snippet(p.body_text(), terms));
     }
-    // Check per logical message (contiguous parts sharing source_message_id) so an AND query
-    // never cross-matches separate messages that happen to share a compressed block.
     let mut i = 0;
     while i < parts.len() {
         let msg_id = parts[i].source_message_id();
@@ -417,7 +456,7 @@ pub(super) fn snippet_from_parts(parts: &[StoredPart], terms: &[String]) -> Opti
         }
         if j == i + 1 {
             let text = parts[i].body_text();
-            if !text.is_empty() && count_matched_terms(text, terms) == terms.len() {
+            if !text.is_empty() && sqlite_unicode61_matches(text, fts_query) {
                 return Some(build_snippet(text, terms));
             }
         } else {
@@ -425,7 +464,7 @@ pub(super) fn snippet_from_parts(parts: &[StoredPart], terms: &[String]) -> Opti
             for p in &parts[i..j] {
                 combined.push_str(p.body_text());
             }
-            if !combined.is_empty() && count_matched_terms(&combined, terms) == terms.len() {
+            if !combined.is_empty() && sqlite_unicode61_matches(&combined, fts_query) {
                 return Some(build_snippet(&combined, terms));
             }
         }
@@ -523,27 +562,6 @@ fn token_spans(text: &str) -> Vec<(usize, usize)> {
 fn token_matches(token: &str, terms: &[String]) -> bool {
     let lower = token.to_lowercase();
     terms.iter().any(|t| lower == *t)
-}
-
-fn count_matched_terms(text: &str, terms: &[String]) -> usize {
-    if terms.is_empty() {
-        return 0;
-    }
-    let mut matched = vec![false; terms.len()];
-    let mut count = 0usize;
-    for (s, e) in token_spans(text) {
-        let lower = text[s..e].to_lowercase();
-        for (i, term) in terms.iter().enumerate() {
-            if !matched[i] && lower == *term {
-                matched[i] = true;
-                count += 1;
-                if count == terms.len() {
-                    return count;
-                }
-            }
-        }
-    }
-    count
 }
 
 pub(super) fn build_snippet(text: &str, terms: &[String]) -> String {

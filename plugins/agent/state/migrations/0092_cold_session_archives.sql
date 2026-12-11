@@ -25,6 +25,7 @@ CREATE TABLE agent_session_archives (
     fact_count INTEGER NOT NULL CHECK(fact_count >= 0),
     pruned_trace_facts INTEGER NOT NULL DEFAULT 0 CHECK(pruned_trace_facts >= 0),
     pruned_blob_bytes INTEGER NOT NULL DEFAULT 0 CHECK(pruned_blob_bytes >= 0),
+    pruned_checked_min_blob_bytes INTEGER CHECK(pruned_checked_min_blob_bytes IS NULL OR pruned_checked_min_blob_bytes >= 0),
     uncompressed_bytes INTEGER NOT NULL CHECK(uncompressed_bytes >= 0),
     compressed_bytes INTEGER NOT NULL CHECK(compressed_bytes >= 0),
     tail_sequence INTEGER NOT NULL CHECK(tail_sequence >= 0),
@@ -51,3 +52,4 @@ CREATE INDEX agent_catalog_messages_time ON agent_catalog_messages(owner, sessio
 CREATE INDEX agent_catalog_messages_sequence ON agent_catalog_messages(sequence);
 
 ALTER TABLE agent_recall_messages ADD COLUMN fact_id TEXT;
+ALTER TABLE agent_recall_messages ADD COLUMN transcript_visible INTEGER NOT NULL DEFAULT 1;
