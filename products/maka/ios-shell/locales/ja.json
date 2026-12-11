@@ -76,7 +76,7 @@
   "Chat settings changed. Review them and try again.": "チャットの設定が変更されました。確認してからやり直してください。",
   "Chats": "チャット",
   "Check connection": "接続を確認",
-  "Check that the computer is online. Ask its owner to check Settings → Remote Access → Local access blocks for the Peer ID in this iPhone’s Diagnostics. If there is a matching block, the owner can clear it before you retry.": "コンピュータがオンラインか確認してください。所有者に「設定 → リモートアクセス → ローカルのアクセスブロック」で、この iPhone の「診断」に表示される Peer ID を探してもらってください。一致するブロックがあれば、所有者が解除した後に再試行できます。",
+  "Check that the computer is online. Ask its owner to check Settings → Remote Access → Local access blocks for the Peer ID in this iPhone’s Diagnostics. If there is a matching block, the owner can clear it before you retry.": "コンピュータがオンラインか確認してください。所有者に「設定 → リモートアクセス → ローカルのアクセスブロック」で、この iPhone の「診断情報」に表示される Peer ID を探してもらってください。一致するブロックがあれば、所有者が解除した後に再試行できます。",
   "Checking pairing invite…": "ペアリング招待を確認中…",
   "Clear": "クリア",
   "Clear all quotes": "引用をすべて削除",
