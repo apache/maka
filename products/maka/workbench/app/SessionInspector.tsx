@@ -30,6 +30,7 @@ import { toast } from './toastStore';
 import { useHost } from './host';
 import { accessibleLinkNames, inspectorAttachmentKinds, type SessionLink } from './sessionLinks';
 import { Icon } from './Icon';
+import { LinkContextMenu } from './LinkContextMenu';
 import { tr } from './locale';
 import { createText, errorText, renderText } from './text';
 import {
@@ -308,14 +309,10 @@ export function SessionInspector(props: {
                         height: linkRowHeight,
                       }}
                     >
-                      <Button
-                        ref={(node) => {
-                          ref = node;
-                        }}
-                        role="link"
-                        accessibilityLabel={accessibleName() + ', ' + tr(kind())}
-                        tooltip={textTooltip(() => link().target)}
-                        onPress={() =>
+                      <LinkContextMenu
+                        style={{ flex: 1, minWidth: 0 }}
+                        url={() => link().target}
+                        onOpen={() =>
                           void props.openSessionLink(
                             link().target,
                             () => {
@@ -326,39 +323,60 @@ export function SessionInspector(props: {
                             link().sessionId,
                           )
                         }
-                        style={{
-                          ...menuRowStyle(),
-                          flex: 1,
-                          minWidth: 0,
-                          minHeight: linkRowHeight,
-                          paddingVertical: 0,
-                          alignItems: 'baseline',
-                        }}
-                        focusStyle={quietFocusStyle()}
-                      >
-                        <Text
-                          style={[
-                            {
-                              ...captionTextStyle,
+                        trigger={
+                          <Button
+                            ref={(node) => {
+                              ref = node;
+                            }}
+                            role="link"
+                            accessibilityLabel={accessibleName() + ', ' + tr(kind())}
+                            tooltip={textTooltip(() => link().target)}
+                            onPress={() =>
+                              void props.openSessionLink(
+                                link().target,
+                                () => {
+                                  if (!ref) return false;
+                                  ref.focus();
+                                  return true;
+                                },
+                                link().sessionId,
+                              )
+                            }
+                            style={{
+                              ...menuRowStyle(),
                               flex: 1,
                               minWidth: 0,
-                              color: C.accentText,
-                            },
-                            { numberOfLines: 1, textOverflow: 'ellipsis' },
-                          ]}
-                        >
-                          {name()}
-                        </Text>
-                        <Text
-                          style={{
-                            ...menuDetailTextStyle,
-                            flexShrink: 0,
-                            color: C.secondary,
-                          }}
-                        >
-                          {tr(kind())}
-                        </Text>
-                      </Button>
+                              minHeight: linkRowHeight,
+                              paddingVertical: 0,
+                              alignItems: 'baseline',
+                            }}
+                            focusStyle={quietFocusStyle()}
+                          >
+                            <Text
+                              style={[
+                                {
+                                  ...captionTextStyle,
+                                  flex: 1,
+                                  minWidth: 0,
+                                  color: C.accentText,
+                                },
+                                { numberOfLines: 1, textOverflow: 'ellipsis' },
+                              ]}
+                            >
+                              {name()}
+                            </Text>
+                            <Text
+                              style={{
+                                ...menuDetailTextStyle,
+                                flexShrink: 0,
+                                color: C.secondary,
+                              }}
+                            >
+                              {tr(kind())}
+                            </Text>
+                          </Button>
+                        }
+                      />
                       <View style={{ opacity: hovered() || focused() ? 1 : 0 }}>
                         <IconButton
                           compact

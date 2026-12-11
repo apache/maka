@@ -19,6 +19,7 @@
 
 import { cleanup, Text, View, type ViewRef } from 'nsh';
 import type { AnswerSource } from './answerCitations';
+import { LinkContextMenu } from './LinkContextMenu';
 import {
   Button,
   C,
@@ -43,48 +44,60 @@ function SourceLink(props: { source(): AnswerSource; chip?: boolean; openLink: O
   });
   const label = () =>
     props.chip ? (props.source().site ?? props.source().title) : props.source().title;
+  const open = () => {
+    const url = props.source().url;
+    if (url)
+      void props.openLink(url, () => {
+        if (!ref) return false;
+        ref.focus();
+        return true;
+      });
+  };
   return (
-    <Button
-      ref={(node) => {
-        ref = node;
-      }}
-      role="link"
-      accessibilityLabel={label()}
-      tooltip={textTooltip(() => props.source().url)}
-      onPress={() => {
-        const url = props.source().url;
-        if (url)
-          void props.openLink(url, () => {
-            if (!ref) return false;
-            ref.focus();
-            return true;
-          });
-      }}
+    <LinkContextMenu
       style={
         props.chip
-          ? {
-              verticalAlign: 'middle',
-              alignSelf: 'flex-start',
-              backgroundColor: C.raised,
-              borderRadius: radius(PILL),
-              paddingHorizontal: 6,
-              marginHorizontal: 2,
-            }
-          : { alignSelf: 'flex-start', maxWidth: '100%', paddingVertical: 2 }
+          ? { verticalAlign: 'middle', alignSelf: 'flex-start' }
+          : { alignSelf: 'flex-start', maxWidth: '100%' }
       }
-      surface={props.chip ? 'filled' : 'quiet'}
-      fill={C.raised}
-    >
-      <Text
-        style={
-          props.chip
-            ? { fontSize: fontSizes.caption, lineHeight: 16, color: C.secondary }
-            : { ...secondaryTextStyle, color: C.accentText }
-        }
-      >
-        {label()}
-      </Text>
-    </Button>
+      url={() => props.source().url}
+      onOpen={open}
+      trigger={
+        <Button
+          ref={(node) => {
+            ref = node;
+          }}
+          role="link"
+          accessibilityLabel={label()}
+          tooltip={textTooltip(() => props.source().url)}
+          onPress={open}
+          style={
+            props.chip
+              ? {
+                  verticalAlign: 'middle',
+                  alignSelf: 'flex-start',
+                  backgroundColor: C.raised,
+                  borderRadius: radius(PILL),
+                  paddingHorizontal: 6,
+                  marginHorizontal: 2,
+                }
+              : { alignSelf: 'flex-start', maxWidth: '100%', paddingVertical: 2 }
+          }
+          surface={props.chip ? 'filled' : 'quiet'}
+          fill={C.raised}
+        >
+          <Text
+            style={
+              props.chip
+                ? { fontSize: fontSizes.caption, lineHeight: 16, color: C.secondary }
+                : { ...secondaryTextStyle, color: C.accentText }
+            }
+          >
+            {label()}
+          </Text>
+        </Button>
+      }
+    />
   );
 }
 

@@ -911,4 +911,159 @@ mod tests {
             "focus must have moved off the sibling pane on enter()"
         );
     }
+
+    #[test]
+    fn link_context_menu_copies_and_opens_links_across_chat_room_bot_and_sources() {
+        use nsh_core::{
+            Size,
+            platform::{Environment, Os},
+            prelude::px,
+        };
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut registry = crate::bindings::ui_registry();
+        registry.value("host", || nsh_core::element::Instance::new(ExportTestHost));
+        let sets = vec![nsh_base::registry(), registry];
+        let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+            entry: manifest_dir
+                .join("tests/fixtures/link-context-copy.tsx")
+                .canonicalize()
+                .unwrap(),
+            minify: false,
+            split: false,
+            ui_sets: sets
+                .iter()
+                .flat_map(nsh_core::element::Registry::sets)
+                .map(Into::into)
+                .collect(),
+            asset_root_from: Some(manifest_dir.join("../../..")),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig {
+            viewport: Size::new(px(800.0), px(900.0)),
+            environment: Environment {
+                os: Os::Windows,
+                idiom: nsh_core::platform::Idiom::Desktop,
+                ..Environment::default()
+            },
+            ui_sets: sets,
+            ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
+        })
+        .unwrap();
+
+        let menu_labels = |app: &nsh_testing::Headless| -> Vec<String> {
+            app.menu()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|entry| entry.label)
+                .collect()
+        };
+
+        app.wait_for("Apache Maka").unwrap();
+        app.wait_for("Room Guide").unwrap();
+        app.wait_for("Bot Docs").unwrap();
+        app.wait_for("Apache Source Link").unwrap();
+
+        // 1. Ordinary link in Chat MessageRow: Copy link copies exact URL + toast; Open link triggers openLink.
+        app.right_click("Apache Maka").unwrap();
+        assert_eq!(menu_labels(&app), ["Open link", "Copy link"]);
+        app.choose_menu_item("Copy link").unwrap();
+        app.wait_for("text:opened:none|toast:info:Link copied")
+            .unwrap();
+        assert_eq!(
+            app.screen().clipboard(),
+            Some("https://github.com/apache/maka")
+        );
+        app.right_click("Apache Maka").unwrap();
+        app.choose_menu_item("Open link").unwrap();
+        app.wait_for("text:opened:https://github.com/apache/maka|toast:info:Link copied")
+            .unwrap();
+
+        // 2. Link containing nested strong + code elements copies its exact URL.
+        app.right_click("bold and code docs").unwrap();
+        assert_eq!(menu_labels(&app), ["Open link", "Copy link"]);
+        app.choose_menu_item("Copy link").unwrap();
+        assert_eq!(
+            app.screen().clipboard(),
+            Some("https://example.com/nested?a=1&b=2")
+        );
+
+        // 2b. With active text selection in MessageRow, right-clicking a link offers Copy selection
+        //     alongside Open link & Copy link, and both actions copy their respective targets.
+        app.drag(
+            "text:/Plain chat intro/",
+            nsh_core::Point::new(px(90.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.right_click("Apache Maka").unwrap();
+        assert_eq!(
+            menu_labels(&app),
+            ["Copy selection", "Open link", "Copy link"]
+        );
+        app.choose_menu_item("Copy selection").unwrap();
+        let copied_sel = app.screen().clipboard().unwrap_or_default().to_owned();
+        assert!(
+            !copied_sel.is_empty() && copied_sel != "https://github.com/apache/maka",
+            "Copy selection must copy selected text, got: {copied_sel:?}"
+        );
+        app.right_click("Apache Maka").unwrap();
+        app.choose_menu_item("Copy link").unwrap();
+        assert_eq!(
+            app.screen().clipboard(),
+            Some("https://github.com/apache/maka")
+        );
+
+        // 3. Dangerous javascript: link in TextView does not open the link copy menu.
+        app.right_click("bad js").unwrap();
+        assert!(
+            app.menu().is_none(),
+            "javascript: links must not open the link context menu"
+        );
+        // Dismiss any outer message ContextMenu that caught the fallback right click.
+        app.press_key("escape").unwrap();
+
+        // 4. Plain non-link text in MessageRow keeps the message ContextMenu without Copy link.
+        app.right_click("text:/Plain chat intro/").unwrap();
+        app.wait_for("role:menuitem[Copy message]").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Copy link]").unwrap(),
+            "non-link message text must not show Copy link"
+        );
+        app.press_key("escape").unwrap();
+
+        // 5. RoomMessageRow and BotReply links both offer localized Copy link.
+        app.right_click("Room Guide").unwrap();
+        assert_eq!(menu_labels(&app), ["Open link", "Copy link"]);
+        app.choose_menu_item("Copy link").unwrap();
+        assert_eq!(
+            app.screen().clipboard(),
+            Some("https://example.com/room-guide")
+        );
+
+        app.right_click("Bot Docs").unwrap();
+        assert_eq!(menu_labels(&app), ["Open link", "Copy link"]);
+        app.choose_menu_item("Copy link").unwrap();
+        assert_eq!(
+            app.screen().clipboard(),
+            Some("https://example.com/bot-docs")
+        );
+
+        // 6. Non-TextView AnswerSourceList link opens Maka ContextMenu with Copy link & Open link,
+        //    and unsafe javascript: source link disables its context menu.
+        app.right_click("role:link[Apache Source Link]").unwrap();
+        app.wait_for("role:menuitem[Open link]").unwrap();
+        app.wait_for("role:menuitem[Copy link]").unwrap();
+        app.press("role:menuitem[Copy link]").unwrap();
+        assert_eq!(
+            app.screen().clipboard(),
+            Some("https://apache.org/licenses/LICENSE-2.0")
+        );
+
+        app.right_click("role:link[Unsafe Source Link]").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Copy link]").unwrap(),
+            "unsafe source links must not open Copy link context menu"
+        );
+    }
 }

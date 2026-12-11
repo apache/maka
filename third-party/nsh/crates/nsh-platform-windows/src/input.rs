@@ -1384,7 +1384,43 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Mod
             }
         })
         .collect();
-    match nsh_core::input::context_menu_target(&hops) {
+    let target = nsh_core::input::context_menu_target(&hops);
+    if hit.item.is_none() && !matches!(target, Some(nsh_core::input::ContextMenuTarget::Dismiss(_)))
+    {
+        let has_links = views[0]
+            .state()
+            .text
+            .as_ref()
+            .is_some_and(|text| !text.text.links.is_empty());
+        if has_links {
+            let (lx, ly) = local(&views[0], x, y);
+            let span = {
+                let state = views[0].state();
+                crate::text::char_at(&state, lx, ly).and_then(|at| {
+                    state
+                        .text
+                        .as_ref()
+                        .and_then(|text| nsh_core::input::context_menu_link(&text.text.links, at))
+                })
+            };
+            if let Some(link) = span {
+                surface.chrome.context_area.replace(menu_area(&views[0]));
+                let event = nsh_core::ContextMenuEvent::new(
+                    point(Points(lx), Points(ly)),
+                    point(Points(x), Points(y)),
+                    modifiers.core(),
+                    Some(nsh_core::PointerType::Mouse),
+                );
+                surface.event(
+                    link.node,
+                    EventKind::ContextMenu,
+                    EventPayload::ContextMenu(event),
+                );
+                return true;
+            }
+        }
+    }
+    match target {
         Some(nsh_core::input::ContextMenuTarget::Listener(i)) => {
             let v = &views[i];
             surface.chrome.context_area.replace(menu_area(&views[0]));

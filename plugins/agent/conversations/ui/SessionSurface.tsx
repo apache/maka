@@ -25,6 +25,10 @@ import {
 import { createPendingRecovery } from '../../../../products/maka/workbench/app/pendingRecovery';
 import { appearance } from '../../../../products/maka/workbench/app/appearance';
 import {
+  handleTextViewLinkContextMenuSelect,
+  textViewLinkContextMenu,
+} from '../../../../products/maka/workbench/app/LinkContextMenu';
+import {
   cleanup,
   untracked,
   computed,
@@ -3570,6 +3574,13 @@ export function createConversationUi(
                           <TextView
                             selectable
                             markdown={item().text}
+                            contextMenu={textViewLinkContextMenu({
+                              canOpen: false,
+                              nativeCopy: true,
+                            })}
+                            onContextMenuSelect={(event) =>
+                              handleTextViewLinkContextMenuSelect(event)
+                            }
                             styles={{
                               root: { ...bodyTextStyle, color: C.text },
                               paragraph: bodyTextStyle,

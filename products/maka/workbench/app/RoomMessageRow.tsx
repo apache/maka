@@ -25,6 +25,7 @@ import { Icon } from './Icon';
 import type { ImagePreview } from './ImageThumbnail';
 import { LoadingIndicator } from './Loading';
 import { DayDivider, NewDivider, type DayLabel } from './TimelineDividers';
+import { isCopyableLinkUrl, openInlineLinkContextMenu } from './LinkContextMenu';
 import { MarkdownBody } from './MarkdownBody';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import {
@@ -268,6 +269,7 @@ export function RoomMessageRow(props: {
                 else={
                   <MarkdownBody
                     selectable={false}
+                    selection={selection}
                     row={() => ({
                       key: props.message().id + ':' + String(props.message().editedAt ?? 0),
                       messageId: props.message().id,
@@ -306,6 +308,18 @@ export function RoomMessageRow(props: {
                             textDecorationColor: C.accentText + '66',
                           }}
                           onPress={() => void props.onOpenLink(segment.target, () => false)}
+                          onContextMenu={
+                            isCopyableLinkUrl(segment.target)
+                              ? (event) =>
+                                  openInlineLinkContextMenu(event.pagePosition, {
+                                    url: segment.target,
+                                    onOpen: () =>
+                                      void props.onOpenLink(segment.target, () => false),
+                                    selection,
+                                    onError: props.onError,
+                                  })
+                              : undefined
+                          }
                         >
                           {segment.label}
                         </Text>

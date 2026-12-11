@@ -29,6 +29,7 @@ import { MarkdownImageView } from './MarkdownImage';
 import { SpecView, markdownExtensions } from './SpecView';
 import { ThemeCard } from './ThemeCard';
 import { SourceText } from './SourceText';
+import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
 import { tr } from './locale';
 import type { MessageSelection } from './messageSelection';
 import type { SideMark } from './sideQuestions';
@@ -172,15 +173,19 @@ export function MarkdownBody(props: {
   const color = () => (props.compact && !props.fullColor ? C.muted : C.text);
   const blockGap = props.compact ? 6 : 16;
 
+  const ownsSelection = props.selectable !== false;
   const body = (
     <View
-      ref={(node) => props.selection?.bindArea('markdown', node)}
-      selectable={props.selectable ?? true}
-      onSelectionChange={(event) =>
-        props.selection?.set(event.text, 'markdown', {
-          pageBounds: event.pageBounds,
-          dragging: event.dragging,
-        })
+      ref={ownsSelection ? (node) => props.selection?.bindArea('markdown', node) : undefined}
+      selectable={ownsSelection}
+      onSelectionChange={
+        ownsSelection
+          ? (event) =>
+              props.selection?.set(event.text, 'markdown', {
+                pageBounds: event.pageBounds,
+                dragging: event.dragging,
+              })
+          : undefined
       }
     >
       <If
@@ -275,10 +280,14 @@ export function MarkdownBody(props: {
                       labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
                       onScrollIntent={props.userScroll}
                       onParseError={({ reason }) => failure.set(reason)}
+                      contextMenu={textViewLinkContextMenu({ selection: props.selection })}
+                      onContextMenuSelect={(event) =>
+                        handleTextViewLinkContextMenuSelect(event, { selection: props.selection })
+                      }
                       onLinkPress={(event) => {
                         const owns = makeLinkGuard();
                         const target = event.target;
-                        if (owns() && target?.isLive())
+                        if (owns() && (!target || target.isLive()))
                           void props.openLink(event.url, () => {
                             if (!owns() || !target) return false;
                             return target.focus();

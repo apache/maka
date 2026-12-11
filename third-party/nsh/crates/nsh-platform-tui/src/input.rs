@@ -312,6 +312,19 @@ impl Pointer {
         };
         touch.report(cx.control, nsh_core::TouchPhase::Start);
         touch.report(cx.control, nsh_core::TouchPhase::Cancel);
+        if let Some(link) = context_link_at(cx.tree, cx.geometry, hit.node, page) {
+            cx.control.dispatch_event(
+                link.node,
+                EventKind::ContextMenu,
+                EventPayload::ContextMenu(nsh_core::ContextMenuEvent::new(
+                    page - hit.node_origin,
+                    page,
+                    mouse.modifiers,
+                    Some(nsh_core::PointerType::Mouse),
+                )),
+            );
+            return Handled::Yes;
+        }
         let mut node = Some(hit.node);
         while let Some(id) = node {
             let Some(view) = cx.tree.get(id) else {
@@ -857,6 +870,36 @@ fn link_at(
     text.link_at(range.start)
         .filter(|link| nsh_core::input::has_press(link.events))
         .copied()
+}
+
+/// The innermost inline span hearing `onContextMenu` at `page` inside text
+/// view `id`, if `id` is enabled.
+fn context_link_at(
+    tree: &Mounter,
+    geometry: &[Geometry],
+    id: NodeId,
+    page: Point<Points>,
+) -> Option<nsh_core::TextLink> {
+    let view = tree.get(id)?;
+    if view.props.accessibility.state.disabled {
+        return None;
+    }
+    let text = view.text_content.as_ref()?;
+    if text.links.is_empty() {
+        return None;
+    }
+    let frame = geometry.iter().rev().find(|g| g.id == id)?.text_frame?;
+    let layout = view
+        .text
+        .as_ref()?
+        .0
+        .downcast::<crate::text::CellLayout>()?;
+    let point = page - frame.origin;
+    let (_, range) = layout
+        .glyphs
+        .iter()
+        .find(|(bounds, range)| !range.is_empty() && bounds.contains(&point))?;
+    nsh_core::input::context_menu_link(&text.links, range.start)
 }
 
 pub(crate) fn dispatch(
