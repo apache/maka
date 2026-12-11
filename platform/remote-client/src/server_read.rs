@@ -27,7 +27,9 @@ use reqwest::{Client, RequestBuilder, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
-    io, net::IpAddr, path::Path,
+    io,
+    net::IpAddr,
+    path::Path,
     sync::{Arc, Weak},
     time::Duration,
 };
