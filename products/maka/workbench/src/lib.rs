@@ -148,6 +148,44 @@ pub fn configuration(
     configuration_with_media_roots(registry, runtime, std::iter::empty())
 }
 
+#[nsh_core::element::class]
+struct StartupHost;
+
+#[nsh_core::element::class]
+impl StartupHost {
+    #[getter]
+    pub fn system_locale(&self) -> String {
+        maka_i18n::system_locale()
+    }
+}
+
+fn startup_progress_bundle() -> Bundle {
+    let mut capabilities = Capabilities::all();
+    capabilities.host = vec!["desktop.quit".into()];
+    Bundle::source(bundle_source(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/startup-progress.js.zst"
+    ))))
+    .with_policy(Policy {
+        declared: Some(capabilities),
+        ..Policy::development()
+    })
+}
+
+/// Minimal cross-platform startup view shown when Host boot or database
+/// migration takes longer than the fast-start grace period.
+pub fn startup_configuration(runtime: tokio::runtime::Handle) -> EngineConfig {
+    let mut registry = bindings::ui_registry();
+    registry.value("host", || nsh_core::element::Instance::new(StartupHost));
+    EngineConfig {
+        header_heights: nsh_core::NO_NATIVE_HEADER,
+        limits: Limits::standalone(),
+        ui_sets: vec![nsh_base::registry(), registry],
+        runtime: Some(runtime),
+        ..EngineConfig::new(startup_progress_bundle())
+    }
+}
+
 /// Runs the UI bootstrap with explicit `capabilities.fs.read` roots for Maka-managed media files.
 pub fn configuration_with_media_roots(
     registry: nsh_core::element::Registry,
@@ -1309,5 +1347,65 @@ mod tests {
         app.press("role:button[Toggle bot active turn]").unwrap();
         app.wait_for("text:/active=false/").unwrap();
         app.wait_for("role:button[Ask beside] >> nth=2").unwrap();
+    }
+
+    #[test]
+    fn startup_progress_view_renders_starting_upgrading_and_error_states() {
+        use nsh_core::{
+            Size,
+            element::Instance,
+            platform::{Environment, Idiom, Os},
+            prelude::px,
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut registry = crate::bindings::ui_registry();
+        registry.value("host", || Instance::new(ExportTestHost));
+        let config = EngineConfig {
+            header_heights: nsh_core::NO_NATIVE_HEADER,
+            viewport: Size::new(px(900.0), px(640.0)),
+            environment: Environment {
+                os: Os::MacOs,
+                idiom: Idiom::Desktop,
+                ..Environment::default()
+            },
+            limits: Limits::standalone(),
+            ui_sets: vec![nsh_base::registry(), registry],
+            runtime: Some(runtime.handle().clone()),
+            ..EngineConfig::new(startup_progress_bundle())
+        };
+        let host = config.host.clone();
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.wait_for("text:Starting Maka").unwrap();
+
+        host.send(
+            "startup.progress",
+            serde_json::json!({
+                "upgrading": true,
+                "completed": 1,
+                "total": 5,
+                "version": 89,
+                "elapsedSeconds": 12,
+                "error": null
+            }),
+        )
+        .unwrap();
+        app.wait_for("text:Upgrading database").unwrap();
+        app.wait_for("text:Step 2 of 5 · 00:12").unwrap();
+
+        host.send(
+            "startup.progress",
+            serde_json::json!({
+                "upgrading": false,
+                "completed": 0,
+                "total": 0,
+                "version": null,
+                "elapsedSeconds": 15,
+                "error": "disk full"
+            }),
+        )
+        .unwrap();
+        app.wait_for("text:Failed to start Maka").unwrap();
+        app.wait_for("text:disk full").unwrap();
+        app.wait_for("role:button[Close]").unwrap();
     }
 }

@@ -45,9 +45,236 @@ const STEADY: Duration = Duration::from_secs(60);
 
 pub(crate) fn start(target: crate::Target) -> Result<(), String> {
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
-    let (first, root) =
-        runtime.block_on(host::connect_initial(target, runtime.handle().clone()))?;
-    run(first, root, runtime)
+    let root_path = target.root.clone();
+    let started = Instant::now();
+    let (connect_tx, mut connect_rx) = tokio::sync::oneshot::channel();
+    let handle = runtime.handle().clone();
+    runtime.spawn(async move {
+        let _ = connect_tx.send(host::connect_initial(target, handle).await);
+    });
+    if let Some(result) = runtime.block_on(crate::startup_progress::wait_fast(
+        &root_path,
+        &mut connect_rx,
+    )) {
+        let (first, root) = result?;
+        return run(first, root, runtime);
+    }
+    run_deferred(root_path, started, connect_rx, runtime)
+}
+
+fn run_deferred(
+    root_path: PathBuf,
+    started: Instant,
+    connect_rx: tokio::sync::oneshot::Receiver<Result<(Connection, Root), String>>,
+    runtime: tokio::runtime::Runtime,
+) -> Result<(), String> {
+    let runtime_slot = Rc::new(RefCell::new(Some(runtime)));
+    let handle = runtime_slot
+        .borrow()
+        .as_ref()
+        .expect("runtime initialized")
+        .handle()
+        .clone();
+    let detach_slot: Rc<RefCell<Option<Detach>>> = Rc::new(RefCell::new(None));
+    let updater_slot: Rc<RefCell<Option<std::sync::Arc<crate::updater::Controller>>>> =
+        Rc::new(RefCell::new(None));
+    let updating_slot: Rc<RefCell<Option<watch::Receiver<bool>>>> = Rc::new(RefCell::new(None));
+    let (quit_tx, quit_rx) = watch::channel(false);
+    let (active, foreground) = watch::channel(false);
+    let (shell, requests) = Shell::new(foreground);
+    let (startup_exit_tx, startup_exit_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (startup_config, startup_host) = crate::startup_progress::build_startup_config(
+        &root_path,
+        started,
+        handle.clone(),
+        startup_exit_tx,
+    );
+    glib::set_prgname(Some(APP_ID));
+    let app = gtk::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    let pending = RefCell::new(Some((
+        startup_config,
+        startup_host,
+        connect_rx,
+        requests,
+        startup_exit_rx,
+        quit_rx,
+    )));
+    let runtime_activate = Rc::clone(&runtime_slot);
+    let detach_activate = Rc::clone(&detach_slot);
+    let updater_activate = Rc::clone(&updater_slot);
+    let updating_activate = Rc::clone(&updating_slot);
+    let quit_activate = quit_tx.clone();
+    app.connect_activate(move |app| {
+        let Some((
+            startup_config,
+            startup_host,
+            connect_rx,
+            requests,
+            mut startup_exit_rx,
+            mut quit_rx,
+        )) = pending.take()
+        else {
+            if let Some(window) = app.active_window() {
+                window.present();
+            }
+            return;
+        };
+        let window = gtk::ApplicationWindow::builder()
+            .application(app)
+            .title(TITLE)
+            .default_width(SIZE.0)
+            .default_height(SIZE.1)
+            .build();
+        window.set_size_request(MIN_SIZE.0 as i32, MIN_SIZE.1 as i32);
+        let view = AppView::new(AppOptions {
+            app_id: APP_ID.into(),
+            title: TITLE.into(),
+            size: SIZE,
+            ..Default::default()
+        });
+        window.set_child(Some(&view.widget()));
+        view.load_with_config(startup_config);
+        let focus = active.clone();
+        window.connect_is_active_notify(move |window| {
+            focus.send_replace(window.is_active());
+        });
+        let close_quit = quit_activate.clone();
+        let connected_quit: Rc<RefCell<Option<Rc<Quit>>>> = Rc::new(RefCell::new(None));
+        let close_connected = Rc::clone(&connected_quit);
+        window.connect_close_request(move |window| {
+            if let Some(quit) = close_connected.borrow().as_ref() {
+                return quit.close_request(window);
+            }
+            let _ = close_quit.send(true);
+            glib::Propagation::Proceed
+        });
+        let exit_window = window.downgrade();
+        let exit_app = app.clone();
+        let exit_signal = quit_activate.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if startup_exit_rx.recv().await.is_some() {
+                let _ = exit_signal.send(true);
+                if let Some(window) = exit_window.upgrade() {
+                    window.destroy();
+                }
+                exit_app.quit();
+            }
+        });
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let poll_root = root_path.clone();
+        handle.spawn(async move {
+            let outcome = crate::startup_progress::await_with_progress(
+                poll_root,
+                started,
+                startup_host,
+                connect_rx,
+                &mut quit_rx,
+            )
+            .await;
+            let _ = done_tx.send(outcome);
+        });
+        let window_ref = window.downgrade();
+        let app_ref = app.clone();
+        let shell_ref = shell.clone();
+        let handle_ref = handle.clone();
+        let runtime_ref = Rc::clone(&runtime_activate);
+        let detach_ref = Rc::clone(&detach_activate);
+        let updater_ref = Rc::clone(&updater_activate);
+        let updating_ref = Rc::clone(&updating_activate);
+        glib::MainContext::default().spawn_local(async move {
+            let Ok(Some(outcome)) = done_rx.await else {
+                return;
+            };
+            let (first, root) = match outcome {
+                Ok(connected) => connected,
+                Err(error) => {
+                    eprintln!("maka-desktop-shell: startup failed: {error}");
+                    return;
+                }
+            };
+            let Some(window) = window_ref.upgrade() else {
+                return;
+            };
+            let Some(runtime) = runtime_ref.borrow_mut().take() else {
+                return;
+            };
+            let Connection {
+                bindings,
+                config,
+                endpoint,
+                epoch,
+            } = first;
+            let data_dir = config
+                .data_dir
+                .clone()
+                .expect("Host admission sets the client directory");
+            let placement = Placement::new(&data_dir);
+            let detach = Detach::new(bindings, runtime);
+            let (active_host_tx, active_host_rx) = watch::channel((endpoint.clone(), epoch));
+            let (updating_tx, updating_rx) = watch::channel(false);
+            let updater = crate::updater::Controller::new(
+                root.path().to_path_buf(),
+                data_dir,
+                active_host_rx,
+                updating_tx,
+                shell_ref.exit_sender(),
+                shell_ref.events.clone(),
+                handle_ref.clone(),
+            );
+            *updater_ref.borrow_mut() = Some(std::sync::Arc::clone(&updater));
+            *updating_ref.borrow_mut() = Some(updating_rx.clone());
+            *detach_ref.borrow_mut() = Some(detach.clone());
+            let shell = shell_ref.with_updater(updater);
+            let current = ConnectedView::new((endpoint, epoch), shell.attach(config));
+            placement.restore(&window);
+            view.load_with_config(current.config.clone());
+            let quit = Rc::new(Quit {
+                residency: Cell::new(Residency::Running),
+                placement,
+                view: view.clone(),
+                detach: detach.clone(),
+            });
+            *connected_quit.borrow_mut() = Some(Rc::clone(&quit));
+            restore_when_tray_lost(&window, &quit);
+            install_shortcuts(&app_ref, &window, &quit);
+            carry_out(requests, &window, &view, quit);
+            follow(
+                window.downgrade(),
+                view,
+                current,
+                root,
+                handle_ref,
+                detach,
+                shell,
+                active_host_tx,
+                updating_rx,
+            );
+        });
+        window.present();
+    });
+    let result = app.run_with_args::<&str>(&[]);
+    let _ = quit_tx.send(true);
+    crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
+    if let Some(updater) = updater_slot.borrow_mut().take() {
+        updater.wait_for_in_flight_swap();
+    }
+    if let Some(detach) = detach_slot.borrow_mut().take() {
+        let quit_host = updating_slot
+            .borrow()
+            .as_ref()
+            .map_or(true, |rx| !*rx.borrow());
+        glib::MainContext::default().block_on(detach.start(quit_host));
+    } else if let Some(runtime) = runtime_slot.borrow_mut().take() {
+        runtime.shutdown_background();
+    }
+    if result == glib::ExitCode::SUCCESS {
+        Ok(())
+    } else {
+        Err("the GTK window failed".into())
+    }
 }
 
 fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Result<(), String> {

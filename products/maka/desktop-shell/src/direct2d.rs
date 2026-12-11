@@ -46,31 +46,32 @@ pub(crate) fn start(target: crate::Target) -> Result<(), String> {
         Err(error) => return Err(format!("{}: {error}", target.root.display())),
     };
     let runtime = Runtime::new().map_err(|error| error.to_string())?;
+    if let Some((early_root, guard)) = early {
+        let started = std::time::Instant::now();
+        let (connect_tx, mut connect_rx) = tokio::sync::oneshot::channel();
+        let handle = runtime.handle().clone();
+        let expected_root = early_root.clone();
+        runtime.spawn(async move {
+            let _ =
+                connect_tx.send(connect_windows_initial(target, Some(expected_root), handle).await);
+        });
+        if let Some(result) = runtime.block_on(crate::startup_progress::wait_fast(
+            &early_root,
+            &mut connect_rx,
+        )) {
+            let (connection, root, endpoint, epoch) = result?;
+            return run(connection, root, endpoint, epoch, runtime, guard.property());
+        }
+        return run_deferred(early_root, started, connect_rx, runtime, guard.property());
+    }
     let (host, location, endpoint, epoch) = runtime.block_on(host::connect_resolved(&target))?;
     let root = location.canonical_path();
-    let guard = match early {
-        Some((canonical, guard)) if canonical.as_os_str() == root.as_os_str() => guard,
-        Some(_) => return Err("desktop root changed during startup".into()),
-        None => {
-            let Some(guard) = claim("native", &native_root_bytes(root))? else {
-                return Ok(());
-            };
-            guard
-        }
+    let Some(guard) = claim("native", &native_root_bytes(root))? else {
+        return Ok(());
     };
     let connection =
         runtime.block_on(Connection::admit(host, &location, runtime.handle().clone()))?;
-    let initial_wsl_distro = std::env::var("MAKA_DESKTOP_WSL_DISTRO")
-        .ok()
-        .filter(|value| !value.trim().is_empty());
-    let wsl_provider = Arc::new(wsl_stdio::DesktopWslProvider::new(
-        root.to_owned(),
-        target.launcher.clone(),
-    ));
-    connection
-        .bindings
-        .attach_wsl_provider(wsl_provider, initial_wsl_distro);
-    connection.bindings.spawn_wsl_discovery();
+    attach_wsl_provider(&connection, root, &target.launcher);
     run(
         connection,
         root.to_owned(),
@@ -79,6 +80,158 @@ pub(crate) fn start(target: crate::Target) -> Result<(), String> {
         runtime,
         guard.property(),
     )
+}
+
+async fn connect_windows_initial(
+    target: crate::Target,
+    expected_root: Option<std::path::PathBuf>,
+    runtime: tokio::runtime::Handle,
+) -> Result<
+    (
+        Connection,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        uuid::Uuid,
+    ),
+    String,
+> {
+    let (host, location, endpoint, epoch) = host::connect_resolved(&target).await?;
+    let root = location.canonical_path().to_owned();
+    if let Some(expected) = expected_root
+        && expected.as_os_str() != root.as_os_str()
+    {
+        return Err("desktop root changed during startup".into());
+    }
+    let connection = Connection::admit(host, &location, runtime).await?;
+    attach_wsl_provider(&connection, &root, &target.launcher);
+    Ok((connection, root, endpoint, epoch))
+}
+
+fn attach_wsl_provider(
+    connection: &Connection,
+    root: &std::path::Path,
+    launcher: &std::path::Path,
+) {
+    let initial_wsl_distro = std::env::var("MAKA_DESKTOP_WSL_DISTRO")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    let wsl_provider = Arc::new(wsl_stdio::DesktopWslProvider::new(
+        root.to_owned(),
+        launcher.to_owned(),
+    ));
+    connection
+        .bindings
+        .attach_wsl_provider(wsl_provider, initial_wsl_distro);
+    connection.bindings.spawn_wsl_discovery();
+}
+
+fn run_deferred(
+    root_path: std::path::PathBuf,
+    started: std::time::Instant,
+    connect_rx: tokio::sync::oneshot::Receiver<
+        Result<
+            (
+                Connection,
+                std::path::PathBuf,
+                std::path::PathBuf,
+                uuid::Uuid,
+            ),
+            String,
+        >,
+    >,
+    runtime: Runtime,
+    property: nsh_platform_windows::PreclaimedInstance,
+) -> Result<(), String> {
+    let (active, foreground) = watch::channel(false);
+    let (shell, requests) = Shell::new(foreground);
+    let (quit_tx, mut quit_rx) = watch::channel(false);
+    let (startup_config, startup_host) = crate::startup_progress::build_startup_config(
+        &root_path,
+        started,
+        runtime.handle().clone(),
+        shell.exit_sender(),
+    );
+    let options = window_options(&shell, property);
+    carry_out(requests, &runtime);
+    let updater_slot: Arc<std::sync::Mutex<Option<Arc<crate::updater::Controller>>>> =
+        Arc::default();
+    let updater_store = Arc::clone(&updater_slot);
+    let handle = runtime.handle().clone();
+    let coordinator = runtime.spawn(async move {
+        let Some(outcome) = crate::startup_progress::await_with_progress(
+            root_path,
+            started,
+            startup_host,
+            connect_rx,
+            &mut quit_rx,
+        )
+        .await
+        else {
+            return;
+        };
+        let (first, root, endpoint, epoch) = match outcome {
+            Ok(connected) => connected,
+            Err(error) => {
+                nsh_platform_windows::debug_output(&format!(
+                    "maka-desktop-shell: startup failed: {error}"
+                ));
+                eprintln!("maka-desktop-shell: startup failed: {error}");
+                return;
+            }
+        };
+        let Connection { bindings, config } = first;
+        let (_active_host_tx, active_host_rx) = watch::channel((endpoint, epoch));
+        let (updating_tx, updating_rx) = watch::channel(false);
+        let data_dir = config
+            .data_dir
+            .clone()
+            .expect("Host admission sets the client directory");
+        let updater = crate::updater::Controller::new(
+            root,
+            data_dir,
+            active_host_rx,
+            updating_tx,
+            shell.exit_sender(),
+            shell.events.clone(),
+            handle,
+        );
+        *updater_store.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&updater));
+        let shell = shell.with_updater(updater);
+        let reloading = config
+            .context
+            .get::<UiReload>()
+            .expect("the admitted workbench owns its UI reload channel")
+            .take_requests();
+        let attached = shell.attach(config);
+        let reload_config = attached.clone();
+        with_running_view(move |view| {
+            view.load_with_config(attached);
+        });
+        serve_reloads(reloading, reload_config, quit_rx).await;
+        if !*updating_rx.borrow() {
+            host::quit(bindings).await;
+        }
+    });
+    let result = run_app_with_config(startup_config, options, move |is_active| {
+        active.send_replace(is_active);
+    });
+    crate::windows::key_mapping::clear_all();
+    crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
+    let _ = quit_tx.send(true);
+    let _ = runtime.block_on(coordinator);
+    let updater_exit = updater_slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(updater) = updater_exit {
+        updater.wait_for_in_flight_swap();
+    }
+    runtime.shutdown_background();
+    if result == std::process::ExitCode::SUCCESS {
+        Ok(())
+    } else {
+        Err("the Direct2D window failed".into())
+    }
 }
 
 fn native_root_bytes(root: &std::path::Path) -> Vec<u8> {

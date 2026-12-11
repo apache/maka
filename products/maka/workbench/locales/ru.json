@@ -4442,5 +4442,9 @@
   "No sessions currently eligible": "Подходящих сессий сейчас нет",
   "{count} sessions ready (~{size} reclaimable)": "Готово сессий: {count} (освободится ~{size})",
   "Run lifecycle sweep?": "Запустить очистку жизненного цикла?",
-  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Архивировать неактивные сессии и безвозвратно удалить устаревшие трассировки инструментов в {count} подходящих сессиях (~{size} можно освободить). Сообщения диалогов останутся доступными для поиска."
+  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Архивировать неактивные сессии и безвозвратно удалить устаревшие трассировки инструментов в {count} подходящих сессиях (~{size} можно освободить). Сообщения диалогов останутся доступными для поиска.",
+  "startup.failed": "Не удалось запустить Maka",
+  "startup.starting": "Запуск Maka",
+  "startup.stepProgress": "Шаг {current} из {total}",
+  "startup.upgradingDatabase": "Обновление базы данных"
 }
