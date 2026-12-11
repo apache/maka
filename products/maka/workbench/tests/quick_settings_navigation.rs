@@ -23,7 +23,7 @@ use nsh_core::{
     Size,
     element::Instance,
     platform::{Environment, Idiom, Os},
-    prelude::px,
+    prelude::{point, px},
 };
 
 #[nsh_core::element::class]
@@ -392,6 +392,64 @@ const SIDEBAR_TOGGLE_EXPAND: &str = "role:button[Expand session browser]";
 const SIDEBAR_TOGGLE_COLLAPSE: &str = "role:button[Collapse session browser]";
 const SIDEBAR_FLOATING_PIN: &str = "id:floating-navigation >> role:button[Expand session browser]";
 const SIDEBAR_AWAY: &str = "role:button[Away from the sidebar]";
+
+#[test]
+fn sidebar_width_survives_workspace_switches_and_hover_peek() {
+    let mut app = sidebar_hover_app(Os::Windows);
+    let handle = "role:adjustable[Resize workspace panels]";
+    let divider_x = |app: &nsh_testing::Headless| {
+        app.screen()
+            .layout(handle)
+            .unwrap()
+            .expect("visible sidebar divider")
+            .bounds
+            .origin
+            .x
+    };
+
+    app.press(SIDEBAR_TOGGLE_EXPAND).unwrap();
+    app.wait_for(SIDEBAR_DOCKED).unwrap();
+    let initial = divider_x(&app);
+    app.drag(handle, point(px(48.0), px(0.0)), Default::default())
+        .unwrap();
+    let wider = divider_x(&app);
+    assert!(wider > initial);
+
+    app.press_key("f7").unwrap();
+    app.wait_for("text:mode:rooms").unwrap();
+    app.press(SIDEBAR_TOGGLE_EXPAND).unwrap();
+    app.wait_for("text:Docked rooms").unwrap();
+    assert_eq!(divider_x(&app), wider);
+
+    app.drag(handle, point(px(-80.0), px(0.0)), Default::default())
+        .unwrap();
+    let narrower = divider_x(&app);
+    assert!(narrower < initial);
+
+    app.press_key("f7").unwrap();
+    app.wait_for(SIDEBAR_DOCKED).unwrap();
+    assert_eq!(divider_x(&app), narrower);
+
+    let navigation_width = |app: &nsh_testing::Headless, selector: &str| {
+        app.screen()
+            .layout(selector)
+            .unwrap()
+            .expect("visible navigation")
+            .bounds
+            .size
+            .width
+    };
+    let docked = navigation_width(&app, "id:docked-navigation");
+    app.press(SIDEBAR_TOGGLE_COLLAPSE).unwrap();
+    app.hover(SIDEBAR_AWAY).unwrap();
+    app.hover(SIDEBAR_TOGGLE_EXPAND).unwrap();
+    app.wait_for(SIDEBAR_FLOATING).unwrap();
+    let floating = navigation_width(&app, "id:floating-navigation");
+    assert!(
+        (floating.0 - docked.0).abs() <= 1.0,
+        "hovered navigation width {floating:?} should match docked navigation width {docked:?}",
+    );
+}
 
 #[test]
 fn sidebar_hover_peek_macos_handoff_pin_scroll_and_clean_unmount() {

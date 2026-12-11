@@ -394,6 +394,8 @@ export interface RoomWorkspaceInput<Element = unknown> {
   blocked(): boolean;
   sidebarExpanded(): boolean;
   setSidebarExpanded(expanded: boolean): void;
+  sidebarWidth(): number;
+  setSidebarWidth(width: number): void;
   openSession(sessionId: string): void;
   openSettings(): void;
   modeSwitch(): Element;

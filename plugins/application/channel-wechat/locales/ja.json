@@ -61,6 +61,7 @@
   "status.awaiting_login": "QR サインイン待ち",
   "status.connected": "接続済み",
   "status.connecting": "接続中…",
+  "status.context_expired": "接続済み — WeChat により送信が一時停止されています。WeChat でメッセージを送信して再開してください",
   "status.disabled": "無効",
   "status.error": "接続エラー",
   "status.reconnecting": "再接続中…",

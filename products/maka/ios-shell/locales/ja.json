@@ -757,6 +757,10 @@
   "Search skills": "スキルを検索",
   "{count} selected": "{count} 件選択中",
   "Add \"{name}\"": "「{name}」を追加",
+  "Collapse message": "メッセージを折りたたむ",
+  "Expand message": "メッセージを展開",
+  "Show more": "もっと見る",
+  "Show less": "表示を減らす",
   "Could not load skills.": "スキルを読み込めませんでした。",
   "No skills match this search.": "この検索に一致するスキルはありません。",
   "Selected": "選択済み"

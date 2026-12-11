@@ -63,6 +63,7 @@ const CENTER_MIN = 48 * CELL;
 const BROWSER_MIN = 24 * CELL;
 const BROWSER_MAX = 40 * CELL;
 const PREVIEW_MIN = 40 * CELL;
+export const DEFAULT_SIDEBAR_WIDTH = 32 * CELL;
 export const MOBILE_BREAKPOINT = 768;
 export const isCompactViewport = () => windowSize().width < MOBILE_BREAKPOINT;
 /** A side question's card: it takes this much of the selected conversation's panel. */
@@ -264,6 +265,8 @@ export function createSidebarHover(available: () => boolean): SidebarHover | nul
 export function Workbench(props: {
   sidebarHover?: SidebarHover | null;
   expanded(): boolean;
+  sidebarWidth(): number;
+  setSidebarWidth(width: number): void;
   closeDrawer?(): void;
   previewShown(): boolean;
   previewFullscreen?(): boolean;
@@ -280,7 +283,6 @@ export function Workbench(props: {
   card?(): { render(): JSX.Element } | null;
   children: JSX.Element;
 }) {
-  const preferredWidth = signal(32 * CELL);
   const preferredPreviewWidth = signal(platform.idiom === 'terminal' ? 48 * CELL : 62 * CELL);
   const fullscreen = () => props.previewFullscreen?.() ?? false;
   const card = () => (fullscreen() ? null : (props.card?.() ?? null));
@@ -408,10 +410,10 @@ export function Workbench(props: {
       >
         <ResizablePanel
           visible={browser()}
-          size={preferredWidth()}
+          size={props.sidebarWidth()}
           minSize={BROWSER_MIN}
           maxSize={BROWSER_MAX}
-          onResize={({ size }) => preferredWidth.set(size)}
+          onResize={({ size }) => props.setSidebarWidth(size)}
           style={{ minHeight: 0, backgroundColor: C.chrome }}
         >
           <If when={browser()}>{props.navigation()}</If>
@@ -507,7 +509,7 @@ export function Workbench(props: {
               top: 0,
               bottom: 0,
               zIndex: 20,
-              width: Math.min(preferredWidth(), available()),
+              width: Math.min(props.sidebarWidth(), available()),
               backgroundColor: C.chrome,
               borderRightWidth: lineWidth(),
               borderRightColor: C.lineSoft,

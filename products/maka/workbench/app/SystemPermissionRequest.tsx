@@ -19,11 +19,11 @@
 import { cleanup, effect, signal, Text, View } from 'nsh';
 import { tr } from './locale';
 import { errorText, renderText } from './text';
-import { bodyTextStyle, C, fontWeights } from './ui';
+import { ActionButton, bodyTextStyle, C, fontWeights } from './ui';
 import { useHost } from './host';
 import { computerPermissionClient } from './computerPermissionClient';
 import { ComputerPermissionSetup } from './ComputerPermissionSetup';
-import { PermissionButton } from './ComputerPermissionControls';
+import { DialogFooter } from './ModalDialog';
 import type {
   ComputerPermissionStatus,
   SystemPermissionRequest as PermissionRequest,
@@ -88,18 +88,19 @@ export function SystemPermissionRequest(props: {
             {renderText(errorText(error(), 'Could not update the computer permission request.'))}
           </Text>
         </If>
-        <View class="flex-row flex-wrap justify-end gap-2">
-          <PermissionButton
+        <DialogFooter>
+          <ActionButton
             label={tr('permissionSetup.cancel')}
+            tone="quiet"
             disabled={props.disabled}
             onPress={props.onCancel}
           />
-          <PermissionButton
+          <ActionButton
             label={tr('permissionSetup.reopen')}
             disabled={props.disabled || opening()}
             onPress={() => void open()}
           />
-        </View>
+        </DialogFooter>
       </View>
     </If>
   );

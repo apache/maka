@@ -65,6 +65,8 @@ mod shell;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod ssh_onboarding;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod startup_progress;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod status_items;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod system_metrics;
