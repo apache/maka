@@ -872,9 +872,33 @@ fn transient_loading_spinners_defer_short_loads_and_use_pane_skeleton_for_lazy_s
     app.press("role:button[Stop Composer Loading]").unwrap();
     app.run_for(Duration::from_millis(20)).unwrap();
     assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+    // recovering() is also transient and delayed; short burst must not flash.
+    app.press("role:button[Start Composer Recovering]").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+    app.press("role:button[Stop Composer Recovering]").unwrap();
+    app.run_for(Duration::from_millis(250)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+    app.press("role:button[Start Composer Recovering]").unwrap();
+    app.run_for(Duration::from_millis(250)).unwrap();
+    app.wait_for("role:progressbar").unwrap();
+    app.press("role:button[Stop Composer Recovering]").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+
+    // Explicit user actions (continuing() and pending.sending()) remain immediate (0ms).
     app.press("role:button[Start Composer Continuing]").unwrap();
     assert_eq!(app.screen().matches("role:progressbar"), Ok(true));
     app.press("role:button[Stop Composer Continuing]").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+
+    app.press("role:button[Use Pending Composer]").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+    app.press("role:button[Start Pending Sending]").unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(true));
+    app.press("role:button[Stop Pending Sending]").unwrap();
     app.run_for(Duration::from_millis(20)).unwrap();
     assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
 
@@ -896,5 +920,47 @@ fn transient_loading_spinners_defer_short_loads_and_use_pane_skeleton_for_lazy_s
     );
     app.press("role:button[Resolve Stage]").unwrap();
     app.wait_for("text:Stage content ready").unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+
+    // 7. renderStage(..., options) 3rd-argument passthrough: loading: false suppresses fallback past 200ms,
+    //    custom loading function renders custom placeholder, and resolve transitions cleanly to stage content.
+    app.press("role:button[Mode Stage Options]").unwrap();
+    app.run_for(Duration::from_millis(250)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+    assert_eq!(
+        app.screen().matches("text:Custom stage fallback"),
+        Ok(false)
+    );
+    app.press("role:button[Use Custom Stage Fallback]").unwrap();
+    app.wait_for("text:Custom stage fallback").unwrap();
+    app.press("role:button[Resolve Custom Stage]").unwrap();
+    app.wait_for("text:Custom stage ready").unwrap();
+    assert_eq!(
+        app.screen().matches("text:Custom stage fallback"),
+        Ok(false)
+    );
+
+    // 8. Plugin load failure -> PluginError -> Retry -> delayed PaneSkeleton -> recovery.
+    app.press("role:button[Mode Stage Retry]").unwrap();
+    app.wait_for("text:Could not load this panel. Transient stage plugin failure")
+        .unwrap();
+    app.wait_for("role:button[Retry]").unwrap();
+    app.press("role:button[Retry]").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+    app.run_for(Duration::from_millis(150)).unwrap();
+    app.wait_for("role:progressbar[Loading…]").unwrap();
+    let retry_skeleton = app
+        .screen()
+        .layout("role:progressbar[Loading…]")
+        .unwrap()
+        .expect("Retry PaneSkeleton layout");
+    assert!(
+        retry_skeleton.bounds.size.width > px(100.0),
+        "expected full-width PaneSkeleton on retry, got {:?}",
+        retry_skeleton.bounds
+    );
+    app.press("role:button[Resolve Retry Stage]").unwrap();
+    app.wait_for("text:Retry stage recovered").unwrap();
     assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
 }

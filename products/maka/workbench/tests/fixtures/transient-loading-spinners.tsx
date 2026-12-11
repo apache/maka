@@ -26,6 +26,7 @@ import type {
 import type {
   AgentBackendPreference,
   ComposerSession,
+  ComposerViewInput,
 } from '../../../../../packages/plugin-sdk/src/composer-view.js';
 import type {
   UiCatalog,
@@ -138,12 +139,28 @@ function Fixture() {
   installWorkbenchLocaleCatalog();
   currentLocale.set('en');
 
-  const mode = signal<'message' | 'tool' | 'search' | 'sidebar' | 'composer' | 'stage'>('message');
+  const mode = signal<
+    | 'message'
+    | 'tool'
+    | 'search'
+    | 'sidebar'
+    | 'composer'
+    | 'stage'
+    | 'stage-options'
+    | 'stage-retry'
+  >('message');
   const readGate = signal<Deferred<void>>(createDeferred());
   const stageGate = signal<Deferred<void>>(createDeferred());
+  const customStageGate = signal<Deferred<void>>(createDeferred());
+  const retryStageGate = signal<Deferred<void>>(createDeferred());
+  let retryStageAttempts = 0;
+  const customStageLoadingMode = signal<'none' | 'custom'>('none');
   const browserLoading = signal(false);
   const composerLoading = signal(false);
+  const composerRecovering = signal(false);
   const composerContinuing = signal(false);
+  const usePendingComposer = signal(false);
+  const pendingSending = signal(false);
 
   const resetReads = () => {
     readGate.set(createDeferred());
@@ -155,6 +172,14 @@ function Fixture() {
 
   const resolveStage = () => {
     stageGate().resolve();
+  };
+
+  const resolveCustomStage = () => {
+    customStageGate().resolve();
+  };
+
+  const resolveRetryStage = () => {
+    retryStageGate().resolve();
   };
 
   const host = {
@@ -381,7 +406,7 @@ function Fixture() {
     dismissError: () => {},
     notice: () => '',
     metrics: () => '',
-    recovering: () => false,
+    recovering: composerRecovering,
     sends: () => [],
     retrySend: unused,
     editSend: unused,
@@ -466,6 +491,48 @@ function Fixture() {
     },
   };
 
+  const pendingDraft = signal('pending hello');
+  const pendingComposer: NonNullable<ReturnType<NonNullable<ComposerViewInput['pending']>>> = {
+    id: 'pending-1',
+    workspace: () => '/work/alpha',
+    backend: () => backend,
+    modelDetails: () => ({
+      kind: 'ready',
+      choice: {
+        selection: backend,
+        sourceName: 'Fixture',
+        label: 'Fixture model',
+        thinkingLevels: [],
+      },
+    }),
+    permissions: {
+      id: 'pending-1',
+      access: () => null,
+      requestPermissions: () => null,
+      pending: () => false,
+      selectAccess: unused,
+      selectRequests: unused,
+    },
+    draft: pendingDraft,
+    changeDraft: (text: string) => pendingDraft.set(text),
+    confirmation: () => 'fixture',
+    sending: pendingSending,
+    ready: () => true,
+    files: () => [],
+    picking: () => false,
+    intake: unused,
+    reportError: unused,
+    removeFile: unused,
+    openPicker: unused,
+    submit: unused,
+    completion: {
+      files: null,
+      sessions: async () => [],
+      pathLabel: unused,
+      skills: async () => ({ skills: [] }),
+    },
+  };
+
   const stageCatalog: UiCatalog = {
     source: { deployment: 'dep-stage', revision: 1 },
     ui: null,
@@ -481,6 +548,28 @@ function Fixture() {
           panel: { kind: 'stage', title: 'Demo Stage' },
         },
       },
+      {
+        instance: ['stage-custom-inst'],
+        path: ['stage-custom-plugin'],
+        package: { id: 'maka.stage-custom', version: '1.0.0', revision: 'sha256-stage-custom' },
+        definitionBasis: 'def-custom-1',
+        bindingBasis: 'bind-custom-1',
+        configuration: {},
+        contributions: {
+          panel: { kind: 'stage', title: 'Custom Options Stage' },
+        },
+      },
+      {
+        instance: ['stage-retry-inst'],
+        path: ['stage-retry-plugin'],
+        package: { id: 'maka.stage-retry', version: '1.0.0', revision: 'sha256-stage-retry' },
+        definitionBasis: 'def-retry-1',
+        bindingBasis: 'bind-retry-1',
+        configuration: {},
+        contributions: {
+          panel: { kind: 'stage', title: 'Retry Stage' },
+        },
+      },
     ],
   };
   const stageApp = {
@@ -492,7 +581,41 @@ function Fixture() {
     async subscribe() {
       return { next: () => new Promise(() => {}), async close() {} };
     },
-    async loadUiModule(): Promise<UiModule<JSX.Element>> {
+    async loadUiModule(moduleId: string): Promise<UiModule<JSX.Element>> {
+      if (moduleId === 'maka-ui-stage-custom.js') {
+        await customStageGate().promise;
+        return {
+          activate() {
+            return {
+              exports: {
+                panel: {
+                  kind: 'stage',
+                  render: () => <Text>Custom stage ready</Text>,
+                },
+              },
+            };
+          },
+        };
+      }
+      if (moduleId === 'maka-ui-stage-retry.js') {
+        retryStageAttempts += 1;
+        if (retryStageAttempts === 1) {
+          throw new Error('Transient stage plugin failure');
+        }
+        await retryStageGate().promise;
+        return {
+          activate() {
+            return {
+              exports: {
+                panel: {
+                  kind: 'stage',
+                  render: () => <Text>Retry stage recovered</Text>,
+                },
+              },
+            };
+          },
+        };
+      }
       await stageGate().promise;
       return {
         activate() {
@@ -576,11 +699,32 @@ function Fixture() {
             <Button accessibilityLabel="Mode Stage" onPress={() => mode.set('stage')}>
               <Text>Stage</Text>
             </Button>
+            <Button
+              accessibilityLabel="Mode Stage Options"
+              onPress={() => mode.set('stage-options')}
+            >
+              <Text>Stage Options</Text>
+            </Button>
+            <Button accessibilityLabel="Mode Stage Retry" onPress={() => mode.set('stage-retry')}>
+              <Text>Stage Retry</Text>
+            </Button>
             <Button accessibilityLabel="Resolve Reads" onPress={resolveReads}>
               <Text>Resolve Reads</Text>
             </Button>
             <Button accessibilityLabel="Resolve Stage" onPress={resolveStage}>
               <Text>Resolve Stage</Text>
+            </Button>
+            <Button
+              accessibilityLabel="Use Custom Stage Fallback"
+              onPress={() => customStageLoadingMode.set('custom')}
+            >
+              <Text>Custom Fallback</Text>
+            </Button>
+            <Button accessibilityLabel="Resolve Custom Stage" onPress={resolveCustomStage}>
+              <Text>Resolve Custom Stage</Text>
+            </Button>
+            <Button accessibilityLabel="Resolve Retry Stage" onPress={resolveRetryStage}>
+              <Text>Resolve Retry Stage</Text>
             </Button>
             <Button
               accessibilityLabel="Start Sidebar Loading"
@@ -617,6 +761,36 @@ function Fixture() {
               onPress={() => composerContinuing.set(false)}
             >
               <Text>Stop Composer Continuing</Text>
+            </Button>
+            <Button
+              accessibilityLabel="Start Composer Recovering"
+              onPress={() => composerRecovering.set(true)}
+            >
+              <Text>Start Composer Recovering</Text>
+            </Button>
+            <Button
+              accessibilityLabel="Stop Composer Recovering"
+              onPress={() => composerRecovering.set(false)}
+            >
+              <Text>Stop Composer Recovering</Text>
+            </Button>
+            <Button
+              accessibilityLabel="Use Pending Composer"
+              onPress={() => usePendingComposer.set(true)}
+            >
+              <Text>Use Pending Composer</Text>
+            </Button>
+            <Button
+              accessibilityLabel="Start Pending Sending"
+              onPress={() => pendingSending.set(true)}
+            >
+              <Text>Start Pending Sending</Text>
+            </Button>
+            <Button
+              accessibilityLabel="Stop Pending Sending"
+              onPress={() => pendingSending.set(false)}
+            >
+              <Text>Stop Pending Sending</Text>
             </Button>
           </View>
 
@@ -687,7 +861,8 @@ function Fixture() {
 
           <If when={mode() === 'composer'}>
             <Composer
-              session={() => session}
+              session={() => (usePendingComposer() ? null : session)}
+              pending={() => (usePendingComposer() ? pendingComposer : null)}
               active={() => true}
               stopAction={() => () => {}}
               attach={() => {}}
@@ -700,12 +875,107 @@ function Fixture() {
 
           <If when={mode() === 'stage'}>
             <View style={{ width: 320, height: 220 }}>
-              <Each of={stagePlugins.runtime.stages().slice(0, 1)} key={(ref) => ref.key}>
+              <Each
+                of={stagePlugins.runtime
+                  .stages()
+                  .filter((ref) => ref.instance.package.id === 'maka.stage-demo')}
+                key={(ref) => ref.key}
+              >
                 {(ref) =>
                   stagePlugins.runtime.renderStage(ref(), {
                     sessionId,
                     workspaceDirectory: () => '/work/alpha',
                     tabKey: 'demo',
+                    params: {},
+                    active: () => true,
+                    docked: () => true,
+                    fullscreen: () => false,
+                    stage: {
+                      setTabMeta() {},
+                      open() {
+                        return false;
+                      },
+                      openRawFile() {
+                        return false;
+                      },
+                      close() {},
+                      prompt() {
+                        return false;
+                      },
+                      openOverlay() {
+                        return () => {};
+                      },
+                      publishActiveContext() {},
+                    },
+                  })
+                }
+              </Each>
+            </View>
+          </If>
+
+          <If when={mode() === 'stage-options'}>
+            <View style={{ width: 320, height: 220 }}>
+              <Each
+                of={stagePlugins.runtime
+                  .stages()
+                  .filter((ref) => ref.instance.package.id === 'maka.stage-custom')}
+                key={(ref) => ref.key}
+              >
+                {(ref) =>
+                  stagePlugins.runtime.renderStage(
+                    ref(),
+                    {
+                      sessionId,
+                      workspaceDirectory: () => '/work/alpha',
+                      tabKey: 'custom',
+                      params: {},
+                      active: () => true,
+                      docked: () => true,
+                      fullscreen: () => false,
+                      stage: {
+                        setTabMeta() {},
+                        open() {
+                          return false;
+                        },
+                        openRawFile() {
+                          return false;
+                        },
+                        close() {},
+                        prompt() {
+                          return false;
+                        },
+                        openOverlay() {
+                          return () => {};
+                        },
+                        publishActiveContext() {},
+                      },
+                    },
+                    {
+                      get loading() {
+                        return customStageLoadingMode() === 'none'
+                          ? false
+                          : () => <Text>Custom stage fallback</Text>;
+                      },
+                    },
+                  )
+                }
+              </Each>
+            </View>
+          </If>
+
+          <If when={mode() === 'stage-retry'}>
+            <View style={{ width: 320, height: 220 }}>
+              <Each
+                of={stagePlugins.runtime
+                  .stages()
+                  .filter((ref) => ref.instance.package.id === 'maka.stage-retry')}
+                key={(ref) => ref.key}
+              >
+                {(ref) =>
+                  stagePlugins.runtime.renderStage(ref(), {
+                    sessionId,
+                    workspaceDirectory: () => '/work/alpha',
+                    tabKey: 'retry',
                     params: {},
                     active: () => true,
                     docked: () => true,

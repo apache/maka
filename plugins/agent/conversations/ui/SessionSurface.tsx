@@ -3373,7 +3373,7 @@ export function createConversationUi(
         paddingRight: handle()?.inspectorInset() ?? 0,
       }}
     >
-      {runtime.renderView(composerTarget, composerViewContract, input, { loading: false })}
+      {runtime.renderView(composerTarget, composerViewContract, input)}
     </View>
   );
   const commandCandidates = computed(() =>
