@@ -4410,5 +4410,12 @@
   "Showing the first {rows} rows. Switch to Source to view the full file.": "Showing the first {rows} rows. Switch to Source to view the full file.",
   "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.": "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.",
   "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.",
-  "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file."
+  "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.",
+  "Fallback commands": "Fallback commands",
+  "Reset default order": "Reset default order",
+  "Move up": "Move up",
+  "Move down": "Move down",
+  "Move {name} up": "Move {name} up",
+  "Move {name} down": "Move {name} down",
+  "No fallback commands.": "No fallback commands."
 }

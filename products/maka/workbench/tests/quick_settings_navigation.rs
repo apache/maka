@@ -705,3 +705,96 @@ fn delayed_signal_does_not_starve_under_high_frequency_object_churn() {
     app.press("role:button[Set Worker Idle]").unwrap();
     app.wait_for("text:delayed-shown:false").unwrap();
 }
+
+#[test]
+fn quick_tools_settings_fallback_order_and_toggles_update_launcher_immediately() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/quick-fallback-prefs.tsx",
+        Size::new(px(1440.0), px(900.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        false,
+    );
+
+    // Both QuickToolsSettings and Launcher stay mounted side by side for the entire test.
+    app.wait_for("text:Fallback commands").unwrap();
+    app.wait_for("text:Use \"rust\" with…").unwrap();
+    app.wait_for("role:button[Move Google up]").unwrap();
+    assert!(!app.shows("Reset default order"));
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .filter(|&&t| t == "Ask Maka")
+            .count()
+            >= 2
+    );
+
+    // Default deterministic order puts Ask Maka first in the mounted Launcher.
+    app.type_text("label:Search tools or ask Maka", "").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:triggered:ask-maka:rust").unwrap();
+
+    // Promote Google above Ask Maka in Settings while Launcher remains mounted;
+    // Launcher updates live via quick.fallbacks and Enter now triggers Google.
+    app.press("role:button[Clear triggered]").unwrap();
+    app.press("role:button[Move Google up]").unwrap();
+    app.type_text("label:Search tools or ask Maka", "").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:triggered:google:rust").unwrap();
+
+    // Disable Ask Maka in Settings: mounted Launcher immediately removes it (only Settings row remains).
+    app.press("role:switch[Ask Maka]").unwrap();
+    app.press("role:button[Read storage]").unwrap();
+    app.wait_for("text:stored:{\"version\":1,\"order\":[\"maka.quick-library/links/google\",\"maka.quick-chat/tool/ask-maka\",\"maka.quick-library/links/github\"],\"disabled\":[\"maka.quick-chat/tool/ask-maka\"]}")
+        .unwrap();
+    assert_eq!(
+        app.screen()
+            .texts()
+            .iter()
+            .filter(|&&t| t == "Ask Maka")
+            .count(),
+        1
+    );
+
+    // Promote GitHub above Google, then click Reset default order:
+    // mounted Launcher immediately switches first row to GitHub, then back to Google while keeping Ask Maka disabled.
+    app.press("role:button[Clear triggered]").unwrap();
+    app.press("role:button[Move GitHub up]").unwrap();
+    app.press("role:button[Move GitHub up]").unwrap();
+    app.type_text("label:Search tools or ask Maka", "").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:triggered:github:rust").unwrap();
+
+    app.press("role:button[Clear triggered]").unwrap();
+    app.wait_for("role:button[Reset default order]").unwrap();
+    app.press("role:button[Reset default order]").unwrap();
+    app.press("role:button[Read storage]").unwrap();
+    app.wait_for(
+        "text:stored:{\"version\":1,\"order\":[],\"disabled\":[\"maka.quick-chat/tool/ask-maka\"]}",
+    )
+    .unwrap();
+    assert!(!app.shows("Reset default order"));
+    app.type_text("label:Search tools or ask Maka", "").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:triggered:google:rust").unwrap();
+
+    // Disabling all remaining row fallbacks hides the fallback section in the mounted Launcher
+    // while keeping the mod+enter bar fallback working.
+    app.press("role:button[Clear triggered]").unwrap();
+    app.press("role:switch[Google]").unwrap();
+    app.press("role:switch[GitHub]").unwrap();
+    app.wait_for("text:No matches.").unwrap();
+    assert!(!app.shows("Use \"rust\" with…"));
+    assert!(app.shows("Quick question"));
+
+    app.type_text("label:Search tools or ask Maka", "").unwrap();
+    app.press_key("enter").unwrap();
+    assert!(app.shows("triggered:none"));
+
+    app.press_key("mod+enter").unwrap();
+    app.wait_for("text:triggered:quick-qa:rust").unwrap();
+}

@@ -4410,5 +4410,12 @@
   "Showing the first {rows} rows. Switch to Source to view the full file.": "僅顯示前 {rows} 列。切換至原始碼以檢視完整檔案。",
   "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.": "僅顯示前 {cols} 欄（已省略其餘 {omitted} 欄）。切換至原始碼以檢視完整檔案。",
   "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "已達預覽大小上限，僅顯示前 {rows} 列。切換至原始碼以檢視完整檔案。",
-  "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "部分儲存格超出預覽長度上限並已縮短。切換至原始碼以檢視完整檔案。"
+  "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "部分儲存格超出預覽長度上限並已縮短。切換至原始碼以檢視完整檔案。",
+  "Fallback commands": "回退命令",
+  "Reset default order": "恢復預設順序",
+  "Move up": "上移",
+  "Move down": "下移",
+  "Move {name} up": "將 {name} 上移",
+  "Move {name} down": "將 {name} 下移",
+  "No fallback commands.": "沒有可用的回退命令。"
 }

@@ -4410,5 +4410,12 @@
   "Showing the first {rows} rows. Switch to Source to view the full file.": "Exibindo as primeiras {rows} linhas. Mude para Código-fonte para ver o arquivo completo.",
   "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.": "Exibindo as primeiras {cols} colunas ({omitted} omitidas). Mude para Código-fonte para ver o arquivo completo.",
   "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "A visualização parou no limite de tamanho após {rows} linhas. Mude para Código-fonte para ver o arquivo completo.",
-  "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "Algumas células excederam o limite de comprimento da visualização e foram encurtadas. Mude para Código-fonte para ver o arquivo completo."
+  "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "Algumas células excederam o limite de comprimento da visualização e foram encurtadas. Mude para Código-fonte para ver o arquivo completo.",
+  "Fallback commands": "Comandos alternativos",
+  "Reset default order": "Restaurar ordem padrão",
+  "Move up": "Mover para cima",
+  "Move down": "Mover para baixo",
+  "Move {name} up": "Mover {name} para cima",
+  "Move {name} down": "Mover {name} para baixo",
+  "No fallback commands.": "Nenhum comando alternativo."
 }

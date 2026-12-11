@@ -56,7 +56,7 @@ import { SettingsAnchor } from './SettingsAnchor';
 import { settingsItems } from './settingsSearchCatalog';
 import type { SettingsSearchItem } from '../../../../packages/plugin-sdk/src/workbench.js';
 import { createSettingsList } from './settingsList';
-import { stateLayer } from './ui';
+import { IconButton, stateLayer } from './ui';
 import { PluginIcon } from './PluginIcon';
 import type { PluginEntryGroup } from './pluginGrouping';
 import { localizedPresentation, searchLabels, tr } from './locale';
@@ -66,9 +66,29 @@ import {
   createCommands,
   entryKey,
   LauncherShortcutRow,
+  toolStoragePath,
   type Commands,
   type ToolEntry,
 } from './QuickCommands';
+import {
+  collectFallbacks,
+  DEFAULT_FALLBACK_PREFS,
+  FALLBACK_DISCOVERY_QUERY,
+  FALLBACK_PREFS_STORAGE_KEY,
+  FALLBACK_PREFS_VERSION,
+  hasCustomFallbackOrder,
+  orderFallbackEntries,
+  parseFallbackPrefs,
+  reorderVisibleFallbackKeys,
+  resetFallbackOrder,
+  sameFallbackPrefs,
+  serializeFallbackPrefs,
+  setFallbackEnabled,
+  type FallbackMoveDirection,
+  type FallbackPrefs,
+  type FallbackSource,
+  type ResolvedFallback,
+} from './quick-fallbacks';
 import {
   disabledQuickToolPrefixes,
   groupQuickTools,
@@ -85,6 +105,7 @@ import {
 import {
   RowLine,
   SettingsBody,
+  SettingsButton,
   SettingsProblem,
   SettingsRow,
   SettingsSection,
@@ -184,6 +205,14 @@ export type QuickToolPlugin = {
   readonly canToggle: boolean;
 };
 
+export type QuickFallbackPrefs = {
+  current(): FallbackPrefs;
+  failure(): unknown;
+  setEnabled(key: string, enabled: boolean): void;
+  move(defaultKeys: readonly string[], key: string, direction: FallbackMoveDirection): void;
+  resetOrder(): void;
+};
+
 export type QuickTools = {
   runtime: UiRuntime<JSX.Element>;
   /** Whether the launcher offers the tools at all; off until the user turns them on. */
@@ -205,6 +234,7 @@ export type QuickTools = {
   attached(): Attached[];
   entries(): ToolEntry[];
   commands: Commands;
+  fallbacks: QuickFallbackPrefs;
   /** The settings page the tool's plugin contributes, if any. */
   page(tool: UiContributionRef): UiContributionRef | undefined;
   /** Whether the tool has anything to set: commands, or a page. */
@@ -238,6 +268,111 @@ export function createQuickTools(
       if (alive) setFailure(reason);
     },
   );
+
+  const fallbackPrefs = signal<FallbackPrefs>(DEFAULT_FALLBACK_PREFS);
+  const fallbackFailure = signal<unknown>(null);
+  let fallbackHydrated = false;
+  let fallbackLoading: Promise<void> | null = null;
+  let fallbackSaving: Promise<void> = Promise.resolve();
+  let fallbackWriteToken = 0;
+  const pendingFallbackOps: Array<(base: FallbackPrefs) => FallbackPrefs> = [];
+
+  const enqueueFallbackWrite = (next: FallbackPrefs) => {
+    const token = ++fallbackWriteToken;
+    const serialized = serializeFallbackPrefs(next);
+    fallbackSaving = fallbackSaving.then(async () => {
+      try {
+        await Storage.setItem(FALLBACK_PREFS_STORAGE_KEY, serialized);
+        if (alive && token === fallbackWriteToken && fallbackFailure() !== null) {
+          fallbackFailure.set(null);
+        }
+      } catch (reason) {
+        if (alive && token === fallbackWriteToken) {
+          fallbackFailure.set(reason);
+        }
+      }
+    });
+  };
+
+  const hydrateFallbackPrefs = (): Promise<void> => {
+    if (fallbackHydrated) return Promise.resolve();
+    if (fallbackLoading) return fallbackLoading;
+    const run = Storage.getItem(FALLBACK_PREFS_STORAGE_KEY)
+      .then((stored) => {
+        if (!alive) return;
+        const diskPrefs = parseFallbackPrefs(stored);
+        const queued = pendingFallbackOps.splice(0);
+        let next = diskPrefs;
+        for (const op of queued) next = op(next);
+        fallbackHydrated = true;
+        batch(() => {
+          fallbackPrefs.set(next);
+          fallbackFailure.set(null);
+        });
+        if (!sameFallbackPrefs(diskPrefs, next)) {
+          enqueueFallbackWrite(next);
+        }
+      })
+      .catch((reason) => {
+        if (!alive) return;
+        pendingFallbackOps.length = 0;
+        fallbackFailure.set(reason);
+      })
+      .finally(() => {
+        if (fallbackLoading === run) fallbackLoading = null;
+      });
+    fallbackLoading = run;
+    return run;
+  };
+  void hydrateFallbackPrefs();
+
+  const updateFallbackPrefs = (op: (base: FallbackPrefs) => FallbackPrefs) => {
+    if (!fallbackHydrated) {
+      pendingFallbackOps.push(op);
+      void hydrateFallbackPrefs();
+      return;
+    }
+    const current = fallbackPrefs();
+    const next = op(current);
+    if (sameFallbackPrefs(current, next)) return;
+    fallbackPrefs.set(next);
+    enqueueFallbackWrite(next);
+  };
+
+  const fallbacks: QuickFallbackPrefs = {
+    current: fallbackPrefs,
+    failure: fallbackFailure,
+    setEnabled(key, nextEnabled) {
+      updateFallbackPrefs((current) => ({
+        version: FALLBACK_PREFS_VERSION,
+        order: current.order,
+        disabled: setFallbackEnabled(current.disabled, key, nextEnabled),
+      }));
+    },
+    move(defaultKeys, key, direction) {
+      const defaultsSnapshot = [...defaultKeys];
+      updateFallbackPrefs((current) => {
+        const visibleKeys = orderFallbackEntries(
+          defaultsSnapshot.map((prefKey) => ({ prefKey })),
+          current.order,
+        ).map((entry) => entry.prefKey);
+        return {
+          version: FALLBACK_PREFS_VERSION,
+          order: reorderVisibleFallbackKeys(
+            current.order,
+            visibleKeys,
+            defaultsSnapshot,
+            key,
+            direction,
+          ),
+          disabled: current.disabled,
+        };
+      });
+    },
+    resetOrder() {
+      updateFallbackPrefs((current) => resetFallbackOrder(current));
+    },
+  };
 
   let pendingWork: Promise<void> = Promise.resolve();
   const track = (work: () => Promise<void>) => {
@@ -602,6 +737,13 @@ export function createQuickTools(
     ensureStarted,
     whenIdle: async () => {
       await pendingWork;
+      for (;;) {
+        const pendingLoad = fallbackLoading;
+        const pendingSave = fallbackSaving;
+        if (pendingLoad) await pendingLoad;
+        await pendingSave;
+        if (fallbackLoading === null && fallbackSaving === pendingSave) break;
+      }
       await deployment?.whenIdle?.();
     },
     toolEnabled,
@@ -611,13 +753,37 @@ export function createQuickTools(
     attached,
     entries,
     commands: createCommands((key) => disabledPrefixes().some((prefix) => key.startsWith(prefix))),
+    fallbacks,
     page,
     configurable: (tool) => page(tool) !== undefined || ownEntries(tool).length > 0,
     title,
   };
 }
 
+type AttachedQuickTool = { tool: UiContributionRef; handle: QuickToolHandle };
+
+function collectAttachedRowFallbacks(
+  attached: readonly AttachedQuickTool[],
+): readonly ResolvedFallback<AttachedQuickTool>[] {
+  const sources: FallbackSource<AttachedQuickTool>[] = [];
+  for (const item of attached) {
+    const getFallbacks = item.handle.fallbacks;
+    if (!getFallbacks) continue;
+    sources.push({
+      toolPath: toolStoragePath(item.tool),
+      packageId: item.tool.instance.package.id,
+      toolId: item.tool.id,
+      tool: item,
+      fallbacks: (value) => getFallbacks.call(item.handle, value),
+    });
+  }
+  return collectFallbacks(sources, FALLBACK_DISCOVERY_QUERY).row;
+}
+
 export function quickSettingsItems(quick: QuickTools): SettingsSearchItem[] {
+  const fallbackTitles = collectAttachedRowFallbacks(quick.attached()).map(
+    (entry) => entry.fallback.title,
+  );
   const rows: SettingsSearchItem[] = [
     {
       id: 'enabled',
@@ -628,6 +794,17 @@ export function quickSettingsItems(quick: QuickTools): SettingsSearchItem[] {
       id: 'shortcut',
       title: tr('Quick launcher'),
       keywords: [...searchLabels('Quick launcher'), 'shortcut', 'hotkey', '启动快捷键', '快捷键'],
+    },
+    {
+      id: 'fallbacks',
+      title: tr('Fallback commands'),
+      keywords: [
+        ...searchLabels('Fallback commands'),
+        'fallback',
+        'fallbacks',
+        '回退命令',
+        ...fallbackTitles,
+      ],
     },
   ];
   const entries = quick.entries();
@@ -831,6 +1008,91 @@ function QuickToolGroupList(props: {
   );
 }
 
+function FallbackCommandsSection(props: { quick: QuickTools }): JSX.Element {
+  const { quick } = props;
+  const defaultFallbacks = computed(() => collectAttachedRowFallbacks(quick.attached()));
+  const defaultKeys = computed(() => defaultFallbacks().map((entry) => entry.prefKey));
+  const orderedFallbacks = computed(() =>
+    orderFallbackEntries(defaultFallbacks(), quick.fallbacks.current().order),
+  );
+  const disabledSet = computed(() => new Set(quick.fallbacks.current().disabled));
+  const canResetOrder = computed(() =>
+    hasCustomFallbackOrder(quick.fallbacks.current(), defaultKeys()),
+  );
+
+  return (
+    <SettingsAnchor id="fallbacks">
+      <SettingsSection
+        title={tr('Fallback commands')}
+        trailing={
+          <If when={canResetOrder()}>
+            <SettingsButton
+              label={tr('Reset default order')}
+              tone="quiet"
+              onPress={() => quick.fallbacks.resetOrder()}
+            />
+          </If>
+        }
+      >
+        <Each
+          of={orderedFallbacks()}
+          key={(entry: ResolvedFallback<AttachedQuickTool>) => entry.key}
+        >
+          {(entry, index) => {
+            const enabled = () => !disabledSet().has(entry().prefKey);
+            const sourceName = () => quickPluginName(entry().tool.tool);
+            return (
+              <SettingsRow
+                label={entry().fallback.title}
+                description={
+                  sourceName() && sourceName() !== entry().fallback.title ? sourceName() : undefined
+                }
+                tone={enabled() ? undefined : 'muted'}
+                leading={
+                  <PluginIcon
+                    icon={entry().fallback.icon ?? entry().tool.handle.entries()[0]?.icon}
+                    muted={!enabled()}
+                  />
+                }
+                trailing={
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                    <IconButton
+                      compact
+                      icon="up"
+                      label={tr('Move {name} up', { name: entry().fallback.title })}
+                      tooltip={tr('Move up')}
+                      disabled={index() === 0}
+                      onPress={() => quick.fallbacks.move(defaultKeys(), entry().prefKey, 'up')}
+                    />
+                    <IconButton
+                      compact
+                      icon="down"
+                      label={tr('Move {name} down', { name: entry().fallback.title })}
+                      tooltip={tr('Move down')}
+                      disabled={index() === orderedFallbacks().length - 1}
+                      onPress={() => quick.fallbacks.move(defaultKeys(), entry().prefKey, 'down')}
+                    />
+                    <View style={{ marginLeft: 6 }}>
+                      <SettingsSwitchControl
+                        accessibilityLabel={entry().fallback.title}
+                        checked={enabled()}
+                        onChange={() => quick.fallbacks.setEnabled(entry().prefKey, !enabled())}
+                      />
+                    </View>
+                  </View>
+                }
+              />
+            );
+          }}
+        </Each>
+        <If when={orderedFallbacks().length === 0}>
+          <SettingsRow label={tr('No fallback commands.')} tone="muted" />
+        </If>
+      </SettingsSection>
+    </SettingsAnchor>
+  );
+}
+
 /** Settings › Quick tools: every tool with something to set, each opening its settings. */
 export function QuickToolsSettings(props: {
   quick: QuickTools;
@@ -918,7 +1180,7 @@ export function QuickToolsSettings(props: {
           }),
         revealTarget(id) {
           tool.recording.set(null);
-          if (id === 'enabled' || id === 'shortcut' || !quick.enabled()) {
+          if (id === 'enabled' || id === 'shortcut' || id === 'fallbacks' || !quick.enabled()) {
             batch(() => {
               selectedId.set(null);
               selectedGroup.set(null);
@@ -1028,7 +1290,7 @@ export function QuickToolsSettings(props: {
           ? summary(plugin.tools[0]!)
           : '';
   const problemMessage = () => {
-    const reason = quick.failure() ?? quick.commands.failure();
+    const reason = quick.failure() ?? quick.commands.failure() ?? quick.fallbacks.failure();
     return reason === null
       ? ''
       : renderText(errorText(reason, 'Could not load or save quick tool settings.'));
@@ -1173,6 +1435,9 @@ export function QuickToolsSettings(props: {
               <SettingsRow label={tr('No quick tools to set up.')} tone="muted" />
             </If>
           </SettingsSection>
+        </If>
+        <If when={quick.enabled()}>
+          <FallbackCommandsSection quick={quick} />
         </If>
       </SettingsBody>
     </If>

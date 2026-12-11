@@ -4410,5 +4410,12 @@
   "Showing the first {rows} rows. Switch to Source to view the full file.": "Visualizzazione delle prime {rows} righe. Passa a Sorgente per vedere il file completo.",
   "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.": "Visualizzazione delle prime {cols} colonne ({omitted} altre omesse). Passa a Sorgente per vedere il file completo.",
   "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "Anteprima interrotta al limite di dimensione dopo {rows} righe. Passa a Sorgente per vedere il file completo.",
-  "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "Alcune celle superavano il limite di lunghezza dell'anteprima e sono state accorciate. Passa a Sorgente per vedere il file completo."
+  "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "Alcune celle superavano il limite di lunghezza dell'anteprima e sono state accorciate. Passa a Sorgente per vedere il file completo.",
+  "Fallback commands": "Comandi di fallback",
+  "Reset default order": "Ripristina ordine predefinito",
+  "Move up": "Sposta su",
+  "Move down": "Sposta giù",
+  "Move {name} up": "Sposta su {name}",
+  "Move {name} down": "Sposta giù {name}",
+  "No fallback commands.": "Nessun comando di fallback."
 }

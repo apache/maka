@@ -94,6 +94,7 @@ import { SettingsButton } from './SettingsPage';
 import { toolStoragePath, type ToolEntry } from './QuickCommands';
 import { entryMatch } from './quick-commands';
 import {
+  applyFallbackPrefs,
   buildSearchSections,
   collectFallbacks,
   EMPTY_FALLBACKS,
@@ -623,7 +624,7 @@ export function Launcher(props: {
           fallbacks: (value) => getFallbacks.call(attached.handle, value),
         });
       }
-      return collectFallbacks(sources, text);
+      return applyFallbackPrefs(collectFallbacks(sources, text), quick.fallbacks.current());
     },
   );
   const barFallbacks = computed(() => collectedFallbacks().bar);
