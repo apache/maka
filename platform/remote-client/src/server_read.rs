@@ -19,7 +19,7 @@
 
 use crate::{
     DeviceIdentity, RegisteredRootId, RemoteClientError, RemoteHostConnection, RootId,
-    ServerDirectorySnapshot, ServerHostEntry, link::Link,
+    ServerDirectorySnapshot, ServerHostEntry, ServerPeerId, link::Link,
 };
 use maka_remote_pairing::{RelayEndpoint, parse_peer_id, valid_relay_bearer};
 use maka_remote_transport::{PeerEndpoint, Relay, TlsTrust};
@@ -384,9 +384,19 @@ pub enum MirrorRequest {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum ServerDeviceDenial {
+    #[error("Server revoked access")]
+    Revoked,
+    #[error("This device is not authorized by Server")]
+    NotAuthorized,
+}
+
 pub struct ServerDirectory {
     pub hosts: Vec<ServerHostEntry>,
     pub revoked: Vec<RootId>,
+    devices: Vec<ServerPeerId>,
+    revoked_devices: Vec<ServerPeerId>,
     relays: Vec<RelayEndpoint>,
     relay_token: Option<String>,
 }
@@ -807,6 +817,13 @@ impl ServerConnection {
         Ok(ServerDirectory {
             hosts,
             revoked,
+            devices: snapshot
+                .devices
+                .into_iter()
+                .filter(|device| device.revoked_at_ms.is_none())
+                .map(|device| device.peer_id)
+                .collect(),
+            revoked_devices: snapshot.revoked_peers,
             relays: health.relay_urls,
             relay_token: snapshot.relay_auth_token,
         })
@@ -836,6 +853,18 @@ impl ServerConnection {
 }
 
 impl ServerDirectory {
+    /// Check the snapshot fetched for this attempt, not a cached directory after an auth failure.
+    pub fn device_denial(&self, identity: &DeviceIdentity) -> Option<ServerDeviceDenial> {
+        let peer = identity.public_key().to_string();
+        if self.revoked_devices.iter().any(|id| id.as_str() == peer) {
+            Some(ServerDeviceDenial::Revoked)
+        } else if !self.devices.iter().any(|id| id.as_str() == peer) {
+            Some(ServerDeviceDenial::NotAuthorized)
+        } else {
+            None
+        }
+    }
+
     pub async fn connect(
         &self,
         identity: &DeviceIdentity,

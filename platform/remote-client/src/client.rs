@@ -20,7 +20,7 @@
 //! Lightweight Maka Host protocol client. QUIC streams and binary WebSocket
 //! channels carry the same length-prefixed Host frames.
 
-use crate::{RootId, link::Link};
+use crate::{RootId, link::Link, server_read::ServerDeviceDenial};
 use bytes::Bytes;
 use futures_util::{Sink, Stream};
 use maka_remote_pairing::HostPlatform;
@@ -47,6 +47,12 @@ impl RemoteClientError {
         match self {
             Self::LocalAccessBlocked => ServerConnectFailure::LocalAccessBlocked,
             Self::PeerAccessRevoked => ServerConnectFailure::AccessDenied,
+            Self::ServerDeviceDenied(ServerDeviceDenial::Revoked) => {
+                ServerConnectFailure::ServerRevoked
+            }
+            Self::ServerDeviceDenied(ServerDeviceDenial::NotAuthorized) => {
+                ServerConnectFailure::ServerNotAuthorized
+            }
             Self::Io(error) if error.kind() == io::ErrorKind::TimedOut => {
                 ServerConnectFailure::TimedOut
             }
@@ -68,6 +74,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> StreamIo for S {
 pub enum ServerConnectFailure {
     LocalAccessBlocked,
     AccessDenied,
+    ServerRevoked,
+    ServerNotAuthorized,
     TimedOut,
     HandshakeFailed,
     Unknown,
@@ -78,6 +86,8 @@ impl ServerConnectFailure {
         match self {
             Self::LocalAccessBlocked => "localAccessBlocked",
             Self::AccessDenied => "accessDenied",
+            Self::ServerRevoked => "serverRevoked",
+            Self::ServerNotAuthorized => "serverNotAuthorized",
             Self::TimedOut => "timedOut",
             Self::HandshakeFailed => "handshakeFailed",
             Self::Unknown => "unknown",
@@ -127,6 +137,8 @@ pub enum RemoteClientError {
     HostRejected(String),
     #[error("peer access revoked")]
     PeerAccessRevoked,
+    #[error(transparent)]
+    ServerDeviceDenied(#[from] ServerDeviceDenial),
     #[error("Host disabled access for this device")]
     LocalAccessBlocked,
     #[error("Host session handshake failed: {0}")]

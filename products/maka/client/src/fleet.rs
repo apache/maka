@@ -1121,13 +1121,17 @@ impl FleetClient {
             return Ok(());
         }
         let identity = Arc::new(self.device_identity().await?);
+        let device_denial = directory.device_denial(&identity);
         let mut dials = tokio::task::JoinSet::new();
         for (id, host) in to_dial {
             let directory = directory.clone();
             let identity = identity.clone();
             let expected_peer = host.peer_id.clone();
             dials.spawn(async move {
-                let result = directory.connect(&identity, &host).await;
+                let result = match device_denial {
+                    Some(denial) => Err(denial.into()),
+                    None => directory.connect(&identity, &host).await,
+                };
                 (id, expected_peer, host.display_name, result)
             });
         }
@@ -1153,6 +1157,7 @@ impl FleetClient {
                         error,
                         RemoteClientError::PeerAccessRevoked
                             | RemoteClientError::LocalAccessBlocked
+                            | RemoteClientError::ServerDeviceDenied(_)
                     );
                     let err_msg = error.to_string();
                     let mut should_log = false;

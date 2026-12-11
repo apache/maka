@@ -42,7 +42,7 @@ async fn server_dial_reports_local_block_only_for_a_current_member() {
         },
         ipc::LocalListener,
     };
-    use maka_remote_client::{RemoteClientError, ServerConnection};
+    use maka_remote_client::{RemoteClientError, ServerConnection, ServerDeviceDenial};
     use maka_remote_transport::{
         Relay,
         host::HostPeerTransport,
@@ -185,7 +185,13 @@ async fn server_dial_reports_local_block_only_for_a_current_member() {
                 enrolled.host_token,
             ));
         }
+        let outsider = DeviceIdentity::generate().unwrap();
         let directory = connection.directory().await.unwrap();
+        assert_eq!(directory.device_denial(&member), None);
+        assert_eq!(
+            directory.device_denial(&outsider),
+            Some(ServerDeviceDenial::NotAuthorized)
+        );
         let alpha = directory
             .hosts
             .iter()
@@ -332,14 +338,41 @@ async fn server_dial_reports_local_block_only_for_a_current_member() {
             Err(RemoteClientError::PeerAccessRevoked)
         ));
 
-        let outsider = DeviceIdentity::generate().unwrap();
+        assert!(matches!(connection.directory().await, Err(error) if error.is_unauthorized()));
         let outsider_peer = PeerId::new(outsider.public_key().to_string()).unwrap();
         host.grant_peer_access(outsider_peer.clone()).await.unwrap();
         host.revoke_peer_access(outsider_peer).await.unwrap();
-        assert!(matches!(
-            directory.connect(&outsider, alpha).await,
-            Err(RemoteClientError::PeerAccessRevoked)
-        ));
+        let Err(denial) = directory.connect(&outsider, alpha).await else {
+            panic!("unknown peer was admitted");
+        };
+        assert_eq!(denial.server_connect_failure().code(), "accessDenied");
+
+        let second_invite = server_client
+            .invite(admin, &invite(InviteRole::Device))
+            .await
+            .unwrap();
+        let second_token = server_client
+            .join_device(&second_invite.token, &outsider, "Second device".into())
+            .await
+            .unwrap()
+            .device_token;
+        let second = ServerConnection::save_membership(
+            &state.path().join("second.json"),
+            &ready.server_url,
+            Vec::new(),
+            None,
+            second_token,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let fresh_directory = second.directory().await.unwrap();
+        assert_eq!(
+            fresh_directory.device_denial(&member),
+            Some(ServerDeviceDenial::Revoked)
+        );
+        assert_eq!(fresh_directory.device_denial(&outsider), None);
         cancel.cancel();
         for (_, _, _, _, peer_task, host_task, _) in fixtures {
             peer_task.await.unwrap().unwrap();

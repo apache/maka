@@ -83,6 +83,10 @@ function serverConnectionError(kind: string | null | undefined): string | undefi
       return tr('This computer has blocked this device.');
     case 'accessDenied':
       return tr('Access denied.');
+    case 'serverRevoked':
+      return tr('Server revoked access.');
+    case 'serverNotAuthorized':
+      return tr('This device is not authorized by Server.');
     case 'timedOut':
       return tr('Connection timed out.');
     case 'handshakeFailed':

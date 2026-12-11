@@ -1227,6 +1227,7 @@ impl Bridge {
             return Ok(self.snapshot(&*self.state.lock().await));
         };
         let directory = Arc::new(server.directory().await.map_err(error)?);
+        let device_denial = directory.device_denial(&self.identity);
         let admissions = {
             let mut state = self.state.lock().await;
             let mut retired = directory.revoked.clone();
@@ -1279,8 +1280,14 @@ impl Bridge {
                 let root: RootId = host.root_id.clone().into();
                 let mut server_failure = maka_remote_client::ServerConnectFailure::Unknown;
                 let result = async {
+                    let dial = async {
+                        match device_denial {
+                            Some(denial) => Err(denial.into()),
+                            None => directory.connect(&bridge.identity, &host).await,
+                        }
+                    };
                     let connection = cancel
-                        .run_until_cancelled(directory.connect(&bridge.identity, &host))
+                        .run_until_cancelled(dial)
                         .await
                         .ok_or("connection cancelled")?
                         .map_err(|cause| {
