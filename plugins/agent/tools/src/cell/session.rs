@@ -138,9 +138,21 @@ struct State {
     starting: Mutex<BTreeSet<CellId>>,
     tasks: TaskTracker,
     physical_changes: watch::Sender<()>,
+    active_nested: std::sync::atomic::AtomicUsize,
     cancellation: CancellationToken,
     execution: Arc<tokio::sync::RwLock<()>>,
     admission: tokio::sync::Mutex<()>,
+}
+impl State {
+    fn is_idle(&self) -> bool {
+        self.starting.lock().unwrap().is_empty()
+            && self
+                .live
+                .lock()
+                .unwrap()
+                .values()
+                .all(|c| c.done.borrow().is_some())
+    }
 }
 struct StartingCell {
     state: Arc<State>,
@@ -149,6 +161,28 @@ struct StartingCell {
 impl Drop for StartingCell {
     fn drop(&mut self) {
         self.state.starting.lock().unwrap().remove(&self.cell);
+        self.state.physical_changes.send_replace(());
+    }
+}
+struct ActiveNested {
+    state: Arc<State>,
+}
+impl ActiveNested {
+    fn enter(state: &Arc<State>) -> Self {
+        state
+            .active_nested
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        state.physical_changes.send_replace(());
+        Self {
+            state: state.clone(),
+        }
+    }
+}
+impl Drop for ActiveNested {
+    fn drop(&mut self) {
+        self.state
+            .active_nested
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         self.state.physical_changes.send_replace(());
     }
 }
@@ -238,6 +272,7 @@ impl CodeCells {
             starting: Mutex::default(),
             tasks: TaskTracker::new(),
             physical_changes: watch::channel(()).0,
+            active_nested: std::sync::atomic::AtomicUsize::new(0),
             cancellation: CancellationToken::new(),
             execution: Arc::default(),
             admission: tokio::sync::Mutex::new(()),
@@ -384,14 +419,35 @@ impl CodeCells {
                 .is_some_and(|live| live.done.borrow().is_none())
     }
     pub fn is_idle(&self) -> bool {
-        self.0.starting.lock().unwrap().is_empty()
-            && self
-                .0
-                .live
-                .lock()
-                .unwrap()
-                .values()
-                .all(|c| c.done.borrow().is_some())
+        self.0.is_idle()
+    }
+    pub fn has_active_nested_tools(&self) -> bool {
+        self.0
+            .active_nested
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+    }
+    // Coordinator-scoped `active_nested` intentionally bails early without waiting
+    // on an in-flight external nested tool; late completion wakes via `physical_changes()`.
+    pub async fn join_local_teardown(&self) {
+        self.cancel();
+        {
+            let _admission = self.0.admission.lock().await;
+        }
+        let mut changes = self.physical_changes();
+        loop {
+            changes.borrow_and_update();
+            if self.is_idle() || self.has_active_nested_tools() {
+                break;
+            }
+            if changes.changed().await.is_err() {
+                break;
+            }
+        }
+        if self.is_idle() && !self.has_active_nested_tools() {
+            self.0.tasks.close();
+            self.0.tasks.wait().await;
+        }
     }
     pub async fn shutdown(&self) -> Result<(), ToolError> {
         self.cancel();
@@ -774,6 +830,7 @@ async fn run_cell(
     port: Arc<dyn CellPersistence>,
 ) -> Result<(), ToolError> {
     let nested = Arc::new(Nested {
+        state: state.clone(),
         port: port.clone(),
         cell: id,
         catalog,
@@ -1121,6 +1178,7 @@ async fn publish_notifications(
     Ok(())
 }
 struct Nested {
+    state: Arc<State>,
     port: Arc<dyn CellPersistence>,
     cell: CellId,
     catalog: ToolCatalog,
@@ -1133,6 +1191,7 @@ impl ToolExecutor for Nested {
         self.catalog.names()
     }
     fn invoke(&self, name: String, input: Value, cancel: CancellationToken) -> ToolFuture {
+        let state = self.state.clone();
         let port = self.port.clone();
         let cell = self.cell;
         let catalog = self.catalog.clone();
@@ -1141,15 +1200,26 @@ impl ToolExecutor for Nested {
         let cell_cancel = self.cell_cancel.clone();
         let parallel = catalog.semantics(&name) == Ok(crate::ToolSemantics::Parallel);
         Box::pin(async move {
+            if cancel.is_cancelled() || cell_cancel.is_cancelled() {
+                return Err(ToolError::Failed(
+                    "cell cancelled before tool dispatch".into(),
+                ));
+            }
             let _gate = if parallel {
                 futures_util::future::Either::Left(gate.read_owned().await)
             } else {
                 futures_util::future::Either::Right(gate.write_owned().await)
             };
+            if cancel.is_cancelled() || cell_cancel.is_cancelled() {
+                return Err(ToolError::Failed(
+                    "cell cancelled before tool dispatch".into(),
+                ));
+            }
             if let Some(error) = context.failure() {
                 cell_cancel.cancel();
                 return Err(error);
             }
+            let _active = ActiveNested::enter(&state);
             let result = port
                 .invoke(cell, Uuid::new_v4(), name.clone(), input, catalog, cancel)
                 .await;

@@ -424,7 +424,7 @@ function WorktreeMenu(props: {
             style={{
               width: 20,
               height: 20,
-              borderRadius: 10,
+              borderRadius: radius(PILL),
               alignItems: 'center',
               justifyContent: 'center',
               flexShrink: 0,

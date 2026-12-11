@@ -27,7 +27,7 @@ import type { ComposerAttachments } from '../../../../packages/plugin-sdk/src/co
 
 import { ImageThumbnail, type ImagePreview } from './ImageThumbnail';
 import { ImageViewer } from './ImageViewer';
-import { C, captionTextStyle, controlStyle, layered, stateLayer } from './ui';
+import { C, captionTextStyle, controlStyle, layered, stateLayer, PILL } from './ui';
 import { Icon } from './Icon';
 import { useHost } from './host';
 import { immutableAsset } from './immutableAsset';
@@ -63,7 +63,7 @@ const removeStyle = () =>
     height: 24,
     alignItems: 'center',
     justifyContent: 'center',
-    borderRadius: 12,
+    borderRadius: radius(PILL),
     backgroundColor: C.raised,
     borderWidth: lineWidth(),
     borderColor: C.line,

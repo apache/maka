@@ -37,7 +37,7 @@ use windows::{
         Foundation::{HWND, LPARAM, POINT, WPARAM},
         Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
-            DeleteObject, HGDIOBJ, ScreenToClient,
+            DeleteObject, HGDIOBJ,
         },
         UI::{
             HiDpi::GetSystemMetricsForDpi,
@@ -305,11 +305,7 @@ pub(crate) fn message(surface: &Rc<Surface>, hwnd: HWND, wparam: WPARAM, lparam:
         }
         surface.event(ROOT_ID, EventKind::Menu, EventPayload::Map(payload));
     } else if (primary || event == WM_CONTEXTMENU) && !menu.is_empty() {
-        let mut p = anchor;
-        // SAFETY: a plain call with a local point.
-        let _ = unsafe { ScreenToClient(surface.hwnd(), &mut p) };
-        let scale = surface.scale();
-        crate::chrome::popup_tray(surface, menu, (p.x as f32 / scale, p.y as f32 / scale));
+        crate::chrome::popup_tray(surface, menu, anchor);
     }
 }
 

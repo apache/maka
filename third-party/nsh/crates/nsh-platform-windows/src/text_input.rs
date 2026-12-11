@@ -3577,17 +3577,19 @@ pub(crate) fn open_edit_menu(
     if items.is_empty() {
         return;
     }
-    // The menus are placed from the main window; an app window is a
-    // top-level window of its own.
-    let at = crate::keyboard::in_main_window(surface, view, (bounds.origin.x.0, bounds.origin.y.0));
+    let at = crate::keyboard::screen_point(surface, view, (bounds.origin.x.0, bounds.origin.y.0));
     crate::chrome::popup_edit_menu(surface, items, at);
 }
 
 /// A right click on field `view`, or the Menu key or Shift+F10 in it: it
 /// takes the focus (keeping its selection) and shows Windows' edit menu,
-/// each item RichEdit's own command, at `at` (in the window's points) or
-/// at the pointer.
-pub(crate) fn context_menu(surface: &Rc<Surface>, view: &NshView, at: Option<(f32, f32)>) {
+/// each item RichEdit's own command, at `at` (in screen pixels) or at the
+/// pointer.
+pub(crate) fn context_menu(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    at: Option<windows::Win32::Foundation::POINT>,
+) {
     use nsh_core::desktop::MenuRole;
 
     use crate::chrome::{Action, LocalItem};

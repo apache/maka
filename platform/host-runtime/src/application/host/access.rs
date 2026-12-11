@@ -492,6 +492,14 @@ impl Host {
         Ok(peers)
     }
 
+    pub(super) async fn list_peer_pairings(&self) -> Result<Vec<HostPeerAccess>> {
+        let _gate = self.access_gate.lock().await;
+        self.access
+            .list_host_peer_pairings(self.device_grant.clone())
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     pub(super) async fn redeem_peer_pairing(
         &self,
         authority: &Authority,
