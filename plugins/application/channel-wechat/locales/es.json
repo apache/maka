@@ -61,6 +61,7 @@
   "status.awaiting_login": "Esperando inicio de sesión QR",
   "status.connected": "Conectado",
   "status.connecting": "Conectando…",
+  "status.context_expired": "Conectado — WeChat pausó el envío; envía un mensaje en WeChat para reanudarlo",
   "status.disabled": "Deshabilitado",
   "status.error": "Error de conexión",
   "status.reconnecting": "Reconectando…",

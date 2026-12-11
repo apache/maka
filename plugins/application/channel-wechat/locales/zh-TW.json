@@ -61,6 +61,7 @@
   "status.awaiting_login": "等待掃碼登入",
   "status.connected": "已連線",
   "status.connecting": "連線中…",
+  "status.context_expired": "已連線，微信已暫停推送，請在微信中傳送一則訊息以恢復",
   "status.disabled": "已停用",
   "status.error": "連線異常",
   "status.reconnecting": "重新連線中…",

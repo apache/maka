@@ -291,6 +291,8 @@ export function RoomView(props: {
       <Workbench
         sidebarHover={sidebarHover}
         expanded={input.sidebarExpanded}
+        sidebarWidth={input.sidebarWidth}
+        setSidebarWidth={input.setSidebarWidth}
         closeDrawer={closeNavigation}
         previewShown={resources.shown}
         previewFullscreen={previewFullscreen}

@@ -116,6 +116,7 @@ pub(super) fn open(
     request: SystemPermissionWindow,
     alive: Arc<AtomicBool>,
     parent: &ParentStorage,
+    workbench: Option<&NSWindow>,
 ) {
     let key = request.key().to_owned();
     if WINDOWS.with(|windows| {
@@ -137,10 +138,11 @@ pub(super) fn open(
     config.data_dir = parent.data_dir.clone();
     config.cache = parent.cache.clone();
     config.storage = parent.storage.clone();
+    let size = (500, 420);
     let options = AppOptions {
         app_id: crate::shell::APP_ID.into(),
         title: "Maka".into(),
-        size: (560, 640),
+        size,
         data_dir: config.data_dir.clone(),
         ..Default::default()
     };
@@ -231,7 +233,10 @@ pub(super) fn open(
             });
             call.resolve(JsonValue::Null);
         });
-    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(560.0, 640.0));
+    let frame = NSRect::new(
+        NSPoint::ZERO,
+        NSSize::new(f64::from(size.0), f64::from(size.1)),
+    );
     let allocated = PermissionWindow::alloc(mtm).set_ivars(key.clone());
     // SAFETY: NSWindow's designated initializer for our initialized subclass.
     let window: Retained<PermissionWindow> = unsafe {
@@ -260,10 +265,10 @@ pub(super) fn open(
         }
     }
     window.setMovableByWindowBackground(true);
-    window.setContentMinSize(NSSize::new(480.0, 520.0));
+    window.setContentMinSize(NSSize::new(400.0, 320.0));
     let view = AppView::new(mtm, options);
     window.setContentView(Some(&view.view()));
-    crate::permission_window::configure(&window);
+    crate::permission_window::configure(&window, workbench);
     view.load_with_config(config);
     window.makeKeyAndOrderFront(None);
     if let Some(root) = view.view().subviews().firstObject() {

@@ -61,6 +61,7 @@
   "status.awaiting_login": "Ожидание QR-входа",
   "status.connected": "Подключено",
   "status.connecting": "Подключение…",
+  "status.context_expired": "Подключено — WeChat приостановил отправку; отправьте сообщение в WeChat, чтобы возобновить",
   "status.disabled": "Отключено",
   "status.error": "Ошибка подключения",
   "status.reconnecting": "Переподключение…",

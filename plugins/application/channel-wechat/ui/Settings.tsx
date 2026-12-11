@@ -35,6 +35,7 @@ import type { WechatTranslator } from './i18n';
 import {
   accountBotId,
   accountDisplayLabel,
+  accountStatusDisplay,
   type FlattenedPairing,
   type WechatChannelAccount,
   type WechatSettingsStore,
@@ -64,30 +65,18 @@ function statusMeta(
   account: WechatChannelAccount,
   t: WechatTranslator,
 ): { label: string; color: string } {
-  if (!account.enabled) {
-    return { label: t('status.disabled'), color: C.muted };
-  }
-  switch (account.status) {
-    case 'connected':
-      return { label: t('status.connected'), color: C.success };
-    case 'connecting':
-      return { label: t('status.connecting'), color: C.secondary };
-    case 'reconnecting':
-      return { label: t('status.reconnecting'), color: C.secondary };
-    case 'session_expired':
-      return { label: t('status.session_expired'), color: C.danger };
-    case 'awaiting_login':
-      return { label: t('status.awaiting_login'), color: C.secondary };
-    case 'stopped':
-      return {
-        label: account.credentialConfigured ? t('status.stopped') : t('status.awaiting_login'),
-        color: C.muted,
-      };
-    case 'error':
-      return { label: t('status.error'), color: C.danger };
-    default:
-      return { label: t('status.unknown', { status: account.status }), color: C.secondary };
-  }
+  const display = accountStatusDisplay(account);
+  const color =
+    display.tone === 'success'
+      ? C.success
+      : display.tone === 'warning'
+        ? C.warning
+        : display.tone === 'danger'
+          ? C.danger
+          : display.tone === 'muted'
+            ? C.muted
+            : C.secondary;
+  return { label: t(display.key, display.params), color };
 }
 
 export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTranslator }) {

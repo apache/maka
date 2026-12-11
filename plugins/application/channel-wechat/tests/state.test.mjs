@@ -483,3 +483,42 @@ test('setPairingProactive toggles an approved pairing through channelPair and ig
     store.dispose();
   }
 });
+
+test('accountStatusDisplay maps connected ilink_context_expired detail to a warning status', () => {
+  assert.deepEqual(
+    stateMod.accountStatusDisplay(
+      makeAccount('acc-ok', { enabled: true, status: 'connected', statusDetail: null }),
+    ),
+    { key: 'status.connected', tone: 'success' },
+  );
+  assert.deepEqual(
+    stateMod.accountStatusDisplay(
+      makeAccount('acc-ctx', {
+        enabled: true,
+        status: 'connected',
+        statusDetail: 'ilink_context_expired',
+      }),
+    ),
+    { key: 'status.context_expired', tone: 'warning' },
+  );
+  assert.deepEqual(
+    stateMod.accountStatusDisplay(
+      makeAccount('acc-disabled', {
+        enabled: false,
+        status: 'connected',
+        statusDetail: 'ilink_context_expired',
+      }),
+    ),
+    { key: 'status.disabled', tone: 'muted' },
+  );
+  assert.deepEqual(
+    stateMod.accountStatusDisplay(
+      makeAccount('acc-expired', {
+        enabled: true,
+        status: 'session_expired',
+        statusDetail: 'ilink_session_expired',
+      }),
+    ),
+    { key: 'status.session_expired', tone: 'danger' },
+  );
+});

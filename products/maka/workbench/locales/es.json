@@ -3145,6 +3145,7 @@
   "Show in File Explorer": "Mostrar en el Explorador de archivos",
   "Show message source": "Mostrar texto original del mensaje",
   "Show more": "Mostrar más",
+  "Show less": "Mostrar menos",
   "Show more conversations in {name}": "Mostrar más conversaciones en {name}",
   "Show original columns": "Mostrar columnas originales",
   "Show original tool data": "Mostrar datos originales de la herramienta",
@@ -4103,7 +4104,6 @@
   "permissionSettings.notificationsPurpose": "Mostrar avisos de las conversaciones de Maka.",
   "permissionSettings.unsupported": "Este host no permite consultar el estado de los permisos.",
   "permissionSetup.accessibilityPurpose": "Leer elementos de la interfaz, hacer clic y escribir en las aplicaciones que permitas.",
-  "permissionSetup.application": "Aplicación de permisos",
   "permissionSetup.cancel": "Cancelar configuración",
   "permissionSetup.cancelling": "Cancelando configuración…",
   "permissionSetup.close": "Cerrar ventana",
@@ -4122,7 +4122,6 @@
   "permissionSetup.next": "Siguiente",
   "permissionSetup.notEnabled": "Aún no activado",
   "permissionSetup.openSettings": "Abrir configuración de {permission}…",
-  "permissionSetup.progress": "{ready} de {total} listos",
   "permissionSetup.ready": "Listo",
   "permissionSetup.reopen": "Volver a abrir configuración…",
   "permissionSetup.restartHint": "Si macOS pide cerrar y volver a abrir la aplicación, sigue sus indicaciones.",
@@ -4414,6 +4413,8 @@
   "Tab": "Tabulación",
   "Column {index}": "Columna {index}",
   "CSV table": "Tabla CSV",
+  "Collapse message": "Contraer mensaje",
+  "Expand message": "Expandir mensaje",
   "No data rows": "Sin filas de datos",
   "This table file is empty.": "Este archivo de tabla está vacío.",
   "View source": "Ver código fuente",
@@ -4442,5 +4443,8 @@
   "No sessions currently eligible": "No hay sesiones elegibles actualmente",
   "{count} sessions ready (~{size} reclaimable)": "{count} sesiones listas (~{size} recuperables)",
   "Run lifecycle sweep?": "¿Ejecutar limpieza del ciclo de vida?",
-  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Archivar sesiones inactivas y podar permanentemente trazas antiguas de herramientas en {count} sesión(es) elegible(s) (~{size} recuperables). Los mensajes de conversación siguen siendo buscables."
+  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Archivar sesiones inactivas y podar permanentemente trazas antiguas de herramientas en {count} sesión(es) elegible(s) (~{size} recuperables). Los mensajes de conversación siguen siendo buscables.",
+  "startup.failed": "No se pudo iniciar Maka",
+  "startup.stepProgress": "Paso {current} de {total}",
+  "startup.upgradingDatabase": "Actualizando base de datos"
 }

@@ -3145,6 +3145,7 @@
   "Show in File Explorer": "Показать в Проводнике",
   "Show message source": "Показать исходный текст сообщения",
   "Show more": "Показать больше",
+  "Show less": "Показать меньше",
   "Show more conversations in {name}": "Показать больше диалогов в {name}",
   "Show original columns": "Показать исходные столбцы",
   "Show original tool data": "Показать исходные данные инструмента",
@@ -4103,7 +4104,6 @@
   "permissionSettings.notificationsPurpose": "Показывать уведомления о беседах в Maka.",
   "permissionSettings.unsupported": "На этом узле нельзя проверить состояние разрешений.",
   "permissionSetup.accessibilityPurpose": "Чтение элементов интерфейса, нажатия и ввод текста в разрешённых вами приложениях.",
-  "permissionSetup.application": "Приложение для разрешения",
   "permissionSetup.cancel": "Отменить настройку",
   "permissionSetup.cancelling": "Отмена настройки…",
   "permissionSetup.close": "Закрыть окно",
@@ -4122,7 +4122,6 @@
   "permissionSetup.next": "Далее",
   "permissionSetup.notEnabled": "Ещё не включено",
   "permissionSetup.openSettings": "Открыть настройки «{permission}»…",
-  "permissionSetup.progress": "Готово {ready} из {total}",
   "permissionSetup.ready": "Готово",
   "permissionSetup.reopen": "Открыть настройку снова…",
   "permissionSetup.restartHint": "Если macOS попросит закрыть и заново открыть приложение, следуйте подсказке.",
@@ -4414,6 +4413,8 @@
   "Tab": "Табуляция",
   "Column {index}": "Столбец {index}",
   "CSV table": "Таблица CSV",
+  "Collapse message": "Свернуть сообщение",
+  "Expand message": "Развернуть сообщение",
   "No data rows": "Нет строк данных",
   "This table file is empty.": "Этот файл таблицы пуст.",
   "View source": "Открыть исходник",
@@ -4442,5 +4443,8 @@
   "No sessions currently eligible": "Подходящих сессий сейчас нет",
   "{count} sessions ready (~{size} reclaimable)": "Готово сессий: {count} (освободится ~{size})",
   "Run lifecycle sweep?": "Запустить очистку жизненного цикла?",
-  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Архивировать неактивные сессии и безвозвратно удалить устаревшие трассировки инструментов в {count} подходящих сессиях (~{size} можно освободить). Сообщения диалогов останутся доступными для поиска."
+  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Архивировать неактивные сессии и безвозвратно удалить устаревшие трассировки инструментов в {count} подходящих сессиях (~{size} можно освободить). Сообщения диалогов останутся доступными для поиска.",
+  "startup.failed": "Не удалось запустить Maka",
+  "startup.stepProgress": "Шаг {current} из {total}",
+  "startup.upgradingDatabase": "Обновление базы данных"
 }

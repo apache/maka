@@ -3145,6 +3145,7 @@
   "Show in File Explorer": "Show in File Explorer",
   "Show message source": "Show message source",
   "Show more": "Show more",
+  "Show less": "Show less",
   "Show more conversations in {name}": "Show more conversations in {name}",
   "Show original columns": "Show original columns",
   "Show original tool data": "Show original tool data",
@@ -4103,7 +4104,6 @@
   "permissionSettings.notificationsPurpose": "Show alerts for conversations in Maka.",
   "permissionSettings.unsupported": "Permission status is unavailable on this Host.",
   "permissionSetup.accessibilityPurpose": "Read interface elements, click, and type in applications you allow.",
-  "permissionSetup.application": "Permission application",
   "permissionSetup.cancel": "Cancel setup",
   "permissionSetup.cancelling": "Cancelling setup…",
   "permissionSetup.close": "Close window",
@@ -4122,7 +4122,6 @@
   "permissionSetup.next": "Up next",
   "permissionSetup.notEnabled": "Not enabled yet",
   "permissionSetup.openSettings": "Open {permission} settings…",
-  "permissionSetup.progress": "{ready} of {total} ready",
   "permissionSetup.ready": "Ready",
   "permissionSetup.reopen": "Reopen setup…",
   "permissionSetup.restartHint": "If macOS asks to quit and reopen the app, follow its prompt.",
@@ -4414,6 +4413,8 @@
   "Tab": "Tab",
   "Column {index}": "Column {index}",
   "CSV table": "CSV table",
+  "Collapse message": "Collapse message",
+  "Expand message": "Expand message",
   "No data rows": "No data rows",
   "This table file is empty.": "This table file is empty.",
   "View source": "View source",
@@ -4442,5 +4443,8 @@
   "No sessions currently eligible": "No sessions currently eligible",
   "{count} sessions ready (~{size} reclaimable)": "{count} sessions ready (~{size} reclaimable)",
   "Run lifecycle sweep?": "Run lifecycle sweep?",
-  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable."
+  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.",
+  "startup.failed": "Failed to start Maka",
+  "startup.stepProgress": "Step {current} of {total}",
+  "startup.upgradingDatabase": "Upgrading database"
 }

@@ -19,6 +19,7 @@
 
 import {
   DEFAULT_ILINK_BASE_URL,
+  ILINK_CONTEXT_EXPIRED_DETAIL,
   WECHAT_CHANNEL_KIND,
   type AccountProfilesOutput,
   type CancelQrLoginOutput,
@@ -33,7 +34,7 @@ import {
   buildPollQrStatusHeaders,
   buildPollQrStatusUrl,
   buildSendMessageBody,
-  checkIlinkResponseCode,
+  checkSendMessageResponseCode,
   decodeGetUpdatesResponse,
   decodeQrCodeResponse,
   decodeQrStatusResponse,
@@ -344,13 +345,17 @@ export class WechatAccountWorker {
   private readonly inboundSleeps: SleepRegistry;
   private readonly outboxSleeps: SleepRegistry;
   private readonly sentChunkProgress = new Map<number, number>();
+  private readonly latestInboundContextTokens = new Map<string, string>();
 
   private stopped = false;
   private sessionExpired = false;
+  private outboundContextExpired = false;
+  private inboundAcceptedEpoch = 0;
   private cursor = '';
   private skippedInboundCount = 0;
   private lastStatus: string | null = null;
   private lastStatusDetail: string | null = null;
+  private statusReportQueue: Promise<void> = Promise.resolve();
   private credentials: IlinkSessionCredentials | null = null;
   private runPromise: Promise<void> | null = null;
 
@@ -376,6 +381,8 @@ export class WechatAccountWorker {
     this.accountId = account.id;
     this.generation = account.generation;
     this.credentialConfigured = account.credentialConfigured;
+    this.outboundContextExpired =
+      account.status === 'connected' && account.statusDetail === ILINK_CONTEXT_EXPIRED_DETAIL;
     this.runtime = runtime;
     this.http = http;
     this.options = options;
@@ -398,6 +405,7 @@ export class WechatAccountWorker {
     if (this.stopped) return;
     this.stopped = true;
     this.sentChunkProgress.clear();
+    this.latestInboundContextTokens.clear();
     this.inboundSleeps.close();
     this.outboxSleeps.close();
   }
@@ -409,6 +417,16 @@ export class WechatAccountWorker {
       const oldest = this.sentChunkProgress.keys().next().value;
       if (oldest === undefined) break;
       this.sentChunkProgress.delete(oldest);
+    }
+  }
+
+  private recordInboundContextToken(userId: string, contextToken: string): void {
+    this.latestInboundContextTokens.delete(userId);
+    this.latestInboundContextTokens.set(userId, contextToken);
+    while (this.latestInboundContextTokens.size > MAX_TRACKED_OUTBOX_PROGRESS) {
+      const oldest = this.latestInboundContextTokens.keys().next().value;
+      if (oldest === undefined) break;
+      this.latestInboundContextTokens.delete(oldest);
     }
   }
 
@@ -426,8 +444,23 @@ export class WechatAccountWorker {
     }
   }
 
-  private async safeReportStatus(status: string, detail: string | null = null): Promise<boolean> {
+  private connectedStatusDetail(): string | null {
+    return this.outboundContextExpired ? ILINK_CONTEXT_EXPIRED_DETAIL : null;
+  }
+
+  private enqueueStatusReport(task: () => Promise<boolean>): Promise<boolean> {
+    // Serialize status IPCs so concurrent inbound/outbox loops cannot reorder detail updates.
+    const next = this.statusReportQueue.then(task, task);
+    this.statusReportQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private async commitStatusReport(status: string, detail: string | null): Promise<boolean> {
     if (this.stopped) return false;
+    if (this.sessionExpired && status !== 'session_expired') return false;
     const cleanDetail = detail ? redactDiagnostic(detail) : null;
     if (this.lastStatus === status && this.lastStatusDetail === cleanDetail) {
       return true;
@@ -449,6 +482,19 @@ export class WechatAccountWorker {
     } catch {
       return !this.stopped;
     }
+  }
+
+  private safeReportStatus(status: string, detail: string | null = null): Promise<boolean> {
+    return this.enqueueStatusReport(() => this.commitStatusReport(status, detail));
+  }
+
+  private syncConnectedStatus(onlyIfConnected = false): Promise<boolean> {
+    return this.enqueueStatusReport(() => {
+      if (onlyIfConnected && this.lastStatus !== 'connected') {
+        return Promise.resolve(!this.stopped);
+      }
+      return this.commitStatusReport('connected', this.connectedStatusDetail());
+    });
   }
 
   private async run(): Promise<void> {
@@ -520,7 +566,7 @@ export class WechatAccountWorker {
         if (batch.skippedCount > 0) {
           this.skippedInboundCount += batch.skippedCount;
         }
-        if (!(await this.safeReportStatus('connected', null))) return;
+        if (!(await this.syncConnectedStatus())) return;
 
         let backpressured = false;
         for (const msg of batch.messages) {
@@ -543,6 +589,12 @@ export class WechatAccountWorker {
             break;
           }
           if (admission.outcome === 'accepted') {
+            this.inboundAcceptedEpoch += 1;
+            this.recordInboundContextToken(msg.replyTarget.userId, msg.replyTarget.contextToken);
+            if (this.outboundContextExpired) {
+              this.outboundContextExpired = false;
+              if (!(await this.syncConnectedStatus())) return;
+            }
             this.nudgeOutbox();
           }
         }
@@ -684,6 +736,7 @@ export class WechatAccountWorker {
     for (let chunkIndex = startChunk; chunkIndex < chunks.length; chunkIndex += 1) {
       if (this.stopped || this.sessionExpired) return false;
       const chunk = chunks[chunkIndex]!;
+      const sendEpoch = this.inboundAcceptedEpoch;
       try {
         const clientId = `maka-${item.id}-${chunkIndex}`;
         const body = buildSendMessageBody(target, chunk, clientId);
@@ -702,7 +755,7 @@ export class WechatAccountWorker {
           timeoutMs: this.options.sendMessageTimeoutMs,
         });
         if (this.stopped) return false;
-        checkIlinkResponseCode(json);
+        checkSendMessageResponseCode(json);
         this.setOutboxProgress(item.id, chunkIndex + 1);
       } catch (error) {
         if (this.stopped) return false;
@@ -724,6 +777,33 @@ export class WechatAccountWorker {
             await this.handleSessionExpired();
           }
           return false;
+        }
+        if (error instanceof IlinkProtocolError && error.kind === 'context_expired') {
+          this.sentChunkProgress.delete(item.id);
+          if (this.stopped) return false;
+          const ack = await this.runtime.ackOutbox({
+            id: this.accountId,
+            generation: this.generation,
+            outboxId: item.id,
+            outcome: 'terminal_failure',
+            error: ILINK_CONTEXT_EXPIRED_DETAIL,
+          });
+          if (this.stopped || isFenced(ack)) {
+            this.stop();
+            return false;
+          }
+          // Avoid re-arming the paused warning from an in-flight or pre-queued stale-token send after a newer inbound message arrived.
+          const latestToken = this.latestInboundContextTokens.get(target.userId);
+          const staleContext =
+            sendEpoch !== this.inboundAcceptedEpoch ||
+            (latestToken !== undefined && latestToken !== target.contextToken);
+          if (!staleContext) {
+            this.outboundContextExpired = true;
+            if (!(await this.syncConnectedStatus(true))) {
+              return false;
+            }
+          }
+          return true;
         }
         const terminal = error instanceof IlinkProtocolError && !error.retryable;
         if (terminal) {
@@ -763,6 +843,12 @@ export class WechatAccountWorker {
     if (this.stopped || isFenced(ack)) {
       this.stop();
       return false;
+    }
+    if (this.outboundContextExpired) {
+      this.outboundContextExpired = false;
+      if (!(await this.syncConnectedStatus(true))) {
+        return false;
+      }
     }
     return true;
   }

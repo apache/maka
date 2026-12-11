@@ -3145,6 +3145,7 @@
   "Show in File Explorer": "Mostra in Esplora file",
   "Show message source": "Mostra sorgente messaggio",
   "Show more": "Mostra altro",
+  "Show less": "Mostra meno",
   "Show more conversations in {name}": "Mostra più conversazioni in {name}",
   "Show original columns": "Mostra colonne originali",
   "Show original tool data": "Mostra dati originali dello strumento",
@@ -4103,7 +4104,6 @@
   "permissionSettings.notificationsPurpose": "Mostra gli avvisi per le conversazioni in Maka.",
   "permissionSettings.unsupported": "Lo stato delle autorizzazioni non è disponibile su questo host.",
   "permissionSetup.accessibilityPurpose": "Legge gli elementi dell’interfaccia, fa clic e digita nelle applicazioni che consenti.",
-  "permissionSetup.application": "Applicazione di autorizzazione",
   "permissionSetup.cancel": "Annulla configurazione",
   "permissionSetup.cancelling": "Annullamento configurazione…",
   "permissionSetup.close": "Chiudi finestra",
@@ -4122,7 +4122,6 @@
   "permissionSetup.next": "Successivo",
   "permissionSetup.notEnabled": "Non ancora attiva",
   "permissionSetup.openSettings": "Apri impostazioni di {permission}…",
-  "permissionSetup.progress": "{ready} di {total} pronte",
   "permissionSetup.ready": "Pronto",
   "permissionSetup.reopen": "Riapri configurazione…",
   "permissionSetup.restartHint": "Se macOS chiede di chiudere e riaprire l’app, segui l’avviso.",
@@ -4414,6 +4413,8 @@
   "Tab": "Tabulazione",
   "Column {index}": "Colonna {index}",
   "CSV table": "Tabella CSV",
+  "Collapse message": "Comprimi messaggio",
+  "Expand message": "Espandi messaggio",
   "No data rows": "Nessuna riga di dati",
   "This table file is empty.": "Questo file di tabella è vuoto.",
   "View source": "Visualizza sorgente",
@@ -4442,5 +4443,8 @@
   "No sessions currently eligible": "Nessuna sessione idonea al momento",
   "{count} sessions ready (~{size} reclaimable)": "{count} sessioni pronte (~{size} recuperabili)",
   "Run lifecycle sweep?": "Eseguire la pulizia del ciclo di vita?",
-  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Archivia le sessioni inattive ed elimina definitivamente le tracce obsolete degli strumenti su {count} sessioni idonee (~{size} recuperabili). I messaggi della conversazione restano ricercabili."
+  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Archivia le sessioni inattive ed elimina definitivamente le tracce obsolete degli strumenti su {count} sessioni idonee (~{size} recuperabili). I messaggi della conversazione restano ricercabili.",
+  "startup.failed": "Impossibile avviare Maka",
+  "startup.stepProgress": "Passaggio {current} di {total}",
+  "startup.upgradingDatabase": "Aggiornamento del database"
 }
