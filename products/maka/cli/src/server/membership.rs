@@ -24,7 +24,7 @@ use maka_host_runtime::{
         ExternalServerStatus, JoinServer, JoinedServer, ServerTrust,
     },
 };
-use maka_remote_pairing::{DeviceIdentity, HOST_IDENTITY_FILE, RelayEndpoint};
+use maka_remote_pairing::{DeviceIdentity, HOST_IDENTITY_FILE, RelayEndpoint, default_host_name};
 use maka_remote_transport::{
     Relay, TlsTrust,
     maka_server::{
@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     borrow::Borrow,
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
 };
 
@@ -293,13 +293,6 @@ async fn identity(owner: &RootOwner) -> Result<DeviceIdentity, HostError> {
     Ok(tokio::task::spawn_blocking(move || DeviceIdentity::load_or_create(&path)).await??)
 }
 
-pub(super) fn root_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || "Maka Host".into(),
-        |name| name.to_string_lossy().into_owned(),
-    )
-}
-
 pub(super) async fn join(owner: RootOwner, request: JoinServer) -> Result<JoinedServer, HostError> {
     let identity = identity(&owner).await?;
     let (membership, device_token) = enroll(&owner, &identity, request).await?;
@@ -344,9 +337,7 @@ pub(crate) async fn enroll(
             return Err("this State Root has already joined a different Maka Server".into());
         }
     }
-    let name = request
-        .name
-        .unwrap_or_else(|| root_name(owner.canonical_path()));
+    let name = request.name.unwrap_or_else(default_host_name);
     let companion_device = request.companion_device.map(|dev| DeviceJoinRequest {
         peer_id: dev.peer_id,
         display_name: dev.display_name,
@@ -409,11 +400,7 @@ pub(super) async fn join_local(
         return Ok(owner);
     }
     let joined = server
-        .join_local_host(
-            &identity,
-            root_id.clone(),
-            root_name(owner.canonical_path()),
-        )
+        .join_local_host(&identity, root_id.clone(), default_host_name())
         .await?;
     let mut membership =
         Membership::from_enrollment(root_id, peer_id.try_into()?, server_url, trust, joined);
@@ -439,7 +426,7 @@ pub(crate) async fn enroll_builtin_local(
     let root_id: RegisteredRootId = owner.root_id().parse()?;
     let peer_id = identity.public_key().to_string();
     let joined = server
-        .join_local_host(identity, root_id.clone(), root_name(owner.canonical_path()))
+        .join_local_host(identity, root_id.clone(), default_host_name())
         .await?;
     let mut membership = Membership::from_enrollment(
         root_id,

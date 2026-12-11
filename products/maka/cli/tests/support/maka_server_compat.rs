@@ -453,6 +453,128 @@ async fn verify_builtin_reopen(
         .expect("reopened builtin-server Host cleanup");
 }
 
+async fn verify_v5_default_host_name_repair() {
+    let temp = tempfile::tempdir().unwrap();
+    let state_dir = temp.path().join("maka-server-v5");
+    let (server, client, _pin) =
+        start(&state_dir, Some(ADMIN.into()), ([127, 0, 0, 1], 0).into()).await;
+
+    let legacy_invite = client
+        .invite(
+            ADMIN,
+            &InviteRequest {
+                role: InviteRole::Host,
+                label: Some("Compat Legacy Host".into()),
+                ttl_secs: 60,
+                max_uses: 1,
+                control: true,
+            },
+        )
+        .await
+        .unwrap();
+    let legacy_host_id = DeviceIdentity::generate().unwrap();
+    let legacy_dev_id = DeviceIdentity::generate().unwrap();
+    let legacy_root_id: RegisteredRootId = "b".repeat(64).parse().unwrap();
+    let legacy_dev_req = maka_remote_transport::maka_server::device_join_request(
+        &legacy_invite.token,
+        &legacy_dev_id,
+        "Compat Legacy Mac".into(),
+    )
+    .unwrap();
+    client
+        .join_host_with_device(
+            &legacy_invite.token,
+            &legacy_host_id,
+            legacy_root_id.clone(),
+            "host".into(),
+            Some(legacy_dev_req),
+        )
+        .await
+        .unwrap();
+
+    let custom_invite = client
+        .invite(
+            ADMIN,
+            &InviteRequest {
+                role: InviteRole::Host,
+                label: Some("Compat Custom Host".into()),
+                ttl_secs: 60,
+                max_uses: 1,
+                control: true,
+            },
+        )
+        .await
+        .unwrap();
+    let custom_host_id = DeviceIdentity::generate().unwrap();
+    let custom_dev_id = DeviceIdentity::generate().unwrap();
+    let custom_root_id: RegisteredRootId = "c".repeat(64).parse().unwrap();
+    let custom_dev_req = maka_remote_transport::maka_server::device_join_request(
+        &custom_invite.token,
+        &custom_dev_id,
+        "Compat Custom Mac".into(),
+    )
+    .unwrap();
+    client
+        .join_host_with_device(
+            &custom_invite.token,
+            &custom_host_id,
+            custom_root_id.clone(),
+            "Compat Custom Host".into(),
+            Some(custom_dev_req),
+        )
+        .await
+        .unwrap();
+
+    let before = client.directory(ADMIN).await.unwrap();
+    let rev_before = before.directory_revision;
+    let custom_rev_before = before
+        .hosts
+        .iter()
+        .find(|h| h.root_id == custom_root_id)
+        .expect("custom host before reopen")
+        .revision;
+    server.shutdown().await.unwrap();
+
+    // Roll back only the v6 ledger row so cold reopen executes migration 0006 through MakaServer::bind.
+    let db_path = state_dir.join("server.sqlite");
+    tokio::task::spawn_blocking(move || {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        let deleted = conn
+            .execute("DELETE FROM _sqlx_migrations WHERE version = 6", [])
+            .unwrap();
+        assert_eq!(
+            deleted, 1,
+            "expected migration 0006 in ledger before rollback"
+        );
+    })
+    .await
+    .unwrap();
+
+    let (reopened, reopened_client, _pin) =
+        start(&state_dir, None, ([127, 0, 0, 1], 0).into()).await;
+    let after = reopened_client.directory(ADMIN).await.unwrap();
+    assert_eq!(
+        after.directory_revision,
+        rev_before + 1,
+        "cold reopen must advance directory_revision when migration 0006 repairs legacy host names"
+    );
+    let legacy_after = after
+        .hosts
+        .iter()
+        .find(|h| h.root_id == legacy_root_id)
+        .expect("legacy host after migration 0006");
+    assert_eq!(legacy_after.display_name, "Compat Legacy Mac");
+    assert_eq!(legacy_after.revision, rev_before + 1);
+    let custom_after = after
+        .hosts
+        .iter()
+        .find(|h| h.root_id == custom_root_id)
+        .expect("custom host after migration 0006");
+    assert_eq!(custom_after.display_name, "Compat Custom Host");
+    assert_eq!(custom_after.revision, custom_rev_before);
+    reopened.shutdown().await.unwrap();
+}
+
 pub(super) async fn reopen(
     bin: &Path,
     capsule_dir: &Path,
@@ -462,6 +584,7 @@ pub(super) async fn reopen(
     if let Some(builtin) = &fixture.builtin_server {
         verify_builtin_reopen(bin, capsule_dir, dirs, builtin).await;
     }
+    verify_v5_default_host_name_repair().await;
     let membership = tokio::fs::read(dirs.root.join("maka-server.json"))
         .await
         .unwrap();
