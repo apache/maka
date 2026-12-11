@@ -359,14 +359,46 @@ pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolut
             native.push(path);
         }
     };
+    let mut add_candidates = |base: PathBuf| {
+        #[cfg(windows)]
+        {
+            let explicit_windows_ext = base.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("exe")
+                    || ext.eq_ignore_ascii_case("cmd")
+                    || ext.eq_ignore_ascii_case("bat")
+                    || ext.eq_ignore_ascii_case("com")
+            });
+            if explicit_windows_ext {
+                candidate(base);
+            } else {
+                // Append instead of with_extension so dotted names (e.g. agent.v2) keep their suffix,
+                // and skip extensionless npm shell shims so .cmd resolves as UnsupportedBatch.
+                for extension in [".exe", ".cmd", ".bat"] {
+                    let mut raw = base.as_os_str().to_owned();
+                    raw.push(extension);
+                    candidate(PathBuf::from(raw));
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            candidate(base);
+        }
+    };
     if executable.is_absolute() {
-        candidate(executable.to_owned());
+        add_candidates(executable.to_owned());
     } else if executable.components().count() > 1 {
-        candidate(std::path::Path::new(cwd).join(executable));
+        add_candidates(std::path::Path::new(cwd).join(executable));
     } else {
-        let Some(search) = config
+        #[cfg(windows)]
+        let configured_path = config
             .env
-            .get("PATH")
+            .iter()
+            .rfind(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| value);
+        #[cfg(not(windows))]
+        let configured_path = config.env.get("PATH");
+        let Some(search) = configured_path
             .map(std::ffi::OsString::from)
             .or_else(|| std::env::var_os("PATH"))
         else {
@@ -378,15 +410,7 @@ pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolut
             } else {
                 std::path::Path::new(cwd).join(directory)
             };
-            #[cfg(windows)]
-            if executable.extension().is_none() {
-                // Match Windows executable lookup, not npm's extensionless shell wrapper.
-                for extension in ["exe", "cmd", "bat"] {
-                    candidate(directory.join(executable).with_extension(extension));
-                }
-                continue;
-            }
-            candidate(directory.join(executable));
+            add_candidates(directory.join(executable));
         }
     }
     resolve_paths(config, native, batch).await
@@ -1603,4 +1627,67 @@ pub(super) fn string<'a>(value: &'a Value, pointer: &str) -> Result<&'a str, Err
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty())
         .ok_or_else(|| Error::Invalid(format!("Native response missing {pointer}")))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn command(executable: &str, env: BTreeMap<String, String>) -> NativeCommand {
+        NativeCommand {
+            executable: executable.into(),
+            args: Vec::new(),
+            env,
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_handles_windows_path_casing_dotted_names_and_explicit_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("tool.exe"), b"").unwrap();
+        std::fs::write(bin.join("agent.v2.exe"), b"").unwrap();
+        std::fs::write(bin.join("shim"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(bin.join("shim.cmd"), b"@echo off\r\n").unwrap();
+
+        let cwd = dir.path().to_str().unwrap();
+        let path_env = BTreeMap::from([("Path".to_owned(), bin.to_str().unwrap().to_owned())]);
+
+        let tool = command("tool", path_env.clone());
+        let resolved = resolve(&tool, cwd).await.require().unwrap();
+        assert_eq!(resolved.executable, bin.join("tool.exe"));
+
+        let empty_dir = dir.path().join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let last_wins_env = BTreeMap::from([
+            ("PATH".to_owned(), empty_dir.to_str().unwrap().to_owned()),
+            ("Path".to_owned(), bin.to_str().unwrap().to_owned()),
+        ]);
+        let last_wins = command("tool", last_wins_env);
+        let resolved = resolve(&last_wins, cwd).await.require().unwrap();
+        assert_eq!(resolved.executable, bin.join("tool.exe"));
+
+        let dotted = command("agent.v2", path_env.clone());
+        let resolved = resolve(&dotted, cwd).await.require().unwrap();
+        assert_eq!(resolved.executable, bin.join("agent.v2.exe"));
+
+        let abs = command(bin.join("tool").to_str().unwrap(), BTreeMap::new());
+        let resolved = resolve(&abs, cwd).await.require().unwrap();
+        assert_eq!(resolved.executable, bin.join("tool.exe"));
+
+        let rel = command(r"bin\tool", BTreeMap::new());
+        let resolved = resolve(&rel, cwd).await.require().unwrap();
+        assert_eq!(
+            resolved.executable,
+            PathBuf::from(cwd).join(r"bin\tool.exe")
+        );
+
+        let batch = command(r"bin\shim", BTreeMap::new());
+        assert!(matches!(
+            resolve(&batch, cwd).await,
+            Resolution::UnsupportedBatch
+        ));
+    }
 }

@@ -343,8 +343,10 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
             <SettingsRow
               label={tr('Prompt templates')}
               description={
-                promptTemplates.templates().length > 0
-                  ? tr('promptTemplates.count', { count: promptTemplates.templates().length })
+                promptTemplates.templates(owner.rootId).length > 0
+                  ? tr('promptTemplates.count', {
+                      count: promptTemplates.templates(owner.rootId).length,
+                    })
                   : tr('Reusable / shortcuts for the composer.')
               }
               accessibilityLabel={tr('Manage prompt templates')}

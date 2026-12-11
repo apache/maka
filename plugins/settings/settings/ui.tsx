@@ -487,7 +487,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               return composerToolbar.supported;
             return true;
           }),
-          ...promptTemplates.templates().map((template) => ({
+          ...promptTemplates.templates(host.rootId).map((template) => ({
             id: `prompt-template:${template.id}`,
             title: template.title ? `/${template.name} · ${template.title}` : `/${template.name}`,
             keywords: [

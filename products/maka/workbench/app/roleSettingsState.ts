@@ -82,6 +82,7 @@ export type RoleNavigationIntent =
 
 // Independent UI bundles (Conversations & Settings) share role navigation & recents via window global.
 const ROLE_NAV_KEY = Symbol.for('maka.roleNavigation');
+const DEFAULT_ROLE_ROOT = '__default__';
 function createRecentRoleSignal() {
   return signal<string[]>([]);
 }
@@ -89,28 +90,42 @@ type SharedRoleNavigation = {
   pendingIntent: RoleNavigationIntent | null;
   recentOrder: ReturnType<typeof createRecentRoleSignal>;
 };
-const sharedRoleNav = ((globalThis as { [ROLE_NAV_KEY]?: SharedRoleNavigation })[ROLE_NAV_KEY] ??= {
-  pendingIntent: null,
-  recentOrder: createRecentRoleSignal(),
-});
+const sharedRoleNavs = ((globalThis as { [ROLE_NAV_KEY]?: Map<string, SharedRoleNavigation> })[
+  ROLE_NAV_KEY
+] ??= new Map<string, SharedRoleNavigation>());
 
-export function stageRoleNavigation(intent: RoleNavigationIntent): void {
-  sharedRoleNav.pendingIntent = intent;
+function roleNavFor(rootId?: string | null): SharedRoleNavigation {
+  const key = typeof rootId === 'string' && rootId.length > 0 ? rootId : DEFAULT_ROLE_ROOT;
+  let entry = sharedRoleNavs.get(key);
+  if (!entry) {
+    entry = {
+      pendingIntent: null,
+      recentOrder: createRecentRoleSignal(),
+    };
+    sharedRoleNavs.set(key, entry);
+  }
+  return entry;
 }
 
-export function takeRoleNavigation(): RoleNavigationIntent | null {
-  const next = sharedRoleNav.pendingIntent;
-  sharedRoleNav.pendingIntent = null;
+export function stageRoleNavigation(intent: RoleNavigationIntent, rootId?: string | null): void {
+  roleNavFor(rootId).pendingIntent = intent;
+}
+
+export function takeRoleNavigation(rootId?: string | null): RoleNavigationIntent | null {
+  const nav = roleNavFor(rootId);
+  const next = nav.pendingIntent;
+  nav.pendingIntent = null;
   return next;
 }
 
-export function rememberUsedRole(slug: string): void {
-  const next = [slug, ...sharedRoleNav.recentOrder().filter((item) => item !== slug)].slice(0, 6);
-  sharedRoleNav.recentOrder.set(next);
+export function rememberUsedRole(slug: string, rootId?: string | null): void {
+  const nav = roleNavFor(rootId);
+  const next = [slug, ...nav.recentOrder().filter((item) => item !== slug)].slice(0, 6);
+  nav.recentOrder.set(next);
 }
 
-export function recentRoleSlugs(): readonly string[] {
-  return sharedRoleNav.recentOrder();
+export function recentRoleSlugs(rootId?: string | null): readonly string[] {
+  return roleNavFor(rootId).recentOrder();
 }
 
 export function slugFromRoleName(name: string): string {
@@ -907,7 +922,7 @@ export function createRoleSettings(
     },
     activate: () => {
       active = true;
-      const intent = takeRoleNavigation();
+      const intent = takeRoleNavigation(host.rootId);
       if (intent) {
         if (intent.workspace && configurationWorkspace) {
           configurationWorkspace.workspace.set(intent.workspace);

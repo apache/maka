@@ -41,8 +41,8 @@ pub(super) fn rewrite_mapped(source: Source) -> Source {
 /// `source` and `written` the one in what is returned. The scan is there in
 /// the state it starts in, so what follows such a line is rewritten the
 /// same with or without the text before it.
-pub(super) fn rewrite_blanks(source: &str, blank: &mut dyn FnMut(usize, usize)) -> String {
-    rewrite_lines(Source::original(source), blank).to_string()
+pub(super) fn rewrite_blanks(source: Source, blank: &mut dyn FnMut(usize, usize)) -> Source {
+    rewrite_lines(source, blank)
 }
 
 fn rewrite_lines(source: Source, blank: &mut dyn FnMut(usize, usize)) -> Source {

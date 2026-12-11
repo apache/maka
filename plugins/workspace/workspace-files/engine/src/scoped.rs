@@ -38,6 +38,18 @@ mod directory;
 mod path;
 pub(crate) use directory::Directory;
 
+pub fn relative_to_captured<'a>(
+    absolute: &'a Path,
+    root: &Path,
+    directory: &Dir,
+) -> Option<&'a Path> {
+    path::relative_to(absolute, root, directory)
+}
+
+pub fn same_path_spelling(left: &Path, right: &Path) -> bool {
+    path::same_spelling(left, right)
+}
+
 struct Root {
     path: PathBuf,
     aliases: Vec<PathBuf>,
@@ -157,8 +169,13 @@ impl Authority {
 
     pub(crate) fn write_display_path(&self, path: &Path) -> Result<String, ToolError> {
         let absolute = path::resolve(&self.cwd, path)?;
+        if path::has_parent_dir(&absolute) {
+            return Err(failed("Write does not support parent (..) path components"));
+        }
         let normalized: PathBuf = absolute.components().collect();
-        dunce::simplified(&normalized)
+        let display = maka_sandbox::policy_path_from_resolved(&normalized)
+            .map_err(|error| failed(error.to_string()))?;
+        display
             .to_str()
             .map(str::to_owned)
             .ok_or_else(|| failed("Write path must be UTF-8"))
@@ -177,7 +194,7 @@ impl Authority {
         if let CapturedScope::Workspace(root) = &self.scope {
             // Ordinary workspace operations retain the selected directory even
             // across a rename. External paths are admitted by the same policy.
-            if let Ok(relative) = absolute.strip_prefix(&root.path) {
+            if let Some(relative) = path::relative_to(&absolute, &root.path, &root.dir) {
                 let parent = relative
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
@@ -217,17 +234,19 @@ impl Authority {
                 if let Some(policy) = &self.policy {
                     if read {
                         let normalized: PathBuf = absolute.components().collect();
-                        if !absolute.components().any(|c| c == Component::ParentDir)
-                            && !policy.access(dunce::simplified(&normalized)).can_read()
-                        {
-                            return Err(failed("filesystem policy denies Read access"));
+                        if !path::has_parent_dir(&absolute) {
+                            let policy_path = maka_sandbox::policy_path_from_resolved(&normalized)
+                                .map_err(|error| failed(error.to_string()))?;
+                            if !policy.access(&policy_path).can_read() {
+                                return Err(failed("filesystem policy denies Read access"));
+                            }
                         }
                         // Host-root capabilities reject absolute symlinks too.
                         // Resolve the spelling, then authorize and open the
                         // resolved path without following links again.
                         absolute = absolute.canonicalize().map_err(io_error)?;
                     } else if matches!(self.scope, CapturedScope::Workspace(_)) {
-                        if absolute.components().any(|c| c == Component::ParentDir) {
+                        if path::has_parent_dir(&absolute) {
                             return Err(failed(
                                 "Write does not support parent (..) path components",
                             ));

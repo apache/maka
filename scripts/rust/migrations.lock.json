@@ -445,6 +445,10 @@
       "platform/remote-transport/migrations/0005_host_liveness.sql": {
         "version": 5,
         "sha384": "3ffdb874e07f271fb8fedfedfe6bb57b922d32c582ae4b5c5d1f888cc6a350813ed84e1a16f7c2d956d1d68b23810d04"
+      },
+      "platform/remote-transport/migrations/0006_repair_default_host_display_name.sql": {
+        "version": 6,
+        "sha384": "110ae352726007ae28f42060c53296814dc7eb300fdcd2bb7209ba4cb54bb5a333acb25a95f291dc43534460e2d08c54"
       }
     }
   }
