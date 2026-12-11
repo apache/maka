@@ -260,6 +260,15 @@ import {
   sideTitle,
 } from '../../../../products/maka/workbench/app/sideQuestions';
 import {
+  canAskDraftQuotes as canAskDraftQuotesAt,
+  isRunningQuote as isRunningQuoteAt,
+  positionOfQuote as positionOfQuoteAt,
+  positionOfTurn as positionOfTurnAt,
+  quoteFromSession,
+  resolveDraftQuotesAnchor,
+  turnHasPosition as turnHasPositionAt,
+} from '../../../../products/maka/workbench/app/sideQuestionAnchors';
+import {
   MessageRow,
   type MessageViewState,
 } from '../../../../products/maka/workbench/app/MessageRow';
@@ -1260,44 +1269,14 @@ export function Conversation(props: ConversationProps) {
       rows().findIndex((row) => row.position && sameHistoryRow(row.position, position));
     return positions.reduce((best, next) => (at(best) >= at(next) ? best : next));
   };
-  const positionOfTurn = (turnId: string): HistoryRowAddress | null => {
-    if (turnId === runTurn()) return null;
-    const list = rows();
-    const body = list.findLast(
-      (row) => row.position && row.field === 'body' && row.turnId === turnId,
-    );
-    if (body?.position) return body.position;
-    const turn = historyRows().byTurn.get(turnId);
-    return turn?.findLast((row) => row.position)?.position ?? null;
-  };
-  const turnHasPosition = (turnId: string, anchor: HistoryRowAddress): boolean => {
-    const turn = historyRows().byTurn.get(turnId);
-    if (turn?.some((row) => row.position && sameHistoryRow(row.position, anchor))) return true;
-    const pos = positionOfTurn(turnId);
-    return pos !== null && sameHistoryRow(pos, anchor);
-  };
-  const positionOfQuote = (quote: QuoteRef): HistoryRowAddress | null => {
-    const running = runTurn();
-    const list = rows();
-    if (quote.sourceMessageId) {
-      const match = list.find(
-        (row) => row.position && row.messageId === quote.sourceMessageId && row.turnId !== running,
-      );
-      if (match?.position) return match.position;
-    }
-    if (quote.sourceTurnId) return positionOfTurn(quote.sourceTurnId);
-    return null;
-  };
-  const latestRowPosition = (): HistoryRowAddress | null => {
-    const running = runTurn();
-    const list = rows();
-    return (
-      list.findLast((row) => row.position && row.field === 'body' && row.turnId !== running)
-        ?.position ??
-      list.findLast((row) => row.position && row.turnId !== running)?.position ??
-      null
-    );
-  };
+  const positionOfTurn = (turnId: string): HistoryRowAddress | null =>
+    positionOfTurnAt(rows(), turnId, runTurn());
+  const turnHasPosition = (turnId: string, anchor: HistoryRowAddress): boolean =>
+    turnHasPositionAt(rows(), historyRows().byTurn, turnId, anchor);
+  const isRunningQuote = (quote: QuoteRef): boolean =>
+    isRunningQuoteAt(quote, sessionId, rows(), runTurn());
+  const positionOfQuote = (quote: QuoteRef): HistoryRowAddress | null =>
+    positionOfQuoteAt(quote, sessionId, rows(), runTurn());
   const buildBotQuote = (turnId: string, message: BotTranscriptMessage, text: string): QuoteRef => {
     const ref = quoteBotMessage(
       message,
@@ -1356,8 +1335,9 @@ export function Conversation(props: ConversationProps) {
     props.askBeside && !props.side
       ? {
           ask: (row: Row, passage: string | null) => {
-            if (!row.position) return false;
+            if (!row.position || row.turnId === runTurn()) return false;
             const currentQuotes = quotes();
+            if (currentQuotes.some(isRunningQuote)) return false;
             let combined = currentQuotes;
             if (passage && passage.trim()) {
               const here: QuoteRef = {
@@ -1381,20 +1361,16 @@ export function Conversation(props: ConversationProps) {
             askAbout(latestOf(positions), combined);
             return true;
           },
-          canAskDraftQuotes: () => {
-            const currentQuotes = quotes();
-            if (currentQuotes.length === 0) return false;
-            const hasQuoteAnchor = currentQuotes.some((quote) => positionOfQuote(quote) !== null);
-            return hasQuoteAnchor || latestRowPosition() !== null;
-          },
+          canAskDraftQuotes: () => canAskDraftQuotesAt(quotes(), sessionId, rows(), runTurn()),
           askDraftQuotes: () => {
             const currentQuotes = quotes();
-            if (currentQuotes.length === 0) return;
-            const positions = currentQuotes
-              .map(positionOfQuote)
-              .filter((pos): pos is HistoryRowAddress => pos !== null);
-            const fallback = latestRowPosition();
-            const anchor = positions.length > 0 ? latestOf(positions) : fallback;
+            const anchor = resolveDraftQuotesAnchor(
+              currentQuotes,
+              sessionId,
+              rows(),
+              runTurn(),
+              latestOf,
+            );
             if (anchor) askAbout(anchor, currentQuotes);
           },
           askBot: (turnId: string, message: BotTranscriptMessage, passage: string | null) => {
@@ -1402,6 +1378,7 @@ export function Conversation(props: ConversationProps) {
             const position = positionOfTurn(turnId);
             if (!position) return false;
             const currentQuotes = quotes();
+            if (currentQuotes.some(isRunningQuote)) return false;
             let combined = currentQuotes;
             if (passage && passage.trim()) {
               const here = buildBotQuote(turnId, message, passage);
@@ -6925,10 +6902,12 @@ export function Conversation(props: ConversationProps) {
                   const messageId = `bot/${message.sequence}`;
                   const draftList = quotes()
                     .map((quote, index) => ({ quote, index }))
-                    .filter(({ quote }) =>
-                      quote.sourceMessageId
-                        ? quote.sourceMessageId === messageId
-                        : !!quote.sourceTurnId && quote.sourceTurnId === initial.turnId,
+                    .filter(
+                      ({ quote }) =>
+                        quoteFromSession(quote, sessionId) &&
+                        (quote.sourceMessageId
+                          ? quote.sourceMessageId === messageId
+                          : !!quote.sourceTurnId && quote.sourceTurnId === initial.turnId),
                     )
                     .map(({ quote, index }) => ({
                       id: `draft-quote:${index}`,
@@ -7067,10 +7046,12 @@ export function Conversation(props: ConversationProps) {
                   : [];
                 const draftList = quotes()
                   .map((quote, index) => ({ quote, index }))
-                  .filter(({ quote }) =>
-                    quote.sourceMessageId
-                      ? row.messageId === quote.sourceMessageId
-                      : !!quote.sourceTurnId && row.turnId === quote.sourceTurnId,
+                  .filter(
+                    ({ quote }) =>
+                      quoteFromSession(quote, sessionId) &&
+                      (quote.sourceMessageId
+                        ? row.messageId === quote.sourceMessageId
+                        : !!quote.sourceTurnId && row.turnId === quote.sourceTurnId),
                   )
                   .map(({ quote, index }) => ({
                     id: `draft-quote:${index}`,

@@ -38,6 +38,9 @@ import { FinalActions } from '../../app/FinalActions';
 import { RoomMessageRow } from '../../app/RoomMessageRow';
 import { BotReply } from '../../app/BotReply';
 import { SideNotes } from '../../app/SideQuestionCard';
+import { canAskDraftQuotes, resolveDraftQuotesAnchor } from '../../app/sideQuestionAnchors';
+import { DraftQuotes } from '../../../../../plugins/agent/composer/ui/DraftQuotes';
+import type { QuoteRef } from '../../../../../packages/plugin-sdk/src/index.js';
 import { resolveHistoryRowExportMessage } from '../../app/MessageExportMenu';
 import { Button } from '../../app/ui';
 import {
@@ -268,6 +271,21 @@ mount(() => {
   const botScrollTick = signal(0);
   const botActionState = signal('idle');
   const botOpenedSide = signal('none');
+  const botDraftQuotes = signal<QuoteRef[]>([]);
+  const botAnchorRows = [
+    {
+      position: { kind: 'live' as const, sequence: 1, fact: 'bf1', itemIndex: 0 },
+      field: 'body',
+      turnId: 't0',
+      messageId: 'u0',
+    },
+    {
+      position: { kind: 'live' as const, sequence: 2, fact: 'bf2', itemIndex: 0 },
+      field: 'tool_result',
+      turnId: 't1',
+      messageId: 'b1',
+    },
+  ];
   const botSideQuestions = [
     {
       id: 'side-matched',
@@ -771,8 +789,21 @@ mount(() => {
             messages={() => botMessages}
             userScroll={() => {}}
             openLink={async () => {}}
-            quote={(_message, text) => {
+            quote={(message, text) => {
               botActionState.set(`quote:${text.trim()}`);
+              botDraftQuotes.set([
+                {
+                  text,
+                  sourceMessageId: `bot/${message.sequence}`,
+                  sourceTurnId: message.turnId,
+                  source: {
+                    sessionId: 's1',
+                    sessionName: 'Bot',
+                    capturedAt: 1000,
+                    truncated: false,
+                  },
+                },
+              ]);
               return true;
             }}
             comment={(_message, text) => {
@@ -815,6 +846,34 @@ mount(() => {
             )}
             scrollTick={botScrollTick}
             multiSelect={batchExport.selection}
+          />
+          <DraftQuotes
+            owner={{
+              quotes: botDraftQuotes,
+              editable: () => true,
+              removeQuote: (index) =>
+                botDraftQuotes.set(botDraftQuotes().filter((_, i) => i !== index)),
+              setQuoteNote: () => true,
+              canAskSideWithQuotes: () =>
+                canAskDraftQuotes(
+                  botDraftQuotes(),
+                  's1',
+                  botAnchorRows,
+                  botActiveTurn() ? 't1' : null,
+                ),
+              askSideWithQuotes: () => {
+                const anchor = resolveDraftQuotesAnchor(
+                  botDraftQuotes(),
+                  's1',
+                  botAnchorRows,
+                  botActiveTurn() ? 't1' : null,
+                  (positions) => positions.at(-1)!,
+                );
+                if (anchor && anchor.kind === 'live')
+                  botActionState.set(`draft-ask:${anchor.fact}`);
+              },
+            }}
+            focusEditor={() => primaryInput?.focus()}
           />
           <MessageSelectionBar controller={batchExport} />
           <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>

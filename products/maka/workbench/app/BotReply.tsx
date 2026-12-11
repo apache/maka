@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, platform, signal, Text, View, type JSX } from 'nsh';
+import { cleanup, computed, effect, platform, signal, Text, untracked, View, type JSX } from 'nsh';
 import { ContextMenu, MenuItem, TextView } from 'nsh/base';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { MarkdownImageView } from './MarkdownImage';
@@ -85,9 +85,13 @@ export function BotReply(props: {
 }) {
   const marked = signal<ReadonlySet<string>>(new Set());
   const segmentMatches = new Map<string, readonly string[]>();
+  const sameIds = (a: readonly string[] | undefined, b: readonly string[]) =>
+    (a?.length ?? 0) === b.length && b.every((id, index) => a?.[index] === id);
   const reportMatches = () => {
     const matched = new Set<string>();
     for (const ids of segmentMatches.values()) for (const id of ids) matched.add(id);
+    const prev = untracked(marked);
+    if (matched.size === prev.size && [...matched].every((id) => prev.has(id))) return;
     marked.set(matched);
   };
   const recordLabel = () => {
@@ -166,8 +170,7 @@ export function BotReply(props: {
           const runAskBeside = (selected: string | null) => {
             if (!props.askBeside) return;
             const passage = selected?.trim() ? selected! : null;
-            props.askBeside(message(), passage);
-            selection.clear();
+            if (props.askBeside(message(), passage) !== false) selection.clear();
           };
           const quotePress = selection.bindPress(runQuote);
           const askPress = selection.bindPress(runAskBeside);
@@ -237,8 +240,14 @@ export function BotReply(props: {
                                   }))}
                                   onMarkPress={({ id }) => props.openSide?.(id)}
                                   onMarksMatch={({ ids }) => {
-                                    if (ids.length > 0) segmentMatches.set(matchKey, ids);
-                                    else segmentMatches.delete(matchKey);
+                                    const prev = segmentMatches.get(matchKey);
+                                    if (ids.length > 0) {
+                                      if (sameIds(prev, ids)) return;
+                                      segmentMatches.set(matchKey, ids);
+                                    } else {
+                                      if (prev === undefined) return;
+                                      segmentMatches.delete(matchKey);
+                                    }
                                     reportMatches();
                                   }}
                                   renderCustom={(node) =>
@@ -535,7 +544,7 @@ export function BotReply(props: {
                   />
                 </View>
               </If>
-              <If when={!props.metrics && platform.idiom !== 'terminal'}>
+              <If when={platform.idiom !== 'terminal'}>
                 <SelectionToolbar
                   selection={selection}
                   onQuote={

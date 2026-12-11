@@ -1063,9 +1063,22 @@ mod tests {
             "SelectionToolbar must omit Ask beside during an active Bot turn"
         );
 
-        // Finishing the active turn restores Ask beside immediately.
+        // Quoting from the active Bot turn puts the quote into DraftQuotes, whose Ask beside
+        // button must stay hidden rather than falling back to the earlier finished turn t0.
+        app.press("role:button[Quote]").unwrap();
+        app.wait_for("role:button[Remove quote]").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Ask beside]").unwrap(),
+            "DraftQuotes Ask beside must stay disabled while quoting from an active Bot turn"
+        );
+
+        // Finishing the active turn restores Ask beside on both BotReply and DraftQuotes,
+        // and DraftQuotes Ask beside anchors to the newly finished turn t1 (fact bf2), not t0.
         app.press("role:button[Toggle bot active turn]").unwrap();
         app.wait_for("text:/active=false/").unwrap();
-        app.wait_for("role:button[Ask beside]").unwrap();
+        app.wait_for("role:button[Ask beside] >> nth=1").unwrap();
+        app.press("role:button[Ask beside] >> nth=1").unwrap();
+        app.wait_for("text:bot-side:draft-ask:bf2|opened=side-unmatched|active=false")
+            .unwrap();
     }
 }

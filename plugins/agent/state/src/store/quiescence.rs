@@ -20,7 +20,7 @@
 //! Read-only retirement preconditions over the existing transactional indexes.
 use super::*;
 use rusqlite::params;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionObligation {
@@ -230,24 +230,44 @@ pub fn unarchived_descendants_in_tx(
     prefix: &str,
     root_session: &str,
 ) -> Result<Vec<String>, StoreError> {
-    // Traverse both worker children (indexed by `session_catalog_children`) and
-    // tucked side questions (`Lineage::Branch` / `Lineage::Revision` with `side = 1`)
-    // in one breadth-first walk inside the current transaction.
+    // Load all tucked side-question edges (`side = 1`) for this prefix once up front so
+    // the BFS never rescans `agent_catalog_controls` per frontier node; worker children
+    // still probe `session_control` via the `session_catalog_children` expression index.
+    let mut side_stmt = c.prepare_cached(
+        "SELECT COALESCE(json_extract(k.lineage,'$.origin.parent_session_id'),json_extract(k.lineage,'$.branch.parent_session_id')),
+                s.id,
+                s.archived
+         FROM agent_catalog_controls k
+         CROSS JOIN session_control s ON s.id=k.session
+         CROSS JOIN session_creations c ON c.session_id=s.id AND c.ready=1 AND c.visible=1
+         WHERE k.lineage IS NOT NULL
+           AND COALESCE(json_extract(k.lineage,'$.origin.side'),json_extract(k.lineage,'$.branch.side'),0)=1
+           AND substr(s.id,1,length(?1))=?1
+           AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)",
+    )?;
+    let mut side_children: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+    let side_rows = side_stmt
+        .query_map(params![prefix], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)? != 0,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (parent_id, id, archived) in side_rows {
+        if let Some(parent_id) = parent_id {
+            side_children
+                .entry(parent_id)
+                .or_default()
+                .push((id, archived));
+        }
+    }
     let mut child_stmt = c.prepare_cached(
         "SELECT s.id, s.archived
          FROM session_control s
          CROSS JOIN session_creations c ON c.session_id=s.id AND c.ready=1 AND c.visible=1
          WHERE json_extract(s.configuration,'$.parentSessionId')=?2
-           AND substr(s.id,1,length(?1))=?1
-           AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)",
-    )?;
-    let mut side_stmt = c.prepare_cached(
-        "SELECT s.id, s.archived
-         FROM agent_catalog_controls k
-         CROSS JOIN session_control s ON s.id=k.session
-         CROSS JOIN session_creations c ON c.session_id=s.id AND c.ready=1 AND c.visible=1
-         WHERE COALESCE(json_extract(k.lineage,'$.origin.side'),json_extract(k.lineage,'$.branch.side'),0)=1
-           AND COALESCE(json_extract(k.lineage,'$.origin.parent_session_id'),json_extract(k.lineage,'$.branch.parent_session_id'))=?2
            AND substr(s.id,1,length(?1))=?1
            AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)",
     )?;
@@ -257,18 +277,26 @@ pub fn unarchived_descendants_in_tx(
     visited.insert(root_session.to_owned());
     frontier.push_back(root_session.to_owned());
     while let Some(parent) = frontier.pop_front() {
-        for stmt in [&mut child_stmt, &mut side_stmt] {
-            let rows = stmt
-                .query_map(params![prefix, parent.as_str()], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            for (id, archived) in rows {
+        let rows = child_stmt
+            .query_map(params![prefix, parent.as_str()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (id, archived) in rows {
+            if visited.insert(id.clone()) {
+                if !archived {
+                    unarchived.insert(id.clone());
+                }
+                frontier.push_back(id);
+            }
+        }
+        if let Some(sides) = side_children.get(&parent) {
+            for (id, archived) in sides {
                 if visited.insert(id.clone()) {
-                    if !archived {
+                    if !*archived {
                         unarchived.insert(id.clone());
                     }
-                    frontier.push_back(id);
+                    frontier.push_back(id.clone());
                 }
             }
         }
