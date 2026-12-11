@@ -29,6 +29,8 @@ use maka_agent_facts::{
     history_snapshot::{ImportedMessage, SnapshotId, SnapshotPosition},
 };
 pub(crate) use queries::TRANSCRIPT_CELL_SQL;
+#[cfg(test)]
+pub(crate) use queries::{FINAL_ATTEMPT_AT_SQL, TERMINATED_AT_SQL};
 use queries::{Latest, LivePositions, LiveToolPositions, RequestAt};
 use rusqlite::{OptionalExtension, params};
 use snapshot::{Snapshot, SnapshotSources, Source};

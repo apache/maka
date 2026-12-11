@@ -27,6 +27,24 @@ use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom};
 
+pub(crate) const HISTORY_HEAD_SQL: &str = "SELECT sequence,prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence<=? ORDER BY sequence DESC LIMIT 1";
+pub(crate) const HISTORY_ITEMS_SQL: &str = "
+        SELECT h.sequence,h.admission_sequence,h.step,h.attempt,f.schema_version,maka_content_bytes(b.payload,b.encoding),
+               b.content_sha256,h.prefix_digest,h.run,h.fact_id,h.kind,h.tool_use_id,
+               ns.owner,ns.session,s.owner,s.session,
+               (SELECT p.prefix_digest FROM agent_session_history p
+                WHERE p.namespace_id=h.namespace_id AND p.sequence<h.sequence
+                ORDER BY p.sequence DESC LIMIT 1)
+        FROM json_each(?1) ids
+        CROSS JOIN agent_session_history h ON h.sequence=ids.value
+        JOIN agent_facts f ON f.sequence=h.sequence
+        JOIN agent_namespaces ns ON ns.id=h.namespace_id
+        JOIN agent_run_specs s ON s.run=f.run
+        JOIN contents b ON b.id=f.body_content_id
+        WHERE h.namespace_id=?2 AND h.sequence<=?3";
+pub(crate) const HISTORY_LATEST_RUN_SQL: &str = "SELECT run FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='run_admitted' AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence<=? ORDER BY sequence DESC LIMIT 1";
+pub(crate) const RUNS_REPLAY_COVERED_REV_SQL: &str = "SELECT MAX(f.revision) FROM agent_session_history h JOIN agent_facts f ON f.sequence=h.sequence WHERE h.namespace_id=? AND h.run=? AND h.sequence<=?";
+
 pub(super) fn bind_u64(value: u64) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| invalid("SQLite integer exceeds signed 64-bit range"))
 }
@@ -324,11 +342,9 @@ pub(crate) fn capture(
     };
     let row: Option<(u64, String)> = match crate::namespace::find_id(c, &owner, &history.session)? {
         Some(ns_id) => c
-            .query_row(
-                "SELECT sequence,prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence<=? ORDER BY sequence DESC LIMIT 1",
-                params![ns_id, bind_u64(bound)?],
-                |r| Ok((read_u64(r, 0)?, read_prefix_digest(r, 1)?)),
-            )
+            .query_row(HISTORY_HEAD_SQL, params![ns_id, bind_u64(bound)?], |r| {
+                Ok((read_u64(r, 0)?, read_prefix_digest(r, 1)?))
+            })
             .optional()?,
         None => None,
     };
@@ -539,22 +555,7 @@ pub(super) fn window_items(
         return Ok(std::collections::BTreeMap::new());
     };
     let seed = seed(&history.owner, &history.session)?;
-    let mut statement = c.prepare_cached(
-        "
-        SELECT h.sequence,h.admission_sequence,h.step,h.attempt,f.schema_version,maka_content_bytes(b.payload,b.encoding),
-               b.content_sha256,h.prefix_digest,h.run,h.fact_id,h.kind,h.tool_use_id,
-               ns.owner,ns.session,s.owner,s.session,
-               (SELECT p.prefix_digest FROM agent_session_history p
-                WHERE p.namespace_id=h.namespace_id AND p.sequence<h.sequence
-                ORDER BY p.sequence DESC LIMIT 1)
-        FROM json_each(?1) ids
-        CROSS JOIN agent_session_history h ON h.sequence=ids.value
-        JOIN agent_facts f ON f.sequence=h.sequence
-        JOIN agent_namespaces ns ON ns.id=h.namespace_id
-        JOIN agent_run_specs s ON s.run=f.run
-        JOIN contents b ON b.id=f.body_content_id
-        WHERE h.namespace_id=?2 AND h.sequence<=?3",
-    )?;
+    let mut statement = c.prepare_cached(HISTORY_ITEMS_SQL)?;
     let mut rows = statement.query(params![
         serde_json::to_string(sequences)?,
         ns_id,
@@ -2091,7 +2092,13 @@ pub(super) fn latest(
     let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
         return Ok(None);
     };
-    let run:Option<String>=c.query_row("SELECT run FROM agent_session_history WHERE namespace_id=? AND kind='run_admitted' AND sequence<=? ORDER BY sequence DESC LIMIT 1",params![ns_id,bind_u64(cut.through_sequence)?],|r|r.get(0)).optional()?;
+    let run: Option<String> = c
+        .query_row(
+            HISTORY_LATEST_RUN_SQL,
+            params![ns_id, bind_u64(cut.through_sequence)?],
+            |r| r.get(0),
+        )
+        .optional()?;
     run.map(|run| run_source(c, history, identity(run)?))
         .transpose()
 }
@@ -2911,11 +2918,7 @@ pub(super) fn runs_replay_batch(
             Some(cov) if admission <= cov => {
                 let bound = cov.min(cut.through_sequence);
                 let run_str = run.to_string();
-                let mut stmt = c.prepare_cached(
-                    "SELECT MAX(f.revision) FROM agent_session_history h
-                     JOIN agent_facts f ON f.sequence=h.sequence
-                     WHERE h.namespace_id=? AND h.run=? AND h.sequence<=?",
-                )?;
+                let mut stmt = c.prepare_cached(RUNS_REPLAY_COVERED_REV_SQL)?;
                 let rev: Option<i64> =
                     stmt.query_row(params![ns_id, run_str, bind_u64(bound)?], |row| row.get(0))?;
                 match rev {

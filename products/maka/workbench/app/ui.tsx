@@ -903,6 +903,8 @@ export function ActionButton(props: {
         <Text
           style={{
             ...captionTextStyle,
+            flexShrink: 1,
+            minWidth: 0,
             lineHeight: terminal ? 16 : 20,
             fontWeight: primary() ? fontWeights.medium : undefined,
             color: fg(),

@@ -27,10 +27,21 @@ use nsh_platform_macos::{
 
 /// Only for a newly opened permission utility, never its parent workbench or a
 /// same-key focus: the user may have moved an existing utility deliberately.
-pub(crate) fn configure(window: &NSWindow) {
+pub(crate) fn configure(window: &NSWindow, workbench: Option<&NSWindow>) {
     window.setLevel(NSFloatingWindowLevel);
-    if let Some(screen) = NSScreen::mainScreen(window.mtm()).or_else(|| window.screen()) {
-        window.setFrame_display(corner(window.frame().size, screen.visibleFrame()), false);
+    let screen = workbench
+        .and_then(NSWindow::screen)
+        .or_else(|| NSScreen::mainScreen(window.mtm()))
+        .or_else(|| window.screen());
+    if let Some(screen) = screen {
+        let visible = screen.visibleFrame();
+        let size = fit(window.frame().size, visible);
+        let center = workbench.map_or(visible, NSWindow::frame).mid();
+        let origin = NSPoint::new(
+            (center.x - size.width / 2.).clamp(visible.min().x, visible.max().x - size.width),
+            (center.y - size.height / 2.).clamp(visible.min().y, visible.max().y - size.height),
+        );
+        window.setFrame_display(NSRect::new(origin, size), false);
     }
 }
 

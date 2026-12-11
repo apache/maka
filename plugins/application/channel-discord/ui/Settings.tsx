@@ -219,7 +219,7 @@ export function DiscordSettings(props: {
                   </If>
                   <SettingsButton
                     label={store.testing() ? t('form.testingButton') : t('form.testButton')}
-                    disabled={store.busy() || store.testing()}
+                    disabled={!store.canTestForm()}
                     onPress={() => void store.testConnection()}
                   />
                   <SettingsButton
