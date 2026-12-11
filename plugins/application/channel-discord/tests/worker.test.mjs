@@ -851,3 +851,90 @@ test('Transient submitInbound error does not close Gateway WS and pairing guide 
     await h.coordinator.cleanup();
   }
 });
+
+test('Inbound dedup skips replayed message IDs without caching backpressure, and cleanup settles immediately on hanging remote fetch', async () => {
+  let backpressuredOnce = false;
+  const h = createHarness({
+    onInbound: (input) => {
+      if (input.externalMessageId === 'm-bp' && !backpressuredOnce) {
+        backpressuredOnce = true;
+        return { outcome: 'backpressure' };
+      }
+      return { outcome: 'accepted', sequence: 1, feedbackStage: 'accepted' };
+    },
+  });
+
+  h.coordinator.start();
+  try {
+    await waitFor(() => h.wsServer.connections.length === 1);
+    const sock = h.wsServer.connections[0];
+    h.wsServer.pushJson(sock.socketId, {
+      op: 10,
+      d: { heartbeat_interval: 60_000 },
+      s: null,
+      t: null,
+    });
+    await waitFor(() => sock.sent.some((p) => p.op === 2));
+    h.wsServer.pushJson(sock.socketId, {
+      op: 0,
+      s: 1,
+      t: 'READY',
+      d: { user: { id: 'bot-999', username: 'MakaBot' }, session_id: 'sess-dedup' },
+    });
+    await waitFor(() => h.statuses.some((s) => s.status === 'connected'));
+
+    const dupPayload = {
+      op: 0,
+      s: 2,
+      t: 'MESSAGE_CREATE',
+      d: { id: 'm-dup', channel_id: 'dm-1', content: 'once', author: { id: 'u-1' } },
+    };
+    h.wsServer.pushJson(sock.socketId, dupPayload);
+    h.wsServer.pushJson(sock.socketId, { ...dupPayload, s: 3 });
+
+    const bpPayload = {
+      op: 0,
+      s: 4,
+      t: 'MESSAGE_CREATE',
+      d: { id: 'm-bp', channel_id: 'dm-1', content: 'retry me', author: { id: 'u-1' } },
+    };
+    h.wsServer.pushJson(sock.socketId, bpPayload);
+    h.wsServer.pushJson(sock.socketId, { ...bpPayload, s: 5 });
+
+    await waitFor(() => h.inbounds.filter((m) => m.externalMessageId === 'm-bp').length === 2);
+    assert.equal(h.inbounds.filter((m) => m.externalMessageId === 'm-dup').length, 1);
+  } finally {
+    await h.coordinator.cleanup();
+  }
+
+  let releaseFetch = () => {};
+  const hanging = createHarness({
+    onHttp: () =>
+      new Promise((resolve) => {
+        releaseFetch = () =>
+          resolve({ status: 500, ok: false, headers: {}, body: '{"message":"aborted"}' });
+      }),
+  });
+  hanging.coordinator.start();
+  let guardTimer = null;
+  try {
+    await waitFor(() => hanging.httpCalls.length === 1);
+    let settled = false;
+    await Promise.race([
+      hanging.coordinator.cleanup().then(() => {
+        settled = true;
+      }),
+      new Promise((_, reject) => {
+        guardTimer = setTimeout(
+          () => reject(new Error('cleanup blocked on hanging remote fetch')),
+          250,
+        );
+      }),
+    ]);
+    assert.equal(settled, true);
+  } finally {
+    if (guardTimer !== null) clearTimeout(guardTimer);
+    releaseFetch();
+    await hanging.coordinator.cleanup();
+  }
+});

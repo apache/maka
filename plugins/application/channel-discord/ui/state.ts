@@ -109,6 +109,7 @@ export interface DiscordSettingsStore {
   readonly chatScopeDraft: Signal<DiscordChatScope>;
   readonly confirmRemoveId: Signal<string | null>;
   isDirty(): boolean;
+  canTestForm(): boolean;
   discardDraft(): void;
   startEdit(account: DiscordChannelAccount): void;
   load(silent?: boolean): Promise<void>;
@@ -229,6 +230,32 @@ export function createDiscordSettingsStore(
       chatScopeDraft() !== baseScope ||
       botTokenDraft().trim().length > 0
     );
+  };
+
+  const canTestForm = (): boolean => {
+    if (busy() || testing()) return false;
+    const rawApiUrl = apiBaseUrlDraft().trim();
+    let normalizedDraftUrl: string = DEFAULT_DISCORD_API_BASE_URL;
+    if (rawApiUrl.length > 0) {
+      try {
+        normalizedDraftUrl = validateApiBaseUrl(rawApiUrl);
+      } catch {
+        return false;
+      }
+    }
+    if (botTokenDraft().trim().length > 0) return true;
+    const existing = findEditingAccount();
+    if (!existing || !existing.enabled || !existing.credentialConfigured) return false;
+    const savedRaw = accountApiBaseUrl(existing);
+    let normalizedSavedUrl: string = DEFAULT_DISCORD_API_BASE_URL;
+    if (savedRaw.length > 0) {
+      try {
+        normalizedSavedUrl = validateApiBaseUrl(savedRaw);
+      } catch {
+        return false;
+      }
+    }
+    return normalizedDraftUrl === normalizedSavedUrl;
   };
 
   const discardDraft = (): void => {
@@ -457,9 +484,10 @@ export function createDiscordSettingsStore(
       };
     } else {
       const rawApiUrl = apiBaseUrlDraft().trim();
+      let normalizedDraftUrl: string = DEFAULT_DISCORD_API_BASE_URL;
       if (rawApiUrl.length > 0) {
         try {
-          validateApiBaseUrl(rawApiUrl);
+          normalizedDraftUrl = validateApiBaseUrl(rawApiUrl);
         } catch {
           errorKey.set('error.invalidApiBaseUrl');
           return;
@@ -467,9 +495,25 @@ export function createDiscordSettingsStore(
       }
       const existing = findEditingAccount();
       const rawToken = botTokenDraft().trim();
-      if (!rawToken && (!existing || !existing.credentialConfigured)) {
-        errorKey.set('error.tokenRequired');
-        return;
+      if (!rawToken) {
+        if (!existing || !existing.enabled || !existing.credentialConfigured) {
+          errorKey.set('error.tokenRequired');
+          return;
+        }
+        const savedRaw = accountApiBaseUrl(existing);
+        let normalizedSavedUrl: string = DEFAULT_DISCORD_API_BASE_URL;
+        if (savedRaw.length > 0) {
+          try {
+            normalizedSavedUrl = validateApiBaseUrl(savedRaw);
+          } catch {
+            errorKey.set('error.invalidApiBaseUrl');
+            return;
+          }
+        }
+        if (normalizedDraftUrl !== normalizedSavedUrl) {
+          errorKey.set('error.tokenRequired');
+          return;
+        }
       }
       targetAccountId = existing?.id ?? null;
       usedStoredCredential = !rawToken && Boolean(existing?.credentialConfigured);
@@ -698,6 +742,7 @@ export function createDiscordSettingsStore(
     chatScopeDraft,
     confirmRemoveId,
     isDirty,
+    canTestForm,
     discardDraft,
     startEdit,
     load,

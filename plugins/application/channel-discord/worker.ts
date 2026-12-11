@@ -247,6 +247,7 @@ const DEFAULT_OPTIONS: ResolvedOptions = {
 const OUTBOX_PULL_LIMIT = 20;
 const MAX_TRACKED_OUTBOX_PROGRESS = 512;
 const MAX_TRACKED_THROTTLE_KEYS = 512;
+const MAX_SEEN_MESSAGE_IDS = 1024;
 
 export function computeBackoffMs(
   attempt: number,
@@ -272,11 +273,12 @@ function isFenced(result: { kind?: string; outcome?: string }): boolean {
 
 class SleepRegistry {
   private readonly pending = new Set<() => void>();
+  private closed = false;
 
   constructor(private readonly timers: RuntimeTimers) {}
 
   sleep(ms: number): Promise<void> {
-    if (ms <= 0) return Promise.resolve();
+    if (this.closed || ms <= 0) return Promise.resolve();
     return new Promise((resolve) => {
       let settled = false;
       const done = () => {
@@ -300,6 +302,11 @@ class SleepRegistry {
     for (const cancel of callbacks) {
       cancel();
     }
+  }
+
+  close(): void {
+    this.closed = true;
+    this.wakeAll();
   }
 }
 
@@ -351,6 +358,7 @@ export class DiscordAccountWorker {
   private readonly sentChunkProgress = new Map<number, number>();
   private readonly lastTypingSentAt = new Map<string, number>();
   private readonly lastPairingGuideAt = new Map<string, number>();
+  private readonly seenMessageIds = new Map<string, true>();
 
   private token: string | null = null;
   private parsedConfig: ParsedDiscordConfig | null = null;
@@ -403,8 +411,12 @@ export class DiscordAccountWorker {
     this.stopped = true;
     this.clearHeartbeatTimer();
     this.clearHelloTimer();
-    this.gatewaySleeps.wakeAll();
-    this.outboxSleeps.wakeAll();
+    this.sentChunkProgress.clear();
+    this.lastTypingSentAt.clear();
+    this.lastPairingGuideAt.clear();
+    this.seenMessageIds.clear();
+    this.gatewaySleeps.close();
+    this.outboxSleeps.close();
     const socketId = this.activeSocketId;
     this.activeSocketId = null;
     if (socketId !== null) {
@@ -930,6 +942,10 @@ export class DiscordAccountWorker {
     if (parsed.kind !== 'message') return;
 
     const msg = parsed.message;
+    if (this.seenMessageIds.has(msg.externalMessageId)) {
+      return;
+    }
+
     let admission: AdmissionResult;
     try {
       admission = await this.runtime.submitInbound({
@@ -948,6 +964,15 @@ export class DiscordAccountWorker {
 
     if (this.stopped || isFenced(admission)) {
       this.stop();
+      return;
+    }
+
+    if (admission.outcome !== 'backpressure') {
+      setBoundedMap(this.seenMessageIds, msg.externalMessageId, true, MAX_SEEN_MESSAGE_IDS);
+    }
+
+    if (admission.outcome === 'accepted') {
+      this.outboxSleeps.wakeAll();
       return;
     }
 
@@ -1306,17 +1331,20 @@ export class DiscordRuntimeCoordinator {
   }
 
   async cleanup(): Promise<void> {
+    if (this.closed) return;
     this.closed = true;
-    this.reconcileSleeps.wakeAll();
+    this.reconcileSleeps.close();
     const activeWorkers = [...this.workers.values()];
     this.workers.clear();
+    this.profiles.clear();
     for (const worker of activeWorkers) {
       worker.stop();
     }
-    await Promise.all([
-      ...activeWorkers.map((w) => w.waitForExit()),
-      this.reconcileLoopPromise ?? Promise.resolve(),
-    ]);
+    // Host-JS enforces a 5s close() timeout; workers parked on remote HTTP/WS I/O must not block shutdown.
+    if (this.reconcileLoopPromise) {
+      await this.reconcileLoopPromise;
+      this.reconcileLoopPromise = null;
+    }
   }
 
   accountProfiles(): DiscordAccountProfilesOutput {

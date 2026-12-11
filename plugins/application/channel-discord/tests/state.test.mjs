@@ -448,3 +448,64 @@ test('generateUuid falls back cleanly when crypto.randomUUID is unavailable (e.g
     Object.defineProperty(globalThis, 'crypto', { value: origCrypto, configurable: true });
   }
 });
+
+test('canTestForm guards blank token, disabled/unconfigured accounts, and endpoint changes', async () => {
+  const accounts = [DISCORD_ACC];
+  const discordQueries = [];
+  const settings = {
+    query: async () => ({
+      channels: accounts,
+      installations: [{ id: ['inst-1'], name: 'Main Assistant' }],
+    }),
+    mutation: async () => okReply({ kind: 'applied', revision: 3, generation: 3 }),
+  };
+  const discord = {
+    query: async (method, input) => {
+      discordQueries.push({ method, input });
+      if (method === 'accountProfiles') return { profiles: [] };
+      return { ok: true, botId: '999', username: 'MakaBot', globalName: null, discriminator: null };
+    },
+    mutation: async () => okReply({ activeAccounts: 1 }),
+  };
+  const host = {
+    settingsMutation: async () => okReply({ kind: 'applied', revision: 3, generation: 3 }),
+  };
+
+  const store = stateMod.createDiscordSettingsStore(settings, discord, host);
+  try {
+    await store.load(false);
+    assert.equal(store.canTestForm(), false);
+
+    const draftToken = ['synthetic', 'discord', 'token'].join('-');
+    store.botTokenDraft.set(draftToken);
+    assert.equal(store.canTestForm(), true);
+
+    store.startEdit(accounts[0]);
+    assert.equal(store.canTestForm(), true);
+
+    store.apiBaseUrlDraft.set('https://discord-proxy.example.com/api/v10');
+    assert.equal(store.canTestForm(), false);
+    const testsBefore = discordQueries.filter((q) => q.method === 'testConnection').length;
+    await store.testConnection();
+    assert.equal(store.errorKey(), 'error.tokenRequired');
+    assert.equal(discordQueries.filter((q) => q.method === 'testConnection').length, testsBefore);
+
+    store.botTokenDraft.set(draftToken);
+    assert.equal(store.canTestForm(), true);
+
+    accounts[0] = { ...DISCORD_ACC, enabled: false };
+    await store.load(true);
+    store.startEdit(accounts[0]);
+    assert.equal(store.canTestForm(), false);
+    await store.testConnection();
+    assert.equal(store.errorKey(), 'error.tokenRequired');
+    assert.equal(discordQueries.filter((q) => q.method === 'testConnection').length, testsBefore);
+
+    accounts[0] = { ...DISCORD_ACC, enabled: true, credentialConfigured: false };
+    await store.load(true);
+    store.startEdit(accounts[0]);
+    assert.equal(store.canTestForm(), false);
+  } finally {
+    store.dispose();
+  }
+});
