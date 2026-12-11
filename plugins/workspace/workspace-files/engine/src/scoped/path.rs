@@ -61,9 +61,10 @@ pub(super) fn resolve(cwd: &Path, input: &Path) -> Result<PathBuf, ToolError> {
         }
         if input.has_root() && !input.is_absolute() {
             let base = if has_parent_dir(input) {
-                dunce::simplified(cwd)
+                maka_sandbox::policy_path_from_resolved(cwd)
+                    .map_err(|error| failed(error.to_string()))?
             } else {
-                cwd
+                std::borrow::Cow::Borrowed(cwd)
             };
             let mut absolute = base.components().next().unwrap().as_os_str().to_owned();
             append_windows_components(&mut absolute, input);
@@ -80,9 +81,10 @@ pub(super) fn resolve(cwd: &Path, input: &Path) -> Result<PathBuf, ToolError> {
             return Ok(input.components().collect());
         }
         let base = if has_parent_dir(input) {
-            dunce::simplified(cwd)
+            maka_sandbox::policy_path_from_resolved(cwd)
+                .map_err(|error| failed(error.to_string()))?
         } else {
-            cwd
+            std::borrow::Cow::Borrowed(cwd)
         };
         let mut absolute = base.as_os_str().to_owned();
         append_windows_components(&mut absolute, input);
@@ -93,7 +95,6 @@ pub(super) fn resolve(cwd: &Path, input: &Path) -> Result<PathBuf, ToolError> {
         if input.is_absolute() {
             return Ok(input.to_owned());
         }
-        // PathBuf::push normalizes parent components for verbatim Windows paths.
         // Retain the requested components for capability lookup and mutation checks.
         let mut absolute = cwd.as_os_str().to_owned();
         absolute.push(std::path::MAIN_SEPARATOR_STR);
@@ -129,7 +130,9 @@ fn append_windows_components(base: &mut std::ffi::OsString, input: &Path) {
     use std::path::Component;
     for component in input.components() {
         match component {
-            Component::Prefix(prefix) => base.push(prefix.as_os_str()),
+            Component::Prefix(_) => {
+                unreachable!("append_windows_components expects relative or root-relative paths")
+            }
             Component::RootDir => {
                 if !base.as_encoded_bytes().ends_with(b"\\") {
                     base.push("\\");
@@ -167,24 +170,16 @@ pub(super) fn relative_to<'a>(
     root: &Path,
     directory: &cap_std::fs::Dir,
 ) -> Option<&'a Path> {
-    use std::path::{Component, Prefix};
+    use std::path::Component;
     let mut remaining = absolute.components();
     let mut verify_alias = false;
     for expected in root.components() {
         let actual = remaining.next()?;
         verify_alias |= actual != expected;
         let equal = match (actual, expected) {
-            (Component::Prefix(a), Component::Prefix(b)) => match (a.kind(), b.kind()) {
-                (
-                    Prefix::Disk(a) | Prefix::VerbatimDisk(a),
-                    Prefix::Disk(b) | Prefix::VerbatimDisk(b),
-                ) => a.eq_ignore_ascii_case(&b),
-                (
-                    Prefix::UNC(a, x) | Prefix::VerbatimUNC(a, x),
-                    Prefix::UNC(b, y) | Prefix::VerbatimUNC(b, y),
-                ) => ordinal_equal(a, b) && ordinal_equal(x, y),
-                _ => actual == expected,
-            },
+            (Component::Prefix(a), Component::Prefix(b)) => {
+                windows_prefix_equal(a.kind(), b.kind())
+            }
             (Component::Normal(a), Component::Normal(b)) => ordinal_equal(a, b),
             _ => actual == expected,
         };
@@ -233,6 +228,21 @@ fn ordinal_equal(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn windows_prefix_equal(left: std::path::Prefix<'_>, right: std::path::Prefix<'_>) -> bool {
+    use std::path::Prefix;
+    match (left, right) {
+        (Prefix::Disk(a) | Prefix::VerbatimDisk(a), Prefix::Disk(b) | Prefix::VerbatimDisk(b)) => {
+            a.eq_ignore_ascii_case(&b)
+        }
+        (
+            Prefix::UNC(a, x) | Prefix::VerbatimUNC(a, x),
+            Prefix::UNC(b, y) | Prefix::VerbatimUNC(b, y),
+        ) => ordinal_equal(a, b) && ordinal_equal(x, y),
+        _ => left == right,
+    }
+}
+
 pub(super) fn same_spelling(left: &Path, right: &Path) -> bool {
     #[cfg(not(windows))]
     {
@@ -245,6 +255,11 @@ pub(super) fn same_spelling(left: &Path, right: &Path) -> bool {
         let mut right = right.components();
         loop {
             match (left.next(), right.next()) {
+                (Some(Component::Prefix(a)), Some(Component::Prefix(b))) => {
+                    if !windows_prefix_equal(a.kind(), b.kind()) {
+                        return false;
+                    }
+                }
                 (Some(Component::Normal(a)), Some(Component::Normal(b))) => {
                     if !ordinal_equal(a, b) {
                         return false;

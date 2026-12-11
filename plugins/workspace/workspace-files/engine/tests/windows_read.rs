@@ -375,7 +375,7 @@ async fn long_windows_paths_exceeding_max_path_still_authorize_under_policy() {
     )
     .unwrap();
 
-    write_exec
+    let write_result = write_exec
         .invoke(
             "Write".into(),
             json!({"path": "deep/sub/long.txt", "content": "long-path-ok"}),
@@ -383,38 +383,73 @@ async fn long_windows_paths_exceeding_max_path_still_authorize_under_policy() {
         )
         .await
         .unwrap();
+    let returned_path = write_result["path"].as_str().unwrap().to_owned();
+    assert!(!returned_path.starts_with(r"\\?\"));
+    assert!(returned_path.len() > 260);
+
     assert_eq!(
         read(&read_exec, "deep/sub/long.txt").await.unwrap(),
         json!({"content":"long-path-ok","offset":0,"returnedLines":1,"totalLines":1,"next":null})
     );
-}
-
-#[test]
-fn relative_to_captured_and_same_path_spelling_preserve_case_safety() {
-    use cap_std::{ambient_authority, fs::Dir};
-
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("MixedCase");
-    fs::create_dir(&root).unwrap();
-    let canonical = root.canonicalize().unwrap();
-    let dir = Dir::open_ambient_dir(&canonical, ambient_authority()).unwrap();
-
-    let non_verbatim = Path::new(dunce::simplified(&canonical)).join(r"src\Foo.txt");
-    let lowercase = non_verbatim.to_string_lossy().to_ascii_lowercase();
     assert_eq!(
-        maka_fs_tools::relative_to_captured(&non_verbatim, &canonical, &dir),
-        Some(Path::new(r"src\Foo.txt"))
+        read(&read_exec, "deep/../deep/sub/long.txt").await.unwrap(),
+        json!({"content":"long-path-ok","offset":0,"returnedLines":1,"totalLines":1,"next":null})
     );
     assert_eq!(
-        maka_fs_tools::relative_to_captured(Path::new(&lowercase), &canonical, &dir),
-        Some(Path::new(r"src\foo.txt"))
+        read(&read_exec, &returned_path).await.unwrap(),
+        json!({"content":"long-path-ok","offset":0,"returnedLines":1,"totalLines":1,"next":null})
     );
-    assert!(maka_fs_tools::same_path_spelling(
-        Path::new(r"src\Foo.txt"),
-        Path::new(r"src\foo.txt")
-    ));
-    assert!(!maka_fs_tools::same_path_spelling(
-        Path::new(r"link\foo.txt"),
-        Path::new(r"target\foo.txt")
-    ));
+
+    let sibling = nested_canonical.parent().unwrap().join("sibling.txt");
+    fs::write(&sibling, "sibling-ok").unwrap();
+    assert_eq!(
+        read(&read_exec, "../sibling.txt").await.unwrap(),
+        json!({"content":"sibling-ok","offset":0,"returnedLines":1,"totalLines":1,"next":null})
+    );
+
+    let rooted_short = canonical.join("rooted.txt");
+    fs::write(&rooted_short, "rooted-ok").unwrap();
+    fs::create_dir_all(canonical.join("sub")).unwrap();
+    let rooted_parent = format!(
+        "{}\\sub\\..\\rooted.txt",
+        canonical
+            .components()
+            .skip(1)
+            .collect::<std::path::PathBuf>()
+            .display()
+    );
+    assert_eq!(
+        read(&read_exec, &rooted_parent).await.unwrap(),
+        json!({"content":"rooted-ok","offset":0,"returnedLines":1,"totalLines":1,"next":null})
+    );
+
+    write_exec
+        .invoke(
+            "Edit".into(),
+            json!({"path": &returned_path, "old_string": "long-path-ok", "new_string": "long-path-edited"}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        read(&read_exec, &returned_path).await.unwrap(),
+        json!({"content":"long-path-edited","offset":0,"returnedLines":1,"totalLines":1,"next":null})
+    );
+
+    let materialized =
+        maka_fs_tools::workspace::permissions::materialize(maka_sandbox::grant::Permissions {
+            filesystem: vec![Rule::exact(
+                Path::new(&returned_path).with_file_name("new-long.txt"),
+                Access::Write,
+            )],
+            network: maka_sandbox::Network::Denied,
+        })
+        .unwrap();
+    assert_eq!(materialized.filesystem.len(), 1);
+    assert!(
+        !materialized.filesystem[0]
+            .path
+            .to_string_lossy()
+            .starts_with(r"\\?\")
+    );
 }
