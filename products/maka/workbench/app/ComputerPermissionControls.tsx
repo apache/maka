@@ -16,76 +16,12 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { Text, View, type ViewRef } from 'nsh';
-import {
-  Button,
-  actionFocusStyle,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  controlStyle,
-  focusRingColor,
-  layered,
-  lineWidth,
-  fontWeights,
-} from './ui';
+import { Text, View } from 'nsh';
+import { C, captionTextStyle, fontWeights, inputTextStyle, lineWidth } from './ui';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 
-/** Setup actions share the workbench's control geometry and an inset keyboard focus ring. */
-export function PermissionButton(props: {
-  label: string;
-  primary?: boolean;
-  disabled?: boolean;
-  onPress(): void;
-  buttonRef?: (node: ViewRef) => void;
-}) {
-  return (
-    <Button
-      ref={props.buttonRef}
-      accessibilityLabel={props.label}
-      disabled={props.disabled}
-      onPress={props.onPress}
-      style={{
-        ...controlStyle(),
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        backgroundColor: props.primary ? C.action : C.surface,
-      }}
-      hoverStyle={{ backgroundColor: props.primary ? C.actionHover : layered(C.surface, 'hover') }}
-      activeStyle={{
-        backgroundColor: props.primary ? C.actionHover : layered(C.surface, 'press'),
-        opacity: 0.8,
-      }}
-      focusStyle={
-        props.primary
-          ? actionFocusStyle()
-          : {
-              outlineStyle: 'solid',
-              outlineWidth: 2,
-              outlineOffset: -2,
-              outlineColor: focusRingColor(),
-              borderColor: C.accent,
-            }
-      }
-      disabledStyle={controlDisabledStyle}
-    >
-      <Text
-        style={{
-          ...bodyTextStyle,
-          color: props.primary ? C.onAction : C.text,
-          fontWeight: props.primary ? fontWeights.medium : fontWeights.regular,
-        }}
-      >
-        {props.label}
-      </Text>
-    </Button>
-  );
-}
-
-/** One stable status lane: a check is always paired with text, never color alone. */
 export function PermissionRow(props: {
   name: string;
   purpose: string;
@@ -96,27 +32,25 @@ export function PermissionRow(props: {
 }) {
   return (
     <View
-      class="flex-row gap-3 py-4"
-      style={{ borderBottomWidth: 1, borderBottomColor: C.lineSoft }}
+      class="flex-row gap-3 py-2"
+      style={
+        props.index > 0 ? { borderTopWidth: lineWidth(), borderTopColor: C.lineSoft } : undefined
+      }
     >
-      <View
-        class="size-8 items-center justify-center rounded-lg"
-        style={{ backgroundColor: props.ready ? C.added : C.surface }}
-        accessibilityElementsHidden
-      >
+      <View class="w-4 h-5 items-center justify-center" accessibilityElementsHidden>
         <If
           when={props.ready}
-          else={<Text style={{ ...bodyTextStyle, color: C.secondary }}>{props.index + 1}</Text>}
+          else={<Text style={{ ...captionTextStyle, color: C.muted }}>{props.index + 1}</Text>}
         >
           <Icon name="check" color={C.success} />
         </If>
       </View>
       <View class="flex-1 min-w-0 gap-1">
-        <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
+        <Text style={{ ...inputTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
           {props.name}
         </Text>
         <Text style={{ ...captionTextStyle, color: C.secondary }}>{props.purpose}</Text>
-        <View class="flex-row items-center gap-2 pt-1">
+        <View class="flex-row items-center gap-2">
           <If when={props.busy}>
             <LoadingIndicator />
           </If>

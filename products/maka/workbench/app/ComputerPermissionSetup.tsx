@@ -28,7 +28,6 @@ import {
   View,
   type ViewRef,
 } from 'nsh';
-import { TitleBar } from 'nsh/base';
 import type { SystemPermissionGrant } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import {
   createComputerPermissionSetup,
@@ -38,13 +37,21 @@ import {
   type SystemPermissionRequest,
   type ComputerPermissionStatus,
 } from './computerPermissionSetupState';
-import { PermissionButton, PermissionRow } from './ComputerPermissionControls';
+import { PermissionRow } from './ComputerPermissionControls';
 import { Icon } from './Icon';
-import { TITLE_BAR_HEIGHT } from './chrome';
 import { LoadingState } from './Loading';
 import { tr } from './locale';
+import { DialogFooter, DialogHeader } from './ModalDialog';
 import { errorText, renderText } from './text';
-import { bodyTextStyle, captionTextStyle, C, Disclosure, fontWeights } from './ui';
+import {
+  ActionButton,
+  captionTextStyle,
+  C,
+  Disclosure,
+  IconButton,
+  inputTextStyle,
+  radius,
+} from './ui';
 
 // The native factory owns the trusted application URL; no path crosses from the UI.
 export const PermissionApplication = nativeComponent<
@@ -94,8 +101,7 @@ export function ComputerPermissionSetup(props: {
   const dragFailed = signal(false);
   let alive = true;
   let primary: ViewRef | undefined;
-  let done: ViewRef | undefined;
-  let lastFocus: string | null = null;
+  let lastFocus: SystemPermissionGrant | null = null;
   const controller = createComputerPermissionSetup(props.client, (state) => {
     model.set(state);
     if (state.status?.outcome) props.onOutcome?.(state.status.outcome);
@@ -108,6 +114,7 @@ export function ComputerPermissionSetup(props: {
     void Promise.resolve().then(() => controller.refresh());
   });
   const status = () => model().status;
+  const inWindow = props.presentation === 'window';
   const request = () => props.request;
   const canRequest = () => !props.remote && status()?.requestable === true;
   const settled = () => !!status()?.outcome;
@@ -121,7 +128,7 @@ export function ComputerPermissionSetup(props: {
     const active = model().active;
     return (
       props.nativeApplicationDrag === true &&
-      status()?.requestable === true &&
+      canRequest() &&
       !settled() &&
       active !== null &&
       model().attempted.includes(active) &&
@@ -142,65 +149,50 @@ export function ComputerPermissionSetup(props: {
   };
   // This dedicated surface owns Escape even when a disabled primary releases focus.
   // NSH's keymap is local to its window, not an OS-wide shortcut.
-  if (props.presentation === 'window')
-    keymap.bind('escape', () => void close(), { when: 'always' });
+  if (inWindow) keymap.bind('escape', () => void close(), { when: 'always' });
   effect(() => {
     // Focus once per real step, not on each poll. Return activates the focused semantic Button.
-    const target = settled() ? 'done' : canRequest() ? next() : null;
+    const target = canRequest() ? next() : null;
     if (target && target !== lastFocus && !busy()) {
       lastFocus = target;
-      if (target === 'done') done?.focus();
-      else primary?.focus();
+      primary?.focus();
     }
   });
   const content = (
-    <View class="gap-6">
-      <View class="gap-2">
-        <Text role="header" class="text-xl font-semibold" style={{ color: C.text }}>
-          {settled()
-            ? granted()
-              ? tr('permissionSetup.complete')
-              : tr('permissionSetup.closed')
-            : tr('permissionSetup.title')}
-        </Text>
-        <If when={status()}>
-          <Text style={{ ...bodyTextStyle, color: C.secondary }}>
-            {settled()
-              ? granted()
-                ? tr('permissionSetup.resumed')
-                : tr('permissionSetup.closedBody')
-              : tr('permissionSetup.subtitle', {
-                  application: request().application,
-                })}
-          </Text>
-        </If>
-      </View>
-      <If when={!status()}>
+    <View class="gap-4">
+      <If when={!status() && !model().error}>
         <LoadingState label={tr('permissionSetup.loading')} />
       </If>
       <If when={status()}>
-        <View class="gap-1">
-          <Text style={{ ...captionTextStyle, color: C.muted }}>
-            {tr('permissionSetup.application')}
+        <If when={canRequest() && model().active && next()}>
+          <Text style={{ ...inputTextStyle, color: C.secondary }}>
+            {tr('permissionSetup.turnOn', { application: request().application })}
           </Text>
-          <Text
-            style={{
-              ...bodyTextStyle,
-              fontWeight: fontWeights.medium,
-              color: C.text,
-              userSelect: 'text',
-            }}
-          >
-            {request().application}
-          </Text>
-        </View>
-        <View>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>
-            {tr('permissionSetup.progress', {
-              ready: grants().filter(ready).length,
-              total: grants().length,
-            })}
-          </Text>
+        </If>
+        <If when={showApplicationDrag()}>
+          <View class="gap-2">
+            <View class="flex-row items-center gap-3">
+              <PermissionApplication
+                class="w-12 h-12 shrink-0"
+                accessibilityLabel={dragInstruction()}
+                onDragStart={() => dragFailed.set(false)}
+                onDragError={({ message }) => {
+                  console.warn('Permission application drag failed:', message);
+                  dragFailed.set(true);
+                }}
+              />
+              <Text style={{ ...inputTextStyle, color: C.secondary, flex: 1 }}>
+                {dragInstruction()}
+              </Text>
+            </View>
+            <If when={dragFailed()}>
+              <Text role="alert" style={{ ...captionTextStyle, color: C.danger }}>
+                {tr('permissionSetup.dragFailed')}
+              </Text>
+            </If>
+          </View>
+        </If>
+        <View style={{ backgroundColor: C.card, borderRadius: radius(8), paddingHorizontal: 12 }}>
           <Each of={grants()} key={(grant) => grant}>
             {(grant, index) => (
               <PermissionRow
@@ -223,48 +215,36 @@ export function ComputerPermissionSetup(props: {
           </Each>
         </View>
         <If when={!settled()}>
-          <View class="gap-3">
-            <If when={props.remote || status()?.requestable === false}>
-              <Text style={{ ...bodyTextStyle, color: C.secondary }}>
-                {props.remote
-                  ? props.remoteComputer
-                    ? tr('Grant access to {application} in System Settings on {computer}.', {
-                        application: request().application,
-                        computer: props.remoteComputer,
-                      })
-                    : tr(
-                        'Grant access to {application} in System Settings on the remote computer.',
-                        {
-                          application: request().application,
-                        },
-                      )
-                  : tr('permissionSetup.unavailable')}
+          <If when={props.remote || status()?.requestable === false}>
+            <Text style={{ ...inputTextStyle, color: C.secondary }}>
+              {props.remote
+                ? props.remoteComputer
+                  ? tr('Grant access to {application} in System Settings on {computer}.', {
+                      application: request().application,
+                      computer: props.remoteComputer,
+                    })
+                  : tr('Grant access to {application} in System Settings on the remote computer.', {
+                      application: request().application,
+                    })
+                : tr('permissionSetup.unavailable')}
+            </Text>
+          </If>
+          <If when={!next()}>
+            <View class="flex-row items-center gap-2">
+              <Icon name="check" color={C.success} />
+              <Text style={{ ...inputTextStyle, color: C.secondary, flex: 1 }}>
+                {tr('permissionSetup.verifying')}
               </Text>
-            </If>
-            <If when={model().active && next()}>
-              <Text style={{ ...bodyTextStyle, color: C.secondary }}>
-                {tr('permissionSetup.turnOn', {
-                  application: request().application,
-                })}
-              </Text>
-            </If>
-            <If when={!next()}>
-              <View class="flex-row items-center gap-2">
-                <Icon name="check" color={C.success} />
-                <Text style={{ ...bodyTextStyle, color: C.secondary }}>
-                  {tr('permissionSetup.verifying')}
-                </Text>
-              </View>
-            </If>
-          </View>
+            </View>
+          </If>
           <If when={canRequest() && model().active}>
-            <View class="gap-3">
+            <View class="gap-2">
               <Disclosure
                 label={tr('permissionSetup.help')}
                 open={help()}
                 onPress={() => help.set(!help())}
               >
-                <Text style={{ ...bodyTextStyle, color: C.secondary }}>
+                <Text style={{ ...inputTextStyle, color: C.secondary }}>
                   {tr('permissionSetup.help')}
                 </Text>
               </Disclosure>
@@ -274,16 +254,16 @@ export function ComputerPermissionSetup(props: {
                     !props.nativeApplicationDrag && model().actions.includes('reveal_application')
                   }
                 >
-                  <Text style={{ ...bodyTextStyle, color: C.secondary }}>
+                  <Text style={{ ...inputTextStyle, color: C.secondary }}>
                     {tr('permissionSetup.helpBody')}
                   </Text>
-                  <PermissionButton
+                  <ActionButton
                     label={tr('permissionSetup.finder')}
                     disabled={busy()}
                     onPress={() => void controller.open('reveal_application')}
                   />
                 </If>
-                <Text style={{ ...bodyTextStyle, color: C.secondary }}>
+                <Text style={{ ...inputTextStyle, color: C.secondary }}>
                   {tr('permissionSetup.restartHint')}
                 </Text>
               </If>
@@ -293,7 +273,7 @@ export function ComputerPermissionSetup(props: {
       </If>
       <If when={model().error || closeError()}>
         <View class="gap-2">
-          <Text role="alert" style={{ ...bodyTextStyle, color: C.danger }}>
+          <Text role="alert" style={{ ...inputTextStyle, color: C.danger }}>
             {renderText(
               errorText(
                 closeError() ?? model().error,
@@ -302,7 +282,7 @@ export function ComputerPermissionSetup(props: {
             )}
           </Text>
           <If when={!status()}>
-            <PermissionButton
+            <ActionButton
               label={tr('Retry')}
               disabled={busy()}
               onPress={() => void controller.refresh()}
@@ -314,105 +294,90 @@ export function ComputerPermissionSetup(props: {
   );
   return (
     <View
-      class={props.presentation === 'window' ? 'flex-1 min-h-0' : 'gap-4'}
-      style={{ backgroundColor: C.background }}
+      class={inWindow ? 'flex-1 min-h-0 gap-4 p-4' : 'gap-4'}
+      style={inWindow ? { backgroundColor: C.floating } : undefined}
     >
-      <If when={props.presentation === 'window'}>
-        <TitleBar
-          style={{
-            height: TITLE_BAR_HEIGHT,
-            backgroundColor: C.surface,
-            borderBottomWidth: 1,
-            borderBottomColor: C.line,
-          }}
-        >
-          <View style={{ flex: 1, paddingHorizontal: 16, justifyContent: 'center' }}>
-            <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.semibold, color: C.text }}>
-              {tr('permissionSetup.title')}
-            </Text>
-          </View>
-        </TitleBar>
-      </If>
-      {props.presentation === 'window' ? (
-        <Scroll class="flex-1 min-h-0" contentClass="p-6">
-          {content}
-        </Scroll>
-      ) : (
-        content
-      )}
-      <View
-        class={props.presentation === 'window' ? 'gap-3 p-4' : 'gap-3 pt-4'}
-        style={{ flexShrink: 0, borderTopWidth: 1, borderTopColor: C.line }}
-      >
-        <If when={showApplicationDrag()}>
-          <View class="gap-2">
-            <PermissionApplication
-              class="h-20"
-              accessibilityLabel={dragInstruction()}
-              onDragStart={() => dragFailed.set(false)}
-              onDragError={({ message }) => {
-                console.warn('Permission application drag failed:', message);
-                dragFailed.set(true);
-              }}
-            />
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>{dragInstruction()}</Text>
-            <If when={dragFailed()}>
-              <Text role="alert" style={{ ...captionTextStyle, color: C.danger }}>
-                {tr('permissionSetup.dragFailed')}
-              </Text>
-            </If>
-          </View>
-        </If>
-        <If when={!settled() && canRequest() && next()}>
-          <PermissionButton
-            buttonRef={(node) => {
-              primary = node;
-            }}
-            label={tr(
-              model().attempted.includes(next()!)
-                ? 'permissionSetup.openSettings'
-                : 'permissionSetup.enable',
-              { permission: systemPermissionName(next()!) },
-            )}
-            primary
-            disabled={
-              busy() || (model().attempted.includes(next()!) && !model().actions.includes(next()!))
+      <View class="flex-row items-start gap-2" style={{ flexShrink: 0 }}>
+        <View class="flex-1 min-w-0">
+          <DialogHeader
+            wrapTitle
+            title={
+              settled()
+                ? granted()
+                  ? tr('permissionSetup.complete')
+                  : tr('permissionSetup.closed')
+                : tr('permissionSetup.title')
             }
-            onPress={inputAction(
-              (grant: SystemPermissionGrant) => void controller.enable(grant),
-              next()!,
-            )}
+            detail={
+              settled()
+                ? granted()
+                  ? tr('permissionSetup.resumed')
+                  : tr('permissionSetup.closedBody')
+                : tr('permissionSetup.subtitle', { application: request().application })
+            }
+          />
+        </View>
+        <If when={!settled() && props.onClose}>
+          <IconButton
+            compact
+            icon="close"
+            label={tr('permissionSetup.close')}
+            onPress={() => void close()}
           />
         </If>
-
-        <If when={!settled() && props.presentation === 'window'}>
+      </View>
+      {inWindow ? <Scroll class="flex-1 min-h-0">{content}</Scroll> : content}
+      <View class="gap-2" style={{ flexShrink: 0 }}>
+        <If when={!settled() && inWindow}>
           <Text style={{ ...captionTextStyle, color: C.muted }}>
             {tr('permissionSetup.closeHint')}
           </Text>
         </If>
-        <View class="flex-row flex-wrap items-center justify-end gap-2">
+        <DialogFooter>
           <If when={!settled()}>
-            <PermissionButton
+            <ActionButton
               label={
                 model().operation === 'cancelling'
                   ? tr('permissionSetup.cancelling')
                   : tr('permissionSetup.cancel')
               }
+              tone="quiet"
               disabled={model().operation === 'cancelling'}
               onPress={() => void controller.cancel()}
             />
           </If>
-          <If when={props.onClose}>
-            <PermissionButton
-              buttonRef={(node) => {
-                done = node;
+          <If when={!settled() && canRequest() && next()}>
+            <ActionButton
+              ref={(node) => {
+                primary = node;
               }}
-              label={settled() ? tr('permissionSetup.done') : tr('permissionSetup.close')}
-              primary={settled()}
+              label={tr(
+                model().attempted.includes(next()!)
+                  ? 'permissionSetup.openSettings'
+                  : 'permissionSetup.enable',
+                { permission: systemPermissionName(next()!) },
+              )}
+              tone="primary"
+              style={{ maxWidth: '100%' }}
+              disabled={
+                busy() ||
+                (model().attempted.includes(next()!) && !model().actions.includes(next()!))
+              }
+              onPress={inputAction(
+                (grant: SystemPermissionGrant) => void controller.enable(grant),
+                next()!,
+              )}
+            />
+          </If>
+          <If when={settled() && props.onClose}>
+            <ActionButton
+              autoFocus
+              label={tr('permissionSetup.done')}
+              tone="primary"
               onPress={() => void close()}
             />
           </If>
-        </View>
+        </DialogFooter>
       </View>
     </View>
   );
