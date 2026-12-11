@@ -19,6 +19,7 @@
 
 import {
   DEFAULT_ILINK_BASE_URL,
+  ILINK_CONTEXT_EXPIRED_DETAIL,
   WECHAT_CHANNEL_KIND,
   type AccountProfilesOutput,
   type CancelQrLoginOutput,
@@ -33,7 +34,7 @@ import {
   buildPollQrStatusHeaders,
   buildPollQrStatusUrl,
   buildSendMessageBody,
-  checkIlinkResponseCode,
+  checkSendMessageResponseCode,
   decodeGetUpdatesResponse,
   decodeQrCodeResponse,
   decodeQrStatusResponse,
@@ -347,10 +348,12 @@ export class WechatAccountWorker {
 
   private stopped = false;
   private sessionExpired = false;
+  private outboundContextExpired = false;
   private cursor = '';
   private skippedInboundCount = 0;
   private lastStatus: string | null = null;
   private lastStatusDetail: string | null = null;
+  private statusReportQueue: Promise<void> = Promise.resolve();
   private credentials: IlinkSessionCredentials | null = null;
   private runPromise: Promise<void> | null = null;
 
@@ -376,6 +379,8 @@ export class WechatAccountWorker {
     this.accountId = account.id;
     this.generation = account.generation;
     this.credentialConfigured = account.credentialConfigured;
+    this.outboundContextExpired =
+      account.status === 'connected' && account.statusDetail === ILINK_CONTEXT_EXPIRED_DETAIL;
     this.runtime = runtime;
     this.http = http;
     this.options = options;
@@ -426,29 +431,49 @@ export class WechatAccountWorker {
     }
   }
 
-  private async safeReportStatus(status: string, detail: string | null = null): Promise<boolean> {
-    if (this.stopped) return false;
-    const cleanDetail = detail ? redactDiagnostic(detail) : null;
-    if (this.lastStatus === status && this.lastStatusDetail === cleanDetail) {
-      return true;
-    }
-    try {
-      const res = await this.runtime.reportStatus(
-        this.accountId,
-        this.generation,
-        status,
-        cleanDetail,
-      );
-      if (this.stopped || isFenced(res)) {
-        this.stop();
-        return false;
+  private connectedStatusDetail(): string | null {
+    return this.outboundContextExpired ? ILINK_CONTEXT_EXPIRED_DETAIL : null;
+  }
+
+  private safeReportStatus(
+    status: string,
+    detail: string | null = null,
+    onlyIfConnected = false,
+  ): Promise<boolean> {
+    const run = async (): Promise<boolean> => {
+      if (this.stopped) return false;
+      if (this.sessionExpired && status !== 'session_expired') return false;
+      if (onlyIfConnected && this.lastStatus !== 'connected') return true;
+      const resolvedDetail = status === 'connected' ? this.connectedStatusDetail() : detail;
+      const cleanDetail = resolvedDetail ? redactDiagnostic(resolvedDetail) : null;
+      if (this.lastStatus === status && this.lastStatusDetail === cleanDetail) {
+        return true;
       }
-      this.lastStatus = status;
-      this.lastStatusDetail = cleanDetail;
-      return true;
-    } catch {
-      return !this.stopped;
-    }
+      try {
+        const res = await this.runtime.reportStatus(
+          this.accountId,
+          this.generation,
+          status,
+          cleanDetail,
+        );
+        if (this.stopped || isFenced(res)) {
+          this.stop();
+          return false;
+        }
+        this.lastStatus = status;
+        this.lastStatusDetail = cleanDetail;
+        return true;
+      } catch {
+        return !this.stopped;
+      }
+    };
+    // Serialize status IPCs so concurrent inbound/outbox loops cannot reorder detail updates.
+    const next = this.statusReportQueue.then(run, run);
+    this.statusReportQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   }
 
   private async run(): Promise<void> {
@@ -520,7 +545,7 @@ export class WechatAccountWorker {
         if (batch.skippedCount > 0) {
           this.skippedInboundCount += batch.skippedCount;
         }
-        if (!(await this.safeReportStatus('connected', null))) return;
+        if (!(await this.safeReportStatus('connected', this.connectedStatusDetail()))) return;
 
         let backpressured = false;
         for (const msg of batch.messages) {
@@ -543,6 +568,10 @@ export class WechatAccountWorker {
             break;
           }
           if (admission.outcome === 'accepted') {
+            if (this.outboundContextExpired) {
+              this.outboundContextExpired = false;
+              if (!(await this.safeReportStatus('connected', this.connectedStatusDetail()))) return;
+            }
             this.nudgeOutbox();
           }
         }
@@ -702,7 +731,7 @@ export class WechatAccountWorker {
           timeoutMs: this.options.sendMessageTimeoutMs,
         });
         if (this.stopped) return false;
-        checkIlinkResponseCode(json);
+        checkSendMessageResponseCode(json);
         this.setOutboxProgress(item.id, chunkIndex + 1);
       } catch (error) {
         if (this.stopped) return false;
@@ -724,6 +753,26 @@ export class WechatAccountWorker {
             await this.handleSessionExpired();
           }
           return false;
+        }
+        if (error instanceof IlinkProtocolError && error.kind === 'context_expired') {
+          this.sentChunkProgress.delete(item.id);
+          if (this.stopped) return false;
+          const ack = await this.runtime.ackOutbox({
+            id: this.accountId,
+            generation: this.generation,
+            outboxId: item.id,
+            outcome: 'terminal_failure',
+            error: ILINK_CONTEXT_EXPIRED_DETAIL,
+          });
+          if (this.stopped || isFenced(ack)) {
+            this.stop();
+            return false;
+          }
+          this.outboundContextExpired = true;
+          if (!(await this.safeReportStatus('connected', null, true))) {
+            return false;
+          }
+          return true;
         }
         const terminal = error instanceof IlinkProtocolError && !error.retryable;
         if (terminal) {
@@ -763,6 +812,12 @@ export class WechatAccountWorker {
     if (this.stopped || isFenced(ack)) {
       this.stop();
       return false;
+    }
+    if (this.outboundContextExpired) {
+      this.outboundContextExpired = false;
+      if (!(await this.safeReportStatus('connected', null, true))) {
+        return false;
+      }
     }
     return true;
   }

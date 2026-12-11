@@ -21,6 +21,7 @@ import { DEFAULT_ILINK_BASE_URL } from './contract.js';
 
 export const ILINK_CHANNEL_VERSION = '0.1.0';
 export const ILINK_BOT_TYPE = '3';
+export const ILINK_CONTEXT_EXPIRED_CODE = -2;
 export const ILINK_SESSION_EXPIRED_CODE = -14;
 export const ILINK_MAX_TEXT_LENGTH = 4000;
 export const ILINK_CHUNK_TARGET_LENGTH = 3800;
@@ -33,6 +34,7 @@ export const ILINK_TRUSTED_DOMAIN_SUFFIX = 'weixin.qq.com';
 
 export type IlinkErrorKind =
   | 'session_expired'
+  | 'context_expired'
   | 'api_error'
   | 'protocol'
   | 'invalid_endpoint'
@@ -460,6 +462,29 @@ export function checkIlinkResponseCode(response: unknown): Record<string, unknow
     }
   }
   return response;
+}
+
+export function checkSendMessageResponseCode(response: unknown): Record<string, unknown> {
+  try {
+    return checkIlinkResponseCode(response);
+  } catch (error) {
+    // iLink returns -2 on sendmessage when the per-chat context_token is rejected (e.g. 24h window expired or proactive quota hit); retrying the same token cannot succeed.
+    if (
+      error instanceof IlinkProtocolError &&
+      error.kind === 'api_error' &&
+      error.code === ILINK_CONTEXT_EXPIRED_CODE
+    ) {
+      throw new IlinkProtocolError(
+        'context_expired',
+        'iLink context token expired or rejected (-2)',
+        {
+          code: ILINK_CONTEXT_EXPIRED_CODE,
+          retryable: false,
+        },
+      );
+    }
+    throw error;
+  }
 }
 
 export function decodeQrCodeResponse(raw: unknown): IlinkQrCodePayload {

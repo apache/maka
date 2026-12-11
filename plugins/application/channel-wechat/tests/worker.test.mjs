@@ -647,3 +647,194 @@ test('inboundLoop delivers messages with 64-bit integer message_id values withou
     await coord.cleanup();
   }
 });
+
+test('sendmessage ret=-2 fails terminally without retrying, surfaces statusDetail across empty polls, and clears on new inbound message', async () => {
+  const h = createHarness();
+  const accId = '77777777-7777-4777-8777-777777777777';
+  h.accounts.set(accId, makeAccount(accId, 1, 'stopped'));
+  h.secrets.set(
+    accId,
+    protocolMod.serializeVaultCredential({
+      token: 'tok-ctx-expired',
+      botId: 'bot-7',
+      userId: 'u-7',
+      baseUrl: 'https://ilinkai.weixin.qq.com',
+    }),
+  );
+
+  let sendCalls = 0;
+  let emptyPollsAfterFailure = 0;
+  let deliverInboundNow = false;
+  let sentInbound = false;
+
+  const http = {
+    async fetch(req) {
+      if (req.url.includes('getupdates')) {
+        if (deliverInboundNow && !sentInbound) {
+          sentInbound = true;
+          return {
+            status: 200,
+            ok: true,
+            headers: {},
+            body: JSON.stringify({
+              ret: 0,
+              get_updates_buf: 'cur-fresh',
+              msgs: [
+                {
+                  message_type: 1,
+                  message_id: 'fresh-1',
+                  from_user_id: 'wx-u7',
+                  context_token: 'ctx-fresh',
+                  item_list: [{ type: 1, text_item: { text: 'wake up' } }],
+                },
+              ],
+            }),
+          };
+        }
+        if (sendCalls > 0) {
+          emptyPollsAfterFailure += 1;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ret: 0, get_updates_buf: 'cur-1', msgs: [] }),
+        };
+      }
+      if (req.url.includes('sendmessage')) {
+        sendCalls += 1;
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ret: -2 }),
+        };
+      }
+      return { status: 200, ok: true, headers: {}, body: '{}' };
+    },
+  };
+
+  const coord = new workerMod.WechatRuntimeCoordinator(h.runtime, http, {
+    reconcileIntervalMs: 5_000,
+    outboxIdlePollMs: 20,
+    outboxBusyPollMs: 10,
+  });
+
+  try {
+    await coord.reconcileNow();
+    await waitFor(() => h.accounts.get(accId).status === 'connected');
+
+    h.setOutbox([
+      {
+        id: 201,
+        accountId: accId,
+        generation: 1,
+        botOutboxSequence: 1,
+        chunkIndex: 0,
+        conversationId: 'wx-u7',
+        senderId: 'wx-u7',
+        replyTarget: { kind: 'wechat_ilink', userId: 'wx-u7', contextToken: 'ctx-expired' },
+        text: 'scheduled summary',
+        attempts: 0,
+        updatedAt: 1,
+      },
+    ]);
+
+    await waitFor(
+      () =>
+        h.outboxAcks.length === 1 && h.accounts.get(accId).statusDetail === 'ilink_context_expired',
+    );
+    assert.equal(sendCalls, 1, 'ret=-2 must not retry sendmessage');
+    assert.equal(h.outboxAcks[0].outcome, 'terminal_failure');
+    assert.equal(h.outboxAcks[0].error, 'ilink_context_expired');
+    assert.equal(h.accounts.get(accId).status, 'connected');
+    assert.equal(coord.activeWorkerCount(), 1, 'worker must stay alive for inbound messages');
+
+    // Subsequent empty getupdates polls must not wipe the context-expired warning.
+    await waitFor(() => emptyPollsAfterFailure >= 3);
+    assert.equal(h.accounts.get(accId).status, 'connected');
+    assert.equal(h.accounts.get(accId).statusDetail, 'ilink_context_expired');
+
+    // Once a new accepted inbound message arrives, statusDetail clears automatically.
+    deliverInboundNow = true;
+    await waitFor(() => h.inbounds.length === 1 && h.accounts.get(accId).statusDetail === null);
+    assert.equal(h.accounts.get(accId).status, 'connected');
+  } finally {
+    await coord.cleanup();
+  }
+});
+
+test('persisted ilink_context_expired statusDetail survives worker restart and clears on successful outbound delivery', async () => {
+  const h = createHarness();
+  const accId = '88888888-8888-4888-8888-888888888888';
+  const account = makeAccount(accId, 1, 'connected');
+  account.statusDetail = 'ilink_context_expired';
+  h.accounts.set(accId, account);
+  h.secrets.set(
+    accId,
+    protocolMod.serializeVaultCredential({
+      token: 'tok-ctx-recover',
+      botId: 'bot-8',
+      userId: 'u-8',
+      baseUrl: 'https://ilinkai.weixin.qq.com',
+    }),
+  );
+
+  let emptyPolls = 0;
+  const http = {
+    async fetch(req) {
+      if (req.url.includes('getupdates')) {
+        emptyPolls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ret: 0, get_updates_buf: 'cur-8', msgs: [] }),
+        };
+      }
+      if (req.url.includes('sendmessage')) {
+        return { status: 200, ok: true, headers: {}, body: JSON.stringify({ ret: 0 }) };
+      }
+      return { status: 200, ok: true, headers: {}, body: '{}' };
+    },
+  };
+
+  const coord = new workerMod.WechatRuntimeCoordinator(h.runtime, http, {
+    reconcileIntervalMs: 5_000,
+    outboxIdlePollMs: 20,
+    outboxBusyPollMs: 10,
+  });
+
+  try {
+    await coord.reconcileNow();
+    await waitFor(() => emptyPolls >= 2 && h.accounts.get(accId).status === 'connected');
+    assert.equal(h.accounts.get(accId).statusDetail, 'ilink_context_expired');
+
+    h.setOutbox([
+      {
+        id: 301,
+        accountId: accId,
+        generation: 1,
+        botOutboxSequence: 1,
+        chunkIndex: 0,
+        conversationId: 'wx-u8',
+        senderId: 'wx-u8',
+        replyTarget: { kind: 'wechat_ilink', userId: 'wx-u8', contextToken: 'ctx-valid' },
+        text: 'recovered reply',
+        attempts: 0,
+        updatedAt: 1,
+      },
+    ]);
+
+    await waitFor(
+      () =>
+        h.outboxAcks.some((a) => a.outboxId === 301 && a.outcome === 'delivered') &&
+        h.accounts.get(accId).statusDetail === null,
+    );
+    assert.equal(h.accounts.get(accId).status, 'connected');
+  } finally {
+    await coord.cleanup();
+  }
+});
