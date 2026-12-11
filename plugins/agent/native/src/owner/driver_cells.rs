@@ -82,10 +82,12 @@ pub(super) struct RunCells {
     owned: Arc<Mutex<BTreeSet<CellId>>>,
     effects: Arc<Mutex<BTreeMap<(CellId, Uuid), EffectCustody>>>,
     readers: Arc<Mutex<Vec<Arc<NativeRequest>>>>,
-    workers: TaskTracker,
+    vm_workers: TaskTracker,
     child_workers: TaskTracker,
     in_flight_children: Arc<std::sync::atomic::AtomicUsize>,
-    cleanup_signals_armed: Arc<std::sync::OnceLock<()>>,
+    vm_signal_armed: Arc<std::sync::atomic::AtomicBool>,
+    child_signal_armed: Arc<std::sync::atomic::AtomicBool>,
+    coordinator_signal_armed: Arc<std::sync::atomic::AtomicBool>,
     cleanup: Evidence,
 }
 struct InFlightChildGuard {
@@ -94,6 +96,15 @@ struct InFlightChildGuard {
 impl Drop for InFlightChildGuard {
     fn drop(&mut self) {
         self.count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+struct SignalArmedGuard {
+    armed: Arc<std::sync::atomic::AtomicBool>,
+}
+impl Drop for SignalArmedGuard {
+    fn drop(&mut self) {
+        self.armed
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 }
 struct OriginalPublication {
@@ -146,7 +157,6 @@ impl RunCells {
         owner: Arc<Owner>,
         access: Arc<RunAccess>,
         executor: CodeExecutor,
-        workers: TaskTracker,
         cleanup: Evidence,
     ) -> Result<Arc<Self>, ToolError> {
         owner
@@ -192,10 +202,12 @@ impl RunCells {
             owned: Arc::default(),
             effects: Arc::default(),
             readers: Arc::default(),
-            workers,
+            vm_workers: TaskTracker::new(),
             child_workers: TaskTracker::new(),
             in_flight_children: Arc::default(),
-            cleanup_signals_armed: Arc::default(),
+            vm_signal_armed: Arc::default(),
+            child_signal_armed: Arc::default(),
+            coordinator_signal_armed: Arc::default(),
             cleanup,
         }))
     }
@@ -222,16 +234,16 @@ impl RunCells {
             > 0
     }
     pub(super) fn has_original_workers(&self) -> bool {
-        !self.workers.is_empty() || !self.child_workers.is_empty()
+        !self.vm_workers.is_empty() || !self.child_workers.is_empty()
     }
     pub(super) fn close_original_workers(&self) {
-        self.workers.close();
+        self.vm_workers.close();
         self.child_workers.close();
     }
     pub(super) async fn join_original_workers(&self) {
         self.coordinator.join_local_teardown().await;
-        self.workers.close();
-        self.workers.wait().await;
+        self.vm_workers.close();
+        self.vm_workers.wait().await;
         self.child_workers.close();
         if self.coordinator.is_idle()
             && !self.coordinator.has_active_nested_tools()
@@ -243,23 +255,52 @@ impl RunCells {
         }
     }
     pub(super) fn original_cleanup_signals(&self) -> Vec<BoxFuture<'static, ()>> {
-        if self.cleanup_signals_armed.set(()).is_err() {
-            return Vec::new();
+        let mut signals: Vec<BoxFuture<'static, ()>> = Vec::new();
+        if !self.vm_workers.is_empty()
+            && !self
+                .vm_signal_armed
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            let vm_workers = self.vm_workers.clone();
+            vm_workers.close();
+            let guard = SignalArmedGuard {
+                armed: self.vm_signal_armed.clone(),
+            };
+            signals.push(Box::pin(async move {
+                let _guard = guard;
+                vm_workers.wait().await;
+            }));
         }
-        let workers = self.workers.clone();
-        workers.close();
-        let child_workers = self.child_workers.clone();
-        child_workers.close();
-        let coordinator_idle = self.coordinator.cleanup_signal();
-        vec![
-            Box::pin(async move {
-                workers.wait().await;
-            }),
-            Box::pin(async move {
+        if !self.child_workers.is_empty()
+            && !self
+                .child_signal_armed
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            let child_workers = self.child_workers.clone();
+            child_workers.close();
+            let guard = SignalArmedGuard {
+                armed: self.child_signal_armed.clone(),
+            };
+            signals.push(Box::pin(async move {
+                let _guard = guard;
                 child_workers.wait().await;
-            }),
-            coordinator_idle,
-        ]
+            }));
+        }
+        if !self.coordinator.is_idle()
+            && !self
+                .coordinator_signal_armed
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            let coordinator_idle = self.coordinator.cleanup_signal();
+            let guard = SignalArmedGuard {
+                armed: self.coordinator_signal_armed.clone(),
+            };
+            signals.push(Box::pin(async move {
+                let _guard = guard;
+                coordinator_idle.await;
+            }));
+        }
+        signals
     }
     pub(super) async fn original_cleanup_confirmed(&self) -> Result<bool, RunError> {
         self.coordinator.cancel();
@@ -1238,7 +1279,7 @@ impl RunCells {
                         result: result.clone(),
                     });
                     let run = self.clone();
-                    self.workers.spawn(async move {
+                    self.vm_workers.spawn(async move {
                         let outcome = AssertUnwindSafe(run.publish_vm_gone(&original))
                             .catch_unwind()
                             .await
@@ -2474,9 +2515,10 @@ impl CellPersistence for NativeCellPort {
         Box::pin(async move {
             let (send, receive) = oneshot::channel();
             let workers = port.run.child_workers.clone();
+            let in_flight = port.run.enter_child_invocation();
             workers.spawn(async move {
                 let result = {
-                    let _in_flight = port.run.enter_child_invocation();
+                    let _in_flight = in_flight;
                     let result = AssertUnwindSafe(port.invoke_child(
                         cell,
                         operation,

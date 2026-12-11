@@ -853,19 +853,14 @@ impl NativeDriver {
         self.workers.close();
         self.workers.wait().await;
         match &self.backend {
-            NativeBackend::Model { model, cells } => {
-                model.original_worker_join().await?;
-                if let Some(cells) = cells {
-                    cells.join_original_workers().await;
-                }
-            }
+            NativeBackend::Model { model, .. } => model.original_worker_join().await?,
             NativeBackend::Executor(executor) => {
                 executor.workers.close();
                 executor.workers.wait().await;
-                if let Some(cells) = self.run_cells() {
-                    cells.join_original_workers().await;
-                }
             }
+        }
+        if let Some(cells) = self.run_cells() {
+            cells.join_original_workers().await;
         }
         Ok(())
     }
@@ -983,7 +978,7 @@ impl NativeDriver {
             || matches!(&self.backend, NativeBackend::Model { model, .. } if model.original_cleanup.has_retained())
             || self
                 .run_cells()
-                .is_some_and(|cells| !cells.coordinator.is_idle())
+                .is_some_and(|cells| !cells.coordinator.is_idle() || cells.has_original_workers())
     }
 
     pub(super) fn run_cells(&self) -> Option<&Arc<super::driver_cells::RunCells>> {

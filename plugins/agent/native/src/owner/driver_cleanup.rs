@@ -1054,7 +1054,6 @@ mod tests {
                 .code_executor
                 .clone()
                 .with_language(CodeLanguage::JavaScript),
-            workers.clone(),
             cleanup.clone(),
         )
         .expect("run cells");
@@ -1637,7 +1636,11 @@ mod tests {
         assert!(!cells.has_original_workers());
         assert!(fixture.owner.runs.state().await.retained_cleanup.is_empty());
 
-        let _ = fixture.host.shutdown().await;
+        fixture
+            .host
+            .shutdown()
+            .await
+            .expect("host shutdown after late recovery");
     }
 
     #[tokio::test]
@@ -1684,5 +1687,111 @@ mod tests {
             drv.lease.finish();
             fixture.host.shutdown().await.expect("clean host shutdown");
         }
+    }
+
+    #[tokio::test]
+    async fn driver_finish_does_not_block_on_stuck_shared_worker_when_code_mode_enabled() {
+        for kind in [BackendKind::Model, BackendKind::Executor] {
+            let fixture = open_fixture().await;
+            let catalog = ToolCatalog::new(vec![]).expect("empty catalog");
+            let drv = build_driver(&fixture, kind, catalog).await;
+            let (release_tx, release_rx) = oneshot::channel::<()>();
+            drv.driver.workers.spawn(async move {
+                let _ = release_rx.await;
+            });
+
+            // CodeMode is enabled (cells is Some), yet driver.finish() must NOT wait on
+            // the shared driver.workers tracker when a non-Cell worker is stuck.
+            let finish = tokio::time::timeout(Duration::from_secs(2), drv.driver.finish())
+                .await
+                .expect("driver.finish must not block on stuck shared driver.workers");
+            assert!(
+                matches!(finish, Err(RunError::CleanupUnconfirmed)),
+                "expected CleanupUnconfirmed while shared worker is stuck, got: {finish:?}"
+            );
+
+            // Releasing the shared worker lets finish() confirm cleanly.
+            let _ = release_tx.send(());
+            drv.driver.workers.close();
+            drv.driver.workers.wait().await;
+            tokio::time::timeout(Duration::from_secs(5), drv.driver.finish())
+                .await
+                .expect("driver.finish must converge after shared worker exits")
+                .expect("driver.finish must confirm once shared worker exits");
+            drv.lease.finish();
+            fixture.host.shutdown().await.expect("clean host shutdown");
+        }
+    }
+
+    #[tokio::test]
+    async fn host_shutdown_bounded_on_truly_stuck_nested_cell_tool() {
+        let fixture = open_fixture().await;
+        let entered = Arc::new(Notify::new());
+        let (release_tx, release_rx) = oneshot::channel();
+        let stuck = Arc::new(StuckTool {
+            entered: entered.clone(),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let catalog = ToolCatalog::new(vec![ToolRegistration {
+            definition: ToolDefinition {
+                provider: None,
+                name: "StuckExternal".into(),
+                description: "Stuck external nested tool".into(),
+                input_schema: json!({"type": "object", "properties": {}}),
+                freeform: None,
+                output_schema: None,
+            },
+            nesting: ToolNesting::Nestable,
+            semantics: ToolSemantics::Parallel,
+            handler: ToolHandler::Prepared(stuck),
+        }])
+        .expect("stuck catalog");
+
+        let drv = build_driver(&fixture, BackendKind::Executor, catalog.clone()).await;
+        let entered_wait = entered.notified();
+        start_js_cell(
+            &drv,
+            BackendKind::Executor,
+            "await tools.StuckExternal({});",
+            catalog,
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(10), entered_wait)
+            .await
+            .expect("stuck nested tool must enter");
+
+        let DriverFixture {
+            session_id,
+            driver,
+            lease,
+            effects,
+            state,
+            ..
+        } = drv;
+        fixture
+            .owner
+            .retain_original_scope(
+                session_id,
+                lease,
+                OriginalScope::Driver {
+                    driver: Some(driver),
+                    cells: None,
+                    effects,
+                    state,
+                    pending: None,
+                },
+            )
+            .await;
+
+        let shutdown = tokio::time::timeout(Duration::from_secs(3), fixture.host.shutdown())
+            .await
+            .expect("host.shutdown must bound shutdown recovery grace on truly stuck tool");
+        let error = shutdown.expect_err("truly stuck nested tool must report unconfirmed cleanup");
+        assert!(
+            error.contains("agent_cleanup_unconfirmed"),
+            "unexpected shutdown error: {error}"
+        );
+
+        let _ = release_tx.send(Ok(ToolSuccess::from(ToolOutput::Text("released".into()))));
     }
 }

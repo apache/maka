@@ -427,9 +427,16 @@ impl CodeCells {
             .load(std::sync::atomic::Ordering::Acquire)
             > 0
     }
-    /// Cancel live Cells and wait for owned local teardown (VM unwind and
+    /// Cancel all live Cells and wait for owned local teardown (VM unwind and
     /// canonical interruption persistence) without blocking on any in-flight
     /// external nested tool invocation.
+    ///
+    /// `has_active_nested_tools()` is tracked at coordinator scope: if multiple
+    /// Cells are live and any Cell has an in-flight external nested tool, this
+    /// still cancels every live Cell (so sibling Cells unwind in the background)
+    /// and returns immediately without waiting on the external tool, deferring
+    /// confirmation to retained cleanup signals (`cleanup_signal()` /
+    /// `physical_changes()`).
     pub async fn join_local_teardown(&self) {
         self.cancel();
         {
@@ -1224,7 +1231,6 @@ impl ToolExecutor for Nested {
                     "cell cancelled before tool dispatch".into(),
                 ));
             }
-            let _active = ActiveNested::enter(&state);
             let _gate = if parallel {
                 futures_util::future::Either::Left(gate.read_owned().await)
             } else {
@@ -1239,6 +1245,7 @@ impl ToolExecutor for Nested {
                 cell_cancel.cancel();
                 return Err(error);
             }
+            let _active = ActiveNested::enter(&state);
             let result = port
                 .invoke(cell, Uuid::new_v4(), name.clone(), input, catalog, cancel)
                 .await;

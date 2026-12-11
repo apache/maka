@@ -1212,3 +1212,278 @@ async fn authenticated_peer_half_close_during_refresh_receives_closed_ack() {
     harness.host.shutdown().await.unwrap();
     harness.serve_task.abort();
 }
+
+#[tokio::test]
+async fn host_shutdown_bounded_grace_fails_truly_stuck_recoverable_activation() {
+    let closed = Arc::new(Notify::new());
+    let (_release_tx, release_rx) = oneshot::channel();
+    let harness = Harness::start(CloseBehavior::Recoverable {
+        error: "agent_cleanup_unconfirmed".into(),
+        closed: closed.clone(),
+        recovery: Mutex::new(Some(release_rx)),
+    })
+    .await;
+
+    let shutdown = tokio::time::timeout(Duration::from_secs(3), harness.host.shutdown())
+        .await
+        .expect("host shutdown must not hang on a truly stuck recoverable activation");
+    let error = shutdown.expect_err("stuck recovery must report unconfirmed cleanup after grace");
+    assert!(
+        error.contains("agent_cleanup_unconfirmed"),
+        "unexpected shutdown error: {error}"
+    );
+    harness.serve_task.abort();
+}
+
+#[tokio::test]
+async fn host_shutdown_allows_recoverable_activation_to_confirm_while_sibling_drains_and_within_grace()
+ {
+    struct DelayedCallHandler {
+        entered: Arc<Notify>,
+        release: Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    impl Handler for DelayedCallHandler {
+        fn call(
+            &self,
+            _method: String,
+            _input: Value,
+            _context: Context,
+        ) -> BoxFuture<'static, HandlerResult> {
+            let entered = self.entered.clone();
+            let release = self.release.lock().unwrap().take();
+            Box::pin(async move {
+                entered.notify_waiters();
+                if let Some(rx) = release {
+                    let _ = rx.await;
+                }
+                Ok(HandlerValue::Json(json!({"generation": "sibling-done"})))
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    private_directory(dir.path()).unwrap();
+    let root = Arc::new(
+        RootOwner::create(
+            &dir.path().join("root"),
+            &RootNamespaces {
+                ownership: dir.path().join("ownership"),
+                control: dir.path().join("control"),
+            },
+        )
+        .unwrap(),
+    );
+    let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+    let contract = test_contract();
+    let sibling_pkg = package(
+        "test.cleanup.sibling",
+        json!({
+            "implementation": {"kind": "native", "implementation": TEST_SERVICE_IMPL},
+            "configuration": {"type": "object", "required": ["generation"], "properties": {"generation": {"type": "string"}}},
+            "imports": {},
+            "exports": {"Ping": {"contract": contract, "availability": "required"}}
+        }),
+    );
+    const CALLER_IMPL: &str = "test.cleanup.shutdown-caller";
+    let caller_pkg = package(
+        "test.cleanup.caller",
+        json!({
+            "implementation": {"kind": "native", "implementation": CALLER_IMPL},
+            "configuration": {"type": "object"},
+            "imports": {"sibling": {"contract": contract, "cardinality": {"kind": "one"}}},
+            "exports": {}
+        }),
+    );
+    let caller_key = Uuid::new_v4();
+    let sibling_key = Uuid::new_v4();
+    let deployment = Uuid::new_v4();
+    let source = store
+        .commit_application(
+            deployment,
+            0,
+            serde_json::from_value(json!({
+                "instances": {
+                    "sibling": {
+                        "key": sibling_key,
+                        "package": {"source": "pinned", "package": sibling_pkg.application_ref()},
+                        "usePackage": "host",
+                        "configuration": {"values": {"generation": "sibling-v1"}}
+                    },
+                    "caller": {
+                        "key": caller_key,
+                        "package": {"source": "pinned", "package": caller_pkg.application_ref()},
+                        "usePackage": "host",
+                        "bindings": {
+                            "sibling": [{"kind": "instance", "path": ["sibling"], "export": "Ping"}]
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+            vec![],
+            vec![sibling_pkg, caller_pkg],
+        )
+        .await
+        .unwrap();
+
+    let configuration = Configuration::PublicHost {
+        endpoints: serde_json::from_value(json!({
+            "sibling": {
+                "consumer": [caller_key],
+                "import": "sibling",
+                "grant": {"methods": ["ping"], "recovery": false}
+            }
+        }))
+        .unwrap(),
+        product_methods: Default::default(),
+    };
+    store
+        .select_committed_application_launch(source, serde_json::to_value(&configuration).unwrap())
+        .await
+        .unwrap();
+
+    let recovering_closed = Arc::new(Notify::new());
+    let (recovery_tx, recovery_rx) = oneshot::channel();
+    let recovery_rx = Arc::new(Mutex::new(Some(recovery_rx)));
+    let sibling_entered = Arc::new(Notify::new());
+    let (sibling_release_tx, sibling_release_rx) = oneshot::channel();
+    let sibling_release_rx = Arc::new(Mutex::new(Some(sibling_release_rx)));
+    let (services_tx, services_rx) = oneshot::channel();
+    let services_tx = Arc::new(Mutex::new(Some(services_tx)));
+
+    let recovering_closed_f = recovering_closed.clone();
+    let sibling_entered_f = sibling_entered.clone();
+    let mut native = NativeRegistry::default();
+    native
+        .insert(
+            CALLER_IMPL.into(),
+            Arc::new(move |context: NativeContext, _config: Value| {
+                let recovering_closed = recovering_closed_f.clone();
+                let recovery_rx = recovery_rx.clone();
+                let services_tx = services_tx.clone();
+                Box::pin(async move {
+                    if let Some(tx) = services_tx.lock().unwrap().take() {
+                        let _ = tx.send(context.services());
+                    }
+                    let behavior = CloseBehavior::Recoverable {
+                        error: "agent_cleanup_unconfirmed".into(),
+                        closed: recovering_closed,
+                        recovery: Mutex::new(recovery_rx.lock().unwrap().take()),
+                    };
+                    NativeActivation {
+                        exports: Ok(BTreeMap::new()),
+                        owner: Arc::new(ControlledOwner { behavior }),
+                    }
+                })
+            }),
+        )
+        .unwrap();
+    native
+        .insert(
+            TEST_SERVICE_IMPL.into(),
+            Arc::new(move |_context: NativeContext, _config: Value| {
+                let sibling_entered = sibling_entered_f.clone();
+                let sibling_release_rx = sibling_release_rx.clone();
+                Box::pin(async move {
+                    let handler: Arc<dyn Handler> = Arc::new(DelayedCallHandler {
+                        entered: sibling_entered,
+                        release: Mutex::new(sibling_release_rx.lock().unwrap().take()),
+                    });
+                    NativeActivation {
+                        exports: Ok(BTreeMap::from([(
+                            "Ping".into(),
+                            Published {
+                                contract: test_contract(),
+                                value: handler,
+                            },
+                        )])),
+                        owner: Arc::new(ControlledOwner {
+                            behavior: CloseBehavior::ImmediateOk,
+                        }),
+                    }
+                })
+            }),
+        )
+        .unwrap();
+
+    let host = Host::open_with_options(
+        store,
+        deployment,
+        native,
+        None,
+        configuration,
+        Options {
+            lifecycle_mode: LifecycleMode::Ephemeral,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Mirror production: caller activation (like agent) holds an outbound native call
+    // to sibling activation (like processes/Shell), so sibling has pending_calls == 1
+    // while caller has inbound pending_calls == 0.
+    let services = services_rx.await.unwrap();
+    let entered = sibling_entered.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+    let call_task = tokio::spawn(async move {
+        let req = services
+            .request(
+                maka_capabilities::call::Identity::Remote {
+                    request_id: Uuid::new_v4(),
+                },
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let res = req
+            .call(
+                "sibling",
+                0,
+                "ping".into(),
+                json!({}),
+                Attachments::default(),
+            )
+            .unwrap()
+            .await;
+        let _ = req.finish().await;
+        res
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("sibling call must be in flight before shutdown");
+
+    let closed_wait = recovering_closed.notified();
+    tokio::pin!(closed_wait);
+    closed_wait.as_mut().enable();
+    let shutdown_host = host.clone();
+    let shutdown_task = tokio::spawn(async move { shutdown_host.shutdown().await });
+    tokio::time::timeout(Duration::from_secs(5), closed_wait)
+        .await
+        .expect("recovering activation must run close immediately while sibling still drains");
+
+    // Hold sibling's pending call longer than the 500ms post-drain grace window to prove
+    // the grace countdown only begins after sibling drains its pending calls and closes.
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert!(
+        !shutdown_task.is_finished(),
+        "shutdown must wait for sibling pending call without prematurely failing recovering activation"
+    );
+
+    sibling_release_tx.send(()).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), call_task)
+        .await
+        .expect("sibling call must complete");
+
+    // Simulate post-Shell teardown latency (e.g. V8 unwind + Interrupted write) within the grace window.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    recovery_tx.send(Ok(())).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), shutdown_task)
+        .await
+        .expect("host shutdown must finish promptly once recovery confirms")
+        .unwrap()
+        .expect("host shutdown must confirm cleanup cleanly without agent_cleanup_unconfirmed");
+    assert!(host.status().cleanup_error.is_none());
+}
