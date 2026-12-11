@@ -1694,19 +1694,26 @@ async fn ephemeral_quit_stops_host_even_with_connected_remote_peer() {
     let connected = remote_anchor.read::<Response>().await.unwrap();
     assert!(matches!(connected, Response::Connected(_)));
 
+    // Remote peers cannot claim an internal Host session.
+    assert_rejected(opening(&peer_opener(&sender, &peer), Request::ConnectInternal, None).await)
+        .await;
+
+    let _internal_sync = Client::connect_internal(&socket, host.epoch())
+        .await
+        .unwrap();
     let mut local_a = Client::connect(&socket, None).await.unwrap();
     let mut local_b = Client::connect(&socket, None).await.unwrap();
 
     // First local client quitting must keep the ephemeral Host running while another
-    // local client remains connected.
+    // external local client remains connected.
     local_a.quit_ephemeral().await.unwrap();
     let status = Client::status(&socket, Some(host.epoch())).await.unwrap();
     assert!(!status.closing && !status.closed);
-    assert_eq!(status.sessions, 2);
+    assert_eq!(status.sessions, 3);
 
-    // Last local client quitting must stop the ephemeral Host instead of letting the
-    // remote peer session keep it alive indefinitely, and close the peer cleanly
-    // without falsely reporting revocation.
+    // Last external local client quitting must stop the ephemeral Host on a single
+    // Quit even when both a Host-internal sync session and a remote peer remain open,
+    // and close the remote peer cleanly without falsely reporting revocation.
     local_b.quit_ephemeral().await.unwrap();
     wait_for_server(server).await;
     assert_peer_closed(remote_anchor.inner).await;

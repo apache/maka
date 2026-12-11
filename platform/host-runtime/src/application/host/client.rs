@@ -117,6 +117,20 @@ impl Client {
             .map_err(|error| error.to_string())?;
         Self::connect_stream(address, epoch, anchor).await
     }
+    /// Connect a Host-internal local session (e.g. background mirror/config sync)
+    /// that does not keep an ephemeral Host alive when external local clients quit.
+    pub async fn connect_internal(address: &Path, epoch: Uuid) -> Result<Self> {
+        let anchor = ipc::connect(address)
+            .await
+            .map_err(|error| error.to_string())?;
+        Self::open(
+            Target::Local(address.into()),
+            Some(epoch),
+            Box::new(anchor),
+            Request::ConnectInternal,
+        )
+        .await
+    }
     pub async fn connect_stream(
         address: &Path,
         epoch: Option<Uuid>,

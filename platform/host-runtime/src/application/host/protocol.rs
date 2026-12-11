@@ -126,6 +126,7 @@ pub struct Opening {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Connect,
+    ConnectInternal,
     ConnectUi {
         owner: Uuid,
         source: DeploymentRef,
