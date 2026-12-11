@@ -149,9 +149,6 @@ fn format_host_name_with_wsl(hostname: Option<&str>, wsl_distro: Option<&str>) -
     else {
         return base.to_owned();
     };
-    if base.eq_ignore_ascii_case(distro) {
-        return base.to_owned();
-    }
     let combined = format!("{base} ({distro})");
     if validate_pairing_name(&combined).is_ok() {
         combined
@@ -430,8 +427,12 @@ mod tests {
             "WORKSTATION (Ubuntu)"
         );
         assert_eq!(
-            format_host_name_with_wsl(Some("Ubuntu"), Some("ubuntu")),
-            "Ubuntu"
+            format_host_name_with_wsl(Some("UBUNTU"), Some("Ubuntu")),
+            "UBUNTU (Ubuntu)"
+        );
+        assert_ne!(
+            format_host_name_with_wsl(Some("UBUNTU"), Some("Ubuntu")),
+            format_host_name_with_wsl(Some("UBUNTU"), None)
         );
         let long_host = "a".repeat(MAX_NAME_BYTES);
         assert_eq!(
