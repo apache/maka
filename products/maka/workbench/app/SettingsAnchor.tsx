@@ -18,7 +18,7 @@
  */
 
 import { context, signal, effect, cleanup, View, type JSX, type ViewRef } from 'nsh';
-import { C } from './ui';
+import { C, radius } from './ui';
 
 export type AnchorRequest = { id: string; finish(): void };
 type AnchorContext = () => AnchorRequest | null;
@@ -85,7 +85,7 @@ export function SettingsAnchor(props: {
             right: 0,
             borderWidth: 2,
             borderColor: C.accent,
-            borderRadius: 6,
+            borderRadius: radius(6),
             pointerEvents: 'none',
           }}
         />

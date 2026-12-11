@@ -114,6 +114,20 @@ pub const ROOT_MIGRATIONS: &[crate::migration::Migration] = &[
         configure: Some(crate::content::register_sql_functions),
         data: Some(crate::applications::migrate_v85::migrate_remove_workspace_roots),
     },
+    crate::migration::Migration {
+        version: 91,
+        description: "add solid zstd content_packs storage for settled contents and application tables",
+        sql: include_str!("../migrations/0091_content_packs.sql"),
+        configure: Some(crate::content::register_sql_functions),
+        data: Some(crate::content::packs::migrate_v91_app_tables),
+    },
+    crate::migration::Migration {
+        version: 94,
+        description: "store pack-eligible unpacked payloads in loose_contents",
+        sql: include_str!("../migrations/0094_loose_contents.sql"),
+        configure: Some(crate::content::register_sql_functions),
+        data: None,
+    },
 ];
 
 /// Values written before `RunId` are invocation ids, not UUIDs, and cannot decode.
@@ -156,6 +170,7 @@ fn migrate_bot_watch_notified(connection: &SqliteConnection) -> Result<(), Store
 pub(crate) fn initialize_connection(
     connection: &SqliteConnection,
     catalog: &[crate::migration::Migration],
+    db_path: Option<&std::path::Path>,
 ) -> Result<(), StoreError> {
     let application_id: i64 =
         connection.query_row("PRAGMA application_id", rusqlite::params![], |row| {
@@ -200,19 +215,78 @@ pub(crate) fn initialize_connection(
     if encoding != "UTF-8" {
         return Err(StoreError::UnsupportedDatabase);
     }
-    // A fresh file needs pointer-map pages before the migration runner creates its first table.
-    // Reclamation can then return space in small steps without a full VACUUM.
+    // A fresh file needs page_size and pointer-map pages before the migration runner creates
+    // its first table. 16 KiB pages cut B-tree/overflow slack on compressed content blobs,
+    // and INCREMENTAL allows returning freed space in small steps without a full VACUUM.
     if tables == 0 {
-        connection.execute("PRAGMA auto_vacuum = INCREMENTAL", rusqlite::params![])?;
+        connection.execute_batch("PRAGMA page_size = 16384; PRAGMA auto_vacuum = INCREMENTAL;")?;
     }
     // Establish Rust identity before the migration runner creates its migration ledger, so a
     // crash before migration 1 is distinguishable from an unrelated database.
     if application_id == 0 {
         connection.execute_batch("PRAGMA application_id = 1296124754")?;
     }
-    crate::migration::run(connection, catalog)?;
+    // Spill large migration sort/temp tables to disk before data migrations run.
+    connection.execute_batch("PRAGMA temp_store = FILE;")?;
+    let upgrading_to_v94 = tables > 0
+        && ledger
+        && catalog.iter().any(|m| m.version == 94)
+        && !connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = 94)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+    let mut progress_guard =
+        db_path.map(crate::migration_status::StartupMigrationGuard::for_database);
+    crate::migration::run_with_progress(connection, catalog, |progress| {
+        if let Some(guard) = progress_guard.as_mut() {
+            guard.update(progress);
+        }
+    })?;
+    // One-time self-heal for pre-v94 databases that already accumulated unmergeable
+    // contents leaf slack from in-place v91 content_packs updates. Runs while the
+    // startup migration progress window is still visible and before WAL traffic starts.
+    if upgrading_to_v94
+        && connection.is_autocommit()
+        && let Some(db_dir) = db_path.and_then(|p| p.parent())
+        && let Ok(Some((contents_pgsize, mergeable_slack, live_db_bytes))) =
+            crate::root_store::storage::read_contents_mergeable_slack(connection)
+        && crate::root_store::storage::full_vacuum_reclaimable_bytes(
+            contents_pgsize,
+            mergeable_slack,
+        ) > 0
+        && crate::root_store::storage::has_enough_vacuum_disk_space(
+            db_dir,
+            live_db_bytes,
+            crate::root_store::storage::VACUUM_DISK_HEADROOM_BYTES,
+        )
+    {
+        if let Some(guard) = progress_guard.as_mut() {
+            guard.update(&crate::migration::MigrationProgress {
+                completed: 0,
+                total: 1,
+                version: 94,
+                description: "compact content storage",
+            });
+        }
+        match connection.execute_batch("VACUUM;") {
+            Ok(()) => {
+                let _ = connection.execute(
+                    "UPDATE content_pack_state SET ops_cursor_rowid = 0 WHERE singleton = 1",
+                    [],
+                );
+                let _ = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            }
+            Err(err) => {
+                eprintln!(
+                    "event-log v94 startup compact: best-effort VACUUM failed ({err}); continuing"
+                );
+            }
+        }
+    }
+    drop(progress_guard);
     connection.execute_batch(
-        "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA temp_store = FILE; PRAGMA journal_size_limit = 16777216; PRAGMA wal_autocheckpoint = 4000;",
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA temp_store = FILE; PRAGMA journal_size_limit = 67108864; PRAGMA wal_autocheckpoint = 4000;",
     )?;
     Ok(())
 }

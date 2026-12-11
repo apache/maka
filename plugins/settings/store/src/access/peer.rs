@@ -471,21 +471,29 @@ impl ConfigurationStore {
 
     pub async fn list_host_peer_access(&self) -> Result<Vec<HostPeerAccess>> {
         self.transaction(TransactionMode::Deferred, |tx| {
-            Ok(tx
-                .prepare_cached(
-                    "SELECT peer_id, host_grant, label, created_at, last_active_at
-                     FROM host_peer_access ORDER BY peer_id",
-                )?
-                .query_map([], |row| {
-                    Ok(HostPeerAccess {
-                        peer_id: row.get(0)?,
-                        grant: row.get(1)?,
-                        label: row.get(2)?,
-                        created_at: row.get(3)?,
-                        last_active_at: row.get(4)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<_>>()?)
+            read_peer_access(
+                tx,
+                "SELECT peer_id, host_grant, label, created_at, last_active_at
+                 FROM host_peer_access ORDER BY peer_id",
+                [],
+            )
+        })
+        .await
+    }
+
+    pub async fn list_host_peer_pairings(
+        &self,
+        device_grant: String,
+    ) -> Result<Vec<HostPeerAccess>> {
+        self.transaction(TransactionMode::Deferred, move |tx| {
+            read_peer_access(
+                tx,
+                "SELECT peer_id, host_grant, label, created_at, last_active_at
+                 FROM host_peer_access
+                 WHERE host_grant = ? AND directory_managed = 0 AND created_at <> ''
+                 ORDER BY peer_id",
+                [device_grant],
+            )
         })
         .await
     }
@@ -496,6 +504,25 @@ impl ConfigurationStore {
         })
         .await
     }
+}
+
+fn read_peer_access(
+    db: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<HostPeerAccess>> {
+    Ok(db
+        .prepare_cached(sql)?
+        .query_map(params, |row| {
+            Ok(HostPeerAccess {
+                peer_id: row.get(0)?,
+                grant: row.get(1)?,
+                label: row.get(2)?,
+                created_at: row.get(3)?,
+                last_active_at: row.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 fn migrate_device_grants(

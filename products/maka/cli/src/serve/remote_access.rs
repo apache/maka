@@ -1244,7 +1244,11 @@ async fn sync_directory(
                 let names = directory
                     .devices
                     .into_iter()
-                    .filter(|device| device.revoked_at_ms.is_none())
+                    .filter(|device| {
+                        device.revoked_at_ms.is_none()
+                            && device.host_root_id.as_ref().map(|root| root.as_str())
+                                != Some(host.root_id())
+                    })
                     .map(|device| {
                         PeerId::new(device.peer_id.into()).map(|id| (id, device.display_name))
                     })

@@ -587,8 +587,9 @@ impl Query for MarkerCut {
             return Err(rusqlite::Error::QueryReturnedNoRows.into());
         };
         let through = c.query_row(
-            "SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run
-             WHERE run=? AND namespace_id=? ORDER BY sequence DESC LIMIT 1",
+            "SELECT h.sequence FROM agent_facts f INDEXED BY agent_facts_run_sequence
+             JOIN agent_session_history h ON h.sequence=f.sequence
+             WHERE f.run=? AND h.namespace_id=? ORDER BY f.sequence DESC LIMIT 1",
             params![self.1.to_string(), namespace_id],
             |row| read_u64(row, 0),
         )?;

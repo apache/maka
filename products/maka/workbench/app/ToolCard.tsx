@@ -78,7 +78,8 @@ import {
   sheetStyle,
   textTooltip,
 } from './ui';
-import { LoadingIndicator, ShimmerText } from './Loading';
+import { delayed } from './delayed';
+import { LOADING_DELAY_MS, LoadingIndicator, ShimmerText } from './Loading';
 import { toolActivitySummary, type ToolActivity } from './toolActivity';
 import { Icon } from './Icon';
 import { viewRuntimeContext } from './plugins/viewContext';
@@ -400,20 +401,25 @@ function Field(props: {
     }
     if (source.complete()) props.hasContent(!emptySections());
   });
+  const fieldReady = () =>
+    props.original() ||
+    (source.complete() &&
+      (!props.writeResult || props.writeResult.complete() || !!props.writeResult.error())) ||
+    !!source.error() ||
+    !(family || presentation || renderer());
+  const showFieldLoading = delayed(() => !fieldReady(), LOADING_DELAY_MS);
   return (
     <If when={!emptySections()}>
       <If when={props.separated?.() && !quietChangeReceipt()}>
         <ToolFieldDivider />
       </If>
       <If
-        when={
-          props.original() ||
-          (source.complete() &&
-            (!props.writeResult || props.writeResult.complete() || !!props.writeResult.error())) ||
-          source.error() ||
-          !(family || presentation || renderer())
+        when={fieldReady()}
+        else={
+          <If when={showFieldLoading()}>
+            <LoadingIndicator label={tr('Reading details…')} color={C.muted} />
+          </If>
         }
-        else={<LoadingIndicator label={tr('Reading details…')} color={C.muted} />}
       >
         <If when={terminalRef()}>
           <Button

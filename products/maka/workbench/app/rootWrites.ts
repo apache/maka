@@ -20,7 +20,7 @@
 import { randomUUID } from 'crypto';
 import type { Input, Output } from './host';
 
-export type RootWriteMethod = 'create' | 'send' | 'respond';
+export type RootWriteMethod = 'create' | 'send' | 'respond' | 'openBot';
 
 export type RootWrite<M extends RootWriteMethod> = Readonly<{
   rootId: string;

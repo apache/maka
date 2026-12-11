@@ -834,6 +834,9 @@ impl NativeDriver {
         .map(PreparedDispatch::ordinary)
     }
     pub(super) async fn finish(&self) -> Result<(), RunError> {
+        if let Some(cells) = self.run_cells() {
+            cells.join_original_workers().await;
+        }
         if !self.original_cleanup_confirmed().await? {
             return Err(RunError::CleanupUnconfirmed);
         }
@@ -844,6 +847,9 @@ impl NativeDriver {
     }
 
     pub(super) async fn join_original_workers(&self) -> Result<(), RunError> {
+        if let Some(cells) = self.run_cells() {
+            cells.coordinator.cancel();
+        }
         self.workers.close();
         self.workers.wait().await;
         match &self.backend {
@@ -853,6 +859,9 @@ impl NativeDriver {
                 executor.workers.wait().await;
             }
         }
+        if let Some(cells) = self.run_cells() {
+            cells.join_original_workers().await;
+        }
         Ok(())
     }
 
@@ -861,6 +870,9 @@ impl NativeDriver {
         signals.extend(self.access.binding_cleanup_signals().await);
         if let Some(external) = self.external_effects.get() {
             signals.extend(external.original_cleanup_signals().await);
+        }
+        if let Some(cells) = self.run_cells() {
+            signals.extend(cells.original_cleanup_signals());
         }
         if self.cleanup_signals_armed.set(()).is_ok() {
             let workers = self.workers.clone();
@@ -890,6 +902,7 @@ impl NativeDriver {
         self.prepared.lock().await.clear();
         if let Some(cells) = self.run_cells() {
             cells.coordinator.cancel();
+            cells.close_original_workers();
         }
         if let NativeBackend::Executor(executor) = &self.backend {
             executor.retire_root_observation().await?
@@ -965,7 +978,7 @@ impl NativeDriver {
             || matches!(&self.backend, NativeBackend::Model { model, .. } if model.original_cleanup.has_retained())
             || self
                 .run_cells()
-                .is_some_and(|cells| !cells.coordinator.is_idle())
+                .is_some_and(|cells| !cells.coordinator.is_idle() || cells.has_original_workers())
     }
 
     pub(super) fn run_cells(&self) -> Option<&Arc<super::driver_cells::RunCells>> {

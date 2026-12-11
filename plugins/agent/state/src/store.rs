@@ -562,18 +562,26 @@ impl Store {
         run: RunId,
         key: maka_agent_facts::external_publication::ExternalPublicationKey,
     ) -> Result<Option<crate::external_publication::PublicationItem>, StoreError> {
-        self.data
-            .query(crate::external_publication::ReadItem(run, key))
-            .await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            crate::external_publication::ReadItem(run, key),
+        )
+        .await
     }
     pub async fn publication_for_task(
         &self,
         run: RunId,
         task: ExternalTaskId,
     ) -> Result<Option<crate::external_publication::ExternalPublication>, StoreError> {
-        self.data
-            .query(crate::external_publication::ReadPublication(run, task))
-            .await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            crate::external_publication::ReadPublication(run, task),
+        )
+        .await
     }
     pub async fn compaction_fallback(
         &self,
@@ -703,9 +711,13 @@ impl Store {
         run: RunId,
         key: maka_agent_facts::external_effects::ExternalEffectKey,
     ) -> Result<Option<crate::external_effects::ExternalEffect>, StoreError> {
-        self.data
-            .query(crate::external_effects::ReadEffect(run, key))
-            .await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            crate::external_effects::ReadEffect(run, key),
+        )
+        .await
     }
     pub async fn observe_artifacts(
         &self,
@@ -799,9 +811,13 @@ impl Store {
         run: RunId,
         key: maka_agent_facts::external_effects::ExternalEffectKey,
     ) -> Result<maka_agent_facts::external_effects::ExternalEffectDescriptor, StoreError> {
-        self.data
-            .query(crate::external_effects::ReadDescriptor(run, key))
-            .await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            crate::external_effects::ReadDescriptor(run, key),
+        )
+        .await
     }
 
     pub async fn read_external_return(
@@ -809,9 +825,13 @@ impl Store {
         run: RunId,
         reference: ContentRef,
     ) -> Result<maka_agent_facts::external_effects::ExternalReturn, StoreError> {
-        self.data
-            .query(crate::external_effects::ReadReturn(run, reference))
-            .await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            crate::external_effects::ReadReturn(run, reference),
+        )
+        .await
     }
     pub fn new(data: DataWriter, domain: DriverDomain) -> Result<Self, StoreError> {
         if !data.same_root(&domain.inner.data) {
@@ -955,7 +975,36 @@ impl Store {
             .await
     }
     pub async fn find_run(&self, run: RunId) -> Result<Option<RunView>, StoreError> {
-        self.data.query(FindRun(run)).await
+        crate::cold_archive::query_run_or_thaw(&self.data, run, false, FindRun(run)).await
+    }
+    /// Load a run only if it belongs to `(owner, session)`; checks scope inside the same
+    /// snapshot before thawing so mismatched lookups never thaw another session's cold archive.
+    pub async fn find_run_in_session(
+        &self,
+        owner: &RunOwner,
+        session: &str,
+        run: RunId,
+    ) -> Result<Option<RunView>, StoreError> {
+        let owner_json = serde_json::to_string(owner)?;
+        for _ in 0..4 {
+            match self
+                .data
+                .query(FindRunInSession {
+                    owner_json: owner_json.clone(),
+                    session: session.to_owned(),
+                    run,
+                })
+                .await?
+            {
+                ScopedRunRead::Hot(view) => return Ok(view),
+                ScopedRunRead::Cold => {
+                    let _ = crate::cold_archive::ensure_thawed(&self.data, owner, session).await?;
+                }
+            }
+        }
+        Err(invalid(
+            "cold session archive refroze concurrently while reading scoped run",
+        ))
     }
     /// Read all recorded step request refs and external steering descriptor refs for a Run
     /// in chronological order, including completed historical steps omitted by sparse frontiers.
@@ -963,7 +1012,8 @@ impl Store {
         &self,
         run: RunId,
     ) -> Result<crate::sql::RunSteeringRefs, StoreError> {
-        self.data.query(ReadRunSteeringRefs(run)).await
+        crate::cold_archive::query_run_or_thaw(&self.data, run, false, ReadRunSteeringRefs(run))
+            .await
     }
     /// Whether a tool outside `except` returned a result or an error in this Run,
     /// either as a direct call or inside a code cell. Calls made in the
@@ -974,23 +1024,27 @@ impl Store {
         current: Option<ModelAttemptId>,
         except: &[&str],
     ) -> Result<bool, StoreError> {
-        self.data
-            .query(RunToolReturned {
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            RunToolReturned {
                 run,
                 current: current.map(|attempt| attempt.to_string()),
                 except: except.iter().map(|name| name.to_string()).collect(),
-            })
-            .await
+            },
+        )
+        .await
     }
     pub async fn fact(&self, run: RunId, id: FactId) -> Result<Option<RecordedFact>, StoreError> {
-        self.data.query(ReadFact { run, id }).await
+        crate::cold_archive::query_run_or_thaw(&self.data, run, false, ReadFact { run, id }).await
     }
     pub async fn fact_barrier(
         &self,
         run: RunId,
         id: FactId,
     ) -> Result<Option<RecordedFact>, StoreError> {
-        self.data.query_barrier(ReadFact { run, id }).await
+        crate::cold_archive::query_run_or_thaw(&self.data, run, true, ReadFact { run, id }).await
     }
     pub async fn ready_runs(
         &self,
@@ -1044,13 +1098,22 @@ impl Store {
     pub async fn latest_run(&self, session: String) -> Result<Option<RunId>, StoreError> {
         self.data.query(ReadLatest(session)).await
     }
+    pub async fn latest_run_is_active(&self, session: String) -> Result<bool, StoreError> {
+        self.data.query(ReadLatestIsActive(session)).await
+    }
     pub async fn work(
         &self,
         run: RunId,
         offset: u64,
         limit: u32,
     ) -> Result<Option<RunObservation>, StoreError> {
-        self.data.query(ReadWork { run, offset, limit }).await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            ReadWork { run, offset, limit },
+        )
+        .await
     }
     pub async fn admit(&self, admission: Admission) -> Result<Commit, StoreError> {
         self.data.write(Admit(admission)).await
@@ -1325,7 +1388,7 @@ impl Store {
             .await
     }
     pub async fn frontier(&self, run: RunId) -> Result<RunView, StoreError> {
-        self.data.query(ReadFrontier(run)).await
+        crate::cold_archive::query_run_or_thaw(&self.data, run, false, ReadFrontier(run)).await
     }
     pub async fn model_items(
         &self,
@@ -1334,14 +1397,18 @@ impl Store {
         after_index: Option<u64>,
         limit: u32,
     ) -> Result<Vec<RecordedFact>, StoreError> {
-        self.data
-            .query(ReadModelItems {
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            ReadModelItems {
                 run,
                 attempt,
                 after_index,
                 limit,
-            })
-            .await
+            },
+        )
+        .await
     }
     pub async fn model_reconciliation_runs(
         &self,
@@ -1374,49 +1441,84 @@ impl Store {
         after_revision: u64,
         limit: u32,
     ) -> Result<Vec<RecordedFact>, StoreError> {
-        self.data
-            .query(ReadHistory {
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            ReadHistory {
                 run,
                 after_revision,
                 limit,
-            })
-            .await
+            },
+        )
+        .await
     }
     pub async fn tool_admission_revision(
         &self,
         run: RunId,
         tool: ToolKey,
     ) -> Result<Option<u64>, StoreError> {
-        self.data.query(ReadToolAdmissionRevision(run, tool)).await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            ReadToolAdmissionRevision(run, tool),
+        )
+        .await
     }
     pub async fn model_attempt(
         &self,
         run: RunId,
         attempt: ModelAttemptId,
     ) -> Result<crate::fold::Attempt, StoreError> {
-        self.data.query(ReadModelAttempt(run, attempt)).await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            ReadModelAttempt(run, attempt),
+        )
+        .await
     }
     pub async fn step_requests(&self, run: RunId) -> Result<Vec<ContentRef>, StoreError> {
-        self.data.query(ReadStepRequests(run)).await
+        crate::cold_archive::query_run_or_thaw(&self.data, run, false, ReadStepRequests(run)).await
     }
     pub async fn external_steering_descriptors(
         &self,
         run: RunId,
     ) -> Result<Vec<ContentRef>, StoreError> {
-        self.data.query(ReadExternalSteeringDescriptors(run)).await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            ReadExternalSteeringDescriptors(run),
+        )
+        .await
     }
     pub async fn request(&self, run: RunId, step: StepId) -> Result<RequestSpec, StoreError> {
-        self.data.query(ReadRequest { run, step }).await
+        crate::cold_archive::query_run_or_thaw(&self.data, run, false, ReadRequest { run, step })
+            .await
     }
     pub async fn content(&self, run: RunId, reference: ContentRef) -> Result<Vec<u8>, StoreError> {
-        self.data.query(ReadContent { run, reference }).await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            ReadContent { run, reference },
+        )
+        .await
     }
     pub async fn verify_owned_content(
         &self,
         run: RunId,
         reference: ContentRef,
     ) -> Result<(), StoreError> {
-        self.data.query(VerifyOwnedContent { run, reference }).await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            VerifyOwnedContent { run, reference },
+        )
+        .await
     }
     pub async fn due_waits(
         &self,
@@ -1842,6 +1944,7 @@ impl Query for ReadModelCleanups {
         })
     }
 }
+#[derive(Clone)]
 struct ReadFrontier(RunId);
 struct ReadCleanup(RunId);
 impl Query for ReadCleanup {
@@ -1968,6 +2071,7 @@ impl Statement for Rebuild {
     }
 }
 
+#[derive(Clone)]
 struct RunToolReturned {
     run: RunId,
     current: Option<String>,
@@ -1979,7 +2083,7 @@ impl Query for RunToolReturned {
         let run = self.run.to_string();
         let direct: bool = c
             .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM agent_tools WHERE run=?1 AND pending=0 AND json_extract(body,'$.accepted.outcome.kind') IN ('succeeded','failed') AND json_extract(body,'$.call.name') NOT IN (SELECT value FROM json_each(?2)) AND (?3 IS NULL OR json_extract(body,'$.key.attempt')<>?3))",
+                "SELECT EXISTS(SELECT 1 FROM (SELECT jsonb(maka_content_text(body,body_encoding)) AS doc FROM agent_tools WHERE run=?1 AND pending=0) WHERE json_extract(doc,'$.accepted.outcome.kind') IN ('succeeded','failed') AND json_extract(doc,'$.call.name') NOT IN (SELECT value FROM json_each(?2)) AND (?3 IS NULL OR json_extract(doc,'$.key.attempt')<>?3))",
             )?
             .query_row(
                 rusqlite::params![run, serde_json::to_string(&self.except)?, self.current],
@@ -2020,6 +2124,7 @@ impl Query for ReadExternalSteeringDescriptors {
         sql::external_steering_descriptors(c, self.0)
     }
 }
+#[derive(Clone)]
 struct FindRun(RunId);
 impl Query for FindRun {
     type Output = Option<RunView>;
@@ -2031,6 +2136,39 @@ impl Query for FindRun {
         }
     }
 }
+enum ScopedRunRead {
+    Hot(Option<RunView>),
+    Cold,
+}
+struct FindRunInSession {
+    owner_json: String,
+    session: String,
+    run: RunId,
+}
+impl Query for FindRunInSession {
+    type Output = ScopedRunRead;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let belongs: bool = c.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM agent_run_specs WHERE run=?1 AND owner=?2 AND session=?3)",
+        )?.query_row(
+            rusqlite::params![self.run.to_string(), &self.owner_json, &self.session],
+            |row| row.get(0),
+        )?;
+        if !belongs {
+            return Ok(ScopedRunRead::Hot(None));
+        }
+        if crate::cold_archive::is_archived_sync(c, &self.owner_json, &self.session)? {
+            return Ok(ScopedRunRead::Cold);
+        }
+        Ok(ScopedRunRead::Hot(Some(sql::load(
+            c,
+            self.run,
+            &[],
+            false,
+        )?)))
+    }
+}
+#[derive(Clone)]
 struct ReadRunSteeringRefs(RunId);
 impl Query for ReadRunSteeringRefs {
     type Output = crate::sql::RunSteeringRefs;
@@ -2038,6 +2176,7 @@ impl Query for ReadRunSteeringRefs {
         sql::run_steering_refs(c, self.0)
     }
 }
+#[derive(Clone)]
 struct ReadFact {
     run: RunId,
     id: FactId,
@@ -2072,6 +2211,13 @@ impl Query for ReadNextDue {
     type Output = Option<UnixMillis>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         sql::next_due(c, self.0, self.1, self.2)
+    }
+}
+struct ReadLatestIsActive(String);
+impl Query for ReadLatestIsActive {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::latest_is_active(c, self.0)
     }
 }
 struct ReadLatest(String);
@@ -2198,6 +2344,7 @@ impl<T: serde::de::DeserializeOwned + Send + 'static> Query for CheckLiveAuthori
     }
 }
 
+#[derive(Clone)]
 struct ReadModelItems {
     run: RunId,
     attempt: ModelAttemptId,

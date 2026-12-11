@@ -1258,6 +1258,38 @@ impl OwnedConnection {
         self.require_open()?;
         self.writer.run(operation).await
     }
+    /// Run a physical VACUUM on the writer actor and invalidate incremental update_hook
+    /// rowid deltas in the same serialized turn (since VACUUM renumbers implicit rowids
+    /// on tables without an INTEGER PRIMARY KEY).
+    pub(crate) async fn vacuum_and_reset_storage_feed(&self) -> Result<(), StoreError> {
+        let feed = Arc::clone(&self.storage_feed);
+        let generation = Arc::clone(&self.write_generation);
+        self.run(move |connection| {
+            connection.execute_batch("VACUUM;")?;
+            let mut pending = PendingStorageChanges {
+                requires_full_rescan: true,
+                ..PendingStorageChanges::default()
+            };
+            let next_gen = feed
+                .lock()
+                .expect("writer storage change feed")
+                .commit(&mut pending);
+            generation.store(next_gen, Ordering::Release);
+            let has_pack_state: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='content_pack_state')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_pack_state {
+                connection.execute(
+                    "UPDATE content_pack_state SET ops_cursor_rowid = 0 WHERE singleton = 1",
+                    [],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+    }
     pub(crate) fn request_shutdown(&self) {
         self.admission.stop();
     }
@@ -1289,6 +1321,43 @@ impl OwnedConnection {
         self.closed.clone().await.map_err(StoreError::CloseFailed)?;
         Ok(connection)
     }
+    /// Wait until every SQLite reader thread has finished any read transaction
+    /// that started before this barrier was issued (QSBR reader barrier).
+    pub(crate) async fn wait_reader_barrier(&self) -> Result<(), StoreError> {
+        self.require_open()?;
+        if self.read_on_owner {
+            return Ok(());
+        }
+        let reader_count = self.admission.reads.reader_count();
+        if reader_count == 0 {
+            return Ok(());
+        }
+        let mut receivers = Vec::with_capacity(reader_count);
+        let mut jobs = Vec::with_capacity(reader_count);
+        for _ in 0..reader_count {
+            let (reply, receiver) = oneshot::channel();
+            receivers.push(receiver);
+            jobs.push(ReadJob {
+                open: false,
+                cancelled: None,
+                _custody: self.custody.clone(),
+                run: Box::new(move |_db, _valid| {
+                    (
+                        true,
+                        Box::new(move || {
+                            let _ = reply.send(());
+                        }),
+                    )
+                }),
+            });
+        }
+        self.admission.reads.enqueue_targeted_all(jobs)?;
+        for receiver in receivers {
+            let _ = receiver.await;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn read<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,

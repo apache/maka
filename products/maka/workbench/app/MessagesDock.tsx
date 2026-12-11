@@ -42,6 +42,8 @@ import {
   controlStyle,
   quietFocusStyle,
   quietHoverStyle,
+  radius,
+  PILL,
 } from './ui';
 import { Icon } from './Icon';
 
@@ -80,7 +82,7 @@ const actionStyle = () =>
     paddingHorizontal: 8,
     alignItems: 'center',
     justifyContent: 'center',
-    borderRadius: 16,
+    borderRadius: radius(PILL),
   }) as const;
 
 // Queue content belongs to the existing Host watch. Only an uncommitted inline

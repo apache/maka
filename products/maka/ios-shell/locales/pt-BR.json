@@ -764,6 +764,10 @@
   "Search skills": "Pesquisar habilidades",
   "{count} selected": "{count} selecionados",
   "Add \"{name}\"": "Adicionar \"{name}\"",
+  "Collapse message": "Recolher mensagem",
+  "Expand message": "Expandir mensagem",
+  "Show more": "Mostrar mais",
+  "Show less": "Mostrar menos",
   "Could not load skills.": "Não foi possível carregar as habilidades.",
   "No skills match this search.": "Nenhuma habilidade corresponde a esta busca.",
   "Selected": "Selecionadas"

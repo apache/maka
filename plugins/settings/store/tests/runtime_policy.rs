@@ -539,3 +539,96 @@ async fn image_generation_policy_defaults_commits_validates_and_reads_legacy_doc
     let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert!(doc["policy"].get("imageGeneration").is_none());
 }
+
+#[tokio::test]
+async fn storage_lifecycle_policy_defaults_commits_validates_and_omits_default_in_storage() {
+    use maka_agent_facts::configuration::policy::StorageLifecyclePolicy;
+
+    let temp = tempfile::tempdir().unwrap();
+    let owner = root(temp.path());
+    let store = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+
+    let initial = store.runtime_policy().await.unwrap();
+    assert_eq!(
+        initial.policy.storage_lifecycle,
+        StorageLifecyclePolicy::default()
+    );
+    assert_eq!(
+        initial.policy.storage_lifecycle.cold_archive_after_days,
+        Some(14)
+    );
+    assert_eq!(
+        initial
+            .policy
+            .storage_lifecycle
+            .prune_stale_traces_after_days,
+        Some(90)
+    );
+
+    // Reject out-of-range thresholds cleanly.
+    assert!(matches!(
+        store
+            .set_storage_lifecycle(
+                0,
+                StorageLifecyclePolicy {
+                    cold_archive_after_days: Some(0),
+                    ..StorageLifecyclePolicy::default()
+                }
+            )
+            .await,
+        Err(maka_config::ConfigError::Invalid(_))
+    ));
+    assert!(matches!(
+        store
+            .set_storage_lifecycle(
+                0,
+                StorageLifecyclePolicy {
+                    prune_stale_traces_after_days: Some(0),
+                    ..StorageLifecyclePolicy::default()
+                }
+            )
+            .await,
+        Err(maka_config::ConfigError::Invalid(_))
+    ));
+
+    let custom = StorageLifecyclePolicy {
+        cold_archive_after_days: Some(7),
+        archive_explicitly_archived: true,
+        prune_stale_traces_after_days: Some(30),
+    };
+    assert_eq!(
+        store.set_storage_lifecycle(0, custom).await.unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 1 }
+    );
+    store.close().await.unwrap();
+
+    let reopened = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    assert_eq!(
+        reopened
+            .runtime_policy()
+            .await
+            .unwrap()
+            .policy
+            .storage_lifecycle,
+        custom
+    );
+    assert_eq!(
+        reopened
+            .set_storage_lifecycle(1, StorageLifecyclePolicy::default())
+            .await
+            .unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 2 }
+    );
+    reopened.close().await.unwrap();
+
+    let db = database(&owner);
+    let raw: String = db
+        .query_row(
+            "SELECT document FROM runtime_policy WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(doc["policy"].get("storageLifecycle").is_none());
+}

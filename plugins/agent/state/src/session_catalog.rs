@@ -28,7 +28,7 @@ use maka_event_log::{
     sessions::{CatalogFilter, CatalogScope, SessionRecord},
     writeback::{Notification, Prepared, Statement},
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 const CATALOG_SCHEMA_VERSION: u32 = 1;
@@ -234,6 +234,16 @@ impl SessionCatalog {
         })
         .await
     }
+    /// O(1) primary-key lookup of a session's stored lineage in `agent_catalog_controls`.
+    pub async fn lineage(&self, session: &str) -> Result<Option<Lineage>, StoreError> {
+        self.check_session(session)?;
+        self.data
+            .query(ReadLineage {
+                catalog: self.clone(),
+                session: session.to_owned(),
+            })
+            .await
+    }
     pub async fn record(&self, session: &str) -> Result<Option<Record>, StoreError> {
         let page = self
             .page(
@@ -282,6 +292,26 @@ impl SessionCatalog {
             return Err(invalid("foreign catalog session"));
         }
         Ok(())
+    }
+}
+struct ReadLineage {
+    catalog: SessionCatalog,
+    session: String,
+}
+impl Query for ReadLineage {
+    type Output = Option<Lineage>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let owner = self.catalog.owner_key()?;
+        let raw: Option<Option<String>> = c
+            .query_row(
+                "SELECT lineage FROM agent_catalog_controls WHERE owner=?1 AND session=?2",
+                params![owner, self.session],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.flatten()
+            .map(|json| serde_json::from_str(&json).map_err(StoreError::from))
+            .transpose()
     }
 }
 struct ReadRevision {

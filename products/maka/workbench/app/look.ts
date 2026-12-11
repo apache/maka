@@ -34,7 +34,8 @@ export type LookId =
   | 'terminal'
   | 'blueprint'
   | 'bauhaus'
-  | 'brutalist';
+  | 'brutalist'
+  | 'contrast';
 export const lookIds: LookId[] = [
   'default',
   'mono',
@@ -44,6 +45,7 @@ export const lookIds: LookId[] = [
   'blueprint',
   'bauhaus',
   'brutalist',
+  'contrast',
 ];
 
 /** The colors picked for one appearance; the last three are derived while left out. */
@@ -103,15 +105,56 @@ export const shapeLimits: Record<ShapeKey, [min: number, max: number]> = {
 export const shapeValue = (look: Look, key: ShapeKey) =>
   look.cssVars.theme[key] ?? defaultShape[key];
 
+/** How a look sets what rests on the panel apart when it has no shadow of its own: `lifted`
+ * draws the window's own elevation, `flat` its lines alone. */
+export type Depth = 'flat' | 'lifted';
+export const depths: Depth[] = ['flat', 'lifted'];
+/** What a look draws pressed things as (buttons, chips, pickers, fields): pills, or rectangles
+ * with its corner radius. */
+export type ControlShape = 'pill' | 'rounded';
+export const controlShapes: ControlShape[] = ['pill', 'rounded'];
+/** How strongly a look draws its lines, state layers and secondary text. */
+export type Contrast = 'standard' | 'high';
+export const contrasts: Contrast[] = ['standard', 'high'];
+/** What a look fills its main buttons with (send, confirm): its ink, or its accent. */
+export type ButtonFill = 'ink' | 'accent';
+export const buttonFills: ButtonFill[] = ['ink', 'accent'];
+/** The keys of a look's theme that name one of a few choices, with the choices and the app's
+ * default. */
+const choiceKeys = {
+  depth: [depths, 'lifted'],
+  'control-shape': [controlShapes, 'pill'],
+  contrast: [contrasts, 'standard'],
+  'button-fill': [buttonFills, 'ink'],
+} as const;
+type ChoiceKey = keyof typeof choiceKeys;
+type Choices = {
+  depth?: Depth;
+  'control-shape'?: ControlShape;
+  contrast?: Contrast;
+  'button-fill'?: ButtonFill;
+};
+/** A look's choice for `key`, the app's default where it has none. */
+export const lookChoice = <K extends ChoiceKey>(look: Look, key: K) =>
+  (look.cssVars.theme[key] ?? choiceKeys[key][1]) as NonNullable<Choices[K]>;
+const validChoice = (key: ChoiceKey, value: unknown) =>
+  (choiceKeys[key][0] as readonly unknown[]).includes(value);
+
 export type Look = {
   /** The preset it started from. */
   base: LookId;
   cssVars: {
     light: LookColors;
     dark: LookColors;
-    theme: { 'font-sans'?: string } & LookShape;
+    theme: { 'font-sans'?: string } & Choices & LookShape;
   };
 };
+
+/** How `look` (null for the default look) raises what rests on the panel: with its own shadow,
+ * with the window's elevation, or not at all. */
+export type Elevation = 'own' | Depth;
+export const lookElevation = (look: Look | null): Elevation =>
+  !look ? 'lifted' : shapeValue(look, 'shadow-opacity') > 0 ? 'own' : lookChoice(look, 'depth');
 
 export type FontChoice = 'system' | 'serif' | 'mono' | 'geometric';
 export const fontChoices: FontChoice[] = ['system', 'serif', 'mono', 'geometric'];
@@ -133,7 +176,7 @@ const look = (
   light: LookColors,
   dark: LookColors,
   font?: Exclude<FontChoice, 'system'>,
-  shape: LookShape = {},
+  shape: LookShape & Choices = {},
 ): Look => ({
   base,
   cssVars: {
@@ -142,11 +185,12 @@ const look = (
     theme: { ...(font ? { 'font-sans': fontFamilies[font] } : {}), ...shape },
   },
 });
-/** The shadow starting points the editor offers, by name. */
-export const shadowPresets = {
-  soft: { 'shadow-y': 2, 'shadow-blur': 12, 'shadow-opacity': 0.08 },
-  hard: { 'shadow-x': 4, 'shadow-y': 4, 'shadow-opacity': 1 },
-} satisfies Record<string, LookShape>;
+/** The hard shadow the editor offers as a starting point. */
+export const hardShadow = {
+  'shadow-x': 4,
+  'shadow-y': 4,
+  'shadow-opacity': 1,
+} satisfies LookShape;
 
 /** Each preset's look; the default is the window's own colors, which `defaultLook` names. */
 export const presetLooks: Record<LookId, Look> = {
@@ -174,21 +218,21 @@ export const presetLooks: Record<LookId, Look> = {
     { background: '#ffffff', foreground: '#0a0a0a', primary: '#0a0a0a', border: '#e5e5e5' },
     { background: '#0a0a0a', foreground: '#ededed', primary: '#ededed', border: '#2a2a2a' },
     undefined,
-    { radius: 6 },
+    { radius: 6, depth: 'flat' },
   ),
   paper: look(
     'paper',
     { background: '#f6f1e5', foreground: '#23201c', primary: '#b5392a', border: '#d9d0bc' },
     { background: '#1d1b18', foreground: '#e9e2d2', primary: '#d4574a', border: '#3a362f' },
     'serif',
-    { radius: 2, 'letter-spacing': 0.5 },
+    { radius: 2, 'letter-spacing': 0.5, depth: 'flat', 'control-shape': 'rounded' },
   ),
   morandi: look(
     'morandi',
     { background: '#f1efec', foreground: '#3f3d3b', primary: '#7d8f8a', border: '#ddd9d4' },
     { background: '#2b2a2c', foreground: '#e4e0dc', primary: '#a9bab5', border: '#454347' },
     undefined,
-    { radius: 12, ...shadowPresets.soft },
+    { radius: 12 },
   ),
   terminal: look(
     'terminal',
@@ -207,21 +251,34 @@ export const presetLooks: Record<LookId, Look> = {
       'shadow-color': '#7ce38b',
     },
     'mono',
-    { radius: 0, 'shadow-blur': 8, 'shadow-opacity': 0.25 },
+    {
+      radius: 0,
+      'shadow-blur': 8,
+      'shadow-opacity': 0.25,
+      depth: 'flat',
+      'control-shape': 'rounded',
+    },
   ),
   blueprint: look(
     'blueprint',
     { background: '#f7fafd', foreground: '#123a6b', primary: '#1f5fa8', border: '#9db7d6' },
     { background: '#123a6b', foreground: '#eaf2fb', primary: '#9fd3ff', border: '#5c86b8' },
     'mono',
-    { radius: 2, 'letter-spacing': 0.5 },
+    { radius: 2, 'letter-spacing': 0.5, depth: 'flat', 'control-shape': 'rounded' },
   ),
   bauhaus: look(
     'bauhaus',
     { background: '#f4f1ea', foreground: '#111111', primary: '#d62b1f', border: '#111111' },
     { background: '#141414', foreground: '#f2efe8', primary: '#f2c12e', border: '#5a5a5a' },
     'geometric',
-    { radius: 0, 'border-width': 2, 'letter-spacing': 0.3 },
+    {
+      radius: 0,
+      'border-width': 2,
+      'letter-spacing': 0.3,
+      depth: 'flat',
+      'control-shape': 'rounded',
+      'button-fill': 'accent',
+    },
   ),
   brutalist: look(
     'brutalist',
@@ -242,7 +299,36 @@ export const presetLooks: Record<LookId, Look> = {
       'shadow-color': '#55555e',
     },
     undefined,
-    { radius: 6, 'border-width': 2, ...shadowPresets.hard },
+    {
+      radius: 6,
+      'border-width': 2,
+      ...hardShadow,
+      depth: 'flat',
+      'control-shape': 'rounded',
+      'button-fill': 'accent',
+    },
+  ),
+  // Text and secondary text at 7:1 or more, lines and state layers drawn strongly.
+  contrast: look(
+    'contrast',
+    {
+      background: '#ffffff',
+      foreground: '#000000',
+      primary: '#0040c0',
+      card: '#ffffff',
+      border: '#3d3d3d',
+      'muted-foreground': '#333333',
+    },
+    {
+      background: '#000000',
+      foreground: '#ffffff',
+      primary: '#7cc4ff',
+      card: '#000000',
+      border: '#8c8c8c',
+      'muted-foreground': '#d6d6d6',
+    },
+    undefined,
+    { depth: 'flat', contrast: 'high' },
   ),
 };
 
@@ -251,15 +337,19 @@ const optionalColors = [...derivedColors, 'shadow-color'] as const;
 const blockColorKeys = [...pickedColors, ...optionalColors];
 const sameColors = (a: LookColors, b: LookColors) => colorKeys.every((key) => a[key] === b[key]);
 const outlineKeys = shapeKeys.filter((key) => !key.startsWith('shadow-'));
-/** Whether two looks draw alike: the same colors, font, corners, lines and shadow, from whichever
- * preset. Shadows compare as drawn, so one at no opacity is none. */
+/** Whether two looks draw alike: the same colors, font, corners, lines, shadow and elevation, from
+ * whichever preset. Shadows compare as drawn, so one at no opacity is none. */
 export const sameAppearance = (a: Look, b: Look) =>
   sameColors(a.cssVars.light, b.cssVars.light) &&
   sameColors(a.cssVars.dark, b.cssVars.dark) &&
   a.cssVars.theme['font-sans'] === b.cssVars.theme['font-sans'] &&
   outlineKeys.every((key) => shapeValue(a, key) === shapeValue(b, key)) &&
   lookShadow(a, false) === lookShadow(b, false) &&
-  lookShadow(a, true) === lookShadow(b, true);
+  lookShadow(a, true) === lookShadow(b, true) &&
+  lookElevation(a) === lookElevation(b) &&
+  lookChoice(a, 'control-shape') === lookChoice(b, 'control-shape') &&
+  lookChoice(a, 'contrast') === lookChoice(b, 'contrast') &&
+  lookChoice(a, 'button-fill') === lookChoice(b, 'button-fill');
 /** Whether two looks, or the absence of one, are the same. */
 export const sameLook = (a: Look | null, b: Look | null) =>
   a === b || (!!a && !!b && a.base === b.base && sameAppearance(a, b));
@@ -298,6 +388,15 @@ export function readLook(value: unknown): Look | null {
   )
     return null;
   const font = saved.cssVars.theme?.['font-sans'];
+  // A look saved before a choice was kept has its preset's.
+  const choices = Object.fromEntries(
+    (Object.keys(choiceKeys) as ChoiceKey[]).flatMap((key) => {
+      const value = validChoice(key, saved.cssVars.theme?.[key])
+        ? saved.cssVars.theme[key]
+        : presetLooks[saved.base].cssVars.theme[key];
+      return value === undefined ? [] : [[key, value]];
+    }),
+  );
   return {
     base: saved.base,
     cssVars: {
@@ -305,6 +404,7 @@ export function readLook(value: unknown): Look | null {
       dark: { ...saved.cssVars.dark },
       theme: {
         ...(typeof font === 'string' && font.trim() ? { 'font-sans': font } : {}),
+        ...choices,
         ...readShape(saved.cssVars.theme),
       },
     },
@@ -351,8 +451,12 @@ export function readThemeBlock(value: unknown): ThemeBlock | null {
   const theme: Record<string, unknown> = { ...preset.cssVars.theme };
   for (const [key, field] of Object.entries(fields ?? {})) {
     const limits = Object.hasOwn(shapeLimits, key) ? shapeLimits[key as ShapeKey] : undefined;
-    if (field === null && (key === 'font-sans' || limits)) delete theme[key];
+    const choice = Object.hasOwn(choiceKeys, key) ? (key as ChoiceKey) : undefined;
+    // A choice reset to the app's default keeps it, since a look without the key takes its preset's.
+    if (field === null && choice) theme[key] = choiceKeys[choice][1];
+    else if (field === null && (key === 'font-sans' || limits)) delete theme[key];
     else if (key === 'font-sans' && typeof field === 'string' && field.trim()) theme[key] = field;
+    else if (choice && validChoice(choice, field)) theme[key] = field;
     else if (limits && typeof field === 'number' && field >= limits[0] && field <= limits[1])
       theme[key] = field;
     else ignored++;
@@ -404,6 +508,15 @@ export const hardToRead = (look: Look) =>
  * corner scales alike, a panel's no rounder than 24. */
 export const scaledRadius = (n: number, r: number) =>
   Math.min(Math.round((n * r) / defaultShape.radius), Math.max(n, 24));
+/** The radius of anything pressed: buttons, chips, pickers and fields are pills. */
+export const PILL = 999;
+/** A corner of radius `n` in the default look as `look` draws it: a pill is the look's own
+ * radius where it draws controls as rectangles. */
+export const lookRadius = (look: Look, n: number) => {
+  const r = shapeValue(look, 'radius');
+  if (n >= PILL) return lookChoice(look, 'control-shape') === 'rounded' ? r : PILL;
+  return scaledRadius(n, r);
+};
 
 /** The look's shadow in one appearance as CSS, its offsets and blur times `scale`; null for none. */
 export function lookShadow(value: Look, dark: boolean, scale = 1): string | null {
@@ -515,24 +628,40 @@ export type LookTokens = {
   actionHover: string;
   onAction: string;
   brand: string;
+  highlight: string;
 };
 
 // A look's colors are never changed in place, so each set is derived once however many views
 // read it: the window, the theme preview and the editor's rows during a drag.
-const derived = new WeakMap<LookColors, LookTokens>();
-/** The tokens of one appearance's colors. Regions follow whether its background is dark: the
- * content sits on `background` in a light window, on `surface` in a dark one. The sidebar is
- * the picked `card`, else the step below the content. */
-export function lookTokens(colors: LookColors): LookTokens {
-  let tokens = derived.get(colors);
-  if (!tokens) derived.set(colors, (tokens = deriveTokens(colors)));
+const derived = new Map<string, WeakMap<LookColors, LookTokens>>();
+/** The tokens of one appearance's colors, with the contrast and button fill `look` chooses. Regions
+ * follow whether its background is dark: the content sits on `background` in a light window, on
+ * `surface` in a dark one. The sidebar is the picked `card`, else the step below the content. */
+export function lookTokens(colors: LookColors, look?: Look): LookTokens {
+  const high = !!look && lookChoice(look, 'contrast') === 'high';
+  const fill = look ? lookChoice(look, 'button-fill') : 'ink';
+  const key = `${high}:${fill}`;
+  let cache = derived.get(key);
+  if (!cache) derived.set(key, (cache = new WeakMap()));
+  let tokens = cache.get(colors);
+  if (!tokens) cache.set(colors, (tokens = deriveTokens(colors, high, fill)));
   return tokens;
 }
-function deriveTokens(colors: LookColors): LookTokens {
+function deriveTokens(colors: LookColors, high: boolean, fill: ButtonFill): LookTokens {
   const { background: content, foreground: text, primary: accent } = colors;
   const dark = darkBackground(content);
+  // High contrast holds secondary and accent text to 7:1, picked or derived, and a picked border to
+  // at least the strength of the line it derives (the ink at 55%).
+  const minimum = high ? 7 : 4.5;
+  const pickedMuted = colors['muted-foreground'];
   const muted =
-    colors['muted-foreground'] ?? readable(mix(text, content, dark ? 0.38 : 0.42), content, 4.5);
+    pickedMuted && !high
+      ? pickedMuted
+      : readable(pickedMuted ?? mix(text, content, dark ? 0.38 : 0.42), content, minimum);
+  const border =
+    colors.border && high
+      ? readable(colors.border, content, contrast(mix(content, text, 0.55), content))
+      : colors.border;
   // A picked border may be as strong as the text; the fills a step up keep to the derived tone.
   const pressed = mix(content, text, dark ? 0.13 : 0.14);
   const below = dark ? mix(content, '#000000', 0.16) : mix(content, text, 0.04);
@@ -543,35 +672,40 @@ function deriveTokens(colors: LookColors): LookTokens {
     ...tones,
     sidebar: colors.card ?? below,
     // The ink at an opacity, as the default's lines are, unless a border was picked.
-    line: colors.border ?? `${text}${dark ? '1c' : '17'}`,
-    lineSoft: colors.border ? mix(content, colors.border, 0.6) : `${text}${dark ? '12' : '0f'}`,
+    line: border ?? `${text}${high ? '8c' : dark ? '1c' : '17'}`,
+    lineSoft: border
+      ? mix(content, border, high ? 0.85 : 0.6)
+      : `${text}${high ? '4d' : dark ? '12' : '0f'}`,
     pressed,
     text,
     secondary: mix(text, muted, 0.5),
     muted,
     accent,
     accentHover: lighten(accent, dark ? 0.08 : -0.07),
-    accentText: readable(accent, content, 4.5),
+    accentText: readable(accent, content, minimum),
     onAccent: contrast('#ffffff', accent) >= contrast('#111111', accent) ? '#ffffff' : '#111111',
-    // A look leads with its ink, as the default does, and marks itself with its own accent.
-    ...actionTokens(text, content),
+    // A look leads with its ink, as the default does, unless it fills its buttons with its accent.
+    ...actionTokens(fill === 'accent' ? accent : text, content),
     brand: accent,
+    // Light along a lifted surface's top edge: on a tinted background a tint of it, so the edge
+    // reads as lit rather than as a white line.
+    highlight: dark ? '#ffffff11' : mix(content, '#ffffff', 0.6),
   };
 }
 
-/** The action fill (`text`), its label and its hover fill, each pair at least 4.5:1. The label is
- * whichever of the background, white and near black reads best on the ink. The hover steps toward
+/** The action fill (the ink or the accent), its label and its hover fill, each pair at least 4.5:1.
+ * The label is whichever of the background, white and near black reads best on the fill. The hover steps toward
  * the background, as the default's does, unless that would fade the label; then it steps away.
  * Keyboard focus never changes the fill: it draws `actionFocusStyle()`'s ring. */
-function actionTokens(text: string, content: string) {
+function actionTokens(fill: string, content: string) {
   const onAction = [content, '#ffffff', '#111111'].reduce((best, color) =>
-    contrast(color, text) > contrast(best, text) ? color : best,
+    contrast(color, fill) > contrast(best, fill) ? color : best,
   );
-  let actionHover = mix(text, content, 0.16);
+  let actionHover = mix(fill, content, 0.16);
   if (contrast(onAction, actionHover) < 4.5) {
     const away =
       contrast(onAction, '#000000') >= contrast(onAction, '#ffffff') ? '#000000' : '#ffffff';
-    actionHover = readable(mix(text, away, 0.16), onAction, 4.5);
+    actionHover = readable(mix(fill, away, 0.16), onAction, 4.5);
   }
-  return { action: text, actionHover, onAction };
+  return { action: fill, actionHover, onAction };
 }

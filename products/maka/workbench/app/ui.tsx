@@ -46,10 +46,13 @@ import {
 import { appearance } from './appearance';
 import {
   darkBackground,
+  lookChoice,
+  lookElevation,
+  lookRadius,
   lookShadow,
   lookTokens,
   mix,
-  scaledRadius,
+  PILL,
   shapeValue,
   type Look,
   type LookTokens,
@@ -146,6 +149,8 @@ const DARK = {
   scrim: '#00000099',
   /** Under what floats: menus and popovers. */
   shadow: '#00000099',
+  /** Light along a lifted surface's top edge. */
+  highlight: '#ffffff11',
 };
 const LIGHT: typeof DARK = {
   background: '#ffffff',
@@ -173,6 +178,7 @@ const LIGHT: typeof DARK = {
   removed: '#fbe7e8',
   scrim: '#0c121c40',
   shadow: '#0c121c29',
+  highlight: '#ffffff',
 };
 /** The default palette's colors in one appearance. */
 export const defaultColors = (dark: boolean) => (dark ? DARK : LIGHT);
@@ -206,7 +212,7 @@ export function lookShape(look: () => Look | null, dark?: boolean) {
     /** A corner of radius `n` in the default look, as this look draws it. */
     radius: (n: number) => {
       const value = shaped();
-      return value ? scaledRadius(n, shapeValue(value, 'radius')) : n;
+      return value ? lookRadius(value, n) : n;
     },
     /** The width of the line around a control, a field or a card. */
     lineWidth: () => {
@@ -218,9 +224,15 @@ export function lookShape(look: () => Look | null, dark?: boolean) {
       const value = shaped();
       return value ? shapeValue(value, 'letter-spacing') : 0;
     },
-    /** The shadow under a field, a primary button or a card: a style to spread, empty for none. */
+    /** The shadow under a card, a message or the composer: a style to spread, empty for none. */
     raisedShadow: () => {
       const shadow = shadowOf(1);
+      return shadow ? { boxShadow: shadow } : {};
+    },
+    /** The shadow under a control (a button, a field, a switch): the raised one at half its offset
+     * and blur, so a small control keeps its shape. */
+    controlShadow: () => {
+      const shadow = shadowOf(0.5);
       return shadow ? { boxShadow: shadow } : {};
     },
     /** The shadow under what floats: the look's, farther and wider, or `builtIn` where it has none. */
@@ -228,9 +240,8 @@ export function lookShape(look: () => Look | null, dark?: boolean) {
   };
 }
 /** The shape of the look in effect. */
-export const { radius, lineWidth, letterSpacing, raisedShadow, floatingShadow } = lookShape(() =>
-  appearance.look(),
-);
+export const { radius, lineWidth, letterSpacing, raisedShadow, controlShadow, floatingShadow } =
+  lookShape(() => appearance.look());
 type Tone = keyof typeof DARK;
 // The desktop window's regions. The sidebar (`chrome`) and the content `panel` are the canvas; the
 // panel is framed by a line. On the panel, a container (a message, a tool's card, the composer's
@@ -265,7 +276,7 @@ export function lookColors(look: () => Look | null, appearanceDark?: boolean): C
       made = {
         look: value,
         dark,
-        tokens: lookTokens(picked),
+        tokens: lookTokens(picked, value),
         darkBackground: darkBackground(picked.background),
       };
     }
@@ -476,12 +487,20 @@ const TERMINAL_STATE = {
   selected: 'raised',
   press: 'pressed',
 } as const;
-type State = keyof typeof STATE_ALPHA;
+export type State = keyof typeof STATE_ALPHA;
 const alphaHex = (alpha: number) =>
   Math.round(alpha * 255)
     .toString(16)
     .padStart(2, '0');
-const stateAlpha = (state: State) => STATE_ALPHA[state][isDark() ? 'dark' : 'light'];
+/** Whether the look in effect draws its states, lines and focus strongly. */
+const highContrast = () => {
+  const value = platform.idiom === 'terminal' ? null : appearance.look();
+  return !!value && lookChoice(value, 'contrast') === 'high';
+};
+/** The ink's opacity for `state` in a light or dark appearance; high contrast draws it stronger. */
+export const stateAlphaOf = (state: State, dark: boolean, high: boolean) =>
+  STATE_ALPHA[state][dark ? 'dark' : 'light'] * (high ? 1.7 : 1);
+const stateAlpha = (state: State) => stateAlphaOf(state, isDark(), highContrast());
 /** The ink at `alpha`: a line, a layer or a ring that reads alike on any surface. */
 export const ink = (alpha: number) => `${C.text}${alphaHex(alpha)}`;
 /** The `state` layer as a fill, for an element that is transparent at rest. */
@@ -496,10 +515,11 @@ export const selectedRowStyle = () =>
     ? { backgroundColor: C.raised }
     : {
         backgroundColor: stateLayer('selected'),
-        boxShadow: `inset 0 0 0 1px ${ink(isDark() ? 0.06 : 0.055)}`,
+        boxShadow: `inset 0 0 0 1px ${highContrast() ? C.line : ink(isDark() ? 0.06 : 0.055)}`,
       };
-/** The ring keyboard focus draws: the accent at 55%, so it marks without shouting. */
-export const focusRingColor = () => `${C.accent.slice(0, 7)}8c`;
+/** The ring keyboard focus draws: the accent at 55%, so it marks without shouting; solid in high
+ * contrast. */
+export const focusRingColor = () => `${C.accent.slice(0, 7)}${highContrast() ? 'ff' : '8c'}`;
 export const controlHoverStyle = () => ({ backgroundColor: stateLayer('hover') });
 export const controlFocusStyle = () => ({
   backgroundColor: stateLayer('hover'),
@@ -547,35 +567,76 @@ export const swatchFocusStyle = () =>
 // pulled in at its edges and a small contact one. Dark shadows are several times stronger, since
 // they fall on a dark panel. Level 0 is flat (the panel, a tool's card, a summary): its line alone
 // sets it apart. Level 1 lifts a raised control or a message, level 2 what floats, level 3 a
-// modal dialog. A look with its own shadow keeps it.
-const lift = (big: [number, number, number], small: [number, number, number]) => {
-  const dark = isDark();
-  const shade = (alpha: number) =>
-    dark ? `#000000${alphaHex(Math.min(1, alpha * 6))}` : ink(alpha);
-  const highlight = dark ? '#ffffff11' : '#ffffff';
-  return `inset 0 1px 0 ${highlight}, 0 ${big[0]}px ${big[1]}px ${big[2]}px ${shade(0.06)}, 0 ${small[0]}px ${small[1]}px ${small[2]}px ${shade(0.03)}`;
-};
-const elevationShadow = (level: 1 | 2 | 3) =>
-  level === 1
-    ? lift([14, 34, -10], [2, 6, -1])
-    : level === 2
-      ? lift([14, 36, -4], [4, 12, -2])
-      : lift([24, 56, -12], [6, 16, -4]);
-/** A 1-point top-edge highlight for frameless floating popups whose drop shadow comes from the OS. */
-export const topHighlightStyle = () =>
-  platform.idiom === 'terminal'
-    ? {}
-    : { boxShadow: `inset 0 1px 0 ${isDark() ? '#ffffff11' : '#ffffff'}` };
-/** Level 2, the one shadow under what floats (menus, popovers, a floating composer). */
-export const floatingElevation = () => floatingShadow(elevationShadow(2));
-/** Level 3, a modal dialog's shadow: the floating one, farther. */
-export const dialogElevation = () => floatingShadow(elevationShadow(3));
-/** Level 1: a look's own raised shadow, else the lift. Terminals draw none. */
-export const sheetElevation = () => {
-  const shadow = raisedShadow();
-  if ('boxShadow' in shadow) return shadow;
-  return platform.idiom === 'terminal' ? {} : { boxShadow: elevationShadow(1) };
-};
+// modal dialog. A look with its own shadow keeps it; a flat look lifts nothing to level 1 and
+// draws no highlight, and what floats keeps the shadows alone.
+/** The elevation of `look` (null for the default look) in the appearance in effect, or the one
+ * `dark` names; terminals draw none. */
+export function lookDepth(look: () => Look | null, dark?: boolean) {
+  const colors = lookColors(look, dark);
+  const { raisedShadow, controlShadow, floatingShadow } = lookShape(look, dark);
+  const terminal = platform.idiom === 'terminal';
+  const elevation = () => lookElevation(look());
+  const darkInk = () => darkBackground(colors.background);
+  const lit = () => elevation() === 'lifted';
+  const inked = (alpha: number) => `${colors.text}${alphaHex(alpha)}`;
+  const lift = (big: [number, number, number], small: [number, number, number]) => {
+    const dark = darkInk();
+    const shade = (alpha: number) =>
+      dark ? `#000000${alphaHex(Math.min(1, alpha * 6))}` : inked(alpha);
+    const top = lit() ? `inset 0 1px 0 ${colors.highlight}, ` : '';
+    return `${top}0 ${big[0]}px ${big[1]}px ${big[2]}px ${shade(0.06)}, 0 ${small[0]}px ${small[1]}px ${small[2]}px ${shade(0.03)}`;
+  };
+  const shadow = (level: 1 | 2 | 3) =>
+    level === 1
+      ? lift([14, 34, -10], [2, 6, -1])
+      : level === 2
+        ? lift([14, 36, -4], [4, 12, -2])
+        : lift([24, 56, -12], [6, 16, -4]);
+  return {
+    /** A 1-point top-edge highlight for frameless floating popups whose drop shadow comes from
+     * the OS. */
+    topHighlightStyle: () =>
+      terminal || !lit() ? {} : { boxShadow: `inset 0 1px 0 ${colors.highlight}` },
+    /** Level 2, the one shadow under what floats (menus, popovers, a floating composer). */
+    floatingElevation: () => floatingShadow(shadow(2)),
+    /** Level 3, a modal dialog's shadow: the floating one, farther. */
+    dialogElevation: () => floatingShadow(shadow(3)),
+    /** Level 1: a look's own raised shadow, else the lift; none for a flat look. */
+    sheetElevation: () => {
+      const own = raisedShadow();
+      if ('boxShadow' in own) return own;
+      return terminal || !lit() ? {} : { boxShadow: shadow(1) };
+    },
+    /** A raised control on the sidebar (New conversation): the sheet's fill, an ink ring and a
+     * small level-1 lift, a pill a step out of the canvas. A flat look keeps the ring alone, a
+     * look with its own shadow draws it under the ring. */
+    raisedControlStyle: () => {
+      if (terminal) return { backgroundColor: colors.raised };
+      const value = look();
+      const high = !!value && lookChoice(value, 'contrast') === 'high';
+      const ring = `inset 0 0 0 1px ${high ? colors.line : inked(0.07)}`;
+      const own = controlShadow();
+      const boxShadow =
+        'boxShadow' in own
+          ? `${ring}, ${own.boxShadow}`
+          : lit()
+            ? `inset 0 1px 0 ${colors.highlight}, ${ring}, 0 1px 2px ${darkInk() ? '#0000004d' : inked(0.06)}`
+            : ring;
+      return { backgroundColor: colors.sheet, boxShadow };
+    },
+    /** The highlight along a field's top edge, null where the look draws none. */
+    fieldHighlight: () => (terminal || !lit() ? null : darkInk() ? '#ffffff0d' : colors.highlight),
+  };
+}
+/** The elevation of the look in effect. */
+export const {
+  topHighlightStyle,
+  floatingElevation,
+  dialogElevation,
+  sheetElevation,
+  raisedControlStyle,
+  fieldHighlight,
+} = lookDepth(() => appearance.look());
 /** A container resting on the content panel: a tool's card, a summary, a settings group. Level 0:
  * the sheet's fill and a `lineSoft` line; `lifted` raises it to level 1, as a message is. Fills are
  * kept for state. */
@@ -586,17 +647,7 @@ export const sheetStyle = (corner = 12, lifted = false) => ({
   borderRadius: radius(corner),
   ...(lifted ? sheetElevation() : {}),
 });
-/** A raised control on the sidebar (New conversation): the sheet's fill, an ink ring and a small
- * level-1 lift, a pill a step out of the canvas. */
-export const raisedControlStyle = () =>
-  platform.idiom === 'terminal'
-    ? { backgroundColor: C.raised }
-    : {
-        backgroundColor: C.sheet,
-        boxShadow: `inset 0 1px 0 ${isDark() ? '#ffffff11' : '#ffffff'}, inset 0 0 0 1px ${ink(0.07)}, 0 1px 2px ${isDark() ? '#0000004d' : ink(0.06)}`,
-      };
-/** The radius of anything pressed: buttons, chips, pickers and fields are pills. */
-export const PILL = 999;
+export { PILL };
 /** The composer's two rings. The tray, a band in the sidebar's fill ringed by `lineSoft`, holds what
  * the conversation docks above the field (its details, a warning) and frames the field, a lifted
  * sheet with its own ring. `corner` is the field's radius; the tray's is concentric with it.
@@ -614,14 +665,17 @@ export const composerTrayStyle = (corner: number) =>
         ...sheetElevation(),
       };
 /** The composer's field. A focused composer darkens its ring (`line`) rather than drawing the accent:
- * pass `focused`. */
+ * pass `focused`. Where a look draws heavy lines (wider than a point, or high contrast) the tray's
+ * line frames the field alone, so the two do not read as a double frame; focus still draws `line`. */
 export const composerFieldStyle = (focused = false) => ({
   backgroundColor: C.sheet,
-  borderWidth: lineWidth(),
-  borderColor: focused ? C.line : C.lineSoft,
-  ...(platform.idiom === 'terminal'
-    ? {}
-    : { boxShadow: `inset 0 1px 0 ${isDark() ? '#ffffff0d' : '#ffffff'}` }),
+  ...(lineWidth() > 1 || highContrast()
+    ? { borderWidth: 1, borderColor: focused ? C.line : 'transparent' }
+    : { borderWidth: lineWidth(), borderColor: focused ? C.line : C.lineSoft }),
+  ...(() => {
+    const highlight = fieldHighlight();
+    return highlight ? { boxShadow: `inset 0 1px 0 ${highlight}` } : {};
+  })(),
 });
 /** The surface every menu, select, context menu and popover shares. Its inset
  * keeps its rows' radius (8) concentric with its own (12). */
@@ -817,7 +871,7 @@ export function ActionButton(props: {
         gap: 6,
         flexShrink: 0,
         backgroundColor: primaryFill() ? C.action : quiet() ? undefined : C.cardRaised,
-        ...(primaryFill() ? raisedShadow() : {}),
+        ...(primaryFill() ? controlShadow() : {}),
         // A segment's selected choice: the white key of a segmented control.
         ...(segment() ? raisedControlStyle() : {}),
         ...props.style,
@@ -849,6 +903,8 @@ export function ActionButton(props: {
         <Text
           style={{
             ...captionTextStyle,
+            flexShrink: 1,
+            minWidth: 0,
             lineHeight: terminal ? 16 : 20,
             fontWeight: primary() ? fontWeights.medium : undefined,
             color: fg(),

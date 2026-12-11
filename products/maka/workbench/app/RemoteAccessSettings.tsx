@@ -42,7 +42,7 @@ import {
   type RemoteAccessSettingsOwner,
   type ServerScope,
 } from './remoteAccessSettingsState';
-import { C, captionTextStyle, fontWeights, fontSizes } from './ui';
+import { C, captionTextStyle, fontWeights, fontSizes, radius } from './ui';
 
 type Props = { owner: RemoteAccessSettingsOwner };
 const shortPeerId = (id: string) => (id.length > 12 ? id.slice(0, 8) + '…' + id.slice(-4) : id);
@@ -274,7 +274,6 @@ function RemoteAccessForm({ owner }: Props) {
                 {(device) => (
                   <SettingsSwitch
                     label={device().name}
-                    description={tr('Allow access to this computer')}
                     status={
                       device().allowedOnHost && !device().grantApplied
                         ? tr('Waiting for Server sync…')
@@ -689,7 +688,7 @@ function BuiltinServerSection({ owner }: Props) {
                               ...captionTextStyle,
                               color: C.secondary,
                               backgroundColor: C.field,
-                              borderRadius: 6,
+                              borderRadius: radius(6),
                               paddingHorizontal: 8,
                               paddingVertical: 2,
                               userSelect: 'text',

@@ -95,7 +95,7 @@ pub(super) fn validate_control(
                           ON h.run=a.run AND h.step=a.step AND h.attempt=a.attempt
                         JOIN agent_facts f ON f.sequence=h.sequence AND f.run=h.run
                         WHERE h.namespace_id=? AND h.run=? AND a.attempt=?
-                          AND h.kind='model_first_token_observed' AND f.revision<=?
+                          AND h.kind='model_first_token_observed' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND f.revision<=?
                     )",
                 )?
                 .query_row(
@@ -215,8 +215,8 @@ pub(super) fn validate_control(
             let ns_id =
                 crate::namespace::find_owner_id(c, &view.spec.owner, &view.spec.session_id)?
                     .ok_or_else(|| invalid("model output namespace missing from history"))?;
-            let selected: i64 = c.query_row("SELECT h.sequence FROM agent_session_history h INDEXED BY agent_session_history_kind JOIN agent_facts f ON f.sequence=h.sequence AND f.id=h.fact_id AND f.run=h.run WHERE h.namespace_id=? AND h.kind='model_transport_selected' AND h.run=? AND f.revision<=? ORDER BY h.sequence DESC LIMIT 1",params![ns_id,view.run.to_string(),signed(view.revision)?],|r|r.get(0))?;
-            let prepared: i64 = c.query_row("SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step=? AND kind='model_attempt_prepared' AND attempt=?",params![ns_id,view.run.to_string(),original.step.to_string(),attempt.to_string()],|r|r.get(0))?;
+            let selected: i64 = c.query_row("SELECT h.sequence FROM agent_session_history h INDEXED BY agent_session_history_kind JOIN agent_facts f ON f.sequence=h.sequence AND f.id=h.fact_id AND f.run=h.run WHERE h.namespace_id=? AND h.kind='model_transport_selected' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.run=? AND f.revision<=? ORDER BY h.sequence DESC LIMIT 1",params![ns_id,view.run.to_string(),signed(view.revision)?],|r|r.get(0))?;
+            let prepared: i64 = c.query_row("SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step=? AND kind='model_attempt_prepared' AND kind NOT IN ('cell','external_task_observed','external_effect') AND attempt=?",params![ns_id,view.run.to_string(),original.step.to_string(),attempt.to_string()],|r|r.get(0))?;
             if prepared < selected
                 && original_request(c, view, *attempt)?.accounting.purpose == ModelPurpose::Main
             {

@@ -1593,13 +1593,23 @@ fn handle(
                 crate::popup::size_move(surface, false);
                 crate::popup::window_moved(surface);
             }
-            // A press on its frame, or another app took the foreground (a
-            // press on it, Alt+Tab): beyond its root view and the popups,
-            // as the system's menus close.
+            // A press on its frame, switching to another window, or another app
+            // taking the foreground: beyond its root view and the popups, as
+            // the system's menus close. Top-level windows already receive
+            // `WM_ACTIVATE(WA_INACTIVE)` on app switch; `WM_ACTIVATEAPP` is
+            // kept only for embedded surfaces whose `root_proc` forwards it.
             WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
                 crate::popup::press_beyond(surface, hwnd)
             }
-            WM_ACTIVATEAPP if wparam.0 == 0 => crate::popup::press_beyond(surface, hwnd),
+            WM_ACTIVATE
+                if !activation_active(wparam)
+                    && !crate::popup::is_popup_of_host(surface, hwnd, HWND(lparam.0 as _)) =>
+            {
+                crate::popup::press_beyond(surface, hwnd)
+            }
+            WM_ACTIVATEAPP if wparam.0 == 0 && !data.top_level && data.window.is_none() => {
+                crate::popup::press_beyond(surface, hwnd)
+            }
             // Its popups are owned by it and go with it.
             WM_DESTROY => crate::popup::clear(surface, hwnd),
             _ => {}
@@ -2409,7 +2419,7 @@ fn button_of(msg: u32, wparam: WPARAM) -> u8 {
 }
 
 #[derive(Clone, Copy)]
-struct MousePress {
+pub(crate) struct MousePress {
     button: u8,
     time: u32,
     point: (i32, i32),
@@ -2441,6 +2451,10 @@ fn next_press(
 }
 
 fn count_clicks(data: &WindowData, button: u8, lparam: LPARAM) -> u32 {
+    count_clicks_in(&data.last_press, button, lparam)
+}
+
+fn count_clicks_in(last_press: &Cell<Option<MousePress>>, button: u8, lparam: LPARAM) -> u32 {
     // SAFETY: plain system queries.
     let (time, max_ms, max_x, max_y) = unsafe {
         (
@@ -2452,14 +2466,14 @@ fn count_clicks(data: &WindowData, button: u8, lparam: LPARAM) -> u32 {
     };
     let p = (lo(lparam.0), hi(lparam.0));
     let press = next_press(
-        data.last_press.get(),
+        last_press.get(),
         button,
         time,
         p,
         max_ms,
         (max_x / 2, max_y / 2),
     );
-    data.last_press.set(Some(press));
+    last_press.set(Some(press));
     press.count
 }
 
@@ -2650,6 +2664,8 @@ pub(crate) struct PopupInput<'a> {
     /// A mouse button went down in the popup and has not come up: losing
     /// the capture cancels the press.
     pub(crate) pressed: &'a Cell<bool>,
+    /// Last mouse press in this popup for double/triple-click counting.
+    pub(crate) last_press: &'a Cell<Option<MousePress>>,
 }
 
 /// Mouse, touch and pen input of the popup window of an overlay shown beyond its window
@@ -2676,6 +2692,7 @@ pub(crate) fn popup_message(
         owner: main,
         root,
         pressed,
+        last_press,
     } = float;
     // A window of the app's own: its input is picked in its root view.
     let _root = (root != ROOT_ID)
@@ -2742,7 +2759,8 @@ pub(crate) fn popup_message(
             }
             Some(LRESULT(0))
         }
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONDBLCLK
+        | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_XBUTTONDBLCLK => {
             if from_touch() {
                 return Some(LRESULT(0));
             }
@@ -2751,6 +2769,8 @@ pub(crate) fn popup_message(
                 unsafe { SetCapture(hwnd) };
             }
             pressed.set(true);
+            let button = button_of(msg, wparam);
+            let clicks = count_clicks_in(last_press, button, lparam);
             let (x, y) = at(lparam);
             crate::input::pointer(
                 surface,
@@ -2758,9 +2778,9 @@ pub(crate) fn popup_message(
                     PointerKind::Down,
                     x,
                     y,
-                    button_of(msg, wparam),
+                    button,
                     held_buttons(wparam),
-                    1,
+                    clicks,
                     surface,
                 ),
             );
@@ -3844,5 +3864,147 @@ mod tests {
         // Both ref-counted guards keep `WindowData` alive safely after destroy.
         let _ = shell_ref.attrs();
         let _ = tracking_ref.get();
+    }
+
+    #[test]
+    fn popup_message_counts_double_clicks() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let hwnd = create(&surface, "NSH popup dblclk", (160, 120), None, false).unwrap();
+        surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 160.0, 120.0);
+        let button = crate::view::NshView::new(77, nsh_core::ViewKind::View);
+        button.state_mut().frame = crate::geom::rect(0.0, 0.0, 160.0, 120.0);
+        button
+            .state_mut()
+            .events
+            .set(nsh_core::EventKind::Press, true);
+        button.insert_before(&surface.root, None);
+
+        let pressed = Cell::new(false);
+        let last_press = Cell::new(None);
+        let lparam = LPARAM((20 << 16) | 20);
+        let send = |msg, wparam| {
+            popup_message(
+                &surface,
+                PopupInput {
+                    hwnd,
+                    owner: hwnd,
+                    root: ROOT_ID,
+                    pressed: &pressed,
+                    last_press: &last_press,
+                },
+                msg,
+                wparam,
+                lparam,
+            )
+        };
+        assert!(send(WM_LBUTTONDOWN, WPARAM(1)).is_some());
+        assert!(send(WM_LBUTTONUP, WPARAM(0)).is_some());
+        assert!(send(WM_LBUTTONDBLCLK, WPARAM(1)).is_some());
+        assert!(send(WM_LBUTTONUP, WPARAM(0)).is_some());
+
+        let clicks: Vec<u32> = surface
+            .take_events()
+            .into_iter()
+            .filter_map(|(id, kind, payload)| match (id, kind, payload) {
+                (77, nsh_core::EventKind::Press, nsh_core::EventPayload::Press(p)) => {
+                    Some(p.clicks)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clicks, vec![1, 2]);
+        // SAFETY: destroys the test's own window synchronously.
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
+    #[test]
+    fn wm_activate_dismisses_popups_once_and_checks_host_ownership() {
+        use nsh_core::desktop::DesktopCommand;
+
+        let _ = crate::popup::take_press_beyond_for_test();
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        // SAFETY: shows the host window without stealing focus so `popup::sync` opens popups.
+        unsafe {
+            let _ = ShowWindow(app.hwnd(), SW_SHOWNOACTIVATE);
+        }
+        let host_overlay = crate::view::NshView::new(78, nsh_core::ViewKind::View);
+        host_overlay.state_mut().frame = crate::geom::rect(10.0, 10.0, 80.0, 40.0);
+        host_overlay.state_mut().props.beyond_root = true;
+        host_overlay.insert_before(&surface.root, None);
+
+        let second_root = crate::view::NshView::new(79, nsh_core::ViewKind::Modal);
+        second_root.insert_before(&surface.root, None);
+        crate::app_window::command(
+            &surface,
+            second_root.id(),
+            Some(&second_root),
+            &DesktopCommand::OpenWindow(Default::default()),
+        );
+        let second_hwnd = crate::app_window::hwnd_of(&surface, second_root.id()).unwrap();
+        // SAFETY: shows the secondary AppWindow without stealing focus.
+        unsafe {
+            let _ = ShowWindow(second_hwnd, SW_SHOWNOACTIVATE);
+        }
+        let second_overlay = crate::view::NshView::new(80, nsh_core::ViewKind::View);
+        second_overlay.state_mut().frame = crate::geom::rect(10.0, 10.0, 80.0, 40.0);
+        second_overlay.state_mut().props.beyond_root = true;
+        second_overlay.insert_before(&second_root, None);
+
+        crate::popup::sync(&surface);
+        let host_popup = crate::popup::exposed(&surface, 78)
+            .expect("host popup opened")
+            .hwnd;
+        let second_popup = crate::popup::exposed(&surface, 80)
+            .expect("second popup opened")
+            .hwnd;
+        let _ = crate::popup::take_press_beyond_for_test();
+
+        // SAFETY: sends activation messages directly to this test's own windows.
+        unsafe {
+            // Deactivating toward this window's own popup must NOT dismiss it.
+            SendMessageW(
+                app.hwnd(),
+                WM_ACTIVATE,
+                Some(WPARAM(WA_INACTIVE as usize)),
+                Some(LPARAM(host_popup.0 as isize)),
+            );
+            assert!(crate::popup::take_press_beyond_for_test().is_empty());
+
+            // Deactivating toward another window's popup MUST dismiss this window's popup.
+            SendMessageW(
+                app.hwnd(),
+                WM_ACTIVATE,
+                Some(WPARAM(WA_INACTIVE as usize)),
+                Some(LPARAM(second_popup.0 as isize)),
+            );
+            assert_eq!(crate::popup::take_press_beyond_for_test(), vec![ROOT_ID]);
+
+            // App switch sends both `WM_ACTIVATE(WA_INACTIVE, 0)` and `WM_ACTIVATEAPP(0)`:
+            // top-level windows must fire `press_beyond` only once.
+            SendMessageW(
+                second_hwnd,
+                WM_ACTIVATE,
+                Some(WPARAM(WA_INACTIVE as usize)),
+                Some(LPARAM(0)),
+            );
+            SendMessageW(
+                second_hwnd,
+                WM_ACTIVATEAPP,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
+            assert_eq!(
+                crate::popup::take_press_beyond_for_test(),
+                vec![second_root.id()]
+            );
+        }
+
+        crate::popup::clear(&surface, second_hwnd);
+        crate::popup::clear(&surface, app.hwnd());
+        app.stop();
+        // SAFETY: destroys the test's own host window synchronously.
+        unsafe { DestroyWindow(app.hwnd()).unwrap() };
     }
 }

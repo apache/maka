@@ -1030,22 +1030,71 @@ impl Owner {
                 .and_then(|e| e.grant().permissions.tools.clone()),
         )
     }
+    /// Whether a non-Bot session carries inherited Bot history (`SendUser` / `sleep`):
+    /// either it is a restored former Bot itself, or any ancestor along its bounded
+    /// lineage chain (fork-of-fork / revision) is or was a Bot.
+    async fn inherits_bot_history(&self, session: &str) -> Result<bool, String> {
+        const MAX_LINEAGE_HOPS: usize = 32;
+        if self.has_bot_history(session).await? {
+            return Ok(true);
+        }
+        let catalog = self.canonical_catalog()?;
+        let mut visited = std::collections::HashSet::new();
+        let mut current = session.to_owned();
+        visited.insert(current.clone());
+        for _ in 0..MAX_LINEAGE_HOPS {
+            let Some(lineage) = catalog
+                .lineage(&current)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(false);
+            };
+            let next = match lineage {
+                maka_agent_facts::session::Lineage::Branch { origin } => origin.parent_session_id,
+                maka_agent_facts::session::Lineage::Revision {
+                    parent_session_id,
+                    branch,
+                    ..
+                } => branch
+                    .map(|origin| origin.parent_session_id)
+                    .unwrap_or(parent_session_id),
+            };
+            if !visited.insert(next.clone()) || !self.owns(&next) {
+                return Ok(false);
+            }
+            if self.has_bot_history(&next).await? {
+                return Ok(true);
+            }
+            current = next;
+        }
+        Ok(false)
+    }
+
     /// Append the Bot's standing instructions to the behavior frozen for a message
-    /// admitted to the Bot Session. Other Sessions are unchanged.
-    pub(super) fn bot_behavior(
+    /// admitted to the Bot Session, or clarify direct-reply behavior for sessions
+    /// that inherited Bot history (`SendUser` / `sleep`), including restored former
+    /// Bots and nested forks.
+    pub(super) async fn bot_behavior(
         &self,
         session: &str,
         behavior: Option<maka_agent_facts::execution::SystemPrompt>,
         snapshot: &RuntimePolicySnapshot,
         language: Language,
         held: Option<&[String]>,
-    ) -> Option<maka_agent_facts::execution::SystemPrompt> {
-        if !self.settings.bot || !self.bot.is(session) {
-            return behavior;
+    ) -> Result<Option<maka_agent_facts::execution::SystemPrompt>, String> {
+        if !self.settings.bot {
+            return Ok(behavior);
         }
-        // The instructions name only what the Session really holds.
-        let text = bot_prompt(language, held.unwrap_or_default());
-        Some(match behavior {
+        let text = if self.bot.is(session) {
+            // The instructions name only what the Session really holds.
+            bot_prompt(language, held.unwrap_or_default())
+        } else if self.inherits_bot_history(session).await? {
+            "Earlier turns in this conversation came from a Bot session that used SendUser and sleep. This session is an ordinary conversation: reply directly to the user in plain text and do not call SendUser or sleep.".to_owned()
+        } else {
+            return Ok(behavior);
+        };
+        Ok(Some(match behavior {
             Some(mut prompt) => {
                 prompt.text = format!("{}\n\n{text}", prompt.text);
                 prompt
@@ -1059,7 +1108,7 @@ impl Owner {
                     sources: vec![source],
                 }
             }
-        })
+        }))
     }
     pub fn bot_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.bot.changed.subscribe()

@@ -401,7 +401,7 @@ pub(super) async fn control(
                 label: None,
                 ttl_secs: None,
             }),
-            Action::List => Request::ListPeerAccess,
+            Action::List => Request::ListPeerPairings,
             Action::Revoke(peer_id) => Request::RevokePeerAccess { peer_id },
             Action::SetServerDeviceAccess {
                 roster_id,

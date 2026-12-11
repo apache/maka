@@ -114,6 +114,7 @@ type Row = {
   | { kind: 'source'; source: 'files' | 'skills' | 'commands' | 'prompts' }
   | { kind: 'attachment' }
   | { kind: 'insert'; insert: string }
+  | { kind: 'lazy-insert'; resolve(): Promise<string | null> }
   | { kind: 'template'; content: string }
   | { kind: 'directory'; path: string; directory: WorkspacePath }
   | { kind: 'command'; command: ComposerCommand }
@@ -455,17 +456,51 @@ export function createComposerCompletion(options: Options) {
     }
   };
   const lookupSessions = async (read: Read) => {
+    const activeId = sessionId(read.owner);
     const sessions = (await read.owner.completion.sessions(read.inputQuery)).filter(
-      (session) => session.rootId !== undefined || session.id !== sessionId(read.owner),
+      (session) => session.rootId !== undefined || session.id === '' || session.id !== activeId,
     );
-    const rooms = sessions.filter((session) => session.kind === 'room').slice(0, 8);
-    const conversations = sessions.filter((session) => session.kind === 'agent').slice(0, 12);
+    const bots = sessions.filter((session) => session.isBot);
+    const rooms = sessions
+      .filter((session) => !session.isBot && session.kind === 'room')
+      .slice(0, 8);
+    const conversations = sessions
+      .filter((session) => !session.isBot && session.kind === 'agent')
+      .slice(0, 12);
+    const groups = [
+      { kind: 'bot' as const, items: bots },
+      { kind: 'room' as const, items: rooms },
+      { kind: 'conversation' as const, items: conversations },
+    ].filter((group) => group.items.length > 0);
     appendRows(
       read,
-      [rooms, conversations].flatMap((group) =>
-        group.map((session, index) => {
-          const room = session.kind === 'room';
-          const duplicate = group.some(
+      groups.flatMap((group, groupIndex) =>
+        group.items.map((session, index) => {
+          if (group.kind === 'bot') {
+            const botId = session.id;
+            const resolve = session.resolveSessionId;
+            return row(read, {
+              id: `bot:${session.rootId ?? 'local'}:${botId || 'pending'}`,
+              ...(botId
+                ? { kind: 'insert' as const, insert: sessionInvocation(session) }
+                : {
+                    kind: 'lazy-insert' as const,
+                    resolve: async () => {
+                      const resolvedId = await resolve?.();
+                      return resolvedId ? sessionInvocation({ ...session, id: resolvedId }) : null;
+                    },
+                  }),
+              title: session.title || tr('Maka Bot'),
+              detail: session.rootName,
+              get heading() {
+                return tr('Maka Bot');
+              },
+              divider: index === 0 && groupIndex > 0,
+              icon: 'bot',
+            });
+          }
+          const room = group.kind === 'room';
+          const duplicate = group.items.some(
             (other) => other !== session && other.title === session.title,
           );
           const folder = duplicate
@@ -481,7 +516,7 @@ export function createComposerCompletion(options: Options) {
             get heading() {
               return tr(room ? 'Rooms' : 'Conversations');
             },
-            divider: !room && index === 0 && rooms.length > 0,
+            divider: index === 0 && groupIndex > 0,
             icon: room ? 'symbol' : 'conversation',
           });
         }),
@@ -868,6 +903,22 @@ export function createComposerCompletion(options: Options) {
       ).then((applied) => {
         if (applied === false && pendingInsert === inserted) pendingInsert = null;
       });
+      return;
+    }
+    if (item.kind === 'lazy-insert') {
+      close();
+      void item
+        .resolve()
+        .then((resolved) => {
+          if (!alive || !resolved) return;
+          const edit = referenceEdit(read.text, read.selection, read.token, resolved);
+          read.editor.replaceRange({
+            ...edit,
+            expectedText: read.text,
+            expectedSelection: read.selection,
+          });
+        })
+        .catch(() => {});
       return;
     }
     const edit = referenceEdit(read.text, read.selection, read.token, item.insert);

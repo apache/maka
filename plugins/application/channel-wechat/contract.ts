@@ -22,6 +22,7 @@ import type { Contract } from '../../../packages/plugin-sdk/src/index.js';
 export const WECHAT_PACKAGE_ID = 'maka.channel.wechat' as const;
 export const WECHAT_CHANNEL_KIND = 'wechat.ilink' as const;
 export const DEFAULT_ILINK_BASE_URL = 'https://ilinkai.weixin.qq.com' as const;
+export const ILINK_CONTEXT_EXPIRED_DETAIL = 'ilink_context_expired' as const;
 
 export const WECHAT_CONTROL_CONTRACT_NAME = 'maka.channel.wechat.Control' as const;
 

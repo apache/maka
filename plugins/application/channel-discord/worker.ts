@@ -247,6 +247,7 @@ const DEFAULT_OPTIONS: ResolvedOptions = {
 const OUTBOX_PULL_LIMIT = 20;
 const MAX_TRACKED_OUTBOX_PROGRESS = 512;
 const MAX_TRACKED_THROTTLE_KEYS = 512;
+const MAX_SEEN_MESSAGE_IDS = 1024;
 
 export function computeBackoffMs(
   attempt: number,
@@ -272,11 +273,12 @@ function isFenced(result: { kind?: string; outcome?: string }): boolean {
 
 class SleepRegistry {
   private readonly pending = new Set<() => void>();
+  private closed = false;
 
   constructor(private readonly timers: RuntimeTimers) {}
 
   sleep(ms: number): Promise<void> {
-    if (ms <= 0) return Promise.resolve();
+    if (this.closed || ms <= 0) return Promise.resolve();
     return new Promise((resolve) => {
       let settled = false;
       const done = () => {
@@ -300,6 +302,11 @@ class SleepRegistry {
     for (const cancel of callbacks) {
       cancel();
     }
+  }
+
+  close(): void {
+    this.closed = true;
+    this.wakeAll();
   }
 }
 
@@ -347,10 +354,12 @@ export class DiscordAccountWorker {
   private readonly onBotProfile: (accountId: string, botId: string, username: string) => void;
 
   private readonly gatewaySleeps: SleepRegistry;
-  private readonly outboxSleeps: SleepRegistry;
+  private readonly outboxPollSleeps: SleepRegistry;
+  private readonly outboxBackoffSleeps: SleepRegistry;
   private readonly sentChunkProgress = new Map<number, number>();
   private readonly lastTypingSentAt = new Map<string, number>();
   private readonly lastPairingGuideAt = new Map<string, number>();
+  private readonly seenMessageIds = new Map<string, true>();
 
   private token: string | null = null;
   private parsedConfig: ParsedDiscordConfig | null = null;
@@ -384,7 +393,8 @@ export class DiscordAccountWorker {
     this.options = params.options;
     this.onBotProfile = params.onBotProfile;
     this.gatewaySleeps = new SleepRegistry(this.timers);
-    this.outboxSleeps = new SleepRegistry(this.timers);
+    this.outboxPollSleeps = new SleepRegistry(this.timers);
+    this.outboxBackoffSleeps = new SleepRegistry(this.timers);
   }
 
   isAwaitingToken(): boolean {
@@ -392,7 +402,7 @@ export class DiscordAccountWorker {
   }
 
   start(): void {
-    if (this.runPromise) return;
+    if (this.stopped || this.runPromise) return;
     this.runPromise = this.run().catch(() => {
       // Worker errors are reported via status_report and never left as unhandled rejections.
     });
@@ -403,18 +413,17 @@ export class DiscordAccountWorker {
     this.stopped = true;
     this.clearHeartbeatTimer();
     this.clearHelloTimer();
-    this.gatewaySleeps.wakeAll();
-    this.outboxSleeps.wakeAll();
+    this.sentChunkProgress.clear();
+    this.lastTypingSentAt.clear();
+    this.lastPairingGuideAt.clear();
+    this.seenMessageIds.clear();
+    this.gatewaySleeps.close();
+    this.outboxPollSleeps.close();
+    this.outboxBackoffSleeps.close();
     const socketId = this.activeSocketId;
     this.activeSocketId = null;
     if (socketId !== null) {
       void this.ws.close(socketId, 1000, 'worker_stopped').catch(() => {});
-    }
-  }
-
-  async waitForExit(): Promise<void> {
-    if (this.runPromise) {
-      await this.runPromise;
     }
   }
 
@@ -652,7 +661,8 @@ export class DiscordAccountWorker {
           this.clearHelloTimer();
           if (isFatalGatewayCloseCode(frame.code)) {
             this.fatalStopped = true;
-            this.outboxSleeps.wakeAll();
+            this.outboxPollSleeps.close();
+            this.outboxBackoffSleeps.close();
             await this.safeReportStatus('error', describeFatalGatewayCloseCode(frame.code!));
             return { kind: 'fatal', detail: describeFatalGatewayCloseCode(frame.code!) };
           }
@@ -833,7 +843,8 @@ export class DiscordAccountWorker {
 
       if (resolved.kind === 'fatal') {
         this.fatalStopped = true;
-        this.outboxSleeps.wakeAll();
+        this.outboxPollSleeps.close();
+        this.outboxBackoffSleeps.close();
         await this.safeReportStatus('error', resolved.detail);
         return;
       }
@@ -930,6 +941,10 @@ export class DiscordAccountWorker {
     if (parsed.kind !== 'message') return;
 
     const msg = parsed.message;
+    if (this.seenMessageIds.has(msg.externalMessageId)) {
+      return;
+    }
+
     let admission: AdmissionResult;
     try {
       admission = await this.runtime.submitInbound({
@@ -948,6 +963,16 @@ export class DiscordAccountWorker {
 
     if (this.stopped || isFenced(admission)) {
       this.stop();
+      return;
+    }
+
+    if (admission.outcome !== 'backpressure') {
+      setBoundedMap(this.seenMessageIds, msg.externalMessageId, true, MAX_SEEN_MESSAGE_IDS);
+    }
+
+    if (admission.outcome === 'accepted') {
+      // Wake only idle/busy poll sleeps so active 429 Retry-After or error backoffs are preserved.
+      this.outboxPollSleeps.wakeAll();
       return;
     }
 
@@ -1038,7 +1063,7 @@ export class DiscordAccountWorker {
           pulled.items.length >= OUTBOX_PULL_LIMIT
             ? this.options.outboxBusyPollMs
             : this.options.outboxIdlePollMs;
-        await this.outboxSleeps.sleep(waitMs);
+        await this.outboxPollSleeps.sleep(waitMs);
       } catch {
         if (this.stopped || this.fatalStopped) return;
         consecutiveFailures += 1;
@@ -1046,7 +1071,7 @@ export class DiscordAccountWorker {
           baseMs: this.options.backoffBaseMs,
           maxMs: this.options.backoffMaxMs,
         });
-        await this.outboxSleeps.sleep(delayMs);
+        await this.outboxBackoffSleeps.sleep(delayMs);
       }
     }
   }
@@ -1116,7 +1141,7 @@ export class DiscordAccountWorker {
           minMs: this.options.minRetryAfterMs,
           maxMs: this.options.maxRetryAfterMs,
         });
-        await this.outboxSleeps.sleep(retryAfterMs);
+        await this.outboxBackoffSleeps.sleep(retryAfterMs);
         if (this.stopped || this.fatalStopped) {
           return { kind: 'retryable', error: 'worker_stopped' };
         }
@@ -1195,7 +1220,9 @@ export class DiscordAccountWorker {
         this.fatalStopped = true;
         this.clearHeartbeatTimer();
         this.clearHelloTimer();
-        this.gatewaySleeps.wakeAll();
+        this.gatewaySleeps.close();
+        this.outboxPollSleeps.close();
+        this.outboxBackoffSleeps.close();
         const socketId = this.activeSocketId;
         this.activeSocketId = null;
         if (socketId !== null) {
@@ -1306,17 +1333,20 @@ export class DiscordRuntimeCoordinator {
   }
 
   async cleanup(): Promise<void> {
+    if (this.closed) return;
     this.closed = true;
-    this.reconcileSleeps.wakeAll();
+    this.reconcileSleeps.close();
     const activeWorkers = [...this.workers.values()];
     this.workers.clear();
+    this.profiles.clear();
     for (const worker of activeWorkers) {
       worker.stop();
     }
-    await Promise.all([
-      ...activeWorkers.map((w) => w.waitForExit()),
-      this.reconcileLoopPromise ?? Promise.resolve(),
-    ]);
+    // Host-JS enforces a 5s close() timeout; workers parked on remote HTTP/WS I/O must not block shutdown.
+    if (this.reconcileLoopPromise) {
+      await this.reconcileLoopPromise;
+      this.reconcileLoopPromise = null;
+    }
   }
 
   accountProfiles(): DiscordAccountProfilesOutput {
@@ -1487,6 +1517,7 @@ export class DiscordRuntimeCoordinator {
       const json: unknown = JSON.parse(response.body);
       const profile = parseCurrentUserResponse(json);
       if (
+        !this.closed &&
         !suppliedToken &&
         typeof input.accountId === 'string' &&
         input.accountId.trim().length > 0
@@ -1561,7 +1592,9 @@ export class DiscordRuntimeCoordinator {
             timers: this.timers,
             options: this.options,
             onBotProfile: (accountId, botId, username) => {
-              this.profiles.set(accountId, { botId, username });
+              if (!this.closed) {
+                this.profiles.set(accountId, { botId, username });
+              }
             },
           });
           this.workers.set(account.id, worker);

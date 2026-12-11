@@ -34,7 +34,7 @@ pub(crate) enum Link {
 
 pub(crate) struct PeerLink {
     // The endpoint must remain alive for the lifetime of its connection.
-    endpoint: PeerEndpoint,
+    endpoint: Arc<PeerEndpoint>,
     connection: PeerConnection,
 }
 
@@ -68,9 +68,9 @@ pub(crate) struct WebSocketLink {
 }
 
 impl Link {
-    pub(crate) fn peer(endpoint: PeerEndpoint, connection: PeerConnection) -> Self {
+    pub(crate) fn peer(endpoint: impl Into<Arc<PeerEndpoint>>, connection: PeerConnection) -> Self {
         Self::Peer(Arc::new(PeerLink {
-            endpoint,
+            endpoint: endpoint.into(),
             connection,
         }))
     }

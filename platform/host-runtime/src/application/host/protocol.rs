@@ -195,6 +195,7 @@ pub enum Request {
     UpdateBuiltinServer(super::remote_access::BuiltinServerConfig),
     BuiltinServerInvite(super::remote_access::BuiltinServerInviteRequest),
     PreparePeerPairing(super::PeerPairingOptions),
+    ListPeerPairings,
     ListPeerAccess,
     RevokePeerAccess {
         peer_id: String,

@@ -87,13 +87,10 @@ impl Owner {
         run: RunId,
     ) -> Result<Option<RunView>, String> {
         self.session(session).await?;
-        let view = self
-            .durable
-            .find_run(run)
+        self.durable
+            .find_run_in_session(&self.run_owner(), session, run)
             .await
-            .map_err(|error| error.to_string())?;
-        Ok(view
-            .filter(|view| view.spec.session_id == session && view.spec.owner == self.run_owner()))
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) async fn work_readiness(&self, input: WorkRead) -> Result<WorkReadiness, String> {

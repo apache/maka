@@ -316,19 +316,30 @@ impl ArtifactStore {
         run: RunId,
         image: maka_agent_facts::tool_output::ImageOutput,
     ) -> Result<(), StoreError> {
-        self.data.query(cell::VerifyImage { run, image }).await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            cell::VerifyImage { run, image },
+        )
+        .await
     }
     pub async fn get(
         &self,
         scope: impl Into<ArtifactReadScope>,
         id: String,
     ) -> Result<Option<PublishedArtifact>, StoreError> {
-        self.data
-            .query(read::Get {
-                scope: scope.into(),
-                id,
-            })
-            .await
+        let scope = scope.into();
+        let owner = scope.owner().clone();
+        let session = scope.session().to_owned();
+        crate::cold_archive::query_session_or_thaw(
+            &self.data,
+            &owner,
+            &session,
+            false,
+            read::Get { scope, id },
+        )
+        .await
     }
     /// Metadata selection only; it does not broaden a byte reader's source scope.
     pub async fn resolve(
@@ -336,21 +347,35 @@ impl ArtifactStore {
         scope: SessionScope,
         id_or_prefix: String,
     ) -> Result<Option<Artifact>, StoreError> {
-        self.data
-            .query(read::Resolve {
+        let owner = scope.owner.clone();
+        let session = scope.session.clone();
+        crate::cold_archive::query_session_or_thaw(
+            &self.data,
+            &owner,
+            &session,
+            false,
+            read::Resolve {
                 scope,
                 id_or_prefix,
-            })
-            .await
+            },
+        )
+        .await
     }
     pub async fn reference_descriptor(
         &self,
         scope: SessionScope,
         id: String,
     ) -> Result<Option<PublishedArtifact>, StoreError> {
-        self.data
-            .query(read::ReferenceDescriptor { scope, id })
-            .await
+        let owner = scope.owner.clone();
+        let session = scope.session.clone();
+        crate::cold_archive::query_session_or_thaw(
+            &self.data,
+            &owner,
+            &session,
+            false,
+            read::ReferenceDescriptor { scope, id },
+        )
+        .await
     }
     pub async fn reference_chunk(
         &self,
@@ -359,14 +384,21 @@ impl ArtifactStore {
         offset: u64,
         limit: u32,
     ) -> Result<Option<ArtifactChunk>, StoreError> {
-        self.data
-            .query(read::ReferenceChunk {
+        let owner = scope.owner.clone();
+        let session = scope.session.clone();
+        crate::cold_archive::query_session_or_thaw(
+            &self.data,
+            &owner,
+            &session,
+            false,
+            read::ReferenceChunk {
                 scope,
                 id,
                 offset,
                 limit,
-            })
-            .await
+            },
+        )
+        .await
     }
     pub async fn chunk(
         &self,
@@ -375,14 +407,22 @@ impl ArtifactStore {
         offset: u64,
         limit: u32,
     ) -> Result<Option<ArtifactChunk>, StoreError> {
-        self.data
-            .query(read::Chunk {
-                scope: scope.into(),
+        let scope = scope.into();
+        let owner = scope.owner().clone();
+        let session = scope.session().to_owned();
+        crate::cold_archive::query_session_or_thaw(
+            &self.data,
+            &owner,
+            &session,
+            false,
+            read::Chunk {
+                scope,
                 id,
                 offset,
                 limit,
-            })
-            .await
+            },
+        )
+        .await
     }
     pub async fn with_reference_content<T: Send + 'static>(
         &self,
@@ -390,9 +430,16 @@ impl ArtifactStore {
         id: String,
         read: impl FnOnce(&Artifact, &mut dyn Read) -> T + Send + 'static,
     ) -> Result<Option<T>, StoreError> {
-        self.data
-            .query(read::ReferenceWithContent { scope, id, read })
-            .await
+        let owner = scope.owner.clone();
+        let session = scope.session.clone();
+        crate::cold_archive::query_session_or_thaw(
+            &self.data,
+            &owner,
+            &session,
+            false,
+            read::ReferenceWithContent { scope, id, read },
+        )
+        .await
     }
     /// The callback runs in the Root's existing blocking read lane and one read
     /// transaction. The SQLite BLOB is closed before this query completes.
@@ -402,13 +449,17 @@ impl ArtifactStore {
         id: String,
         read: impl FnOnce(&Artifact, &mut dyn Read) -> T + Send + 'static,
     ) -> Result<Option<T>, StoreError> {
-        self.data
-            .query(read::WithContent {
-                scope: scope.into(),
-                id,
-                read,
-            })
-            .await
+        let scope = scope.into();
+        let owner = scope.owner().clone();
+        let session = scope.session().to_owned();
+        crate::cold_archive::query_session_or_thaw(
+            &self.data,
+            &owner,
+            &session,
+            false,
+            read::WithContent { scope, id, read },
+        )
+        .await
     }
     /// Reads original Produced provenance, including the frozen closure of copies,
     /// never a summary, live source session or current workspace. Uploads and
@@ -420,22 +471,37 @@ impl ArtifactStore {
         id: String,
         read: impl FnOnce(&Artifact, &mut dyn Read) -> T + Send + 'static,
     ) -> Result<Option<T>, StoreError> {
-        self.data
-            .query(read::WithProvenance { scope, id, read })
-            .await
+        let owner = scope.owner.clone();
+        let session = scope.session.clone();
+        crate::cold_archive::query_session_or_thaw(
+            &self.data,
+            &owner,
+            &session,
+            false,
+            read::WithProvenance { scope, id, read },
+        )
+        .await
     }
     pub async fn copy_source(
         &self,
         scope: impl Into<ArtifactReadScope>,
         id: String,
     ) -> Result<Option<CopySource>, StoreError> {
-        self.data
-            .query(read::Source {
-                scope: scope.into(),
+        let scope = scope.into();
+        let owner = scope.owner().clone();
+        let session = scope.session().to_owned();
+        crate::cold_archive::query_session_or_thaw(
+            &self.data,
+            &owner,
+            &session,
+            false,
+            read::Source {
+                scope,
                 id,
                 root: self.data.clone(),
-            })
-            .await
+            },
+        )
+        .await
     }
     pub async fn upload(&self, upload: Upload) -> Result<PublishedArtifact, StoreError> {
         self.data.write(session::Write::upload(upload)).await

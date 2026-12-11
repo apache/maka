@@ -83,7 +83,7 @@ impl Session {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DirectoryPeerAccess {
     Granted,
-    LocallyBlocked,
+    RosterDenied { locally_blocked: bool },
     NoGrant,
 }
 
@@ -101,10 +101,8 @@ impl Host {
             .host_peer_locally_revoked(peer.clone())
             .await
             .map_err(|error| error.to_string())?;
-        Ok(if blocked {
-            DirectoryPeerAccess::LocallyBlocked
-        } else {
-            DirectoryPeerAccess::NoGrant
+        Ok(DirectoryPeerAccess::RosterDenied {
+            locally_blocked: blocked,
         })
     }
 
@@ -548,6 +546,14 @@ impl Host {
             .map_err(|error| error.to_string())?;
         peers.retain(|peer| PeerGrant::for_deployment(&peer.grant, &self.device_grant).is_some());
         Ok(peers)
+    }
+
+    pub(super) async fn list_peer_pairings(&self) -> Result<Vec<HostPeerAccess>> {
+        let _gate = self.access_gate.lock().await;
+        self.access
+            .list_host_peer_pairings(self.device_grant.clone())
+            .await
+            .map_err(|error| error.to_string())
     }
 
     pub(super) async fn redeem_peer_pairing(

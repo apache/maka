@@ -62,7 +62,6 @@ struct DirectoryAdmission {
     token: String,
     root_id: crate::maka_server::RegisteredRootId,
     host_peer_id: crate::maka_server::ServerPeerId,
-    checks: tokio::sync::Semaphore,
 }
 
 impl HostPeerTransport {
@@ -107,7 +106,6 @@ impl HostPeerTransport {
                 .public_key()
                 .to_string()
                 .try_into()?,
-            checks: tokio::sync::Semaphore::new(4),
         }));
         Ok(self)
     }
@@ -348,29 +346,35 @@ async fn serve_connection(
     #[cfg(feature = "relay-server")]
     if let Admission::Directory(directory) = &admission {
         use maka_host_runtime::application::host::DirectoryPeerAccess;
-        let denial_deadline = Instant::now() + Duration::from_secs(1);
         match host.directory_peer_access(peer_id).await {
             Ok(DirectoryPeerAccess::Granted) => serve_streams(&conn, peer_id, ingress).await,
-            Ok(DirectoryPeerAccess::LocallyBlocked)
-                if directory.verify(peer_id, denial_deadline).await
+            Ok(DirectoryPeerAccess::RosterDenied { locally_blocked }) => {
+                // For stale roster entries, whether we contact Server must not reveal local policy.
+                let active = tokio::select! {
+                    _ = conn.closed() => return,
+                    active = directory.verify(peer_id) => active,
+                };
+                let (code, reason): (u32, &[u8]) = if active
+                    && locally_blocked
                     && matches!(
                         host.directory_peer_access(peer_id).await,
-                        Ok(DirectoryPeerAccess::LocallyBlocked)
-                    ) =>
-            {
-                conn.close(
-                    crate::peer::LOCAL_ACCESS_BLOCKED_CODE.into(),
-                    b"local access blocked",
-                );
+                        Ok(DirectoryPeerAccess::RosterDenied {
+                            locally_blocked: true
+                        })
+                    ) {
+                    (
+                        crate::peer::LOCAL_ACCESS_BLOCKED_CODE,
+                        b"local access blocked",
+                    )
+                } else {
+                    (PEER_ACCESS_REVOKED_CODE, b"peer has no directory grant")
+                };
+                conn.close(code.into(), reason);
             }
-            Ok(_) => {
-                // The membership lookup must not distinguish generic denials by timing.
-                sleep_until(denial_deadline).await;
-                conn.close(
-                    PEER_ACCESS_REVOKED_CODE.into(),
-                    b"peer has no directory grant",
-                );
-            }
+            Ok(DirectoryPeerAccess::NoGrant) => conn.close(
+                PEER_ACCESS_REVOKED_CODE.into(),
+                b"peer has no directory grant",
+            ),
             Err(error) => {
                 tracing::warn!(%error, "could not check directory peer access");
                 conn.close(0u32.into(), b"could not check peer access");
@@ -400,10 +404,7 @@ async fn serve_connection(
 
 #[cfg(feature = "relay-server")]
 impl DirectoryAdmission {
-    async fn verify(&self, peer: &PeerId, deadline: Instant) -> bool {
-        let Ok(_permit) = self.checks.try_acquire() else {
-            return false;
-        };
+    async fn verify(&self, peer: &PeerId) -> bool {
         let Ok(device_peer_id) = peer.as_str().to_owned().try_into() else {
             return false;
         };
@@ -412,13 +413,8 @@ impl DirectoryAdmission {
             host_peer_id: self.host_peer_id.clone(),
             device_peer_id,
         };
-        match timeout_at(
-            deadline,
-            self.client.check_host_device(&self.token, &request),
-        )
-        .await
-        {
-            Ok(Ok(active)) => active,
+        match self.client.check_host_device(&self.token, &request).await {
+            Ok(active) => active,
             error => {
                 tracing::debug!(?error, "could not verify Server device membership");
                 false

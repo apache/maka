@@ -29,6 +29,8 @@ use maka_agent_facts::{
     history_snapshot::{ImportedMessage, SnapshotId, SnapshotPosition},
 };
 pub(crate) use queries::TRANSCRIPT_CELL_SQL;
+#[cfg(test)]
+pub(crate) use queries::{FINAL_ATTEMPT_AT_SQL, TERMINATED_AT_SQL};
 use queries::{Latest, LivePositions, LiveToolPositions, RequestAt};
 use rusqlite::{OptionalExtension, params};
 use snapshot::{Snapshot, SnapshotSources, Source};
@@ -180,8 +182,7 @@ impl SourceTree {
         )
         .await?;
         history
-            .data
-            .query(BuildTree(HistoryDataSource::Live {
+            .query_hot(BuildTree(HistoryDataSource::Live {
                 history: history.clone(),
                 cut: cut.clone(),
             }))
@@ -380,8 +381,7 @@ impl SourceTree {
         let rows = match &section.source {
             HistoryDataSource::Live { history, cut } => {
                 if !history
-                    .data
-                    .query(queries::EventExists(
+                    .query_hot(queries::EventExists(
                         history.namespace.clone(),
                         cut.clone(),
                         sequence,

@@ -43,14 +43,25 @@ const RUN_HISTORY_RELEASES: &[Step] = &[
          UNION SELECT content_id FROM agent_history_content_refs WHERE run=?1",
     ),
     Step::RunOwnerSession(
-        "DELETE FROM agent_recall_terms WHERE rowid IN(SELECT id FROM agent_recall_messages
+        "DELETE FROM agent_recall_terms WHERE rowid IN(SELECT -id FROM agent_recall_messages
          WHERE namespace_id=(SELECT id FROM agent_namespaces WHERE owner=?2 AND session=?3)
-           AND sequence IN(SELECT sequence FROM agent_facts WHERE run=?1))",
+           AND block_id IS NULL
+           AND run=?1)",
+    ),
+    Step::RunOwnerSession(
+        "DELETE FROM agent_recall_terms WHERE rowid IN(SELECT id FROM agent_recall_blocks
+         WHERE namespace_id=(SELECT id FROM agent_namespaces WHERE owner=?2 AND session=?3)
+           AND run=?1)",
     ),
     Step::RunOwnerSession(
         "DELETE FROM agent_recall_messages
          WHERE namespace_id=(SELECT id FROM agent_namespaces WHERE owner=?2 AND session=?3)
-           AND sequence IN(SELECT sequence FROM agent_facts WHERE run=?1)",
+           AND run=?1",
+    ),
+    Step::RunOwnerSession(
+        "DELETE FROM agent_recall_blocks
+         WHERE namespace_id=(SELECT id FROM agent_namespaces WHERE owner=?2 AND session=?3)
+           AND run=?1",
     ),
     Step::RunOwnerSession(
         "DELETE FROM agent_recall_external_segments
@@ -185,6 +196,8 @@ const SESSION_RELEASES: &[Step] = &[
         "DELETE FROM agent_recall_external_segments
          WHERE namespace_id=(SELECT id FROM agent_namespaces WHERE owner=?1 AND session=?2)",
     ),
+    Step::OwnerSession("DELETE FROM agent_session_archives WHERE owner=?1 AND session=?2"),
+    Step::OwnerSession("DELETE FROM agent_catalog_messages WHERE owner=?1 AND session=?2"),
     Step::OwnerSession("DELETE FROM agent_catalog_sessions WHERE owner=?1 AND session=?2"),
     Step::OwnerSession("DELETE FROM agent_catalog_controls WHERE owner=?1 AND session=?2"),
     Step::OwnerSession("DELETE FROM agent_session_group_members WHERE owner=?1 AND session=?2"),

@@ -874,6 +874,7 @@ async fn websocket_and_native_principals_are_isolated_and_ingress_eof_keeps_othe
 
 #[tokio::test]
 async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_revoked() {
+    use maka_host_runtime::application::host::PeerAccessSync;
     use maka_remote_pairing::{DeviceIdentity, RelayEndpoint, SignedPairingTicket};
 
     let (dir, host, configuration, store) = logs_host_with_store().await;
@@ -917,6 +918,7 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
     let (sender, ingress) = mpsc::channel(4);
     let cancel = CancellationToken::new();
     let server = tokio::spawn({
+        let host = host.clone();
         let cancel = cancel.clone();
         async move {
             host.serve_with_peers(local, Some(websocket), Some(ingress), cancel)
@@ -1047,6 +1049,7 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
             },
         ),
         Request::PreparePeerPairing(options(None, None)),
+        Request::ListPeerPairings,
         Request::ListPeerAccess,
         Request::RevokePeerAccess {
             peer_id: peer.as_str().into(),
@@ -1122,7 +1125,7 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
     Client::redeem_peer_pairing(
         open.clone(),
         valid_ticket.payload().invite_secret.clone(),
-        None,
+        Some("iPhone".into()),
         &root_id,
     )
     .await
@@ -1176,6 +1179,61 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
         )
         .await
         .is_err()
+    );
+
+    let undated = PeerId::new("undated-grant".into()).unwrap();
+    host.grant_peer_access(undated.clone()).await.unwrap();
+    host.sync_peer_access(
+        PeerAccessSync::Snapshot,
+        vec![other.clone()],
+        BTreeMap::new(),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    let mut directory_client =
+        Client::connect_authenticated_peer(peer_opener(&sender, &other), None)
+            .await
+            .unwrap();
+    finish_log_read(read_call(&directory_client).await.unwrap()).await;
+    let grants = Client::list_peer_access(&socket, epoch).await.unwrap();
+    for id in [&other, &undated] {
+        let grant = grants
+            .iter()
+            .find(|grant| grant.peer_id == id.as_str())
+            .unwrap();
+        assert!(grant.created_at.is_empty());
+    }
+
+    let Response::PeerAccess(pairings) = owner
+        .local_owner_control(Request::ListPeerPairings)
+        .await
+        .unwrap()
+    else {
+        panic!("expected peer access response");
+    };
+    let pairings = pairings.unwrap();
+    let [pairing] = pairings.as_slice() else {
+        panic!("expected only the manually paired device, got {pairings:?}");
+    };
+    assert_eq!(pairing.peer_id, peer.as_str());
+    assert_eq!(pairing.label, "iPhone");
+    assert!(!pairing.created_at.is_empty());
+    assert_eq!(pairing.created_at, devices[0].created_at);
+
+    host.sync_peer_access(
+        PeerAccessSync::Delta,
+        Vec::new(),
+        BTreeMap::new(),
+        vec![other],
+    )
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), directory_client.refresh())
+            .await
+            .unwrap()
+            .is_err()
     );
 
     owner.close().await.unwrap();

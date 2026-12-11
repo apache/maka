@@ -22,12 +22,20 @@ use std::cmp::Ordering;
 const ORIGINAL: &str = "CROSS JOIN agent_namespaces ns ON ns.id=d.namespace_id
  LEFT JOIN agent_session_history h ON h.sequence=d.sequence
  AND h.namespace_id=d.namespace_id AND h.run=d.run";
-const COLUMNS: &str = "d.message,d.sequence,d.ordinal,d.run,d.turn,d.at,d.role,d.body,d.attachments,d.references_json,d.fields_json,d.origin_json,h.fact_id,d.body_ref_sequence,d.body_ref_start,d.body_ref_end,d.namespace_id";
+const COLUMNS: &str = "d.message,d.sequence,d.ordinal,d.run,d.turn,d.at,d.role,maka_content_text(d.body,d.body_encoding),d.attachments,maka_content_text(d.references_json,d.references_encoding),maka_content_text(d.fields_json,d.fields_encoding),d.origin_json,COALESCE(h.fact_id,d.fact_id),d.body_ref_sequence,d.body_ref_start,d.body_ref_end,d.namespace_id,d.block_id,d.block_slot";
 pub(super) fn read_message(c: &Connection, row: &rusqlite::Row<'_>) -> Result<Message, StoreError> {
     let get = |i| -> Result<String, StoreError> { Ok(row.get(i)?) };
     let sequence = unsigned(row.get(1)?)?;
-    let fields: Vec<FieldSpan> = serde_json::from_str(&get(10)?)?;
-    let mut body: String = row.get(7)?;
+    let (mut body, references_json, fields_json) = if let (Some(block_id), Some(block_slot)) = (
+        row.get::<_, Option<i64>>(17)?,
+        row.get::<_, Option<i64>>(18)?,
+    ) {
+        let slot = blocks::load_slot(c, block_id, block_slot)?;
+        (slot.body, slot.references_json, slot.fields_json)
+    } else {
+        (row.get(7)?, get(9)?, get(10)?)
+    };
+    let fields: Vec<FieldSpan> = serde_json::from_str(&fields_json)?;
     let attachments = serde_json::from_str(&get(8)?)?;
     if let Some(ref_seq) = row.get::<_, Option<i64>>(13)? {
         let ref_start: Option<i64> = row.get(14)?;
@@ -48,7 +56,7 @@ pub(super) fn read_message(c: &Connection, row: &rusqlite::Row<'_>) -> Result<Me
         role: serde_json::from_str(&get(6)?)?,
         body,
         attachments,
-        references: serde_json::from_str(&get(9)?)?,
+        references: serde_json::from_str(&references_json)?,
         fields,
         origin: row
             .get::<_, Option<String>>(11)?
@@ -189,11 +197,16 @@ pub(crate) fn checked_source_range(
         let expected: Option<String> = match crate::namespace::find_id(c, &owner, &cut.session)? {
             Some(ns_id) => c
                 .query_row(
-                    "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
+                    "SELECT COALESCE(
+                        (SELECT prefix_digest FROM agent_session_history WHERE namespace_id=?1 AND sequence=?2),
+                        (SELECT tail_prefix_digest FROM agent_session_archives WHERE namespace_id=?1 AND tail_sequence=?2)
+                     )",
                     params![ns_id, sequence],
-                    |r| r.get(0),
-                )
-                .optional()?,
+                    |r| match r.get_ref(0)? {
+                        rusqlite::types::ValueRef::Null => Ok(None),
+                        other => crate::session_history::decode_prefix_digest(other).map(Some),
+                    },
+                )?,
             None => None,
         };
         if expected.as_ref() != Some(&digest) {
@@ -381,7 +394,7 @@ struct Candidate {
     matched: Vec<String>,
     score: f64,
 }
-fn operation_receipt_settled(c: &Connection, sequence: u64) -> Result<bool, StoreError> {
+pub(crate) fn operation_receipt_settled(c: &Connection, sequence: u64) -> Result<bool, StoreError> {
     use maka_agent_facts::cells::CellEvent;
     let bytes: Vec<u8> = c
         .prepare_cached(
@@ -441,6 +454,41 @@ fn session_visible(c: &Connection, session: &str) -> Result<bool, StoreError> {
     .query_row([session], |r| r.get(0))?)
 }
 
+fn capture_cut_for_recall(
+    c: &Connection,
+    owner: &RunOwner,
+    session: &str,
+) -> Result<HistoryCut, StoreError> {
+    let cut = crate::session_history::capture_at(c, owner, session, None)?;
+    if cut.through_sequence > 0 {
+        return Ok(cut);
+    }
+    let owner_json = serde_json::to_string(owner)?;
+    let archived: Option<(i64, String)> = c
+        .prepare_cached(
+            "SELECT tail_sequence, tail_prefix_digest
+             FROM agent_session_archives
+             WHERE owner = ?1 AND session = ?2",
+        )?
+        .query_row(params![owner_json, session], |r| {
+            let seq: i64 = r.get(0)?;
+            let digest = crate::session_history::decode_prefix_digest(r.get_ref(1)?)?;
+            Ok((seq, digest))
+        })
+        .optional()?;
+    if let Some((tail_seq, digest)) = archived
+        && tail_seq > 0
+    {
+        return Ok(HistoryCut {
+            owner: owner.clone(),
+            session: session.to_owned(),
+            through_sequence: unsigned(tail_seq)?,
+            digest,
+        });
+    }
+    Ok(cut)
+}
+
 fn ensure_live_session_cut(
     c: &Connection,
     store: &RecallStore,
@@ -452,7 +500,7 @@ fn ensure_live_session_cut(
         return Ok(false);
     }
     if !cuts.contains_key(session) {
-        let cut = crate::session_history::capture_at(c, &store.owner, session, None)?;
+        let cut = capture_cut_for_recall(c, &store.owner, session)?;
         match checked_cut(c, store, &cut) {
             Ok(()) => {
                 cuts.insert(session.to_owned(), cut);
@@ -485,7 +533,7 @@ fn capture_search_cuts(
     let mut cuts = BTreeMap::new();
     let mut lagging = Vec::new();
     if let Some(session) = session_id {
-        let cut = crate::session_history::capture_at(c, &store.owner, session, None)?;
+        let cut = capture_cut_for_recall(c, &store.owner, session)?;
         if cut.through_sequence > 0 && lagging_set.contains(session) {
             lagging.push((session.to_owned(), cut.through_sequence));
         }
@@ -499,7 +547,10 @@ fn capture_search_cuts(
          JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
          WHERE ns.owner=?1 AND ns.session>=?2 AND ns.session<?3 AND substr(ns.session,1,length(?4))=?5
            AND NOT EXISTS(SELECT 1 FROM session_retirements retired WHERE retired.session_id=s.id AND retired.remove_session=1)
-           AND EXISTS(SELECT 1 FROM agent_session_history h WHERE h.namespace_id=ns.id)
+           AND (
+             EXISTS(SELECT 1 FROM agent_session_history h WHERE h.namespace_id=ns.id)
+             OR EXISTS(SELECT 1 FROM agent_session_archives a WHERE a.namespace_id=ns.id)
+           )
          ORDER BY ns.session",
     )?;
     let sessions: Vec<String> = stmt
@@ -516,7 +567,7 @@ fn capture_search_cuts(
         .collect::<Result<_, _>>()?;
     for session in sessions {
         check(stop)?;
-        let cut = crate::session_history::capture_at(c, &store.owner, &session, None)?;
+        let cut = capture_cut_for_recall(c, &store.owner, &session)?;
         if cut.through_sequence > 0 && lagging_set.contains(session.as_str()) {
             lagging.push((session.clone(), cut.through_sequence));
         }
@@ -548,6 +599,7 @@ pub(super) fn try_search_or_capture(
            AND NOT EXISTS(SELECT 1 FROM session_retirements retired WHERE retired.session_id=s.id AND retired.remove_session=1)
            AND COALESCE(rh.sequence, 0) <> COALESCE(
              (SELECT MAX(h.sequence) FROM agent_session_history h WHERE h.namespace_id=ns.id),
+             (SELECT a.tail_sequence FROM agent_session_archives a WHERE a.namespace_id=ns.id),
              0
            )
          ORDER BY ns.session",
@@ -690,7 +742,8 @@ fn search_inner(
                AND (?6 IS NULL OR ns.session=?7)
                AND NOT EXISTS(SELECT 1 FROM session_retirements retired WHERE retired.session_id=s.id AND retired.remove_session=1)
                AND rh.digest <> COALESCE(
-                 (SELECT h.prefix_digest FROM agent_session_history h WHERE h.namespace_id=ns.id AND h.sequence=rh.sequence),
+                 (SELECT CASE WHEN typeof(h.prefix_digest)='blob' THEN 'sha256:' || lower(hex(h.prefix_digest)) ELSE h.prefix_digest END FROM agent_session_history h WHERE h.namespace_id=ns.id AND h.sequence=rh.sequence),
+                 (SELECT 'sha256:' || lower(hex(a.tail_prefix_digest)) FROM agent_session_archives a WHERE a.namespace_id=ns.id AND a.tail_sequence=rh.sequence),
                  ''
                )",
         )?;
@@ -742,7 +795,7 @@ fn search_inner(
         (
             ",CASE WHEN h.kind='operation_observed' THEN 1 WHEN h.kind='cell' AND NOT h.tool_start AND (SELECT json_extract(maka_content_text(b.payload,b.encoding),'$.fact.event.kind') FROM agent_facts f JOIN contents b ON b.id=f.body_content_id WHERE f.sequence=h.sequence)='child_observed' THEN 1 ELSE 0 END",
             format!(
-                " AND h.kind<>'model_interrupted'{}",
+                " AND ((h.sequence IS NULL AND d.transcript_visible=1) OR (h.sequence IS NOT NULL AND h.kind<>'model_interrupted'{}))",
                 crate::session_history::source_tree::TRANSCRIPT_CELL_SQL
             ),
         )
@@ -759,119 +812,155 @@ fn search_inner(
     } else {
         ("", "", "d.at")
     };
-    let mut cursor = 0i64;
-    loop {
-        let sql = format!(
-            r#"SELECT {COLUMNS},ns.session,d.id{settlement_col}{seg_cols}
-               FROM agent_recall_terms
-               CROSS JOIN agent_recall_messages d ON d.id=agent_recall_terms.rowid
+    let since = query.since.map(number).transpose()?;
+    let until = query.until.map(number).transpose()?;
+    let prefix_upper = format!("{}\u{10ffff}", store.prefix);
+    let excl_session = query.exclude.as_ref().map(|x| x.session_id.as_str());
+    let excl_turn = query.exclude.as_ref().map(|x| x.turn_id.as_str());
+    let excl_through = query
+        .exclude
+        .as_ref()
+        .map(|x| number(x.covered_through))
+        .transpose()?;
+    let build_hydrate_sql = |by_block: bool| {
+        let join = if by_block {
+            "FROM json_each(?1) k CROSS JOIN agent_recall_messages d INDEXED BY agent_recall_messages_block ON d.block_id=k.value"
+        } else {
+            "FROM json_each(?1) k CROSS JOIN agent_recall_messages d ON d.id=k.value"
+        };
+        let order = if by_block {
+            " ORDER BY d.block_id, d.block_slot"
+        } else {
+            " ORDER BY d.id"
+        };
+        format!(
+            r#"SELECT {COLUMNS},ns.session{settlement_col}{seg_cols}
+               {join}
                {ORIGINAL}{seg_join}
                CROSS JOIN session_control s ON s.id=ns.session
                CROSS JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
-               WHERE agent_recall_terms MATCH ?
-                 AND d.role<>'"compaction"'
-                 AND ns.owner=?
-                 AND ns.session>=? AND ns.session<? AND substr(ns.session,1,length(?))=?
-                 AND (? IS NULL OR ns.session=?)
-                 AND (? IS NULL OR d.at>=?)
-                 AND (? IS NULL OR {until_expr}<=?)
-                 AND NOT(ns.session=COALESCE(?,'') AND d.turn=COALESCE(?,'') AND d.sequence>COALESCE(?,0))
-                 AND agent_recall_terms.rowid>?{transcript_filter}
-                 AND NOT EXISTS(SELECT 1 FROM session_retirements retired WHERE retired.session_id=s.id AND retired.remove_session=1)
-               ORDER BY agent_recall_terms.rowid LIMIT 128"#
-        );
-        let mut statement = c.prepare_cached(&sql)?;
-        let since = query.since.map(number).transpose()?;
-        let until = query.until.map(number).transpose()?;
-        let mut rows = statement.query(params![
-            expression,
-            owner,
-            store.prefix,
-            format!("{}\u{10ffff}", store.prefix),
-            store.prefix,
-            store.prefix,
-            query.session_id,
-            query.session_id,
-            since,
-            since,
-            until,
-            until,
-            query.exclude.as_ref().map(|x| x.session_id.as_str()),
-            query.exclude.as_ref().map(|x| x.turn_id.as_str()),
-            query
-                .exclude
-                .as_ref()
-                .map(|x| number(x.covered_through))
-                .transpose()?,
-            cursor
-        ])?;
-        let mut count = 0;
-        while let Some(row) = rows.next()? {
-            check(&stop)?;
-            count += 1;
-            let ns_id: crate::namespace::NamespaceId = row.get(16)?;
-            let session: String = row.get(17)?;
-            cursor = row.get(18)?;
-            let cut = if is_fixed {
-                let Some(cut) = cuts.get(&session) else {
-                    continue;
-                };
-                cut
+               WHERE d.role<>'"compaction"'
+                 AND ns.owner=?2
+                 AND ns.session>=?3 AND ns.session<?4 AND substr(ns.session,1,length(?5))=?6
+                 AND (?7 IS NULL OR ns.session=?8)
+                 AND (?9 IS NULL OR d.at>=?10)
+                 AND (?11 IS NULL OR {until_expr}<=?12)
+                 AND NOT(ns.session=COALESCE(?13,'') AND d.turn=COALESCE(?14,'') AND d.sequence>COALESCE(?15,0)){transcript_filter}
+                 AND NOT EXISTS(SELECT 1 FROM session_retirements retired WHERE retired.session_id=s.id AND retired.remove_session=1){order}"#
+        )
+    };
+    let unsealed_sql = build_hydrate_sql(false);
+    let block_sql = build_hydrate_sql(true);
+
+    let mut cursor = i64::MIN;
+    loop {
+        check(&stop)?;
+        let fts_rowids: Vec<i64> = c
+            .prepare_cached(
+                "SELECT rowid FROM agent_recall_terms
+                 WHERE agent_recall_terms MATCH ?1 AND rowid > ?2
+                 ORDER BY rowid LIMIT 128",
+            )?
+            .query_map(params![&expression, cursor], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if fts_rowids.is_empty() {
+            break;
+        }
+        cursor = *fts_rowids.last().expect("non-empty fts batch");
+        let mut unsealed_ids = Vec::new();
+        let mut block_ids = Vec::new();
+        for rowid in fts_rowids {
+            if rowid < 0 {
+                unsealed_ids.push(-rowid);
             } else {
-                if !ensure_live_session_cut(c, &store, &session, &mut cuts, &mut gaps)? {
-                    continue;
-                }
-                &cuts[&session]
-            };
-            if unsigned(row.get(1)?)? > cut.through_sequence {
+                block_ids.push(rowid);
+            }
+        }
+        for (ids, sql) in [(unsealed_ids, &unsealed_sql), (block_ids, &block_sql)] {
+            if ids.is_empty() {
                 continue;
             }
-            let needs_settlement_check: bool = row.get(19)?;
-            let mut message = read_message(c, row)?;
-            if message.fields.iter().all(|f| f.internal) {
-                continue;
-            }
-            if needs_settlement_check
-                && !operation_receipt_settled(c, message.position.source_sequence)?
-            {
-                continue;
-            }
-            if has_time_window && let Some(task_str) = row.get::<_, Option<String>>(20)? {
-                let start_at = unsigned(row.get::<_, i64>(25)?)?;
-                let straddles = query.since.is_some_and(|s| start_at < s)
-                    || query.until.is_some_and(|u| message.timestamp > u);
-                if straddles {
-                    let span = index::SealedSegmentSpan {
-                        run: message.run,
-                        task: crate::sql::identity(task_str)?,
-                        message_id: row.get::<_, String>(21)?,
-                        is_thinking: row.get::<_, bool>(22)?,
-                        tail_start_sequence: unsigned(row.get::<_, i64>(23)?)?,
-                        tail_end_sequence: unsigned(row.get::<_, i64>(24)?)?,
-                    };
-                    let Some((sliced_body, sliced_ts)) = index::slice_sealed_external_segment(
-                        c,
-                        ns_id,
-                        &span,
-                        query.since,
-                        query.until,
-                    )?
-                    else {
+            let ids_json = serde_json::to_string(&ids)?;
+            let mut statement = c.prepare_cached(sql)?;
+            let mut rows = statement.query(params![
+                ids_json,
+                &owner,
+                &store.prefix,
+                &prefix_upper,
+                &store.prefix,
+                &store.prefix,
+                query.session_id,
+                query.session_id,
+                since,
+                since,
+                until,
+                until,
+                excl_session,
+                excl_turn,
+                excl_through,
+            ])?;
+            while let Some(row) = rows.next()? {
+                check(&stop)?;
+                let ns_id: crate::namespace::NamespaceId = row.get(16)?;
+                let session: String = row.get(19)?;
+                let cut = if is_fixed {
+                    let Some(cut) = cuts.get(&session) else {
                         continue;
                     };
-                    let sliced_len = sliced_body.len();
-                    message.body = sliced_body;
-                    message.timestamp = sliced_ts;
-                    if let Some(first) = message.fields.first_mut() {
-                        first.start = 0;
-                        first.end = sliced_len;
+                    cut
+                } else {
+                    if !ensure_live_session_cut(c, &store, &session, &mut cuts, &mut gaps)? {
+                        continue;
+                    }
+                    &cuts[&session]
+                };
+                if unsigned(row.get(1)?)? > cut.through_sequence {
+                    continue;
+                }
+                let needs_settlement_check: bool = row.get(20)?;
+                let mut message = read_message(c, row)?;
+                if message.fields.iter().all(|f| f.internal) {
+                    continue;
+                }
+                if needs_settlement_check
+                    && !operation_receipt_settled(c, message.position.source_sequence)?
+                {
+                    continue;
+                }
+                if has_time_window && let Some(task_str) = row.get::<_, Option<String>>(21)? {
+                    let start_at = unsigned(row.get::<_, i64>(26)?)?;
+                    let straddles = query.since.is_some_and(|s| start_at < s)
+                        || query.until.is_some_and(|u| message.timestamp > u);
+                    if straddles {
+                        let span = index::SealedSegmentSpan {
+                            run: message.run,
+                            task: crate::sql::identity(task_str)?,
+                            message_id: row.get::<_, String>(22)?,
+                            is_thinking: row.get::<_, bool>(23)?,
+                            tail_start_sequence: unsigned(row.get::<_, i64>(24)?)?,
+                            tail_end_sequence: unsigned(row.get::<_, i64>(25)?)?,
+                        };
+                        let Some((sliced_body, sliced_ts)) = index::slice_sealed_external_segment(
+                            c,
+                            ns_id,
+                            &span,
+                            query.since,
+                            query.until,
+                        )?
+                        else {
+                            continue;
+                        };
+                        let sliced_len = sliced_body.len();
+                        message.body = sliced_body;
+                        message.timestamp = sliced_ts;
+                        if let Some(first) = message.fields.first_mut() {
+                            first.start = 0;
+                            first.end = sliced_len;
+                        }
                     }
                 }
+                consider_candidate(session, message, &query, &mut ranked, &stop)?;
             }
-            consider_candidate(session, message, &query, &mut ranked, &stop)?;
-        }
-        if count == 0 {
-            break;
         }
     }
     // Supplement 1: when `exclude` cuts between a superseded row (`LocalToolReturned` or
@@ -1168,6 +1257,8 @@ fn search_inner(
             .collect(),
     })
 }
+pub(crate) const RECALL_EXCLUDED_TAIL_SQL: &str = "SELECT f.run,maka_content_bytes(x.payload,x.encoding) FROM agent_session_history h INDEXED BY agent_session_history_kind JOIN agent_facts f ON f.sequence=h.sequence JOIN contents x ON x.id=f.body_content_id WHERE h.namespace_id=? AND h.kind='context_compacted' AND h.kind NOT IN ('cell','external_task_observed','external_effect') ORDER BY h.sequence DESC LIMIT 1";
+
 pub(super) fn exclusion(
     c: &Connection,
     store: &RecallStore,
@@ -1176,16 +1267,15 @@ pub(super) fn exclusion(
     let bytes:Vec<u8>=c.query_row("SELECT maka_content_bytes(x.payload,x.encoding) FROM agent_run_specs r JOIN contents x ON x.id=r.spec_content_id WHERE r.run=? AND r.owner=?",params![run.to_string(),store.key()?],|r|r.get(0))?;
     let spec: RunSpec = serde_json::from_slice(&bytes)?;
     store.session(&spec.session_id)?;
-    let row: Option<(String, Vec<u8>)> = match crate::namespace::find_id(c, &store.key()?, &spec.session_id)? {
-        Some(ns_id) => c
-            .query_row(
-                "SELECT f.run,maka_content_bytes(x.payload,x.encoding) FROM agent_session_history h JOIN agent_facts f ON f.sequence=h.sequence JOIN contents x ON x.id=f.body_content_id WHERE h.namespace_id=? AND h.kind='context_compacted' ORDER BY h.sequence DESC LIMIT 1",
-                params![ns_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?,
-        None => None,
-    };
+    let row: Option<(String, Vec<u8>)> =
+        match crate::namespace::find_id(c, &store.key()?, &spec.session_id)? {
+            Some(ns_id) => c
+                .query_row(RECALL_EXCLUDED_TAIL_SQL, params![ns_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?,
+            None => None,
+        };
     let covered_through = if let Some((source, bytes)) = row {
         let fact: RecordedFact = serde_json::from_slice(&bytes)?;
         let Fact::ContextCompacted { baseline } = fact.fact else {

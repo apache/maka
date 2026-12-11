@@ -23,7 +23,7 @@ use nsh_core::{
     Size,
     element::Instance,
     platform::{Environment, Idiom, Os},
-    prelude::px,
+    prelude::{point, px},
 };
 
 #[nsh_core::element::class]
@@ -392,6 +392,64 @@ const SIDEBAR_TOGGLE_EXPAND: &str = "role:button[Expand session browser]";
 const SIDEBAR_TOGGLE_COLLAPSE: &str = "role:button[Collapse session browser]";
 const SIDEBAR_FLOATING_PIN: &str = "id:floating-navigation >> role:button[Expand session browser]";
 const SIDEBAR_AWAY: &str = "role:button[Away from the sidebar]";
+
+#[test]
+fn sidebar_width_survives_workspace_switches_and_hover_peek() {
+    let mut app = sidebar_hover_app(Os::Windows);
+    let handle = "role:adjustable[Resize workspace panels]";
+    let divider_x = |app: &nsh_testing::Headless| {
+        app.screen()
+            .layout(handle)
+            .unwrap()
+            .expect("visible sidebar divider")
+            .bounds
+            .origin
+            .x
+    };
+
+    app.press(SIDEBAR_TOGGLE_EXPAND).unwrap();
+    app.wait_for(SIDEBAR_DOCKED).unwrap();
+    let initial = divider_x(&app);
+    app.drag(handle, point(px(48.0), px(0.0)), Default::default())
+        .unwrap();
+    let wider = divider_x(&app);
+    assert!(wider > initial);
+
+    app.press_key("f7").unwrap();
+    app.wait_for("text:mode:rooms").unwrap();
+    app.press(SIDEBAR_TOGGLE_EXPAND).unwrap();
+    app.wait_for("text:Docked rooms").unwrap();
+    assert_eq!(divider_x(&app), wider);
+
+    app.drag(handle, point(px(-80.0), px(0.0)), Default::default())
+        .unwrap();
+    let narrower = divider_x(&app);
+    assert!(narrower < initial);
+
+    app.press_key("f7").unwrap();
+    app.wait_for(SIDEBAR_DOCKED).unwrap();
+    assert_eq!(divider_x(&app), narrower);
+
+    let navigation_width = |app: &nsh_testing::Headless, selector: &str| {
+        app.screen()
+            .layout(selector)
+            .unwrap()
+            .expect("visible navigation")
+            .bounds
+            .size
+            .width
+    };
+    let docked = navigation_width(&app, "id:docked-navigation");
+    app.press(SIDEBAR_TOGGLE_COLLAPSE).unwrap();
+    app.hover(SIDEBAR_AWAY).unwrap();
+    app.hover(SIDEBAR_TOGGLE_EXPAND).unwrap();
+    app.wait_for(SIDEBAR_FLOATING).unwrap();
+    let floating = navigation_width(&app, "id:floating-navigation");
+    assert!(
+        (floating.0 - docked.0).abs() <= 1.0,
+        "hovered navigation width {floating:?} should match docked navigation width {docked:?}",
+    );
+}
 
 #[test]
 fn sidebar_hover_peek_macos_handoff_pin_scroll_and_clean_unmount() {
@@ -797,4 +855,103 @@ fn quick_tools_settings_fallback_order_and_toggles_update_launcher_immediately()
 
     app.press_key("mod+enter").unwrap();
     app.wait_for("text:triggered:quick-qa:rust").unwrap();
+}
+
+#[test]
+fn transient_loading_spinners_defer_short_loads_and_use_pane_skeleton_for_lazy_stages() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/transient-loading-spinners.tsx",
+        Size::new(px(960.0), px(720.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        true,
+    );
+
+    // 1. Composer: transient loading() and recovering() are delayed; explicit continuing() and pending.sending() stay immediate.
+    app.wait_for("label:Conversation composer").unwrap();
+    for (start, stop) in [
+        (
+            "role:button[Start Composer Loading]",
+            "role:button[Stop Composer Loading]",
+        ),
+        (
+            "role:button[Start Composer Recovering]",
+            "role:button[Stop Composer Recovering]",
+        ),
+    ] {
+        app.press(start).unwrap();
+        app.run_for(Duration::from_millis(100)).unwrap();
+        assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+        app.press(stop).unwrap();
+        app.run_for(Duration::from_millis(250)).unwrap();
+        assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+        app.press(start).unwrap();
+        app.run_for(Duration::from_millis(250)).unwrap();
+        app.wait_for("role:progressbar").unwrap();
+        app.press(stop).unwrap();
+        app.run_for(Duration::from_millis(20)).unwrap();
+        assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+    }
+
+    app.press("role:button[Start Composer Continuing]").unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(true));
+    app.press("role:button[Stop Composer Continuing]").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+
+    app.press("role:button[Use Pending Composer]").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+    app.press("role:button[Start Pending Sending]").unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(true));
+    app.press("role:button[Stop Pending Sending]").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+
+    // 2. RuntimeView default fallback: <200ms renders nothing; >200ms renders full-width PaneSkeleton (not 24x24 spinner).
+    app.press("role:button[Mode Stage]").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+    app.run_for(Duration::from_millis(150)).unwrap();
+    app.wait_for("role:progressbar[Loading…]").unwrap();
+    let skeleton = app
+        .screen()
+        .layout("role:progressbar[Loading…]")
+        .unwrap()
+        .expect("PaneSkeleton layout");
+    assert!(
+        skeleton.bounds.size.width > px(100.0),
+        "expected full-width PaneSkeleton instead of 24px LoadingState spinner, got {:?}",
+        skeleton.bounds
+    );
+    app.press("role:button[Resolve Stage]").unwrap();
+    app.wait_for("text:Stage content ready").unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+
+    // 3. Plugin load failure -> PluginError -> Retry -> delayed PaneSkeleton -> recovery.
+    app.press("role:button[Mode Stage Retry]").unwrap();
+    app.wait_for("text:Could not load this panel. Transient stage plugin failure")
+        .unwrap();
+    app.wait_for("role:button[Retry]").unwrap();
+    app.press("role:button[Retry]").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+    app.run_for(Duration::from_millis(150)).unwrap();
+    app.wait_for("role:progressbar[Loading…]").unwrap();
+    let retry_skeleton = app
+        .screen()
+        .layout("role:progressbar[Loading…]")
+        .unwrap()
+        .expect("Retry PaneSkeleton layout");
+    assert!(
+        retry_skeleton.bounds.size.width > px(100.0),
+        "expected full-width PaneSkeleton on retry, got {:?}",
+        retry_skeleton.bounds
+    );
+    app.press("role:button[Resolve Retry Stage]").unwrap();
+    app.wait_for("text:Retry stage recovered").unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
 }

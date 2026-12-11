@@ -27,6 +27,24 @@ use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom};
 
+pub(crate) const HISTORY_HEAD_SQL: &str = "SELECT sequence,prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence<=? ORDER BY sequence DESC LIMIT 1";
+pub(crate) const HISTORY_ITEMS_SQL: &str = "
+        SELECT h.sequence,h.admission_sequence,h.step,h.attempt,f.schema_version,maka_content_bytes(b.payload,b.encoding),
+               b.content_sha256,h.prefix_digest,h.run,h.fact_id,h.kind,h.tool_use_id,
+               ns.owner,ns.session,s.owner,s.session,
+               (SELECT p.prefix_digest FROM agent_session_history p
+                WHERE p.namespace_id=h.namespace_id AND p.sequence<h.sequence
+                ORDER BY p.sequence DESC LIMIT 1)
+        FROM json_each(?1) ids
+        CROSS JOIN agent_session_history h ON h.sequence=ids.value
+        JOIN agent_facts f ON f.sequence=h.sequence
+        JOIN agent_namespaces ns ON ns.id=h.namespace_id
+        JOIN agent_run_specs s ON s.run=f.run
+        JOIN contents b ON b.id=f.body_content_id
+        WHERE h.namespace_id=?2 AND h.sequence<=?3";
+pub(crate) const HISTORY_LATEST_RUN_SQL: &str = "SELECT run FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='run_admitted' AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence<=? ORDER BY sequence DESC LIMIT 1";
+pub(crate) const RUNS_REPLAY_COVERED_REV_SQL: &str = "SELECT MAX(f.revision) FROM agent_session_history h JOIN agent_facts f ON f.sequence=h.sequence WHERE h.namespace_id=? AND h.run=? AND h.sequence<=?";
+
 pub(super) fn bind_u64(value: u64) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| invalid("SQLite integer exceeds signed 64-bit range"))
 }
@@ -60,20 +78,82 @@ fn scope_key(history: &HistoryNamespace) -> Result<String, StoreError> {
     }
     encode(&history.owner)
 }
-pub(super) fn seed(owner: &RunOwner, session: &str) -> Result<String, StoreError> {
+pub(crate) fn seed(owner: &RunOwner, session: &str) -> Result<String, StoreError> {
     Ok(content_digest(&serde_json::to_vec(&(
         "maka.session-history.v1",
         owner,
         session,
     ))?))
 }
-pub(super) fn chain(previous: &str, sequence: u64, digest: &str) -> Result<String, StoreError> {
+pub(crate) fn chain(previous: &str, sequence: u64, digest: &str) -> Result<String, StoreError> {
     Ok(content_digest(&serde_json::to_vec(&(
         "maka.session-history.fact.v1",
         previous,
         sequence,
         digest,
     ))?))
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub(crate) fn encode_prefix_digest(digest: &str) -> Result<[u8; 32], StoreError> {
+    let hex = digest
+        .strip_prefix("sha256:")
+        .ok_or_else(|| invalid("invalid session history prefix digest"))?;
+    if hex.len() != 64 {
+        return Err(invalid("invalid session history prefix digest length"));
+    }
+    let mut out = [0u8; 32];
+    let bytes = hex.as_bytes();
+    for i in 0..32 {
+        let hi = hex_nibble(bytes[i * 2])
+            .ok_or_else(|| invalid("invalid session history prefix digest hex"))?;
+        let lo = hex_nibble(bytes[i * 2 + 1])
+            .ok_or_else(|| invalid("invalid session history prefix digest hex"))?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+pub fn decode_prefix_digest(value: rusqlite::types::ValueRef<'_>) -> rusqlite::Result<String> {
+    match value {
+        rusqlite::types::ValueRef::Blob(bytes) if bytes.len() == 32 => {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut out = String::with_capacity(71);
+            out.push_str("sha256:");
+            for &b in bytes {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            Ok(out)
+        }
+        other => Err(rusqlite::Error::InvalidColumnType(
+            0,
+            "prefix_digest".into(),
+            other.data_type(),
+        )),
+    }
+}
+
+pub(crate) fn read_prefix_digest(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<String> {
+    decode_prefix_digest(row.get_ref(idx)?)
+}
+
+pub(crate) fn read_optional_prefix_digest(
+    row: &rusqlite::Row<'_>,
+    idx: usize,
+) -> rusqlite::Result<Option<String>> {
+    match row.get_ref(idx)? {
+        rusqlite::types::ValueRef::Null => Ok(None),
+        other => decode_prefix_digest(other).map(Some),
+    }
 }
 
 fn spec(
@@ -160,7 +240,7 @@ fn run_fact_through(
     bound: u64,
 ) -> Result<Option<(u64, u64)>, StoreError> {
     let mut seek = c.prepare_cached(
-        "SELECT sequence,revision FROM agent_facts INDEXED BY agent_facts_diagnostics_tail WHERE run=? ORDER BY revision DESC LIMIT 1",
+        "SELECT sequence,revision FROM agent_facts WHERE run=? ORDER BY revision DESC LIMIT 1",
     )?;
     let Some((sequence, revision)) = seek
         .query_row([run], |row| Ok((read_u64(row, 0)?, read_u64(row, 1)?)))
@@ -173,9 +253,8 @@ fn run_fact_through(
     }
     // Revisions are contiguous and their canonical sequences increase.
     // Old cuts must not scan an arbitrarily long future tail of this Run.
-    let mut point = c.prepare_cached(
-        "SELECT sequence FROM agent_facts INDEXED BY agent_facts_diagnostics_tail WHERE run=? AND revision=?",
-    )?;
+    let mut point =
+        c.prepare_cached("SELECT sequence FROM agent_facts WHERE run=? AND revision=?")?;
     let (mut low, mut high, mut selected) = (1, revision, None);
     while low <= high {
         let middle = low + (high - low) / 2;
@@ -234,6 +313,25 @@ pub(crate) fn capture(
     before: Option<RunId>,
 ) -> Result<HistoryCut, StoreError> {
     let owner = scope_key(history)?;
+    if before.is_none()
+        && let Some((through_sequence, digest)) = c
+            .prepare_cached(
+                "SELECT tail_sequence, tail_prefix_digest
+                 FROM agent_session_archives
+                 WHERE owner=?1 AND session=?2",
+            )?
+            .query_row(params![&owner, &history.session], |r| {
+                Ok((read_u64(r, 0)?, read_prefix_digest(r, 1)?))
+            })
+            .optional()?
+    {
+        return Ok(HistoryCut {
+            owner: history.owner.clone(),
+            session: history.session.clone(),
+            through_sequence,
+            digest,
+        });
+    }
     let bound = if let Some(run) = before {
         spec(c, history, run)?;
         admission_sequence(c, run)?
@@ -244,11 +342,9 @@ pub(crate) fn capture(
     };
     let row: Option<(u64, String)> = match crate::namespace::find_id(c, &owner, &history.session)? {
         Some(ns_id) => c
-            .query_row(
-                "SELECT sequence,prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence<=? ORDER BY sequence DESC LIMIT 1",
-                params![ns_id, bind_u64(bound)?],
-                |r| Ok((read_u64(r, 0)?, r.get(1)?)),
-            )
+            .query_row(HISTORY_HEAD_SQL, params![ns_id, bind_u64(bound)?], |r| {
+                Ok((read_u64(r, 0)?, read_prefix_digest(r, 1)?))
+            })
             .optional()?,
         None => None,
     };
@@ -277,22 +373,26 @@ fn check_cut(
         return Err(invalid("foreign or invalid history cut"));
     }
     let ns_id = crate::namespace::find_id(c, &owner, &history.session)?;
-    let expected =
-        if cut.through_sequence == 0 {
-            seed(&history.owner, &history.session)?
-        } else {
-            let Some(ns_id) = ns_id else {
-                return Err(invalid(
-                    "history cut is not retained; explicit rebuild required",
-                ));
-            };
-            c.prepare_cached(
-            "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
-        )?
-        .query_row(params![ns_id, bind_u64(cut.through_sequence)?], |r| r.get(0))
-        .optional()?
-        .ok_or_else(|| invalid("history cut is not retained; explicit rebuild required"))?
+    let expected = if cut.through_sequence == 0 {
+        seed(&history.owner, &history.session)?
+    } else {
+        let Some(ns_id) = ns_id else {
+            return Err(invalid(
+                "history cut is not retained; explicit rebuild required",
+            ));
         };
+        c.prepare_cached(
+            "SELECT COALESCE(
+                (SELECT prefix_digest FROM agent_session_history WHERE namespace_id=?1 AND sequence=?2),
+                (SELECT tail_prefix_digest FROM agent_session_archives WHERE namespace_id=?1 AND tail_sequence=?2)
+             )",
+        )?
+        .query_row(params![ns_id, bind_u64(cut.through_sequence)?], |r| match r.get_ref(0)? {
+            rusqlite::types::ValueRef::Null => Ok(None),
+            _ => read_prefix_digest(r, 0).map(Some),
+        })?
+        .ok_or_else(|| invalid("history cut is not retained; explicit rebuild required"))?
+    };
     if cut.digest != expected {
         return Err(StoreError::EventConflict);
     }
@@ -362,7 +462,7 @@ fn history_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryRow> {
         version: r.get(4)?,
         bytes: r.get(5)?,
         digest: r.get(6)?,
-        expected: r.get(7)?,
+        expected: read_prefix_digest(r, 7)?,
         run: r.get(8)?,
         fact: r.get(9)?,
         kind: r.get(10)?,
@@ -455,22 +555,7 @@ pub(super) fn window_items(
         return Ok(std::collections::BTreeMap::new());
     };
     let seed = seed(&history.owner, &history.session)?;
-    let mut statement = c.prepare_cached(
-        "
-        SELECT h.sequence,h.admission_sequence,h.step,h.attempt,f.schema_version,maka_content_bytes(b.payload,b.encoding),
-               b.content_sha256,h.prefix_digest,h.run,h.fact_id,h.kind,h.tool_use_id,
-               ns.owner,ns.session,s.owner,s.session,
-               (SELECT p.prefix_digest FROM agent_session_history p
-                WHERE p.namespace_id=h.namespace_id AND p.sequence<h.sequence
-                ORDER BY p.sequence DESC LIMIT 1)
-        FROM json_each(?1) ids
-        CROSS JOIN agent_session_history h ON h.sequence=ids.value
-        JOIN agent_facts f ON f.sequence=h.sequence
-        JOIN agent_namespaces ns ON ns.id=h.namespace_id
-        JOIN agent_run_specs s ON s.run=f.run
-        JOIN contents b ON b.id=f.body_content_id
-        WHERE h.namespace_id=?2 AND h.sequence<=?3",
-    )?;
+    let mut statement = c.prepare_cached(HISTORY_ITEMS_SQL)?;
     let mut rows = statement.query(params![
         serde_json::to_string(sequences)?,
         ns_id,
@@ -479,7 +564,7 @@ pub(super) fn window_items(
     let mut items = std::collections::BTreeMap::new();
     let mut cache = PageValidationCache::default();
     while let Some(row) = rows.next()? {
-        let prior: Option<String> = row.get(16)?;
+        let prior = read_optional_prefix_digest(row, 16)?;
         let (item, _) = decode_history_item(
             c,
             prior.as_deref().unwrap_or(&seed),
@@ -529,7 +614,7 @@ pub(super) fn page(
         .query_row(
             "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence<=? ORDER BY sequence DESC LIMIT 1",
             params![ns_id, bind_u64(after)?],
-            |r| r.get(0),
+            |r| read_prefix_digest(r, 0),
         )
         .optional()?;
     let mut prefix = match prior {
@@ -573,7 +658,7 @@ pub(super) fn request_preparation(
         .query_row(
             "SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run
              WHERE namespace_id=? AND run=? AND step=?
-               AND kind IN ('step_prepared','proactive_summary_prepared') AND sequence<=?
+               AND kind IN ('step_prepared','proactive_summary_prepared') AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence<=?
              ORDER BY sequence LIMIT 1",
             params![
                 ns_id,
@@ -866,7 +951,7 @@ pub(crate) fn index_new_fact(
         let ns_id = crate::namespace::ensure_id(c, owner_json, &spec_value.session_id)?;
         let previous: Option<(u64, String)> = c
             .prepare_cached("SELECT sequence,prefix_digest FROM agent_session_history WHERE namespace_id=? ORDER BY sequence DESC LIMIT 1")?
-            .query_row([ns_id], |r| Ok((read_u64(r, 0)?, r.get(1)?)))
+            .query_row([ns_id], |r| Ok((read_u64(r, 0)?, read_prefix_digest(r, 1)?)))
             .optional()?;
         let previous = match previous {
             Some((prior, digest)) if prior < sequence => digest,
@@ -915,7 +1000,7 @@ pub(crate) fn index_new_fact(
         scope.step.map(|v| v.to_string()),
         scope.attempt.map(|v| v.to_string()),
         record.fact.kind(),
-        &prefix,
+        &encode_prefix_digest(&prefix)?[..],
         locator.as_ref().map(|value| value.0.as_str()),
         locator.as_ref().is_some_and(|value| value.1),
         false,
@@ -985,7 +1070,7 @@ pub(crate) fn index(c: &Connection, record: &RecordedFact) -> Result<(), StoreEr
     let ns_id = crate::namespace::ensure_id(c, &owner, &session)?;
     let previous: Option<(u64, String)> = c
         .prepare_cached("SELECT sequence,prefix_digest FROM agent_session_history WHERE namespace_id=? ORDER BY sequence DESC LIMIT 1")?
-        .query_row([ns_id], |r| Ok((read_u64(r, 0)?, r.get(1)?)))
+        .query_row([ns_id], |r| Ok((read_u64(r, 0)?, read_prefix_digest(r, 1)?)))
         .optional()?;
     let previous = match previous {
         Some((prior, digest)) if prior < sequence => digest,
@@ -1034,7 +1119,7 @@ pub(crate) fn index(c: &Connection, record: &RecordedFact) -> Result<(), StoreEr
         scope.step.map(|v| v.to_string()),
         scope.attempt.map(|v| v.to_string()),
         kind,
-        prefix,
+        &encode_prefix_digest(&prefix)?[..],
         locator.as_ref().map(|value| value.0.as_str()),
         locator.as_ref().is_some_and(|value| value.1),
         false,
@@ -1150,7 +1235,36 @@ fn index_refs(
             if request.schema_version != SCHEMA_VERSION || request.step != *step {
                 return Err(invalid("original Step request schema/identity differs"));
             }
-            references.extend(request.content_refs().into_iter().cloned());
+            references.extend(request.durable_content_refs().into_iter().cloned());
+            let terminated: bool = c
+                .prepare_cached("SELECT terminal IS NOT NULL FROM agent_runs WHERE run=?1")?
+                .query_row([record.run.to_string()], |r| r.get(0))
+                .optional()?
+                .unwrap_or(false);
+            if !terminated {
+                references.extend(request.ephemeral_prompt_refs().iter().cloned());
+            } else {
+                // Rebuilding history on a terminated Run skips already-reclaimed ephemeral
+                // FrozenPrompt chunks while still retaining any still-pinned refs (e.g. an
+                // active unconsumed proactive_summary step).
+                let run_id = record.run.to_string();
+                let mut check = c.prepare_cached(
+                    "SELECT 1 FROM agent_run_content p JOIN contents b ON b.id=p.content_id
+                     WHERE p.run=?1 AND b.content_sha256=?2 AND COALESCE(b.logical_bytes,length(b.payload))=?3",
+                )?;
+                for reference in request.ephemeral_prompt_refs() {
+                    if check
+                        .query_row(
+                            params![&run_id, &reference.digest, bind_u64(reference.bytes)?],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some()
+                    {
+                        references.push(reference.clone());
+                    }
+                }
+            }
         }
         Fact::ContextCompacted { baseline } => {
             let compacted: maka_agent_facts::context::CompactedContext =
@@ -1790,7 +1904,7 @@ pub(super) fn previous(
     let digest = c.query_row(
         "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
         params![ns_id, bind_u64(last)?],
-        |row| row.get(0),
+        |row| read_prefix_digest(row, 0),
     )?;
     let selected = HistoryCut {
         through_sequence: last,
@@ -1844,7 +1958,7 @@ pub(crate) fn has_risk_adjudication(
     Ok(c.prepare_cached(
         "SELECT EXISTS (
             SELECT 1 FROM agent_session_history INDEXED BY agent_session_history_run
-            WHERE run=?1 AND step IS NULL AND kind='risk_adjudicated'
+            WHERE run=?1 AND step IS NULL AND kind='risk_adjudicated' AND kind NOT IN ('cell','external_task_observed','external_effect')
               AND sequence<=?2 AND namespace_id=?3
         )",
     )?
@@ -1884,7 +1998,9 @@ pub(crate) fn capture_at(
              JOIN agent_facts admission ON admission.run=f.run AND admission.revision=1
              WHERE n.id=? AND h.sequence=? AND admission.sequence=h.admission_sequence",
         )?
-        .query_row(params![ns_id, bind_u64(through)?], |r| r.get(0))
+        .query_row(params![ns_id, bind_u64(through)?], |r| {
+            read_prefix_digest(r, 0)
+        })
         .optional()?
         .ok_or_else(|| invalid("history cut is not an exact boundary in this namespace"))?
     };
@@ -1976,7 +2092,13 @@ pub(super) fn latest(
     let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
         return Ok(None);
     };
-    let run:Option<String>=c.query_row("SELECT run FROM agent_session_history WHERE namespace_id=? AND kind='run_admitted' AND sequence<=? ORDER BY sequence DESC LIMIT 1",params![ns_id,bind_u64(cut.through_sequence)?],|r|r.get(0)).optional()?;
+    let run: Option<String> = c
+        .query_row(
+            HISTORY_LATEST_RUN_SQL,
+            params![ns_id, bind_u64(cut.through_sequence)?],
+            |r| r.get(0),
+        )
+        .optional()?;
     run.map(|run| run_source(c, history, identity(run)?))
         .transpose()
 }
@@ -2002,11 +2124,11 @@ pub(super) fn preview_evidence(
     let sequences = c
         .prepare_cached(
             "SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run
-             WHERE run=?1 AND step=?2 AND kind IN ('model_observed','model_closed','model_interrupted')
+             WHERE run=?1 AND step=?2 AND kind IN ('model_observed','model_closed','model_interrupted') AND kind NOT IN ('cell','external_task_observed','external_effect')
                AND namespace_id=?3 AND attempt=?4 AND sequence<=?5
              UNION ALL
              SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run
-             WHERE run=?1 AND step IS NULL AND kind IN ('stop_requested','run_terminated','risk_adjudicated')
+             WHERE run=?1 AND step IS NULL AND kind IN ('stop_requested','run_terminated','risk_adjudicated') AND kind NOT IN ('cell','external_task_observed','external_effect')
                AND namespace_id=?3 AND sequence<=?5",
         )?
         .query_map(
@@ -2589,7 +2711,7 @@ pub(super) fn verify_single_run_tail(
              WHERE namespace_id=? AND sequence=?",
         )?
         .query_row(params![ns_id, bind_u64(boundary.through_sequence)?], |r| {
-            r.get(0)
+            read_prefix_digest(r, 0)
         })
         .optional()?;
     Ok(digest.as_deref() == Some(boundary.digest.as_str()))
@@ -2664,7 +2786,7 @@ pub(super) fn project_base_plan(
              FROM agent_session_history h INDEXED BY agent_session_history_kind
              JOIN agent_facts f ON f.sequence=h.sequence
              JOIN contents b ON b.id=f.body_content_id
-             WHERE h.namespace_id=? AND h.kind='context_compacted' AND h.sequence<=?
+             WHERE h.namespace_id=? AND h.kind='context_compacted' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.sequence<=?
              ORDER BY h.sequence DESC LIMIT 1",
         )?
         .query_row(params![ns_id, through], |r| {
@@ -2708,7 +2830,7 @@ pub(super) fn project_base_plan(
              FROM agent_session_history h INDEXED BY agent_session_history_kind
              JOIN agent_run_specs s ON s.run=h.run
              JOIN contents c ON c.id=s.spec_content_id
-             WHERE h.namespace_id=? AND h.kind='run_admitted'
+             WHERE h.namespace_id=? AND h.kind='run_admitted' AND h.kind NOT IN ('cell','external_task_observed','external_effect')
                AND h.sequence>? AND h.sequence<=?
                AND (h.historical=1 OR json_extract(maka_content_text(c.payload,c.encoding),'$.origin.kind')!='local')
              ORDER BY h.sequence DESC LIMIT 1",
@@ -2735,7 +2857,7 @@ pub(super) fn project_base_plan(
          FROM agent_session_history h INDEXED BY agent_session_history_kind
          JOIN agent_facts f ON f.sequence=h.sequence
          JOIN contents b ON b.id=f.body_content_id
-         WHERE h.namespace_id=? AND h.kind='step_prepared'
+         WHERE h.namespace_id=? AND h.kind='step_prepared' AND h.kind NOT IN ('cell','external_task_observed','external_effect')
            AND h.sequence>? AND h.sequence<=?
            AND json_array_length(maka_content_text(b.payload,b.encoding),'$.fact.adjudications')>0
          ORDER BY h.sequence DESC",
@@ -2796,11 +2918,7 @@ pub(super) fn runs_replay_batch(
             Some(cov) if admission <= cov => {
                 let bound = cov.min(cut.through_sequence);
                 let run_str = run.to_string();
-                let mut stmt = c.prepare_cached(
-                    "SELECT MAX(f.revision) FROM agent_session_history h
-                     JOIN agent_facts f ON f.sequence=h.sequence
-                     WHERE h.namespace_id=? AND h.run=? AND h.sequence<=?",
-                )?;
+                let mut stmt = c.prepare_cached(RUNS_REPLAY_COVERED_REV_SQL)?;
                 let rev: Option<i64> =
                     stmt.query_row(params![ns_id, run_str, bind_u64(bound)?], |row| row.get(0))?;
                 match rev {

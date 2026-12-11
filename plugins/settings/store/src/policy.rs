@@ -252,6 +252,29 @@ impl ConfigurationStore {
         .await
     }
 
+    pub async fn set_storage_lifecycle(
+        &self,
+        expected_revision: u64,
+        value: maka_agent_facts::configuration::policy::StorageLifecyclePolicy,
+    ) -> Result<RuntimePolicyMutationResult> {
+        let input =
+            maka_agent_facts::configuration::policy::normalize_mutation(serde_json::json!({
+                "expectedRevision": expected_revision,
+                "operation": { "kind": "set_storage_lifecycle", "value": value }
+            }))
+            .map_err(ConfigError::Invalid)?;
+        let maka_agent_facts::configuration::policy::RuntimePolicyMutation::SetStorageLifecycle {
+            value,
+        } = input.operation
+        else {
+            unreachable!("normalized set_storage_lifecycle operation")
+        };
+        self.update_policy(expected_revision, move |policy| {
+            policy.storage_lifecycle = value
+        })
+        .await
+    }
+
     pub async fn set_shell(
         &self,
         expected_revision: u64,

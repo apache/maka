@@ -198,7 +198,10 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     host,
     operations,
     active('connections'),
-    (revision) => imageGeneration.syncRevision(revision),
+    (revision) => {
+      imageGeneration.syncRevision(revision);
+      storage.syncPreferencesRevision(revision);
+    },
   );
   const general = createGeneralSettings(
     host,
@@ -212,7 +215,10 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const permissions = createPermissionSettings(host);
   const remoteAccess = createRemoteAccessSettings();
   const network = createNetworkSettings(host, operations, active('network'), restored?.network);
-  const storage = createStorageSettings(host, operations, active('storage'));
+  const storage = createStorageSettings(host, operations, active('storage'), (revision) => {
+    decisionModel.syncPreferencesRevision(revision);
+    imageGeneration.syncRevision(revision);
+  });
   const plugins = createPluginSettings(
     host,
     operations,
@@ -234,7 +240,10 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     host,
     operations,
     active('connections'),
-    (revision) => decisionModel.syncPreferencesRevision(revision),
+    (revision) => {
+      decisionModel.syncPreferencesRevision(revision);
+      storage.syncPreferencesRevision(revision);
+    },
   );
   let lastCatalogSignature: string | null = null;
   effect(() => {

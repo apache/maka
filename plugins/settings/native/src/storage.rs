@@ -49,11 +49,11 @@ const WORKTREE_CLEANUP_BATCH_SIZE: usize = 64;
 const WORKTREE_SCAN_MAX_THREADS: usize = 8;
 const DISK_CACHE_FILE: &str = ".storage-dbstat-cache-v1.json";
 const DISK_CACHE_VERSION: u32 = 1;
-/// Databases <= 128 MiB (32,768 * 4 KiB pages) run filtered `dbstat` synchronously (< 20 ms).
+/// Databases <= 128 MiB run filtered `dbstat` synchronously (< 20 ms).
 /// Multi-GB databases serve cached `table_bytes` immediately and refresh asynchronously.
-const SYNC_DBSTAT_MAX_PAGES: u64 = 32_768;
-/// Trigger background `dbstat` refresh once total/used/freelist pages drift by >= 2% or >= 64 MiB.
-const DBSTAT_REFRESH_MIN_PAGE_DELTA: u64 = 16_384;
+const SYNC_DBSTAT_MAX_BYTES: u64 = 128 * 1024 * 1024;
+/// Trigger background `dbstat` refresh once total/used/freelist size drifts by >= 2% or >= 64 MiB.
+const DBSTAT_REFRESH_MIN_BYTES: u64 = 64 * 1024 * 1024;
 /// Bound initial uncached cold-open wait for `dbstat` on multi-GB databases so UI never stalls.
 const COLD_DBSTAT_WAIT_MS: u64 = 150;
 
@@ -361,6 +361,11 @@ fn is_contents_storage_object(name: &str) -> bool {
     name == "contents"
         || name.starts_with("sqlite_autoindex_contents")
         || name == "content_payload_sizes"
+        || name == "content_packs"
+        || name == "contents_pack_id"
+        || name == "content_pack_state"
+        || name == "loose_contents"
+        || name == "contents_loose_id"
 }
 
 fn should_measure_dbstat_table(name: &str) -> bool {
@@ -382,8 +387,13 @@ fn dbstat_needs_refresh(
     cached_freelist: u64,
     cur_pages: u64,
     cur_freelist: u64,
+    page_size: u64,
 ) -> bool {
-    let threshold = (cached_pages / 50).max(DBSTAT_REFRESH_MIN_PAGE_DELTA);
+    let min_page_delta = DBSTAT_REFRESH_MIN_BYTES
+        .checked_div(page_size.max(1))
+        .unwrap_or(16_384)
+        .max(1);
+    let threshold = (cached_pages / 50).max(min_page_delta);
     let page_delta = cur_pages.abs_diff(cached_pages);
     let cached_used = cached_pages.saturating_sub(cached_freelist);
     let cur_used = cur_pages.saturating_sub(cur_freelist);
@@ -480,7 +490,7 @@ async fn cached_dbstat_table_bytes(
     ensure_dbstat_disk_loaded(&cache, root_path, &root_id).await;
 
     // Small databases (<= 128 MiB): synchronous filtered dbstat is < 20 ms and exact.
-    if quick.page_count <= SYNC_DBSTAT_MAX_PAGES {
+    if quick.page_count.saturating_mul(quick.page_size) <= SYNC_DBSTAT_MAX_BYTES {
         if let Ok(state) = cache.state.lock()
             && state.dbstat_page_count == quick.page_count
             && state.dbstat_freelist_count == quick.freelist_count
@@ -522,6 +532,7 @@ async fn cached_dbstat_table_bytes(
                 state.dbstat_freelist_count,
                 quick.page_count,
                 quick.freelist_count,
+                quick.page_size,
             );
             (state.dbstat_available, map.clone(), stale)
         })
@@ -623,6 +634,7 @@ pub fn spawn_background_warmup(log: Arc<RootStore>) {
                         s.dbstat_freelist_count,
                         quick.page_count,
                         quick.freelist_count,
+                        quick.page_size,
                     ),
                 })
                 .unwrap_or(false);
@@ -929,6 +941,14 @@ pub enum CleanupAction {
     RemoveOrphanPluginDir {
         dir_name: String,
     },
+    ApplyStorageLifecycle {
+        #[serde(default)]
+        policy: Option<maka_agent_facts::configuration::policy::StorageLifecyclePolicy>,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default)]
+        max_sessions: Option<usize>,
+    },
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1220,7 +1240,11 @@ pub async fn checkpoints(log: &RootStore, input: Value) -> Result<Value, String>
     .map_err(|_| "settings_storage_encode_failed".into())
 }
 
-pub async fn cleanup(log: &RootStore, input: Value) -> Result<Value, String> {
+pub async fn cleanup(
+    log: &RootStore,
+    store: &maka_config::ConfigurationStore,
+    input: Value,
+) -> Result<Value, String> {
     let req: CleanupInput =
         serde_json::from_value(input).map_err(|_| "settings_storage_input_invalid")?;
     let owner = log
@@ -1382,6 +1406,79 @@ pub async fn cleanup(log: &RootStore, input: Value) -> Result<Value, String> {
                 reclaimed_bytes: removed.unwrap_or(0),
                 removed_items: u64::from(removed.is_some()),
                 skipped_items: u64::from(removed.is_none()),
+            }
+        }
+        CleanupAction::ApplyStorageLifecycle {
+            policy,
+            dry_run,
+            max_sessions,
+        } => {
+            let effective = match policy {
+                Some(p) => {
+                    p.validate().map_err(|_| "settings_storage_input_invalid")?;
+                    p
+                }
+                None => {
+                    store
+                        .runtime_policy()
+                        .await
+                        .map_err(|_| "settings_storage_cleanup_failed")?
+                        .policy
+                        .storage_lifecycle
+                }
+            };
+            let writer = log
+                .data_writer()
+                .map_err(|_| "settings_storage_cleanup_failed")?;
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            let before_disk_bytes = if dry_run {
+                0
+            } else {
+                let path = root_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    let db = maka_event_log::root::ROOT_DATABASE;
+                    regular_file_bytes(&path.join(db))
+                        .saturating_add(regular_file_bytes(&path.join(format!("{db}-wal"))))
+                        .saturating_add(regular_file_bytes(&path.join(format!("{db}-shm"))))
+                })
+                .await
+                .map_err(|_| "settings_storage_cleanup_failed")?
+            };
+            let sweep = maka_agent_state::cold_archive::apply_storage_lifecycle(
+                &writer,
+                effective,
+                now_ms,
+                dry_run,
+                max_sessions,
+            )
+            .await
+            .map_err(|_| "settings_storage_cleanup_failed")?;
+            if dry_run {
+                CleanupResult {
+                    reclaimed_bytes: sweep.estimated_reclaimable_bytes,
+                    removed_items: sweep
+                        .eligible_to_freeze
+                        .saturating_add(sweep.eligible_to_prune),
+                    skipped_items: sweep.skipped_busy,
+                }
+            } else {
+                let reclaimed_bytes = if sweep.frozen_sessions > 0 || sweep.pruned_sessions > 0 {
+                    let compact = log
+                        .compact_storage()
+                        .await
+                        .map_err(|_| "settings_storage_cleanup_failed")?;
+                    before_disk_bytes.saturating_sub(compact.bytes_after)
+                } else {
+                    0
+                };
+                CleanupResult {
+                    reclaimed_bytes,
+                    removed_items: sweep.frozen_sessions.saturating_add(sweep.pruned_sessions),
+                    skipped_items: sweep.skipped_busy,
+                }
             }
         }
     };

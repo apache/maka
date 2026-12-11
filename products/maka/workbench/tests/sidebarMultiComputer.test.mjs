@@ -21,10 +21,19 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildSessionSubtitle,
+  collectMultiComputerBotWorkers,
+  hasAnyBotUnread,
+  isAnyBotSelected,
   mergeMultiComputerSidebar,
   projectHeaderComputer,
   remoteRowKey,
+  resolveMultiComputerTargetRoot,
 } from '../app/sidebarMultiComputer.ts';
+import {
+  interleavePeerGroups,
+  matchesBotMentionQuery,
+  sessionInvocation,
+} from '../../../../plugins/agent/composer/ui/composerCompletionSyntax.ts';
 
 const localRoot = {
   rootId: 'root-local',
@@ -394,4 +403,197 @@ test('Web Groups sort mode preserves active Host custom groups', () => {
   assert.deepEqual(merged.groups[0].sessions, [remoteRowKey(r1.ref)]);
   assert.equal(merged.groups[1].key, 'ungrouped');
   assert.deepEqual(merged.groups[1].sessions, [remoteRowKey(r2.ref)]);
+});
+
+test('collectMultiComputerBotWorkers aggregates local and remote active workers, prioritizes waiting, and respects computerFilter', () => {
+  const remoteOnline = { ...remoteRoot, connected: true, mirrored: false, state: 'direct' };
+  const localRunning = makeSession('w-local', { activity: 'working', updatedAt: 200 });
+  const localIdle = makeSession('w-local-idle', { activity: 'idle', updatedAt: 500 });
+  const wslWaiting = makeSession('w-wsl', { activity: 'waiting', updatedAt: 100 });
+  const remoteRunning = makeSession('w-rem', { activity: 'working', updatedAt: 300 });
+  const remoteSelectedIdle = makeSession('w-rem-sel', { activity: 'idle', updatedAt: 50 });
+
+  const botStates = new Map([
+    ['root-wsl', { sessionId: 'bot-wsl', unread: false, workers: [wslWaiting] }],
+    [
+      'root-remote',
+      { sessionId: 'bot-rem', unread: true, workers: [remoteRunning, remoteSelectedIdle] },
+    ],
+  ]);
+
+  const all = collectMultiComputerBotWorkers({
+    localRootId: 'root-local',
+    roots: [localRoot, wslRoot, remoteOnline],
+    localWorkers: [localRunning, localIdle],
+    botStates,
+    selectedRef: { rootId: 'root-remote', sessionId: 'w-rem-sel', kind: 'agent' },
+    localSelectedId: null,
+    computerFilter: null,
+  });
+
+  // Waiting first, then running by updatedAt desc; 4 eligible -> 3 visible + 1 overflow.
+  assert.equal(all.overflowCount, 1);
+  assert.deepEqual(
+    all.visible.map((w) => [w.sessionId, w.computerLabel, w.activity]),
+    [
+      ['w-wsl', 'Ubuntu', 'waiting'],
+      ['w-rem', 'Mac Studio', 'working'],
+      ['w-local', null, 'working'],
+    ],
+  );
+
+  // Filtering to Mac Studio hides local and WSL workers, keeping selected idle worker visible.
+  const filtered = collectMultiComputerBotWorkers({
+    localRootId: 'root-local',
+    roots: [localRoot, wslRoot, remoteOnline],
+    localWorkers: [localRunning, localIdle],
+    botStates,
+    selectedRef: { rootId: 'root-remote', sessionId: 'w-rem-sel', kind: 'agent' },
+    localSelectedId: null,
+    computerFilter: 'root-remote',
+  });
+  assert.equal(filtered.overflowCount, 0);
+  assert.deepEqual(
+    filtered.visible.map((w) => w.sessionId),
+    ['w-rem', 'w-rem-sel'],
+  );
+});
+
+test('isAnyBotSelected, hasAnyBotUnread, and resolveMultiComputerTargetRoot cover local and remote Bots', () => {
+  const remoteOnline = { ...remoteRoot, connected: true, mirrored: false, state: 'direct' };
+  const botStates = new Map([
+    ['root-wsl', { sessionId: 'bot-wsl', unread: false, workers: [] }],
+    ['root-remote', { sessionId: 'bot-rem', unread: true, workers: [] }],
+  ]);
+
+  assert.equal(
+    isAnyBotSelected({
+      automationsActive: false,
+      localRootId: 'root-local',
+      localBotSessionId: 'bot-local',
+      localSelectedId: null,
+      selectedRef: { rootId: 'root-remote', sessionId: 'bot-rem', kind: 'agent' },
+      botStates,
+    }),
+    true,
+  );
+  assert.equal(
+    isAnyBotSelected({
+      automationsActive: true,
+      localRootId: 'root-local',
+      localBotSessionId: 'bot-local',
+      localSelectedId: null,
+      selectedRef: { rootId: 'root-remote', sessionId: 'bot-rem', kind: 'agent' },
+      botStates,
+    }),
+    false,
+  );
+
+  assert.equal(
+    hasAnyBotUnread({
+      localRootId: 'root-local',
+      localBotUnread: false,
+      roots: [localRoot, wslRoot, remoteOnline],
+      botStates,
+      computerFilter: null,
+    }),
+    true,
+  );
+  assert.equal(
+    hasAnyBotUnread({
+      localRootId: 'root-local',
+      localBotUnread: false,
+      roots: [localRoot, wslRoot, remoteOnline],
+      botStates,
+      computerFilter: null,
+      excludeRootId: 'root-local',
+    }),
+    true,
+  );
+  assert.equal(
+    hasAnyBotUnread({
+      localRootId: 'root-local',
+      localBotUnread: false,
+      roots: [localRoot, wslRoot, remoteOnline],
+      botStates,
+      computerFilter: null,
+      excludeRootId: 'root-remote',
+    }),
+    false,
+  );
+  assert.equal(
+    hasAnyBotUnread({
+      localRootId: 'root-local',
+      localBotUnread: false,
+      roots: [localRoot, wslRoot, remoteOnline],
+      botStates,
+      computerFilter: 'root-wsl',
+    }),
+    false,
+  );
+  // Offline remote root unread does not light up while disconnected.
+  assert.equal(
+    hasAnyBotUnread({
+      localRootId: 'root-local',
+      localBotUnread: false,
+      roots: [localRoot, wslRoot, remoteRoot],
+      botStates,
+      computerFilter: null,
+    }),
+    false,
+  );
+
+  // Target selection: computerFilter -> active connected root -> localRoot -> first connected.
+  assert.equal(
+    resolveMultiComputerTargetRoot({
+      computerFilter: 'root-wsl',
+      activeRootId: 'root-local',
+      localRootId: 'root-local',
+      roots: [localRoot, wslRoot, remoteOnline],
+    }),
+    'root-wsl',
+  );
+  assert.equal(
+    resolveMultiComputerTargetRoot({
+      computerFilter: null,
+      activeRootId: 'root-remote',
+      localRootId: 'root-local',
+      roots: [localRoot, wslRoot, remoteRoot],
+    }),
+    'root-local',
+  );
+});
+
+test('cross-computer Bot @ mentions qualify computer name, match computer names, and interleave peer conversations', () => {
+  assert.equal(
+    sessionInvocation({
+      id: 'bot-win',
+      kind: 'agent',
+      title: 'Maka Bot',
+      rootId: 'root-win',
+      rootName: 'Windows PC',
+      isBot: true,
+    }),
+    '[@Maka Bot (Windows PC)](maka://root/root-win/session/bot-win)',
+  );
+  assert.equal(
+    sessionInvocation({
+      id: 'bot-local',
+      kind: 'agent',
+      title: 'Maka Bot',
+      isBot: true,
+    }),
+    '[@Maka Bot](maka://session/bot-local)',
+  );
+
+  assert.equal(matchesBotMentionQuery('', 'Windows PC'), true);
+  assert.equal(matchesBotMentionQuery('bot', 'Windows PC'), true);
+  assert.equal(matchesBotMentionQuery('makabot', 'Windows PC'), true);
+  assert.equal(matchesBotMentionQuery('windows', 'Windows PC'), true);
+  assert.equal(matchesBotMentionQuery('windowspc', 'Windows PC'), true);
+  assert.equal(matchesBotMentionQuery('maka bot windows', 'Windows PC'), true);
+  assert.equal(matchesBotMentionQuery('ubuntu', 'Windows PC'), false);
+
+  const interleaved = interleavePeerGroups([['l1', 'l2', 'l3', 'l4'], ['w1', 'w2'], ['r1']], 5);
+  assert.deepEqual(interleaved, ['l1', 'w1', 'r1', 'l2', 'w2']);
 });

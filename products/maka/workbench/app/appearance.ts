@@ -162,8 +162,8 @@ function createAppearanceOwner() {
     void applyFontWeight(weight - defaultFontWeight);
     persist(FONT_WEIGHT, String(weight));
   };
-  const themeVars = (colors: LookColors) => {
-    const t = lookTokens(colors);
+  const themeVars = (colors: LookColors, look: Look) => {
+    const t = lookTokens(colors, look);
     const primary = t.accentText;
     const primaryForeground =
       contrast('#ffffff', primary) >= contrast('#111111', primary) ? '#ffffff' : '#111111';
@@ -193,8 +193,8 @@ function createAppearanceOwner() {
       return;
     }
     const colors = {
-      light: themeVars(value.cssVars.light),
-      dark: themeVars(value.cssVars.dark),
+      light: themeVars(value.cssVars.light, value),
+      dark: themeVars(value.cssVars.dark, value),
     };
     const font = value.cssVars.theme['font-sans'];
     try {

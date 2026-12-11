@@ -923,7 +923,7 @@ impl Statement for Claim {
             let namespace = crate::namespace::find_owner_id(c, &self.owner, &self.session)?;
             let digest: String = c.prepare_cached(
                 "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
-            )?.query_row(params![namespace,through], |r| r.get(0))?;
+            )?.query_row(params![namespace,through], |r| crate::session_history::read_prefix_digest(r, 0))?;
             c.prepare_cached(
                 "UPDATE agent_memory_automatic_sessions
                  SET work_through=?3,work_digest=?4,work_operation=?5,work_route=?6,attempts=1,claimed=1

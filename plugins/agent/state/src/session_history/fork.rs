@@ -24,10 +24,13 @@ use maka_plugin_core::operation::OperationCleanup;
 use rusqlite::{OptionalExtension, params};
 use std::collections::BTreeMap;
 
+pub(crate) const FORK_ADMITTED_RUNS_SQL: &str = "SELECT run FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='run_admitted' AND kind NOT IN ('cell','external_task_observed','external_effect') ORDER BY sequence";
+pub(crate) const FORK_RUN_END_SQL: &str = "SELECT max(f.sequence) FROM agent_facts f INDEXED BY agent_facts_run_sequence JOIN agent_session_history h ON h.sequence=f.sequence WHERE f.run=? AND h.namespace_id=? AND h.kind<>?";
+pub(crate) const FORK_VALIDATE_BASELINE_SQL: &str = "SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step IS NULL AND kind='run_terminated' AND kind NOT IN ('cell','external_task_observed','external_effect')";
+
 impl SessionHistory {
     pub async fn fork_cut(&self, position: ForkPosition) -> Result<HistoryCut, StoreError> {
-        self.data
-            .query(ForkCut(self.namespace.clone(), position))
+        self.query_hot(ForkCut(self.namespace.clone(), position))
             .await
     }
 }
@@ -95,14 +98,9 @@ pub(in crate::session_history) fn ranges(
     else {
         return Ok(vec![]);
     };
-    let mut statement = c.prepare_cached(
-        "SELECT run FROM agent_session_history WHERE namespace_id=? AND kind='run_admitted' ORDER BY sequence",
-    )?;
+    let mut statement = c.prepare_cached(FORK_ADMITTED_RUNS_SQL)?;
     let mut rows = statement.query(params![namespace_id])?;
-    let mut last = c.prepare_cached(
-        "SELECT max(sequence) FROM agent_session_history INDEXED BY agent_session_history_run
-         WHERE run=? AND namespace_id=? AND kind<>?",
-    )?;
+    let mut last = c.prepare_cached(FORK_RUN_END_SQL)?;
     let mut ranges = vec![];
     while let Some(row) = rows.next()? {
         let run = sql::identity(row.get(0)?)?;
@@ -242,12 +240,16 @@ impl<S: Statement> Statement for GuardedFork<S> {
     }
     fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         self.guard.validate(c)?;
+        let owner = serde_json::to_string(&self.history.owner)?;
+        let thawed = crate::cold_archive::ensure_thawed_in_tx(c, &owner, &self.history.session)?;
         if let Some(marker) = self.baseline {
             validate_baseline(c, &self.history, &self.cut, marker)?;
         } else {
             validate_current(c, &self.history, &self.cut)?;
         }
-        self.statement.execute(c)
+        let mut prepared = self.statement.execute(c)?;
+        prepared.changed |= thawed;
+        Ok(prepared)
     }
     fn committed(value: Self::Value) -> Self::Output {
         S::committed(value)
@@ -291,7 +293,11 @@ pub(in crate::session_history) fn validate_baseline(
     else {
         return Err(rusqlite::Error::QueryReturnedNoRows.into());
     };
-    let through=c.query_row("SELECT sequence FROM agent_session_history WHERE namespace_id=? AND run=? AND kind='run_terminated'",params![namespace_id,marker.to_string()],|row|sql::read_u64(row,0))?;
+    let through = c.query_row(
+        FORK_VALIDATE_BASELINE_SQL,
+        params![namespace_id, marker.to_string()],
+        |row| sql::read_u64(row, 0),
+    )?;
     if through != cut.through_sequence {
         return Err(invalid(
             "fork baseline guard is not its actual complete marker fence",
