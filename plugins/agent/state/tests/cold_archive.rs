@@ -681,3 +681,555 @@ async fn tier2_stale_trace_pruning_slims_recall_blocks_and_keeps_conversation_se
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn tier2_preserves_tool_return_json_updates_accepted_envelope_and_keeps_external_deltas() {
+    let fx = Fixture::open().await;
+    let session = "ma_test_cold_tool_return_contract";
+    let t0 = 1_700_000_000_000u64;
+    let (run, head, claim) = fx.admit_at(session, t0).await;
+
+    // Seed a real ToolReturn JSON blob (>= 4 KiB stdout) referenced by BOTH LocalToolReturned
+    // and a ToolResultAccepted envelope, plus an ExternalTaskObserved OutputDelta (assistant text).
+    let huge_stdout = "line-of-compiler-output\n".repeat(400);
+    let tool_return_json = serde_json::to_vec(&json!({
+        "schemaVersion": SCHEMA_VERSION,
+        "artifacts": [],
+        "body": {
+            "kind": "completed",
+            "is_error": false,
+            "value": {
+                "output": {
+                    "stdout": huge_stdout,
+                    "stderr": ""
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let tool_return_blob = ContentBlob::new(tool_return_json);
+    let tool_return_ref = tool_return_blob.reference().clone();
+
+    let accepted_env_json = serde_json::to_vec(&json!({
+        "kind": "local",
+        "result": {
+            "digest": tool_return_ref.digest,
+            "bytes": tool_return_ref.bytes,
+        }
+    }))
+    .unwrap();
+    let accepted_env_blob = ContentBlob::new(accepted_env_json);
+    let accepted_env_ref = accepted_env_blob.reference().clone();
+
+    let step = StepId::new();
+    let attempt = maka_agent_facts::durable::ModelAttemptId::new();
+    let surface_blob = ContentBlob::json(&CompositionSurface {
+        system_prompt: None,
+        tools: Vec::new(),
+        sources: Vec::new(),
+    })
+    .unwrap();
+    let req_spec = step_spec(
+        step,
+        surface_blob.reference().clone(),
+        fx.empty.reference().clone(),
+    );
+    let req_blob = ContentBlob::json(&req_spec).unwrap();
+    let req_ref = req_blob.reference().clone();
+
+    let tool = maka_agent_facts::durable::ToolKey {
+        attempt,
+        call: "call-1".into(),
+    };
+    fx.store
+        .append(
+            &claim,
+            head,
+            vec![
+                Change::new(
+                    Fact::StepPrepared {
+                        step,
+                        request: req_ref,
+                        adjudications: vec![],
+                    },
+                    UnixMillis((t0 + 2) as i64),
+                ),
+                Change::new(
+                    Fact::ModelAttemptPrepared { attempt, step },
+                    UnixMillis((t0 + 3) as i64),
+                ),
+                Change::new(
+                    Fact::ModelAttemptAdmitted {
+                        attempt,
+                        upstream: json!({}),
+                    },
+                    UnixMillis((t0 + 4) as i64),
+                ),
+                Change::new(
+                    Fact::ModelObserved {
+                        attempt,
+                        index: 0,
+                        part: maka_agent_facts::model::ModelPart::ToolCall {
+                            call: maka_agent_facts::model::ModelToolCall {
+                                id: "call-1".into(),
+                                name: "Shell".into(),
+                                input: maka_agent_facts::model::ToolInput::Json(
+                                    json!({"command": "echo hi"}),
+                                ),
+                                provider_options: None,
+                                provider_executed: false,
+                            },
+                        },
+                        continuation: None,
+                    },
+                    UnixMillis((t0 + 5) as i64),
+                ),
+                Change::new(
+                    Fact::ModelClosed {
+                        attempt,
+                        outcome: maka_agent_facts::accounting::Outcome::Success,
+                        diagnostic: None,
+                        usage: maka_agent_facts::model::ModelUsage::default(),
+                        protocol: json!({}),
+                    },
+                    UnixMillis((t0 + 6) as i64),
+                ),
+                Change::new(
+                    Fact::ModelCleanupObserved {
+                        attempt,
+                        cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                    },
+                    UnixMillis((t0 + 7) as i64),
+                ),
+                Change::new(
+                    Fact::ToolDecided {
+                        tool: tool.clone(),
+                        decision: maka_agent_facts::durable::ToolDecision::Approved {
+                            input: fx.empty.reference().clone(),
+                            resources: vec![],
+                            approval: None,
+                            display: maka_agent_facts::durable::ToolDisplay {
+                                title: None,
+                                presentation: None,
+                            },
+                            semantics: maka_agent_facts::tools::ToolSemantics::Parallel,
+                        },
+                    },
+                    UnixMillis((t0 + 8) as i64),
+                ),
+                Change::new(
+                    Fact::ToolAdmitted { tool: tool.clone() },
+                    UnixMillis((t0 + 9) as i64),
+                ),
+                Change::new(
+                    Fact::LocalToolReturned {
+                        tool: tool.clone(),
+                        settlement: maka_agent_facts::tool_call::ToolSettlement::Returned,
+                        result: tool_return_ref.clone(),
+                        is_error: false,
+                        cell_observation: None,
+                    },
+                    UnixMillis((t0 + 10) as i64),
+                ),
+                Change::new(
+                    Fact::ToolResultAccepted {
+                        tool,
+                        result: accepted_env_ref.clone(),
+                        outcome: maka_agent_facts::durable::AcceptedResult::Succeeded,
+                    },
+                    UnixMillis((t0 + 15) as i64),
+                ),
+                Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Completed,
+                        diagnostic: None,
+                    },
+                    UnixMillis((t0 + 25) as i64),
+                ),
+            ],
+            vec![
+                fx.empty.clone(),
+                surface_blob,
+                req_blob,
+                tool_return_blob,
+                accepted_env_blob,
+            ],
+        )
+        .await
+        .unwrap();
+
+    let data = fx.root.data_writer().unwrap();
+    let now_ms = t0 + 100 * MS_PER_DAY;
+    let sweep = apply_storage_lifecycle(
+        &data,
+        StorageLifecyclePolicy::default(),
+        now_ms,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sweep.frozen_sessions, 1);
+    assert_eq!(sweep.pruned_sessions, 1);
+    assert!(sweep.pruned_blob_bytes > 4096);
+
+    // Thaw via SessionHistory::capture and verify:
+    // 1) ExternalTaskObserved assistant answer survived intact.
+    // 2) LocalToolReturned points to valid ToolReturn JSON (schemaVersion=1, body.kind="completed", shortened stdout).
+    // 3) ToolResultAccepted envelope was rewritten to point to the SAME new ToolReturn digest.
+    let history = SessionHistory::new(data.clone(), fx.owner.clone(), session.into());
+    let cut = history.capture().await.unwrap();
+    assert!(cut.through_sequence >= 5);
+
+    struct VerifyThawedContract(String);
+    impl Query for VerifyThawedContract {
+        type Output = ();
+        fn execute(self, c: &Connection) -> Result<(), maka_event_log::StoreError> {
+            let facts: Vec<serde_json::Value> = c
+                .prepare(
+                    "SELECT maka_content_text(b.payload, b.encoding)
+                     FROM agent_facts f
+                     JOIN contents b ON b.id = f.body_content_id
+                     WHERE f.run = ?1
+                     ORDER BY f.sequence ASC",
+                )?
+                .query_map([&self.0], |r| {
+                    let s: String = r.get(0)?;
+                    Ok(serde_json::from_str(&s).unwrap())
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+
+            let mut local_ref: Option<(String, i64)> = None;
+            let mut accepted_env_ref: Option<(String, i64)> = None;
+            for doc in &facts {
+                let fact = &doc["fact"];
+                match fact["kind"].as_str() {
+                    Some("local_tool_returned") => {
+                        local_ref = Some((
+                            fact["result"]["digest"].as_str().unwrap().to_owned(),
+                            fact["result"]["bytes"].as_i64().unwrap(),
+                        ));
+                    }
+                    Some("tool_result_accepted") => {
+                        accepted_env_ref = Some((
+                            fact["result"]["digest"].as_str().unwrap().to_owned(),
+                            fact["result"]["bytes"].as_i64().unwrap(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            let (local_digest, local_bytes) = local_ref.expect("local_tool_returned survived");
+            let (env_digest, _env_bytes) = accepted_env_ref.expect("tool_result_accepted survived");
+
+            let tr_bytes = maka_event_log::content::read(c, &local_digest)?
+                .expect("pruned ToolReturn blob present in contents");
+            assert_eq!(tr_bytes.len() as i64, local_bytes);
+            let tr_doc: serde_json::Value = serde_json::from_slice(&tr_bytes).unwrap();
+            assert_eq!(
+                tr_doc["schemaVersion"].as_u64(),
+                Some(u64::from(SCHEMA_VERSION))
+            );
+            assert_eq!(tr_doc["body"]["kind"].as_str(), Some("completed"));
+            let pruned_stdout = tr_doc["body"]["value"]["output"]["stdout"]
+                .as_str()
+                .unwrap();
+            assert!(pruned_stdout.starts_with("[pruned stale tool output:"));
+
+            let env_bytes = maka_event_log::content::read(c, &env_digest)?
+                .expect("rewritten ToolResultAccepted envelope present in contents");
+            let env_doc: serde_json::Value = serde_json::from_slice(&env_bytes).unwrap();
+            assert_eq!(env_doc["kind"].as_str(), Some("local"));
+            assert_eq!(
+                env_doc["result"]["digest"].as_str(),
+                Some(local_digest.as_str())
+            );
+            assert_eq!(env_doc["result"]["bytes"].as_i64(), Some(local_bytes));
+            Ok(())
+        }
+    }
+    data.query(VerifyThawedContract(run.to_string()))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cold_archived_session_recall_search_works_without_thaw_and_removal_cleans_fk() {
+    let fx = Fixture::open().await;
+    let session = "ma_test_cold_recall_search_and_remove";
+    let t0 = 1_700_000_000_000u64;
+    let (run, head, claim) = fx.admit_at(session, t0).await;
+
+    fx.store
+        .append(
+            &claim,
+            head,
+            vec![
+                Change::new(
+                    Fact::BudgetCharged { tokens: 15 },
+                    UnixMillis((t0 + 10) as i64),
+                ),
+                Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Completed,
+                        diagnostic: None,
+                    },
+                    UnixMillis((t0 + 20) as i64),
+                ),
+            ],
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    let data = fx.root.data_writer().unwrap();
+    let owner_json = serde_json::to_string(&fx.owner).unwrap();
+
+    // Register visible session route + Recall index + catalog message so real RecallStore::search
+    // and Store::release_removed_session exercise production paths.
+    struct SeedRouteAndRecall {
+        owner_json: String,
+        session: String,
+        run: String,
+        t0: i64,
+    }
+    impl maka_event_log::writeback::Statement for SeedRouteAndRecall {
+        type Value = i64;
+        type Output = i64;
+        fn execute(
+            &self,
+            c: &Connection,
+        ) -> Result<maka_event_log::writeback::Prepared<i64>, maka_event_log::StoreError> {
+            c.execute(
+                "INSERT INTO session_control(id, fingerprint, revision, created_at, updated_at, archived, configuration)
+                 VALUES(?1, 'fp-1', 1, ?2, ?2, 0, '{}')",
+                rusqlite::params![self.session, self.t0],
+            )?;
+            c.execute(
+                "INSERT INTO session_creations(session_id, creation_id, fingerprint, command, ready, failure, visible)
+                 VALUES(?1, 'c-1', 'fp-1', NULL, 1, NULL, 1)",
+                rusqlite::params![self.session],
+            )?;
+            let ns_id: i64 = c.query_row(
+                "SELECT id FROM agent_namespaces WHERE owner=?1 AND session=?2",
+                rusqlite::params![self.owner_json, self.session],
+                |r| r.get(0),
+            )?;
+            let (tail_seq, tail_digest): (i64, String) = c.query_row(
+                "SELECT sequence, prefix_digest FROM agent_session_history
+                 WHERE namespace_id=?1 ORDER BY sequence DESC LIMIT 1",
+                [ns_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        maka_agent_state::session_history::decode_prefix_digest(r.get_ref(1)?)?,
+                    ))
+                },
+            )?;
+            let first_seq: i64 = c.query_row(
+                "SELECT MIN(sequence) FROM agent_session_history WHERE namespace_id=?1",
+                [ns_id],
+                |r| r.get(0),
+            )?;
+            c.execute(
+                "INSERT INTO agent_recall_heads(owner, session, sequence, digest)
+                 VALUES(?1, ?2, ?3, ?4)",
+                rusqlite::params![self.owner_json, self.session, tail_seq, tail_digest],
+            )?;
+            let body = "unique_quantum_banana_recall_needle";
+            let fields = format!(
+                r#"[{{"field":"body","start":0,"end":{},"internal":false}}]"#,
+                body.len()
+            );
+            c.execute(
+                r#"INSERT INTO agent_recall_messages(
+                     namespace_id, sequence, ordinal, run, turn, message, at, role,
+                     body, body_encoding, body_bytes,
+                     fields_json, fields_encoding, origin_json, internal,
+                     attachments, references_json, references_encoding
+                 ) VALUES(?1,?2,0,?3,'t1','m-user',?4,'"user"',?5,0,?6,?7,0,NULL,0,'[]','[]',0)"#,
+                rusqlite::params![
+                    ns_id,
+                    first_seq,
+                    self.run,
+                    self.t0,
+                    body.as_bytes(),
+                    body.len() as i64,
+                    fields.as_bytes(),
+                ],
+            )?;
+            let msg_id = c.last_insert_rowid();
+            c.execute(
+                "INSERT INTO agent_recall_terms(rowid, grams) VALUES(?1, ?2)",
+                rusqlite::params![-msg_id, body],
+            )?;
+            c.execute(
+                r#"INSERT INTO agent_recall_messages(
+                     namespace_id, sequence, ordinal, run, turn, message, at, role,
+                     body, body_encoding, body_bytes,
+                     fields_json, fields_encoding, origin_json, internal,
+                     attachments, references_json, references_encoding
+                 ) VALUES(?1,?2,1,?3,'t1','m-tool',?4,'"tool_result"',?5,0,?6,?7,0,NULL,0,'[]','[]',0)"#,
+                rusqlite::params![
+                    ns_id,
+                    first_seq,
+                    self.run,
+                    self.t0,
+                    b"pruned_tool_noise_zebra".as_slice(),
+                    23i64,
+                    br#"[{"field":"body","start":0,"end":23,"internal":false}]"#.as_slice(),
+                ],
+            )?;
+            let tool_msg_id = c.last_insert_rowid();
+            c.execute(
+                "INSERT INTO agent_recall_terms(rowid, grams) VALUES(?1, ?2)",
+                rusqlite::params![-tool_msg_id, "pruned_tool_noise_zebra"],
+            )?;
+            c.execute(
+                "INSERT OR IGNORE INTO agent_catalog_messages(owner, session, sequence, message, at, preview)
+                 VALUES(?1, ?2, ?3, 'm-user', ?4, 'preview')",
+                rusqlite::params![self.owner_json, self.session, first_seq, self.t0],
+            )?;
+            Ok(maka_event_log::writeback::Prepared {
+                value: ns_id,
+                notification: Default::default(),
+                changed: true,
+            })
+        }
+        fn committed(value: i64) -> i64 {
+            value
+        }
+        fn isolated_rejection(_: &maka_event_log::StoreError) -> bool {
+            false
+        }
+    }
+    let ns_id = data
+        .write(SeedRouteAndRecall {
+            owner_json: owner_json.clone(),
+            session: session.into(),
+            run: run.to_string(),
+            t0: t0 as i64,
+        })
+        .await
+        .unwrap();
+
+    // Freeze + Tier 2 prune (slims Recall into packed blocks and snapshots fact_id).
+    let now_ms = t0 + 100 * MS_PER_DAY;
+    let sweep = apply_storage_lifecycle(
+        &data,
+        StorageLifecyclePolicy::default(),
+        now_ms,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sweep.frozen_sessions, 1);
+    assert_eq!(sweep.pruned_sessions, 1);
+
+    // Real RecallStore::search MUST find the archived session WITHOUT thawing it!
+    let recall =
+        maka_agent_state::recall::RecallStore::new(data.clone(), fx.owner.clone(), "ma_".into())
+            .unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let batch = recall
+        .search(
+            maka_agent_state::recall::SearchQuery {
+                terms: vec!["unique_quantum_banana_recall_needle".into()],
+                session_id: None,
+                since: None,
+                until: None,
+                exclude: None,
+                limit: Some(10),
+                transcript_only: true,
+            },
+            0,
+            0,
+            stop.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        batch.hits.len(),
+        1,
+        "archived session must be returned by RecallStore::search; gaps={:?} hits={:?}",
+        batch.gaps,
+        batch.hits.len()
+    );
+    assert_eq!(batch.hits[0].session.metadata.id, session);
+
+    // Confirm session is STILL frozen after RecallStore::search (never thawed!).
+    struct AssertStillArchived(String, String);
+    impl Query for AssertStillArchived {
+        type Output = bool;
+        fn execute(self, c: &Connection) -> Result<bool, maka_event_log::StoreError> {
+            is_archived_sync(c, &self.0, &self.1)
+        }
+    }
+    assert!(
+        data.query(AssertStillArchived(owner_json.clone(), session.into()))
+            .await
+            .unwrap(),
+        "RecallStore::search must not thaw cold-archived sessions"
+    );
+
+    // Mark the session retired (just as SessionControl does before release_removed_session),
+    // then delete the still-frozen session: MUST succeed without FK errors and clean up Recall + catalog rows!
+    struct MarkRetired(String);
+    impl maka_event_log::writeback::Statement for MarkRetired {
+        type Value = ();
+        type Output = ();
+        fn execute(
+            &self,
+            c: &Connection,
+        ) -> Result<maka_event_log::writeback::Prepared<()>, maka_event_log::StoreError> {
+            c.execute(
+                "INSERT INTO session_retirements(session_id, remove_session, completed) VALUES(?1, 1, 0)",
+                [&self.0],
+            )?;
+            Ok(maka_event_log::writeback::Prepared {
+                value: (),
+                notification: Default::default(),
+                changed: true,
+            })
+        }
+        fn committed(_: ()) {}
+        fn isolated_rejection(_: &maka_event_log::StoreError) -> bool {
+            false
+        }
+    }
+    data.write(MarkRetired(session.into())).await.unwrap();
+    fx.store
+        .release_removed_session(fx.owner.clone(), session.into())
+        .await
+        .unwrap();
+
+    struct AssertCleaned(i64, String, String);
+    impl Query for AssertCleaned {
+        type Output = ();
+        fn execute(self, c: &Connection) -> Result<(), maka_event_log::StoreError> {
+            let recall_msgs: i64 = c.query_row(
+                "SELECT COUNT(*) FROM agent_recall_messages WHERE namespace_id=?1",
+                [self.0],
+                |r| r.get(0),
+            )?;
+            let recall_blks: i64 = c.query_row(
+                "SELECT COUNT(*) FROM agent_recall_blocks WHERE namespace_id=?1",
+                [self.0],
+                |r| r.get(0),
+            )?;
+            let catalog_msgs: i64 = c.query_row(
+                "SELECT COUNT(*) FROM agent_catalog_messages WHERE owner=?1 AND session=?2",
+                rusqlite::params![self.1, self.2],
+                |r| r.get(0),
+            )?;
+            assert_eq!(recall_msgs, 0);
+            assert_eq!(recall_blks, 0);
+            assert_eq!(catalog_msgs, 0);
+            Ok(())
+        }
+    }
+    data.query(AssertCleaned(ns_id, owner_json, session.into()))
+        .await
+        .unwrap();
+}

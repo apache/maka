@@ -46,7 +46,7 @@ const RUN_HISTORY_RELEASES: &[Step] = &[
         "DELETE FROM agent_recall_terms WHERE rowid IN(SELECT -id FROM agent_recall_messages
          WHERE namespace_id=(SELECT id FROM agent_namespaces WHERE owner=?2 AND session=?3)
            AND block_id IS NULL
-           AND sequence IN(SELECT sequence FROM agent_facts WHERE run=?1))",
+           AND run=?1)",
     ),
     Step::RunOwnerSession(
         "DELETE FROM agent_recall_terms WHERE rowid IN(SELECT id FROM agent_recall_blocks
@@ -56,7 +56,7 @@ const RUN_HISTORY_RELEASES: &[Step] = &[
     Step::RunOwnerSession(
         "DELETE FROM agent_recall_messages
          WHERE namespace_id=(SELECT id FROM agent_namespaces WHERE owner=?2 AND session=?3)
-           AND sequence IN(SELECT sequence FROM agent_facts WHERE run=?1)",
+           AND run=?1",
     ),
     Step::RunOwnerSession(
         "DELETE FROM agent_recall_blocks
@@ -197,6 +197,7 @@ const SESSION_RELEASES: &[Step] = &[
          WHERE namespace_id=(SELECT id FROM agent_namespaces WHERE owner=?1 AND session=?2)",
     ),
     Step::OwnerSession("DELETE FROM agent_session_archives WHERE owner=?1 AND session=?2"),
+    Step::OwnerSession("DELETE FROM agent_catalog_messages WHERE owner=?1 AND session=?2"),
     Step::OwnerSession("DELETE FROM agent_catalog_sessions WHERE owner=?1 AND session=?2"),
     Step::OwnerSession("DELETE FROM agent_catalog_controls WHERE owner=?1 AND session=?2"),
     Step::OwnerSession("DELETE FROM agent_session_group_members WHERE owner=?1 AND session=?2"),

@@ -290,66 +290,80 @@ pub(crate) fn pack_terminated_run(
     namespace_id: i64,
     run: &str,
 ) -> Result<usize, StoreError> {
-    let rows: Vec<(i64, String, String, String)> = {
-        let mut stmt = c.prepare_cached(
-            "SELECT id,
-                    maka_content_text(body, body_encoding),
-                    maka_content_text(fields_json, fields_encoding),
-                    maka_content_text(references_json, references_encoding)
-             FROM agent_recall_messages
-             WHERE namespace_id = ?1 AND run = ?2 AND block_id IS NULL
-             ORDER BY id ASC",
-        )?;
-        stmt.query_map(params![namespace_id, run], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?
+    let flush_pack = |c: &Connection,
+                      row_ids: &mut Vec<i64>,
+                      slots: &mut Vec<BlockSlot>,
+                      raw_bytes: &mut usize|
+     -> Result<usize, StoreError> {
+        if row_ids.is_empty() {
+            return Ok(0);
+        }
+        {
+            let mut del_fts =
+                c.prepare_cached("DELETE FROM agent_recall_terms WHERE rowid = ?1")?;
+            for &row_id in row_ids.iter() {
+                del_fts.execute([-row_id])?;
+            }
+        }
+        write_block(c, namespace_id, run, row_ids, slots, true)?;
+        row_ids.clear();
+        slots.clear();
+        *raw_bytes = 0;
+        Ok(1)
     };
-    if rows.is_empty() {
-        return Ok(0);
-    }
 
-    let mut del_fts = c.prepare_cached("DELETE FROM agent_recall_terms WHERE rowid = ?1")?;
-    for (row_id, _, _, _) in &rows {
-        del_fts.execute([-row_id])?;
-    }
-    drop(del_fts);
-
+    let mut cursor_id = 0i64;
     let mut row_ids = Vec::new();
     let mut slots = Vec::new();
     let mut raw_bytes = 0usize;
     let mut blocks_written = 0usize;
 
-    for (row_id, body, fields_json, references_json) in rows {
-        let entry_len = body.len() + fields_json.len() + references_json.len();
-        if !row_ids.is_empty()
-            && (row_ids.len() >= BLOCK_MAX_MESSAGES
-                || raw_bytes.saturating_add(entry_len) > BLOCK_TARGET_RAW_BYTES)
-        {
-            write_block(c, namespace_id, run, &row_ids, &slots, true)?;
-            blocks_written += 1;
-            row_ids.clear();
-            slots.clear();
-            raw_bytes = 0;
+    // Stream loose rows in bounded cursor pages so peak RAM stays O(BLOCK_TARGET_RAW_BYTES).
+    loop {
+        let page: Vec<(i64, String, String, String)> = {
+            let mut stmt = c.prepare_cached(
+                "SELECT id,
+                        maka_content_text(body, body_encoding),
+                        maka_content_text(fields_json, fields_encoding),
+                        maka_content_text(references_json, references_encoding)
+                 FROM agent_recall_messages
+                 WHERE namespace_id = ?1 AND run = ?2 AND block_id IS NULL AND id > ?3
+                 ORDER BY id ASC
+                 LIMIT 64",
+            )?;
+            stmt.query_map(params![namespace_id, run, cursor_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        };
+        if page.is_empty() {
+            break;
         }
-        row_ids.push(row_id);
-        slots.push(BlockSlot {
-            body,
-            fields_json,
-            references_json,
-        });
-        raw_bytes = raw_bytes.saturating_add(entry_len);
+        for (row_id, body, fields_json, references_json) in page {
+            cursor_id = row_id;
+            let entry_len = body.len() + fields_json.len() + references_json.len();
+            if !row_ids.is_empty()
+                && (row_ids.len() >= BLOCK_MAX_MESSAGES
+                    || raw_bytes.saturating_add(entry_len) > BLOCK_TARGET_RAW_BYTES)
+            {
+                blocks_written += flush_pack(c, &mut row_ids, &mut slots, &mut raw_bytes)?;
+            }
+            row_ids.push(row_id);
+            slots.push(BlockSlot {
+                body,
+                fields_json,
+                references_json,
+            });
+            raw_bytes = raw_bytes.saturating_add(entry_len);
+        }
     }
-    if !row_ids.is_empty() {
-        write_block(c, namespace_id, run, &row_ids, &slots, true)?;
-        blocks_written += 1;
-    }
+    blocks_written += flush_pack(c, &mut row_ids, &mut slots, &mut raw_bytes)?;
     Ok(blocks_written)
 }
 
 /// Prunes intermediate tool/internal recall messages (`tool_result`, `tool_call`, `internal = 1`)
 /// for a stale archived namespace and rebuilds compact solid blocks and FTS5 postings exclusively
-/// from surviving user/assistant/compaction/failure conversation messages.
+/// from surviving user/assistant/compaction/failure conversation messages in bounded memory.
 pub(crate) fn slim_namespace_for_stale_archive(
     c: &Connection,
     namespace_id: i64,
@@ -365,116 +379,208 @@ pub(crate) fn slim_namespace_for_stale_archive(
         return Ok(0);
     }
 
-    struct KeptRecallRow {
-        id: i64,
-        run: String,
-        slot: BlockSlot,
-        had_body_ref: bool,
-    }
-
-    let kept_rows: Vec<KeptRecallRow> = {
-        let mut stmt = c.prepare_cached(
-            r#"SELECT id, run,
-                      maka_content_text(body, body_encoding),
-                      maka_content_text(fields_json, fields_encoding),
-                      maka_content_text(references_json, references_encoding),
-                      block_id, block_slot,
-                      body_ref_sequence, body_ref_start, body_ref_end
-               FROM agent_recall_messages
-               WHERE namespace_id = ?1
-                 AND NOT (role IN ('"tool_result"', '"tool_call"') OR internal = 1)
-               ORDER BY run ASC, id ASC"#,
-        )?;
-        let mut raw_rows = stmt.query([namespace_id])?;
-        let mut out = Vec::new();
-        while let Some(r) = raw_rows.next()? {
-            let id: i64 = r.get(0)?;
-            let run: String = r.get(1)?;
-            let inline_body: String = r.get(2)?;
-            let inline_fields: String = r.get(3)?;
-            let inline_refs: String = r.get(4)?;
-            let block_id: Option<i64> = r.get(5)?;
-            let block_slot: Option<i64> = r.get(6)?;
-            let ref_seq: Option<i64> = r.get(7)?;
-            let ref_start: Option<i64> = r.get(8)?;
-            let ref_end: Option<i64> = r.get(9)?;
-
-            let mut slot = match (block_id, block_slot) {
-                (Some(bid), Some(bslot)) => load_slot(c, bid, bslot)?,
-                _ => BlockSlot {
-                    body: inline_body,
-                    fields_json: inline_fields,
-                    references_json: inline_refs,
-                },
-            };
-
-            let mut had_body_ref = false;
-            if let Some(target_seq) = ref_seq {
-                had_body_ref = true;
-                if slot.body.is_empty() {
-                    let target: Option<(String, Option<i64>, Option<i64>)> = c
-                        .prepare_cached(
-                            "SELECT maka_content_text(body, body_encoding), block_id, block_slot
-                             FROM agent_recall_messages
-                             WHERE namespace_id = ?1 AND sequence = ?2 AND ordinal = 0
-                             LIMIT 1",
-                        )?
-                        .query_row(params![namespace_id, target_seq], |tr| {
-                            Ok((tr.get(0)?, tr.get(1)?, tr.get(2)?))
-                        })
-                        .optional()?;
-                    if let Some((t_body, t_bid, t_bslot)) = target {
-                        let full = match (t_bid, t_bslot) {
-                            (Some(bid), Some(bslot)) => load_slot(c, bid, bslot)?.body,
-                            _ => t_body,
-                        };
-                        let start = usize::try_from(ref_start.unwrap_or(0).max(0)).unwrap_or(0);
-                        let end = usize::try_from(ref_end.unwrap_or(full.len() as i64).max(0))
-                            .unwrap_or(full.len())
-                            .min(full.len());
-                        if start <= end
-                            && full.is_char_boundary(start)
-                            && full.is_char_boundary(end)
-                        {
-                            slot.body = full[start..end].to_owned();
-                        }
-                    }
-                }
-            }
-
-            out.push(KeptRecallRow {
-                id,
-                run,
-                slot,
-                had_body_ref,
-            });
-        }
-        out
+    // Snapshot existing block IDs so we can stream surviving rows into fresh blocks
+    // (preserving old blocks/rows while resolving body_ref_sequence) and delete old blocks last.
+    let old_block_ids: Vec<i64> = {
+        let mut stmt =
+            c.prepare_cached("SELECT id FROM agent_recall_blocks WHERE namespace_id = ?1")?;
+        stmt.query_map([namespace_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
     };
 
-    // Remove all old FTS5 postings (both block-level and loose per-row) for this namespace.
-    c.prepare_cached(
-        "DELETE FROM agent_recall_terms
-         WHERE rowid IN (SELECT id FROM agent_recall_blocks WHERE namespace_id = ?1)",
-    )?
-    .execute([namespace_id])?;
-    c.prepare_cached(
-        "DELETE FROM agent_recall_terms
-         WHERE rowid IN (
-             SELECT -id FROM agent_recall_messages
-             WHERE namespace_id = ?1 AND block_id IS NULL
-         )",
-    )?
-    .execute([namespace_id])?;
+    let runs: Vec<String> = {
+        let mut stmt = c.prepare_cached(
+            r#"SELECT DISTINCT run FROM agent_recall_messages
+               WHERE namespace_id = ?1
+                 AND NOT (role IN ('"tool_result"', '"tool_call"') OR internal = 1)
+               ORDER BY run ASC"#,
+        )?;
+        stmt.query_map([namespace_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
 
-    // Detach surviving rows from old blocks (and clear materialized body_ref pointers) before
-    // dropping prunable rows and old blocks.
+    let flush_slim = |c: &Connection,
+                      run: &str,
+                      row_ids: &mut Vec<i64>,
+                      slots: &mut Vec<BlockSlot>,
+                      repointed_refs: &mut Vec<(i64, usize)>,
+                      raw_bytes: &mut usize|
+     -> Result<(), StoreError> {
+        if row_ids.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut del_loose =
+                c.prepare_cached("DELETE FROM agent_recall_terms WHERE rowid = ?1")?;
+            for &id in row_ids.iter() {
+                del_loose.execute([-id])?;
+            }
+        }
+        write_block(c, namespace_id, run, row_ids, slots, true)?;
+        if !repointed_refs.is_empty() {
+            let mut clr = c.prepare_cached(
+                "UPDATE agent_recall_messages
+                 SET body_bytes = ?1,
+                     body_ref_sequence = NULL,
+                     body_ref_start = NULL,
+                     body_ref_end = NULL
+                 WHERE id = ?2",
+            )?;
+            for &(id, len) in repointed_refs.iter() {
+                clr.execute(params![i64::try_from(len).unwrap_or(i64::MAX), id])?;
+            }
+            repointed_refs.clear();
+        }
+        row_ids.clear();
+        slots.clear();
+        *raw_bytes = 0;
+        Ok(())
+    };
+
+    for run in &runs {
+        let mut cursor_id = 0i64;
+        let mut row_ids: Vec<i64> = Vec::new();
+        let mut slots: Vec<BlockSlot> = Vec::new();
+        let mut repointed_refs: Vec<(i64, usize)> = Vec::new();
+        let mut raw_bytes = 0usize;
+
+        loop {
+            let page: Vec<(
+                i64,
+                String,
+                String,
+                String,
+                Option<i64>,
+                Option<i64>,
+                Option<i64>,
+                Option<i64>,
+                Option<i64>,
+            )> = {
+                let mut stmt = c.prepare_cached(
+                    r#"SELECT id,
+                              maka_content_text(body, body_encoding),
+                              maka_content_text(fields_json, fields_encoding),
+                              maka_content_text(references_json, references_encoding),
+                              block_id, block_slot,
+                              body_ref_sequence, body_ref_start, body_ref_end
+                       FROM agent_recall_messages
+                       WHERE namespace_id = ?1 AND run = ?2 AND id > ?3
+                         AND NOT (role IN ('"tool_result"', '"tool_call"') OR internal = 1)
+                       ORDER BY id ASC
+                       LIMIT 64"#,
+                )?;
+                stmt.query_map(params![namespace_id, run, cursor_id], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?
+            };
+            if page.is_empty() {
+                break;
+            }
+            for (
+                id,
+                inline_body,
+                inline_fields,
+                inline_refs,
+                block_id,
+                block_slot,
+                ref_seq,
+                ref_start,
+                ref_end,
+            ) in page
+            {
+                cursor_id = id;
+                let mut slot = match (block_id, block_slot) {
+                    (Some(bid), Some(bslot)) => load_slot(c, bid, bslot)?,
+                    _ => BlockSlot {
+                        body: inline_body,
+                        fields_json: inline_fields,
+                        references_json: inline_refs,
+                    },
+                };
+                if let Some(target_seq) = ref_seq {
+                    if slot.body.is_empty() {
+                        let target: Option<(String, Option<i64>, Option<i64>)> = c
+                            .prepare_cached(
+                                "SELECT maka_content_text(body, body_encoding), block_id, block_slot
+                                 FROM agent_recall_messages
+                                 WHERE namespace_id = ?1 AND sequence = ?2 AND ordinal = 0
+                                 LIMIT 1",
+                            )?
+                            .query_row(params![namespace_id, target_seq], |tr| {
+                                Ok((tr.get(0)?, tr.get(1)?, tr.get(2)?))
+                            })
+                            .optional()?;
+                        if let Some((t_body, t_bid, t_bslot)) = target {
+                            let full = match (t_bid, t_bslot) {
+                                (Some(bid), Some(bslot)) => load_slot(c, bid, bslot)?.body,
+                                _ => t_body,
+                            };
+                            let start = usize::try_from(ref_start.unwrap_or(0).max(0)).unwrap_or(0);
+                            let end = usize::try_from(ref_end.unwrap_or(full.len() as i64).max(0))
+                                .unwrap_or(full.len())
+                                .min(full.len());
+                            if start <= end
+                                && full.is_char_boundary(start)
+                                && full.is_char_boundary(end)
+                            {
+                                slot.body = full[start..end].to_owned();
+                            }
+                        }
+                    }
+                    repointed_refs.push((id, slot.body.len()));
+                }
+
+                let entry_len =
+                    slot.body.len() + slot.fields_json.len() + slot.references_json.len();
+                if !row_ids.is_empty()
+                    && (row_ids.len() >= BLOCK_MAX_MESSAGES
+                        || raw_bytes.saturating_add(entry_len) > BLOCK_TARGET_RAW_BYTES)
+                {
+                    flush_slim(
+                        c,
+                        run,
+                        &mut row_ids,
+                        &mut slots,
+                        &mut repointed_refs,
+                        &mut raw_bytes,
+                    )?;
+                }
+                row_ids.push(id);
+                slots.push(slot);
+                raw_bytes = raw_bytes.saturating_add(entry_len);
+            }
+        }
+        flush_slim(
+            c,
+            run,
+            &mut row_ids,
+            &mut slots,
+            &mut repointed_refs,
+            &mut raw_bytes,
+        )?;
+    }
+
+    // Delete loose FTS5 postings for prunable rows, delete prunable rows, then delete old blocks
+    // and their FTS5 postings (all surviving rows now point strictly to fresh blocks).
     c.prepare_cached(
-        r#"UPDATE agent_recall_messages
-           SET block_id = NULL, block_slot = NULL,
-               body_ref_sequence = NULL, body_ref_start = NULL, body_ref_end = NULL
-           WHERE namespace_id = ?1
-             AND NOT (role IN ('"tool_result"', '"tool_call"') OR internal = 1)"#,
+        r#"DELETE FROM agent_recall_terms
+           WHERE rowid IN (
+               SELECT -id FROM agent_recall_messages
+               WHERE namespace_id = ?1
+                 AND block_id IS NULL
+                 AND (role IN ('"tool_result"', '"tool_call"') OR internal = 1)
+           )"#,
     )?
     .execute([namespace_id])?;
 
@@ -486,55 +592,13 @@ pub(crate) fn slim_namespace_for_stale_archive(
         )?
         .execute([namespace_id])?;
 
-    c.prepare_cached("DELETE FROM agent_recall_blocks WHERE namespace_id = ?1")?
-        .execute([namespace_id])?;
-
-    // Repack surviving conversation rows into compact solid blocks + fresh FTS5 postings.
-    let mut cur_run: Option<String> = None;
-    let mut row_ids: Vec<i64> = Vec::new();
-    let mut slots: Vec<BlockSlot> = Vec::new();
-    let mut raw_bytes = 0usize;
-
-    for item in kept_rows {
-        let entry_len =
-            item.slot.body.len() + item.slot.fields_json.len() + item.slot.references_json.len();
-        let run_changed = cur_run.as_deref().is_some_and(|r| r != item.run);
-        if !row_ids.is_empty()
-            && (run_changed
-                || row_ids.len() >= BLOCK_MAX_MESSAGES
-                || raw_bytes.saturating_add(entry_len) > BLOCK_TARGET_RAW_BYTES)
-        {
-            write_block(
-                c,
-                namespace_id,
-                cur_run.as_deref().unwrap_or_default(),
-                &row_ids,
-                &slots,
-                true,
-            )?;
-            row_ids.clear();
-            slots.clear();
-            raw_bytes = 0;
+    {
+        let mut del_fts = c.prepare_cached("DELETE FROM agent_recall_terms WHERE rowid = ?1")?;
+        let mut del_blk = c.prepare_cached("DELETE FROM agent_recall_blocks WHERE id = ?1")?;
+        for old_bid in old_block_ids {
+            del_fts.execute([old_bid])?;
+            del_blk.execute([old_bid])?;
         }
-        if item.had_body_ref {
-            let body_bytes = i64::try_from(item.slot.body.len()).unwrap_or(i64::MAX);
-            c.prepare_cached("UPDATE agent_recall_messages SET body_bytes = ?1 WHERE id = ?2")?
-                .execute(params![body_bytes, item.id])?;
-        }
-        cur_run = Some(item.run);
-        row_ids.push(item.id);
-        slots.push(item.slot);
-        raw_bytes = raw_bytes.saturating_add(entry_len);
-    }
-    if !row_ids.is_empty() {
-        write_block(
-            c,
-            namespace_id,
-            cur_run.as_deref().unwrap_or_default(),
-            &row_ids,
-            &slots,
-            true,
-        )?;
     }
 
     Ok(deleted as u64)

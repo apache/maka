@@ -552,11 +552,15 @@ function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
           line
           label={tr('Run lifecycle sweep')}
           description={(() => {
-            const p = owner.lifecyclePreview();
-            if (!p) {
-              return tr('Preview or run cold archiving and stale trace pruning now');
+            if (
+              !owner.lifecycleLoaded() ||
+              owner.lifecycleLoading() ||
+              owner.lifecyclePreviewing()
+            ) {
+              return tr('Checking…');
             }
-            if (p.items === 0) {
+            const p = owner.lifecyclePreview();
+            if (!p || p.items === 0) {
               return tr('No sessions currently eligible');
             }
             return tr('{count} sessions ready (~{size} reclaimable)', {
@@ -565,19 +569,18 @@ function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
             });
           })()}
           trailing={
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <SettingsButton
-                label={owner.lifecyclePreviewing() ? tr('Checking…') : tr('Preview')}
-                disabled={owner.busy() || owner.lifecyclePreviewing()}
-                onPress={owner.previewLifecycle}
-              />
-              <SettingsButton
-                label={owner.cleaning() ? tr('Cleaning…') : tr('Run now')}
-                tone="primary"
-                disabled={owner.busy() || owner.lifecyclePreviewing()}
-                onPress={owner.runLifecycleNow}
-              />
-            </View>
+            <SettingsButton
+              label={owner.cleaning() ? tr('Cleaning…') : tr('Run now')}
+              tone="primary"
+              disabled={
+                owner.busy() ||
+                !owner.lifecycleLoaded() ||
+                owner.lifecycleLoading() ||
+                owner.lifecyclePreviewing() ||
+                (owner.lifecyclePreview()?.items ?? 0) === 0
+              }
+              onPress={owner.runLifecycleNow}
+            />
           }
         />
       </SettingsSection>
@@ -1529,6 +1532,18 @@ function StorageConfirmDialog(props: {
             size: formatStorageBytes(req.bytes),
           }),
           confirm: tr('Remove'),
+        };
+      case 'apply_storage_lifecycle':
+        return {
+          title: tr('Run lifecycle sweep?'),
+          body: tr(
+            'Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.',
+            {
+              count: req.items,
+              size: formatStorageBytes(req.bytes),
+            },
+          ),
+          confirm: tr('Run now'),
         };
     }
   };

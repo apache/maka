@@ -326,6 +326,27 @@ impl RootStore {
                 break;
             }
         }
+        for _ in 0..DEFAULT_COMPACT_PACK_STEPS {
+            let orphan_ids = self
+                .log
+                .connection
+                .run(|connection| crate::content::packs::list_orphan_pack_ids(connection, 256))
+                .await?;
+            if orphan_ids.is_empty() {
+                break;
+            }
+            self.log.connection.wait_reader_barrier().await?;
+            let deleted = self
+                .log
+                .connection
+                .run(move |connection| {
+                    crate::content::packs::delete_orphan_pack_ids(connection, &orphan_ids)
+                })
+                .await?;
+            if deleted == 0 {
+                break;
+            }
+        }
 
         let mut vacuumed_pages = 0u64;
         for _ in 0..DEFAULT_COMPACT_VACUUM_STEPS {

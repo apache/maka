@@ -4428,7 +4428,8 @@
   "Archive explicitly archived sessions": "Inclure les sessions déjà archivées",
   "Include archived sessions regardless of inactivity age": "Compresse les sessions archivées inactives quel que soit leur âge",
   "Run lifecycle sweep": "Lancer le cycle d’archivage",
-  "Preview or run cold archiving and stale trace pruning now": "Prévisualiser ou exécuter l’archivage à froid et l’élagage maintenant",
   "No sessions currently eligible": "Aucune session éligible actuellement",
-  "{count} sessions ready (~{size} reclaimable)": "{count} sessions prêtes (~{size} récupérables)"
+  "{count} sessions ready (~{size} reclaimable)": "{count} sessions prêtes (~{size} récupérables)",
+  "Run lifecycle sweep?": "Exécuter le nettoyage du cycle de vie ?",
+  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Archiver les sessions inactives et purger définitivement les anciennes traces d'outils sur {count} session(s) éligible(s) (~{size} récupérables). Les messages restent recherchables."
 }

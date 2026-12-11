@@ -4428,7 +4428,8 @@
   "Archive explicitly archived sessions": "Включать архивированные вручную сессии",
   "Include archived sessions regardless of inactivity age": "Сжимать неактивные архивные сессии независимо от срока",
   "Run lifecycle sweep": "Запустить очистку и архивацию",
-  "Preview or run cold archiving and stale trace pruning now": "Показать оценку или запустить архивацию и очистку трассировок сейчас",
   "No sessions currently eligible": "Подходящих сессий сейчас нет",
-  "{count} sessions ready (~{size} reclaimable)": "Готово сессий: {count} (освободится ~{size})"
+  "{count} sessions ready (~{size} reclaimable)": "Готово сессий: {count} (освободится ~{size})",
+  "Run lifecycle sweep?": "Запустить очистку жизненного цикла?",
+  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Архивировать неактивные сессии и безвозвратно удалить устаревшие трассировки инструментов в {count} подходящих сессиях (~{size} можно освободить). Сообщения диалогов останутся доступными для поиска."
 }

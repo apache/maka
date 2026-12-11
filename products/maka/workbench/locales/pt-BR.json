@@ -4428,7 +4428,8 @@
   "Archive explicitly archived sessions": "Incluir sessões já arquivadas",
   "Include archived sessions regardless of inactivity age": "Inclui sessões arquivadas inativas independentemente da idade",
   "Run lifecycle sweep": "Executar ciclo de arquivamento",
-  "Preview or run cold archiving and stale trace pruning now": "Visualize ou execute agora o arquivamento a frio e a limpeza de rastros",
   "No sessions currently eligible": "Nenhuma sessão elegível no momento",
-  "{count} sessions ready (~{size} reclaimable)": "{count} sessões prontas (~{size} recuperáveis)"
+  "{count} sessions ready (~{size} reclaimable)": "{count} sessões prontas (~{size} recuperáveis)",
+  "Run lifecycle sweep?": "Executar limpeza do ciclo de vida?",
+  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Arquivar sessões inativas e remover permanentemente rastros antigos de ferramentas em {count} sessão(ões) elegível(is) (~{size} liberáveis). As mensagens da conversa continuam pesquisáveis."
 }

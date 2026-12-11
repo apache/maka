@@ -225,6 +225,7 @@ impl RecallStore {
         session: String,
         through: Option<u64>,
     ) -> Result<HistoryCut, StoreError> {
+        crate::cold_archive::ensure_thawed(&self.data, &self.owner, &session).await?;
         self.data
             .query(Capture(self.clone(), session, through))
             .await
@@ -238,6 +239,7 @@ impl RecallStore {
         limit: u32,
         stop: CancellationToken,
     ) -> Result<Vec<RowPosition>, StoreError> {
+        crate::cold_archive::ensure_thawed(&self.data, &self.owner, &cut.session).await?;
         ensure_session_caught_up_through(
             &self.data,
             &self.owner,
@@ -264,6 +266,7 @@ impl RecallStore {
         input: Find,
         stop: CancellationToken,
     ) -> Result<FindPage, StoreError> {
+        crate::cold_archive::ensure_thawed(&self.data, &self.owner, &cut.session).await?;
         ensure_session_caught_up_through(
             &self.data,
             &self.owner,
@@ -282,6 +285,7 @@ impl RecallStore {
         limit: u32,
         stop: CancellationToken,
     ) -> Result<Vec<Landmark>, StoreError> {
+        crate::cold_archive::ensure_thawed(&self.data, &self.owner, &cut.session).await?;
         ensure_session_caught_up_through(
             &self.data,
             &self.owner,
@@ -351,6 +355,7 @@ impl RecallStore {
     ) -> Result<Context, StoreError> {
         check(&stop)?;
         self.session(&session)?;
+        crate::cold_archive::ensure_thawed(&self.data, &self.owner, &session).await?;
         let cut = match cut {
             Some(cut) => {
                 if cut.session != session {
@@ -385,6 +390,7 @@ impl RecallStore {
         .await
     }
     pub async fn rebuild(&self, session: String) -> Result<(), StoreError> {
+        crate::cold_archive::ensure_thawed(&self.data, &self.owner, &session).await?;
         self.data.write(Rebuild(self.clone(), session)).await
     }
     pub async fn exclusion(&self, run: RunId) -> Result<ExcludedTail, StoreError> {

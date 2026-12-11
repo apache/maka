@@ -287,8 +287,50 @@ pub(crate) fn decode_packed_with_conn(
     Ok(slice_pack(&pack, ptr)?)
 }
 
+/// Decode a packed slice using a pack payload joined in the caller's own SQL snapshot.
+pub(crate) fn decode_packed_from_pack_payload(
+    ptr_bytes: &[u8],
+    expected_logical: Option<usize>,
+    pack_payload: Option<&[u8]>,
+    pack_logical: Option<i64>,
+) -> Result<Vec<u8>, StoreError> {
+    let ptr = PackPointer::decode(ptr_bytes)?;
+    if let Some(expected) = expected_logical
+        && ptr.len != expected
+    {
+        return Err(StoreError::InvalidTransition(format!(
+            "packed content length {} differs from logical_bytes {expected}",
+            ptr.len
+        )));
+    }
+    let key = (ptr.pack_id, ptr.tag);
+    if let Some(cached) = pack_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+    {
+        return Ok(slice_pack(&cached, ptr)?);
+    }
+    let (compressed, logical_bytes) = match (pack_payload, pack_logical) {
+        (Some(c), Some(lb)) => (c, lb),
+        _ => {
+            return Err(StoreError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("content pack {} missing", ptr.pack_id),
+            )));
+        }
+    };
+    let bytes = decompress_pack(compressed, logical_bytes, ptr.tag)?;
+    pack_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, Arc::clone(&bytes));
+    Ok(slice_pack(&bytes, ptr)?)
+}
+
 pub(crate) struct PackCandidateRow {
     pub(crate) id: i64,
+    pub(crate) content_sha256: String,
     pub(crate) encoding: i64,
     pub(crate) logical_bytes: Option<i64>,
     pub(crate) payload: Vec<u8>,
@@ -302,6 +344,7 @@ pub(crate) struct PackCandidates {
 
 pub(crate) struct PreparedPackEntry {
     pub(crate) id: i64,
+    pub(crate) content_sha256: String,
     pub(crate) offset: usize,
     pub(crate) len: usize,
 }
@@ -408,7 +451,7 @@ pub(crate) fn fetch_pack_candidates(
     }
 
     let mut fetch_row = conn.prepare_cached(
-        "SELECT id, encoding, logical_bytes, payload FROM contents WHERE id = ?1 AND pack_id IS NULL",
+        "SELECT id, content_sha256, encoding, logical_bytes, payload FROM contents WHERE id = ?1 AND pack_id IS NULL",
     )?;
     let mut rows = Vec::with_capacity(selected_ids.len());
     for id in selected_ids {
@@ -416,9 +459,10 @@ pub(crate) fn fetch_pack_candidates(
             .query_row([id], |r| {
                 Ok(PackCandidateRow {
                     id: r.get(0)?,
-                    encoding: r.get(1)?,
-                    logical_bytes: r.get(2)?,
-                    payload: r.get(3)?,
+                    content_sha256: r.get(1)?,
+                    encoding: r.get(2)?,
+                    logical_bytes: r.get(3)?,
+                    payload: r.get(4)?,
                 })
             })
             .optional()?
@@ -450,6 +494,7 @@ pub(crate) fn build_pack(candidates: PackCandidates) -> Result<Option<PreparedPa
         raw_buf.extend_from_slice(&decoded);
         entries.push(PreparedPackEntry {
             id: row.id,
+            content_sha256: row.content_sha256,
             offset,
             len,
         });
@@ -496,7 +541,7 @@ pub(crate) fn apply_pack(
             let mut update = tx.prepare_cached(
                 "UPDATE contents
                  SET payload = ?1, encoding = ?2, logical_bytes = ?3, pack_id = ?4
-                 WHERE id = ?5 AND pack_id IS NULL AND encoding IN (0, 1, 2, 3)",
+                 WHERE id = ?5 AND content_sha256 = ?6 AND pack_id IS NULL AND encoding IN (0, 1, 2, 3)",
             )?;
             for entry in &pack.entries {
                 let ptr = PackPointer {
@@ -512,6 +557,7 @@ pub(crate) fn apply_pack(
                     entry.len as i64,
                     pack_id,
                     entry.id,
+                    entry.content_sha256.as_str(),
                 ])?;
                 packed_rows += changed;
             }
@@ -539,18 +585,49 @@ pub(crate) fn apply_pack(
     })
 }
 
-/// Remove unreferenced content_packs rows after session/content deletion.
-pub(crate) fn sweep_orphan_packs(conn: &mut Connection) -> Result<usize, StoreError> {
-    if !has_pack_tables(conn)? {
+/// Snapshot currently unreferenced non-app content_packs IDs.
+/// Callers must wait for a reader barrier before passing the returned IDs to
+/// `delete_orphan_pack_ids` so in-flight WAL readers never observe a missing pack.
+pub(crate) fn list_orphan_pack_ids(
+    conn: &Connection,
+    limit: usize,
+) -> Result<Vec<i64>, StoreError> {
+    if !has_pack_tables(conn)? || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT id FROM content_packs
+         WHERE owned_by_apps = 0
+           AND NOT EXISTS(SELECT 1 FROM contents c WHERE c.pack_id = content_packs.id)
+         ORDER BY id ASC
+         LIMIT ?1",
+    )?;
+    let ids = stmt
+        .query_map([limit as i64], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    Ok(ids)
+}
+
+/// Delete specific orphan pack IDs observed prior to a reader barrier.
+pub(crate) fn delete_orphan_pack_ids(
+    conn: &mut Connection,
+    ids: &[i64],
+) -> Result<usize, StoreError> {
+    if ids.is_empty() || !has_pack_tables(conn)? {
         return Ok(0);
     }
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let deleted = tx.execute(
-        "DELETE FROM content_packs
-         WHERE owned_by_apps = 0
-           AND NOT EXISTS(SELECT 1 FROM contents c WHERE c.pack_id = content_packs.id)",
-        [],
-    )?;
+    let mut deleted = 0usize;
+    {
+        let mut stmt = tx.prepare_cached(
+            "DELETE FROM content_packs
+             WHERE id = ?1 AND owned_by_apps = 0
+               AND NOT EXISTS(SELECT 1 FROM contents c WHERE c.pack_id = ?1)",
+        )?;
+        for &id in ids {
+            deleted += stmt.execute([id])?;
+        }
+    }
     tx.commit().map_err(StoreError::CommitUnknown)?;
     Ok(deleted)
 }
@@ -1024,11 +1101,11 @@ pub(crate) fn pack_app_tables_one_step_sync(conn: &mut Connection) -> Result<boo
             rowids.push(rowid);
             next_cursor = rowid;
         }
-        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         let comp = zstd::bulk::compress(&raw_buf, PACK_ZSTD_LEVEL)?;
-        if (comp.len() + rowids.len() * PACK_POINTER_BYTES).saturating_mul(10)
-            < stored_sum.saturating_mul(9)
-        {
+        let worth_packing = (comp.len() + rowids.len() * PACK_POINTER_BYTES).saturating_mul(10)
+            < stored_sum.saturating_mul(9);
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        if worth_packing {
             let ptrs = insert_app_pack(&tx, raw_buf.len(), &comp, &slices)?;
             let mut upd = tx.prepare_cached(
                 "UPDATE application_operations SET request_json = ?1, request_encoding = ?2
@@ -1103,11 +1180,11 @@ pub(crate) fn pack_app_tables_one_step_sync(conn: &mut Connection) -> Result<boo
             cursors.push(cursor);
             next_cursor = cursor;
         }
-        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         let comp = zstd::bulk::compress(&raw_buf, PACK_ZSTD_LEVEL)?;
-        if (comp.len() + slices.len() * PACK_POINTER_BYTES).saturating_mul(10)
-            < stored_sum.saturating_mul(9)
-        {
+        let worth_packing = (comp.len() + slices.len() * PACK_POINTER_BYTES).saturating_mul(10)
+            < stored_sum.saturating_mul(9);
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        if worth_packing {
             let ptrs = insert_app_pack(&tx, raw_buf.len(), &comp, &slices)?;
             let mut upd = tx.prepare_cached(
                 "UPDATE application_intents
@@ -1179,28 +1256,28 @@ pub(crate) fn repack_sparse_packs_one_step_sync(conn: &mut Connection) -> Result
         pack_id: i64,
         logical_bytes: i64,
         stored_bytes: usize,
-        live_rows: Vec<(i64, PackPointer)>,
+        live_rows: Vec<(i64, String, PackPointer)>,
     }
 
-    let mut empty_pack_ids = Vec::new();
     let mut sparse_packs: Vec<SparsePack> = Vec::new();
     let mut acc_live_bytes = 0usize;
     let mut next_cursor = cursor;
 
     {
         let mut live_stmt = conn.prepare_cached(
-            "SELECT id, payload, logical_bytes FROM contents WHERE pack_id = ?1 AND encoding = 4",
+            "SELECT id, content_sha256, payload, logical_bytes FROM contents WHERE pack_id = ?1 AND encoding = 4",
         )?;
         for (pack_id, pack_logical, pack_stored) in packs {
             next_cursor = pack_id;
-            let rows: Vec<(i64, Vec<u8>, i64)> = live_stmt
-                .query_map([pack_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            let rows: Vec<(i64, String, Vec<u8>, i64)> = live_stmt
+                .query_map([pack_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
                 .collect::<rusqlite::Result<_>>()?;
             if rows.is_empty() {
-                empty_pack_ids.push(pack_id);
                 continue;
             }
-            let live_logical: i64 = rows.iter().map(|(_, _, lb)| (*lb).max(0)).sum();
+            let live_logical: i64 = rows.iter().map(|(_, _, _, lb)| (*lb).max(0)).sum();
             if live_logical.saturating_mul(2) >= pack_logical {
                 continue;
             }
@@ -1212,9 +1289,9 @@ pub(crate) fn repack_sparse_packs_one_step_sync(conn: &mut Connection) -> Result
                 break;
             }
             let mut parsed = Vec::with_capacity(rows.len());
-            for (cid, ptr_bytes, _) in rows {
+            for (cid, digest, ptr_bytes, _) in rows {
                 let ptr = PackPointer::decode(&ptr_bytes).map_err(StoreError::Io)?;
-                parsed.push((cid, ptr));
+                parsed.push((cid, digest, ptr));
             }
             acc_live_bytes = acc_live_bytes.saturating_add(live_usize);
             sparse_packs.push(SparsePack {
@@ -1229,7 +1306,7 @@ pub(crate) fn repack_sparse_packs_one_step_sync(conn: &mut Connection) -> Result
         }
     }
 
-    if empty_pack_ids.is_empty() && sparse_packs.is_empty() {
+    if sparse_packs.is_empty() {
         conn.execute(
             "UPDATE content_pack_state SET repack_cursor_pack_id = ?1 WHERE singleton = 1",
             [next_cursor],
@@ -1238,11 +1315,11 @@ pub(crate) fn repack_sparse_packs_one_step_sync(conn: &mut Connection) -> Result
     }
 
     let mut raw_buf = Vec::with_capacity(acc_live_bytes);
-    let mut relocated: Vec<(i64, i64, usize, usize)> = Vec::new();
+    let mut relocated: Vec<(i64, String, i64, usize, usize)> = Vec::new();
     let mut old_stored_sum = 0usize;
-    let mut old_pack_ids = Vec::with_capacity(sparse_packs.len());
+    let mut old_pack_count = 0usize;
 
-    if !sparse_packs.is_empty() {
+    {
         let mut fetch_payload =
             conn.prepare_cached("SELECT payload FROM content_packs WHERE id = ?1")?;
         for sp in sparse_packs {
@@ -1252,26 +1329,26 @@ pub(crate) fn repack_sparse_packs_one_step_sync(conn: &mut Connection) -> Result
             else {
                 continue;
             };
-            let Some((_, first_ptr)) = sp.live_rows.first() else {
+            let Some((_, _, first_ptr)) = sp.live_rows.first() else {
                 continue;
             };
             let decompressed =
                 decompress_pack(&comp, sp.logical_bytes, first_ptr.tag).map_err(StoreError::Io)?;
             old_stored_sum = old_stored_sum.saturating_add(sp.stored_bytes);
-            old_pack_ids.push(sp.pack_id);
-            for (cid, ptr) in sp.live_rows {
+            old_pack_count += 1;
+            for (cid, digest, ptr) in sp.live_rows {
                 let slice = slice_pack(&decompressed, ptr).map_err(StoreError::Io)?;
                 let offset = raw_buf.len();
                 let len = slice.len();
                 raw_buf.extend_from_slice(&slice);
-                relocated.push((cid, sp.pack_id, offset, len));
+                relocated.push((cid, digest, sp.pack_id, offset, len));
             }
         }
     }
 
     let compressed = if !raw_buf.is_empty() {
         let comp = zstd::bulk::compress(&raw_buf, PACK_ZSTD_LEVEL)?;
-        if comp.len() < old_stored_sum || old_pack_ids.len() >= 2 {
+        if comp.len() < old_stored_sum || old_pack_count >= 2 {
             Some(comp)
         } else {
             None
@@ -1280,15 +1357,10 @@ pub(crate) fn repack_sparse_packs_one_step_sync(conn: &mut Connection) -> Result
         None
     };
 
+    // Leave emptied old packs unreferenced rather than deleting them in this transaction;
+    // callers delete orphan packs only after a QSBR reader barrier so concurrent WAL readers
+    // holding older snapshots never observe a missing pack via PackReader.
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    for pid in empty_pack_ids {
-        tx.prepare_cached(
-            "DELETE FROM content_packs
-             WHERE id = ?1 AND owned_by_apps = 0
-               AND NOT EXISTS(SELECT 1 FROM contents WHERE pack_id = ?1)",
-        )?
-        .execute([pid])?;
-    }
     if let Some(comp) = compressed {
         let tag = pack_tag(&comp);
         let logical_i64 = i64::try_from(raw_buf.len())
@@ -1299,12 +1371,13 @@ pub(crate) fn repack_sparse_packs_one_step_sync(conn: &mut Connection) -> Result
             params![logical_i64, comp.as_slice()],
             |r| r.get(0),
         )?;
+        let mut repointed = 0usize;
         {
             let mut upd = tx.prepare_cached(
                 "UPDATE contents SET payload = ?1, pack_id = ?2
-                 WHERE id = ?3 AND pack_id = ?4 AND encoding = 4",
+                 WHERE id = ?3 AND content_sha256 = ?4 AND pack_id = ?5 AND encoding = 4",
             )?;
-            for (cid, old_pack_id, offset, len) in relocated {
+            for (cid, digest, old_pack_id, offset, len) in relocated {
                 let ptr = PackPointer {
                     pack_id: new_pack_id,
                     offset,
@@ -1312,18 +1385,17 @@ pub(crate) fn repack_sparse_packs_one_step_sync(conn: &mut Connection) -> Result
                     tag,
                 }
                 .encode()?;
-                upd.execute(params![ptr.as_slice(), new_pack_id, cid, old_pack_id])?;
+                repointed += upd.execute(params![
+                    ptr.as_slice(),
+                    new_pack_id,
+                    cid,
+                    digest.as_str(),
+                    old_pack_id
+                ])?;
             }
         }
-        {
-            let mut del = tx.prepare_cached(
-                "DELETE FROM content_packs
-                 WHERE id = ?1 AND owned_by_apps = 0
-                   AND NOT EXISTS(SELECT 1 FROM contents WHERE pack_id = ?1)",
-            )?;
-            for old_pid in old_pack_ids {
-                del.execute([old_pid])?;
-            }
+        if repointed == 0 {
+            tx.execute("DELETE FROM content_packs WHERE id = ?1", [new_pack_id])?;
         }
     }
     tx.execute(
@@ -1341,7 +1413,6 @@ pub(crate) fn pack_one_step_sync(
     min_logical_bytes: usize,
 ) -> Result<PackBatchReport, StoreError> {
     let Some(candidates) = fetch_pack_candidates(conn, min_rows, min_logical_bytes)? else {
-        let _ = sweep_orphan_packs(conn)?;
         return Ok(PackBatchReport {
             packed_rows: 0,
             bytes_saved: 0,
@@ -1351,4 +1422,88 @@ pub(crate) fn pack_one_step_sync(
     let advance_cursor = candidates.next_cursor;
     let prepared = build_pack(candidates)?;
     apply_pack(conn, prepared, advance_cursor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_pack_skips_stale_candidate_after_rowid_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("aba.sqlite");
+        let mut conn = Connection::open(&db_path).unwrap();
+        crate::content::register_sql_functions(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE contents (
+                 id INTEGER PRIMARY KEY,
+                 content_sha256 TEXT NOT NULL UNIQUE,
+                 payload BLOB NOT NULL,
+                 encoding INTEGER NOT NULL DEFAULT 0,
+                 logical_bytes INTEGER,
+                 pack_id INTEGER
+             );
+             CREATE TABLE content_packs (
+                 id INTEGER PRIMARY KEY,
+                 logical_bytes INTEGER NOT NULL,
+                 payload BLOB NOT NULL,
+                 owned_by_apps INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE content_pack_state (
+                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                 cursor_id INTEGER NOT NULL DEFAULT 0,
+                 ops_cursor_rowid INTEGER NOT NULL DEFAULT 0,
+                 intents_cursor INTEGER NOT NULL DEFAULT 0,
+                 repack_cursor_pack_id INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO content_pack_state(singleton) VALUES(1);
+             CREATE TABLE pending_content_releases (content_id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+
+        let shared = r#"{"kind":"tool_result","status":"ok","pad":""#;
+        let old_payload = format!("{shared}{}}}", "A".repeat(400)).into_bytes();
+        let old_sha = format!("sha256:{}", hex::encode(Sha256::digest(&old_payload)));
+        let new_payload = format!("{shared}{}}}", "B".repeat(400)).into_bytes();
+        let new_sha = format!("sha256:{}", hex::encode(Sha256::digest(&new_payload)));
+        assert_eq!(old_payload.len(), new_payload.len());
+
+        // Insert 16 rows where row id=16 is the tail row that will suffer rowid reuse.
+        let mut last_id = 0i64;
+        for i in 0..16usize {
+            let bytes = if i == 15 {
+                old_payload.clone()
+            } else {
+                format!("{shared}row-{i}-{}}}", "X".repeat(380)).into_bytes()
+            };
+            let sha = if i == 15 {
+                old_sha.clone()
+            } else {
+                format!("sha256:{}", hex::encode(Sha256::digest(&bytes)))
+            };
+            last_id = crate::content::put(&conn, &sha, &bytes).unwrap();
+        }
+
+        // Phase 1 + 2: snapshot candidates and compress off-lock.
+        let candidates = fetch_pack_candidates(&conn, 1, 1).unwrap().unwrap();
+        let advance_cursor = candidates.next_cursor;
+        let prepared = build_pack(candidates).unwrap();
+        assert!(prepared.is_some());
+
+        // Concurrent ABA: delete tail row and insert different equal-length content reusing the same id.
+        conn.execute("DELETE FROM contents WHERE id = ?1", [last_id])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO contents(id, content_sha256, payload, encoding, logical_bytes)
+             VALUES(?1, ?2, ?3, 0, NULL)",
+            params![last_id, &new_sha, &new_payload],
+        )
+        .unwrap();
+
+        // Phase 3: apply_pack MUST skip the reused id because content_sha256 no longer matches.
+        let report = apply_pack(&mut conn, prepared, advance_cursor).unwrap();
+        assert_eq!(report.packed_rows, 15);
+        let read_back = crate::content::read(&conn, &new_sha).unwrap().unwrap();
+        assert_eq!(read_back, new_payload);
+    }
 }

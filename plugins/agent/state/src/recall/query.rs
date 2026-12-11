@@ -22,7 +22,7 @@ use std::cmp::Ordering;
 const ORIGINAL: &str = "CROSS JOIN agent_namespaces ns ON ns.id=d.namespace_id
  LEFT JOIN agent_session_history h ON h.sequence=d.sequence
  AND h.namespace_id=d.namespace_id AND h.run=d.run";
-const COLUMNS: &str = "d.message,d.sequence,d.ordinal,d.run,d.turn,d.at,d.role,maka_content_text(d.body,d.body_encoding),d.attachments,maka_content_text(d.references_json,d.references_encoding),maka_content_text(d.fields_json,d.fields_encoding),d.origin_json,h.fact_id,d.body_ref_sequence,d.body_ref_start,d.body_ref_end,d.namespace_id,d.block_id,d.block_slot";
+const COLUMNS: &str = "d.message,d.sequence,d.ordinal,d.run,d.turn,d.at,d.role,maka_content_text(d.body,d.body_encoding),d.attachments,maka_content_text(d.references_json,d.references_encoding),maka_content_text(d.fields_json,d.fields_encoding),d.origin_json,COALESCE(h.fact_id,d.fact_id),d.body_ref_sequence,d.body_ref_start,d.body_ref_end,d.namespace_id,d.block_id,d.block_slot";
 pub(super) fn read_message(c: &Connection, row: &rusqlite::Row<'_>) -> Result<Message, StoreError> {
     let get = |i| -> Result<String, StoreError> { Ok(row.get(i)?) };
     let sequence = unsigned(row.get(1)?)?;
@@ -454,6 +454,41 @@ fn session_visible(c: &Connection, session: &str) -> Result<bool, StoreError> {
     .query_row([session], |r| r.get(0))?)
 }
 
+fn capture_cut_for_recall(
+    c: &Connection,
+    owner: &RunOwner,
+    session: &str,
+) -> Result<HistoryCut, StoreError> {
+    let cut = crate::session_history::capture_at(c, owner, session, None)?;
+    if cut.through_sequence > 0 {
+        return Ok(cut);
+    }
+    let owner_json = serde_json::to_string(owner)?;
+    let archived: Option<(i64, String)> = c
+        .prepare_cached(
+            "SELECT tail_sequence, tail_prefix_digest
+             FROM agent_session_archives
+             WHERE owner = ?1 AND session = ?2",
+        )?
+        .query_row(params![owner_json, session], |r| {
+            let seq: i64 = r.get(0)?;
+            let digest = crate::session_history::decode_prefix_digest(r.get_ref(1)?)?;
+            Ok((seq, digest))
+        })
+        .optional()?;
+    if let Some((tail_seq, digest)) = archived
+        && tail_seq > 0
+    {
+        return Ok(HistoryCut {
+            owner: owner.clone(),
+            session: session.to_owned(),
+            through_sequence: unsigned(tail_seq)?,
+            digest,
+        });
+    }
+    Ok(cut)
+}
+
 fn ensure_live_session_cut(
     c: &Connection,
     store: &RecallStore,
@@ -465,7 +500,7 @@ fn ensure_live_session_cut(
         return Ok(false);
     }
     if !cuts.contains_key(session) {
-        let cut = crate::session_history::capture_at(c, &store.owner, session, None)?;
+        let cut = capture_cut_for_recall(c, &store.owner, session)?;
         match checked_cut(c, store, &cut) {
             Ok(()) => {
                 cuts.insert(session.to_owned(), cut);
@@ -498,7 +533,7 @@ fn capture_search_cuts(
     let mut cuts = BTreeMap::new();
     let mut lagging = Vec::new();
     if let Some(session) = session_id {
-        let cut = crate::session_history::capture_at(c, &store.owner, session, None)?;
+        let cut = capture_cut_for_recall(c, &store.owner, session)?;
         if cut.through_sequence > 0 && lagging_set.contains(session) {
             lagging.push((session.to_owned(), cut.through_sequence));
         }
@@ -512,7 +547,10 @@ fn capture_search_cuts(
          JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
          WHERE ns.owner=?1 AND ns.session>=?2 AND ns.session<?3 AND substr(ns.session,1,length(?4))=?5
            AND NOT EXISTS(SELECT 1 FROM session_retirements retired WHERE retired.session_id=s.id AND retired.remove_session=1)
-           AND EXISTS(SELECT 1 FROM agent_session_history h WHERE h.namespace_id=ns.id)
+           AND (
+             EXISTS(SELECT 1 FROM agent_session_history h WHERE h.namespace_id=ns.id)
+             OR EXISTS(SELECT 1 FROM agent_session_archives a WHERE a.namespace_id=ns.id)
+           )
          ORDER BY ns.session",
     )?;
     let sessions: Vec<String> = stmt
@@ -529,7 +567,7 @@ fn capture_search_cuts(
         .collect::<Result<_, _>>()?;
     for session in sessions {
         check(stop)?;
-        let cut = crate::session_history::capture_at(c, &store.owner, &session, None)?;
+        let cut = capture_cut_for_recall(c, &store.owner, &session)?;
         if cut.through_sequence > 0 && lagging_set.contains(session.as_str()) {
             lagging.push((session.clone(), cut.through_sequence));
         }
@@ -561,6 +599,7 @@ pub(super) fn try_search_or_capture(
            AND NOT EXISTS(SELECT 1 FROM session_retirements retired WHERE retired.session_id=s.id AND retired.remove_session=1)
            AND COALESCE(rh.sequence, 0) <> COALESCE(
              (SELECT MAX(h.sequence) FROM agent_session_history h WHERE h.namespace_id=ns.id),
+             (SELECT a.tail_sequence FROM agent_session_archives a WHERE a.namespace_id=ns.id),
              0
            )
          ORDER BY ns.session",
@@ -756,7 +795,7 @@ fn search_inner(
         (
             ",CASE WHEN h.kind='operation_observed' THEN 1 WHEN h.kind='cell' AND NOT h.tool_start AND (SELECT json_extract(maka_content_text(b.payload,b.encoding),'$.fact.event.kind') FROM agent_facts f JOIN contents b ON b.id=f.body_content_id WHERE f.sequence=h.sequence)='child_observed' THEN 1 ELSE 0 END",
             format!(
-                " AND h.kind<>'model_interrupted'{}",
+                " AND (h.sequence IS NULL OR (h.kind<>'model_interrupted'{}))",
                 crate::session_history::source_tree::TRANSCRIPT_CELL_SQL
             ),
         )

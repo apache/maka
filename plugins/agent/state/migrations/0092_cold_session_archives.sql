@@ -49,3 +49,5 @@ DROP TABLE agent_catalog_messages;
 ALTER TABLE agent_catalog_messages_v92 RENAME TO agent_catalog_messages;
 CREATE INDEX agent_catalog_messages_time ON agent_catalog_messages(owner, session, at DESC, sequence DESC);
 CREATE INDEX agent_catalog_messages_sequence ON agent_catalog_messages(sequence);
+
+ALTER TABLE agent_recall_messages ADD COLUMN fact_id TEXT;

@@ -98,7 +98,11 @@ fn encode_block(parts: &[StoredPart]) -> DbResult<(i64, Option<i64>, Vec<u8>)> {
     };
     let encoded = content::encode_solid(&raw, level)
         .map_err(|err| Error::Internal(format!("mirror block encode failed: {err}").into()))?;
-    Ok((encoded.encoding, encoded.logical_bytes, encoded.payload.into_owned()))
+    Ok((
+        encoded.encoding,
+        encoded.logical_bytes,
+        encoded.payload.into_owned(),
+    ))
 }
 
 pub(super) fn upsert_history_parts(
@@ -138,7 +142,11 @@ pub(super) fn upsert_history_parts(
                  ORDER BY first_seq DESC LIMIT 1",
             )?
             .query_row([session_row_id], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, usize>(1)?, r.get::<_, usize>(2)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, usize>(1)?,
+                    r.get::<_, usize>(2)?,
+                ))
             })
             .optional()?
         && tail_parts < BLOCK_MAX_PARTS
@@ -148,28 +156,28 @@ pub(super) fn upsert_history_parts(
     }
 
     let mut loaded_block_ids = Vec::new();
+    let mut tail_drop_block_ids = Vec::new();
     let mut before = BTreeMap::<u64, StoredPart>::new();
 
     if let Some(start_seq) = start_first_seq {
-        let rows: Vec<(i64, i64, Option<i64>, Vec<u8>)> = if truncate_after.is_some() {
-            let mut stmt = db.prepare_cached(
-                "SELECT id, encoding, logical_bytes, payload FROM mirror_message_blocks
-                 WHERE session_row_id=?1 AND first_seq>=?2
-                 ORDER BY first_seq",
-            )?;
-            stmt.query_map(params![session_row_id, start_seq], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?
-        } else {
-            let max_seq_i64 = i64::try_from(max_part_seq.unwrap_or(min_touched))
-                .map_err(|_| Error::Invalid("mirror message sequence out of range"))?;
+        // Only decode blocks overlapping incoming parts or the truncation boundary;
+        // blocks strictly past truncate_after are deleted directly by id without decompressing.
+        let max_decode_seq = match (max_part_seq, truncate_after) {
+            (Some(m), Some(cut)) => m.min(cut),
+            (Some(m), None) => m,
+            (None, Some(cut)) => cut,
+            (None, None) => min_touched,
+        };
+        let max_decode_i64 = i64::try_from(max_decode_seq)
+            .map_err(|_| Error::Invalid("mirror message sequence out of range"))?;
+
+        let rows: Vec<(i64, i64, Option<i64>, Vec<u8>)> = {
             let mut stmt = db.prepare_cached(
                 "SELECT id, encoding, logical_bytes, payload FROM mirror_message_blocks
                  WHERE session_row_id=?1 AND first_seq>=?2 AND first_seq<=?3
                  ORDER BY first_seq",
             )?;
-            stmt.query_map(params![session_row_id, start_seq, max_seq_i64], |r| {
+            stmt.query_map(params![session_row_id, start_seq, max_decode_i64], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<rusqlite::Result<_>>()?
@@ -180,6 +188,18 @@ pub(super) fn upsert_history_parts(
             for part in decode_block(payload, encoding, logical_bytes)? {
                 before.insert(part.sequence(), part);
             }
+        }
+
+        if let Some(cut) = truncate_after {
+            let cut_i64 = i64::try_from(cut)
+                .map_err(|_| Error::Invalid("mirror message sequence out of range"))?;
+            let mut stmt = db.prepare_cached(
+                "SELECT id FROM mirror_message_blocks
+                 WHERE session_row_id=?1 AND first_seq>?2",
+            )?;
+            tail_drop_block_ids = stmt
+                .query_map(params![session_row_id, cut_i64], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?;
         }
     }
 
@@ -192,8 +212,15 @@ pub(super) fn upsert_history_parts(
         after.split_off(&cut.saturating_add(1));
     }
 
-    if before == after {
+    if before == after && tail_drop_block_ids.is_empty() {
         return Ok(false);
+    }
+
+    for block_id in tail_drop_block_ids {
+        db.prepare_cached("DELETE FROM mirror_messages_fts WHERE rowid=?1")?
+            .execute([block_id])?;
+        db.prepare_cached("DELETE FROM mirror_message_blocks WHERE id=?1")?
+            .execute([block_id])?;
     }
 
     for block_id in loaded_block_ids {
@@ -233,10 +260,7 @@ fn insert_block(db: &Connection, session_row_id: i64, parts: &[StoredPart]) -> D
         .map_err(|_| Error::Invalid("mirror message sequence out of range"))?;
     let last_seq = i64::try_from(last.sequence())
         .map_err(|_| Error::Invalid("mirror message sequence out of range"))?;
-    let body_bytes: i64 = parts
-        .iter()
-        .map(|p| p.body_text().len() as i64)
-        .sum();
+    let body_bytes: i64 = parts.iter().map(|p| p.body_text().len() as i64).sum();
 
     let mut distinct = HashSet::with_capacity(parts.len());
     for part in parts {
@@ -307,10 +331,8 @@ fn refresh_session_stats(db: &Connection, session_row_id: i64) -> DbResult<()> {
         total_bytes = total_bytes.saturating_add(bytes);
         prev_last = Some(last_src);
     }
-    db.prepare_cached(
-        "UPDATE mirror_sessions SET message_count=?2, body_bytes=?3 WHERE id=?1",
-    )?
-    .execute(params![session_row_id, total_messages, total_bytes])?;
+    db.prepare_cached("UPDATE mirror_sessions SET message_count=?2, body_bytes=?3 WHERE id=?1")?
+        .execute(params![session_row_id, total_messages, total_bytes])?;
     Ok(())
 }
 
@@ -377,27 +399,103 @@ pub(super) fn delete_policy_sessions_fts(
     Ok(())
 }
 
-pub(super) fn snippet_from_parts(parts: &[StoredPart], terms: &[String]) -> String {
-    let mut best_text: Option<&str> = None;
-    let mut best_score = 0usize;
-    for part in parts {
-        let text = part.body_text();
-        if text.is_empty() {
-            continue;
+/// Return a snippet only when a single message part actually matches every query term,
+/// preventing false positives where different messages in the same compressed block hold
+/// separate terms of an AND query.
+pub(super) fn snippet_from_parts(parts: &[StoredPart], terms: &[String]) -> Option<String> {
+    if terms.is_empty() {
+        return parts.first().map(|p| build_snippet(p.body_text(), terms));
+    }
+    // Check per logical message (contiguous parts sharing source_message_id) so an AND query
+    // never cross-matches separate messages that happen to share a compressed block.
+    let mut i = 0;
+    while i < parts.len() {
+        let msg_id = parts[i].source_message_id();
+        let mut j = i + 1;
+        while j < parts.len() && parts[j].source_message_id() == msg_id {
+            j += 1;
         }
-        let score = count_matched_terms(text, terms);
-        if score > best_score {
-            best_score = score;
-            best_text = Some(text);
-            if score == terms.len() {
-                break;
+        if j == i + 1 {
+            let text = parts[i].body_text();
+            if !text.is_empty() && count_matched_terms(text, terms) == terms.len() {
+                return Some(build_snippet(text, terms));
+            }
+        } else {
+            let mut combined = String::new();
+            for p in &parts[i..j] {
+                combined.push_str(p.body_text());
+            }
+            if !combined.is_empty() && count_matched_terms(&combined, terms) == terms.len() {
+                return Some(build_snippet(&combined, terms));
             }
         }
+        i = j;
     }
-    let chosen = best_text
-        .or_else(|| parts.first().map(|p| p.body_text()))
-        .unwrap_or("");
-    build_snippet(chosen, terms)
+    None
+}
+
+/// Migrate a v1 `mirror_messages` table in place into v2 `mirror_message_blocks` + contentless FTS5
+/// while preserving `mirror_roots`, cursors, sessions, approvals, and applied outbox records.
+pub(super) fn migrate_v1_messages_in_tx(db: &rusqlite::Transaction<'_>) -> DbResult<()> {
+    let session_ids: Vec<(i64, String, String)> = {
+        let mut stmt =
+            db.prepare("SELECT id, root_id, session_id FROM mirror_sessions ORDER BY id")?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+
+    for (session_row_id, root_id, session_id) in session_ids {
+        let mut cursor_seq = -1i64;
+        let mut chunk = Vec::<StoredPart>::new();
+        let mut chunk_bytes = 0usize;
+        loop {
+            let page: Vec<StoredPart> = {
+                let mut stmt = db.prepare_cached(
+                    "SELECT sequence, source_message_id, body_offset, role, body_text, created_at_ms
+                     FROM mirror_messages
+                     WHERE root_id=?1 AND session_id=?2 AND sequence>?3
+                     ORDER BY sequence ASC
+                     LIMIT 256",
+                )?;
+                stmt.query_map(params![&root_id, &session_id, cursor_seq], |r| {
+                    let seq_i64: i64 = r.get(0)?;
+                    let off_i64: i64 = r.get(2)?;
+                    let created_at_ms: Option<i64> = r.get(5)?;
+                    Ok(StoredPart(
+                        u64::try_from(seq_i64.max(0)).unwrap_or(0),
+                        r.get(1)?,
+                        u64::try_from(off_i64.max(0)).unwrap_or(0),
+                        r.get(3)?,
+                        r.get(4)?,
+                        created_at_ms.and_then(|v| u64::try_from(v).ok()),
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?
+            };
+            if page.is_empty() {
+                break;
+            }
+            for part in page {
+                cursor_seq = i64::try_from(part.sequence()).unwrap_or(i64::MAX);
+                let part_bytes = part.body_text().len();
+                if !chunk.is_empty()
+                    && (chunk.len() >= BLOCK_MAX_PARTS
+                        || chunk_bytes.saturating_add(part_bytes) > BLOCK_TARGET_RAW_BYTES)
+                {
+                    insert_block(db, session_row_id, &chunk)?;
+                    chunk.clear();
+                    chunk_bytes = 0;
+                }
+                chunk_bytes = chunk_bytes.saturating_add(part_bytes);
+                chunk.push(part);
+            }
+        }
+        if !chunk.is_empty() {
+            insert_block(db, session_row_id, &chunk)?;
+        }
+        refresh_session_stats(db, session_row_id)?;
+    }
+    Ok(())
 }
 
 fn is_token_char(c: char) -> bool {

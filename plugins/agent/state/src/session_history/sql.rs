@@ -348,22 +348,26 @@ fn check_cut(
         return Err(invalid("foreign or invalid history cut"));
     }
     let ns_id = crate::namespace::find_id(c, &owner, &history.session)?;
-    let expected =
-        if cut.through_sequence == 0 {
-            seed(&history.owner, &history.session)?
-        } else {
-            let Some(ns_id) = ns_id else {
-                return Err(invalid(
-                    "history cut is not retained; explicit rebuild required",
-                ));
-            };
-            c.prepare_cached(
-            "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
-        )?
-        .query_row(params![ns_id, bind_u64(cut.through_sequence)?], |r| read_prefix_digest(r, 0))
-        .optional()?
-        .ok_or_else(|| invalid("history cut is not retained; explicit rebuild required"))?
+    let expected = if cut.through_sequence == 0 {
+        seed(&history.owner, &history.session)?
+    } else {
+        let Some(ns_id) = ns_id else {
+            return Err(invalid(
+                "history cut is not retained; explicit rebuild required",
+            ));
         };
+        c.prepare_cached(
+            "SELECT COALESCE(
+                (SELECT prefix_digest FROM agent_session_history WHERE namespace_id=?1 AND sequence=?2),
+                (SELECT tail_prefix_digest FROM agent_session_archives WHERE namespace_id=?1 AND tail_sequence=?2)
+             )",
+        )?
+        .query_row(params![ns_id, bind_u64(cut.through_sequence)?], |r| match r.get_ref(0)? {
+            rusqlite::types::ValueRef::Null => Ok(None),
+            _ => read_prefix_digest(r, 0).map(Some),
+        })?
+        .ok_or_else(|| invalid("history cut is not retained; explicit rebuild required"))?
+    };
     if cut.digest != expected {
         return Err(StoreError::EventConflict);
     }

@@ -421,21 +421,24 @@ impl Store {
 
 fn open_database(path: &Path) -> Result<Connection> {
     const VERSION: u32 = 2;
-    let open = || -> rusqlite::Result<Option<Connection>> {
+    let open = || -> rusqlite::Result<Option<(Connection, u32)>> {
         let db = Connection::open(path)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
         if version == VERSION {
             db.prepare("SELECT rowid FROM mirror_messages_fts LIMIT 0")?;
-            Ok(Some(db))
+            Ok(Some((db, version)))
+        } else if version == 1 {
+            db.prepare("SELECT id FROM mirror_messages LIMIT 0")?;
+            Ok(Some((db, version)))
         } else {
             Ok(None)
         }
     };
-    let mut db = match open() {
-        Ok(Some(db)) => db,
+    let (mut db, mut version) = match open() {
+        Ok(Some(pair)) => pair,
         Ok(None) => {
             remove_database(path)?;
-            Connection::open(path)?
+            (Connection::open(path)?, 0)
         }
         Err(error)
             if matches!(
@@ -445,7 +448,7 @@ fn open_database(path: &Path) -> Result<Connection> {
         {
             tracing::warn!(%error, "rebuilding corrupt Maka Server mirror");
             remove_database(path)?;
-            Connection::open(path)?
+            (Connection::open(path)?, 0)
         }
         Err(error) => return Err(error.into()),
     };
@@ -455,7 +458,10 @@ fn open_database(path: &Path) -> Result<Connection> {
     db.pragma_update(None, "secure_delete", true)?;
     db.pragma_update(None, "temp_store", "FILE")?;
     db.pragma_update(None, "cache_size", -16384)?;
-    let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
+    if version == 1 {
+        migrate_v1_to_v2(&mut db)?;
+        version = VERSION;
+    }
     if version != VERSION {
         db.pragma_update(None, "page_size", 16384)?;
         db.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
@@ -476,6 +482,63 @@ fn open_database(path: &Path) -> Result<Connection> {
         ) WITHOUT ROWID, STRICT;",
     )?;
     Ok(db)
+}
+
+fn migrate_v1_to_v2(db: &mut Connection) -> Result<()> {
+    let tx = db.transaction()?;
+    tx.execute_batch(
+        "DROP TRIGGER IF EXISTS mirror_title_insert;
+         DROP TRIGGER IF EXISTS mirror_title_update;
+         DROP TRIGGER IF EXISTS mirror_title_delete;
+         DROP TRIGGER IF EXISTS mirror_body_insert;
+         DROP TRIGGER IF EXISTS mirror_body_update;
+         DROP TRIGGER IF EXISTS mirror_body_delete;
+         DROP TABLE IF EXISTS mirror_messages_fts;
+         ALTER TABLE mirror_sessions ADD COLUMN message_count INTEGER NOT NULL DEFAULT 0 CHECK (message_count >= 0);
+         ALTER TABLE mirror_sessions ADD COLUMN body_bytes INTEGER NOT NULL DEFAULT 0 CHECK (body_bytes >= 0);
+         CREATE TABLE mirror_message_blocks (
+             id INTEGER PRIMARY KEY,
+             session_row_id INTEGER NOT NULL REFERENCES mirror_sessions(id) ON DELETE CASCADE,
+             first_seq INTEGER NOT NULL CHECK (first_seq >= 0),
+             last_seq INTEGER NOT NULL CHECK (last_seq >= first_seq),
+             part_count INTEGER NOT NULL CHECK (part_count > 0),
+             body_bytes INTEGER NOT NULL CHECK (body_bytes >= 0),
+             first_source_id TEXT NOT NULL,
+             last_source_id TEXT NOT NULL,
+             distinct_sources INTEGER NOT NULL CHECK (distinct_sources >= 0),
+             encoding INTEGER NOT NULL CHECK (encoding IN (0, 1, 2, 3)),
+             logical_bytes INTEGER,
+             payload BLOB NOT NULL,
+             UNIQUE (session_row_id, first_seq)
+         ) STRICT;
+         CREATE INDEX mirror_message_blocks_session_last
+             ON mirror_message_blocks(session_row_id, last_seq);
+         CREATE VIRTUAL TABLE mirror_messages_fts USING fts5(
+             title, body_text, content='', contentless_delete=1, detail=none, tokenize='unicode61'
+         );
+         INSERT INTO mirror_messages_fts(mirror_messages_fts, rank) VALUES('secure-delete', 1);
+         CREATE TRIGGER mirror_title_insert AFTER INSERT ON mirror_sessions BEGIN
+             INSERT INTO mirror_messages_fts(rowid, title, body_text)
+             VALUES(-new.id, new.title, '');
+         END;
+         CREATE TRIGGER mirror_title_update AFTER UPDATE OF title ON mirror_sessions WHEN old.title<>new.title BEGIN
+             DELETE FROM mirror_messages_fts WHERE rowid=-old.id;
+             INSERT INTO mirror_messages_fts(rowid, title, body_text)
+             VALUES(-new.id, new.title, '');
+         END;
+         CREATE TRIGGER mirror_title_delete AFTER DELETE ON mirror_sessions BEGIN
+             DELETE FROM mirror_messages_fts WHERE rowid=-old.id;
+         END;
+         INSERT INTO mirror_messages_fts(rowid, title, body_text)
+         SELECT -id, title, '' FROM mirror_sessions;",
+    )?;
+    blocks::migrate_v1_messages_in_tx(&tx).map_err(|e| Error::Internal(e.to_string().into()))?;
+    tx.execute_batch(
+        "DROP TABLE mirror_messages;
+         PRAGMA user_version = 2;",
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn remove_database(path: &Path) -> std::io::Result<()> {
@@ -1114,7 +1177,9 @@ pub(in crate::maka_server) fn search(
                 };
                 if let Some(source) = coverage.get(&root) {
                     let parts = blocks::decode_block(payload, encoding, logical_bytes)?;
-                    let snippet = blocks::snippet_from_parts(&parts, &terms);
+                    let Some(snippet) = blocks::snippet_from_parts(&parts, &terms) else {
+                        continue;
+                    };
                     hits.push(MirrorSearchHit {
                         root_id: source.root_id.clone(),
                         session_id,
@@ -1130,4 +1195,143 @@ pub(in crate::maka_server) fn search(
         hits,
         coverage: coverage.into_values().collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v1_mirror_migrates_in_place_to_v2_and_blocks_cross_message_false_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("mirror.sqlite");
+
+        // Seed a realistic v1 mirror database with roots, sessions, messages, and applied outbox ops.
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE mirror_list_revision (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), revision TEXT NOT NULL) STRICT;
+                 INSERT INTO mirror_list_revision VALUES (1, 'rev-1');
+                 CREATE TABLE mirror_roots (
+                     root_id TEXT PRIMARY KEY,
+                     synced_cursor TEXT NOT NULL,
+                     last_synced_at_ms INTEGER NOT NULL,
+                     mirror_enabled INTEGER NOT NULL,
+                     list_revision TEXT NOT NULL
+                 ) STRICT;
+                 CREATE TABLE mirror_projects (
+                     root_id TEXT NOT NULL REFERENCES mirror_roots ON DELETE CASCADE,
+                     project_id TEXT NOT NULL,
+                     name TEXT NOT NULL,
+                     path TEXT,
+                     repo_identity TEXT,
+                     updated_at_ms INTEGER NOT NULL,
+                     PRIMARY KEY (root_id, project_id)
+                 ) WITHOUT ROWID, STRICT;
+                 CREATE TABLE mirror_sessions (
+                     id INTEGER PRIMARY KEY,
+                     root_id TEXT NOT NULL REFERENCES mirror_roots ON DELETE CASCADE,
+                     session_id TEXT NOT NULL,
+                     project_id TEXT,
+                     title TEXT NOT NULL,
+                     kind INTEGER NOT NULL CHECK (kind IN (0, 1)),
+                     activity INTEGER NOT NULL CHECK (activity IN (0, 1, 2)),
+                     archived INTEGER NOT NULL,
+                     pending_approvals_count INTEGER NOT NULL,
+                     updated_at_ms INTEGER NOT NULL,
+                     history_revision TEXT NOT NULL DEFAULT 'hrev-1',
+                     UNIQUE (root_id, session_id)
+                 ) STRICT;
+                 CREATE TABLE mirror_messages (
+                     id INTEGER PRIMARY KEY,
+                     root_id TEXT NOT NULL,
+                     session_id TEXT NOT NULL,
+                     sequence INTEGER NOT NULL CHECK (sequence >= 0),
+                     source_message_id TEXT NOT NULL,
+                     body_offset INTEGER NOT NULL,
+                     role TEXT NOT NULL,
+                     body_text TEXT NOT NULL,
+                     created_at_ms INTEGER,
+                     UNIQUE (root_id, session_id, sequence),
+                     FOREIGN KEY (root_id, session_id) REFERENCES mirror_sessions(root_id, session_id) ON DELETE CASCADE
+                 ) STRICT;
+                 CREATE TABLE mirror_approvals (
+                     root_id TEXT NOT NULL,
+                     request_id TEXT NOT NULL,
+                     session_id TEXT NOT NULL,
+                     summary TEXT NOT NULL,
+                     created_at_ms INTEGER NOT NULL,
+                     PRIMARY KEY (root_id, request_id),
+                     FOREIGN KEY (root_id, session_id) REFERENCES mirror_sessions(root_id, session_id) ON DELETE CASCADE
+                 ) WITHOUT ROWID, STRICT;
+                 CREATE TABLE mirror_applied_ops (op_id INTEGER PRIMARY KEY) STRICT;
+                 CREATE VIRTUAL TABLE mirror_messages_fts USING fts5(root_id UNINDEXED, session_id UNINDEXED, title, body_text, tokenize='unicode61');
+                 INSERT INTO mirror_roots VALUES('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'cur-42', 1000, 1, 'lrev-1');
+                 INSERT INTO mirror_sessions(id, root_id, session_id, project_id, title, kind, activity, archived, pending_approvals_count, updated_at_ms)
+                 VALUES(1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'sess-1', NULL, 'Offline session', 0, 0, 0, 0, 2000);
+                 INSERT INTO mirror_messages(root_id, session_id, sequence, source_message_id, body_offset, role, body_text, created_at_ms)
+                 VALUES
+                   ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'sess-1', 0, 'm1', 0, 'user', 'alpha_only_token here', 1001),
+                   ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'sess-1', 1, 'm2', 0, 'assistant', 'beta_only_token there', 1002),
+                   ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'sess-1', 2, 'm3', 0, 'assistant', 'gamma_token and delta_token together', 1003);
+                 INSERT INTO mirror_applied_ops VALUES(99);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        // Open with v2 open_database: must upgrade in place without wiping roots, messages, or applied ops.
+        let db = open_database(&db_path).unwrap();
+        let ver: u32 = db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 2);
+
+        let root_id_hex = "a".repeat(64);
+        let cursor: String = db
+            .query_row(
+                "SELECT synced_cursor FROM mirror_roots WHERE root_id=?1",
+                [&root_id_hex],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cursor, "cur-42");
+
+        let op_kept: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM mirror_applied_ops WHERE op_id=99",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(op_kept, 1);
+
+        let mk_hosts = || {
+            vec![MirrorHost {
+                root_id: serde_json::from_value(serde_json::Value::String(root_id_hex.clone()))
+                    .unwrap(),
+                display_name: "Offline Host".into(),
+                online: false,
+            }]
+        };
+
+        // Cross-message AND query across two separate messages in the same block must NOT match.
+        let cross = search(
+            &db,
+            "alpha_only_token beta_only_token",
+            Some(10),
+            mk_hosts(),
+        )
+        .unwrap();
+        assert!(
+            cross.hits.is_empty(),
+            "cross-message block match must be filtered out, got {:?}",
+            cross.hits
+        );
+
+        // Same-message AND query MUST match cleanly.
+        let single = search(&db, "gamma_token delta_token", Some(10), mk_hosts()).unwrap();
+        assert_eq!(single.hits.len(), 1);
+        assert_eq!(single.hits[0].session_id, "sess-1");
+    }
 }

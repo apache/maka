@@ -1108,12 +1108,25 @@ fn clear_superseded_local_return(
                              fts: &mut FtsSink<'_>|
      -> Result<(), StoreError> {
         fts.delete(c, row_id)?;
-        c.prepare_cached(
-            "UPDATE agent_recall_messages
-                 SET body = '', body_ref_sequence = ?2, body_ref_start = 0, body_ref_end = ?3
-                 WHERE id = ?1",
-        )?
-        .execute(params![row_id, acc_seq_i64, body_len_i64])?;
+        match layout {
+            MessageLayout::Current => {
+                c.prepare_cached(
+                    "UPDATE agent_recall_messages
+                         SET body = X'', body_encoding = 0, body_bytes = 0,
+                             body_ref_sequence = ?2, body_ref_start = 0, body_ref_end = ?3
+                         WHERE id = ?1",
+                )?
+                .execute(params![row_id, acc_seq_i64, body_len_i64])?;
+            }
+            MessageLayout::LegacyV58OwnerSession | MessageLayout::LegacyV55Folded => {
+                c.prepare_cached(
+                    "UPDATE agent_recall_messages
+                         SET body = '', body_ref_sequence = ?2, body_ref_start = 0, body_ref_end = ?3
+                         WHERE id = ?1",
+                )?
+                .execute(params![row_id, acc_seq_i64, body_len_i64])?;
+            }
+        }
         match layout {
             MessageLayout::Current => {
                 if let Some(ns_id) = crate::namespace::find_id(c, &owner_json, &spec.session_id)? {
@@ -1168,7 +1181,8 @@ fn clear_superseded_local_return(
                    ON d.namespace_id = h.namespace_id AND d.sequence = h.sequence AND d.ordinal = 0
                  WHERE h.namespace_id = ?1 AND h.tool_use_id = ?2
                    AND h.run = ?3 AND h.kind = 'local_tool_returned' AND h.sequence < ?4
-                   AND d.body_ref_sequence IS NULL AND d.body = ?5",
+                   AND d.body_ref_sequence IS NULL AND d.block_id IS NULL
+                   AND maka_content_text(d.body, d.body_encoding) = ?5",
             )?
             .query_map(
                 params![ns_id, tool_id, run.to_string(), acc_seq_i64, body],
@@ -1646,15 +1660,21 @@ pub(crate) fn resolve_body_ref(
         let len = end
             .checked_sub(start)
             .ok_or_else(|| invalid("corrupt body_ref span"))?;
-        let full: Vec<u8> = c
+        let target: (Vec<u8>, Option<i64>, Option<i64>) = c
             .prepare_cached(
-                "SELECT maka_content_bytes(body, body_encoding)
+                "SELECT maka_content_bytes(body, body_encoding), block_id, block_slot
                  FROM agent_recall_messages
                  WHERE namespace_id = ?1 AND sequence = ?2 AND ordinal = 0",
             )?
-            .query_row(params![ns_id, ref_sequence], |r| r.get(0))
+            .query_row(params![ns_id, ref_sequence], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
             .optional()?
             .ok_or_else(|| invalid("body_ref target row missing; explicit rebuild required"))?;
+        let full: Vec<u8> = match (target.1, target.2) {
+            (Some(bid), Some(bslot)) => super::blocks::load_slot(c, bid, bslot)?.body.into_bytes(),
+            _ => target.0,
+        };
         let slice = full
             .get(start..end)
             .ok_or_else(|| invalid("body_ref slice length mismatch; explicit rebuild required"))?;

@@ -80,6 +80,11 @@ export type StorageConfirmRequest =
       kind: 'remove_orphan_plugin';
       dirName: string;
       bytes: number;
+    }
+  | {
+      kind: 'apply_storage_lifecycle';
+      items: number;
+      bytes: number;
     };
 
 export function formatStorageBytes(bytes: number): string {
@@ -209,6 +214,7 @@ export function createStorageSettings(
 
   let alive = true;
   let overviewSeq = 0;
+  let lifecyclePreviewSeq = 0;
   let sessionsSeq = 0;
   let worktreesSeq = 0;
   let checkpointsSeq = 0;
@@ -218,8 +224,35 @@ export function createStorageSettings(
     alive = false;
     ++overviewSeq;
     ++lifecycleSeq;
+    ++lifecyclePreviewSeq;
     if (searchTimer) clearTimeout(searchTimer);
   });
+
+  // Always omit `policy` so the backend previews/executes its authoritative persisted policy.
+  const refreshLifecyclePreview = async () => {
+    const seq = ++lifecyclePreviewSeq;
+    lifecyclePreviewing.set(true);
+    try {
+      const res = (await host.mutate('settings', 'storageCleanup', {
+        action: {
+          kind: 'apply_storage_lifecycle',
+          dryRun: true,
+        },
+      })) as StorageCleanupResult;
+      if (!alive || seq !== lifecyclePreviewSeq) return;
+      batch(() => {
+        lifecyclePreview.set({
+          items: res.removedItems,
+          bytes: res.reclaimedBytes,
+          skipped: res.skippedItems,
+        });
+        lifecyclePreviewing.set(false);
+      });
+    } catch {
+      if (!alive || seq !== lifecyclePreviewSeq) return;
+      lifecyclePreviewing.set(false);
+    }
+  };
 
   const loadLifecyclePolicy = async (silent = false) => {
     const seq = ++lifecycleSeq;
@@ -236,6 +269,7 @@ export function createStorageSettings(
         lifecyclePolicy.set(normalizeLifecyclePolicy(prefs.storageLifecycle));
         lifecycleLoading.set(false);
       });
+      void refreshLifecyclePreview();
     } catch (reason) {
       if (!alive || seq !== lifecycleSeq) return;
       lifecycleLoading.set(false);
@@ -264,6 +298,7 @@ export function createStorageSettings(
           lifecyclePreview.set(null);
         });
         onPreferencesCommitted?.(result.revision);
+        void refreshLifecyclePreview();
         return;
       }
       if (result.kind === 'revision_conflict') {
@@ -271,34 +306,6 @@ export function createStorageSettings(
       }
       throw settingsRejection(result);
     });
-  };
-
-  const previewLifecycle = () => {
-    if (cleaning() || lifecyclePreviewing()) return;
-    lifecyclePreviewing.set(true);
-    void (async () => {
-      try {
-        let res: StorageCleanupResult | null = null;
-        await operations.run(async () => {
-          res = (await operations.mutate('settings', 'storageCleanup', {
-            action: {
-              kind: 'apply_storage_lifecycle',
-              policy: lifecyclePolicy(),
-              dryRun: true,
-            },
-          })) as StorageCleanupResult;
-        });
-        if (!alive || !res) return;
-        const r = res as StorageCleanupResult;
-        lifecyclePreview.set({
-          items: r.removedItems,
-          bytes: r.reclaimedBytes,
-          skipped: r.skippedItems,
-        });
-      } finally {
-        if (alive) lifecyclePreviewing.set(false);
-      }
-    })();
   };
 
   const loadOverview = async (silent = false) => {
@@ -611,11 +618,25 @@ export function createStorageSettings(
   };
 
   const runLifecycleNow = () => {
+    if (lifecycleRevision() === null || cleaning() || lifecycleLoading() || lifecyclePreviewing()) {
+      return;
+    }
+    const p = lifecyclePreview();
+    if (!p || p.items === 0) return;
+    if (lifecyclePolicy().pruneStaleTracesAfterDays !== null) {
+      askConfirm({
+        kind: 'apply_storage_lifecycle',
+        items: p.items,
+        bytes: p.bytes,
+      });
+      return;
+    }
     lifecyclePreview.set(null);
     void runCleanupAction({
       kind: 'apply_storage_lifecycle',
-      policy: lifecyclePolicy(),
       dryRun: false,
+    }).then(() => {
+      if (alive) void refreshLifecyclePreview();
     });
   };
 
@@ -813,6 +834,29 @@ export function createStorageSettings(
               (res as StorageCleanupResult).skippedItems,
             );
           }
+        } else if (req.kind === 'apply_storage_lifecycle') {
+          let res: StorageCleanupResult | null = null;
+          await operations.run(async () => {
+            res = (await operations.mutate('settings', 'storageCleanup', {
+              action: {
+                kind: 'apply_storage_lifecycle',
+                dryRun: false,
+              },
+            })) as StorageCleanupResult;
+          });
+          if (!alive) return;
+          batch(() => {
+            confirm.set(null);
+            lifecyclePreview.set(null);
+          });
+          await refreshActiveView(true);
+          void refreshLifecyclePreview();
+          if (res) {
+            announceReclaimed(
+              (res as StorageCleanupResult).reclaimedBytes,
+              (res as StorageCleanupResult).skippedItems,
+            );
+          }
         }
       } catch (reason) {
         if (alive) confirmError.set(errorText(reason, 'Could not read or update settings.'));
@@ -833,6 +877,7 @@ export function createStorageSettings(
     confirm,
     confirmError,
     lifecyclePolicy,
+    lifecycleLoaded: () => lifecycleRevision() !== null,
     lifecycleLoading,
     lifecyclePreviewing,
     lifecyclePreview,
@@ -919,7 +964,6 @@ export function createStorageSettings(
     cleanOrphanCheckpoints,
     cleanIdleWorktrees,
     updateLifecyclePolicy,
-    previewLifecycle,
     runLifecycleNow,
     askConfirm,
     cancelConfirm,

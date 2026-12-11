@@ -80,6 +80,7 @@ enum StepAction {
     Continue,
     Recompress(crate::content::RecompressCandidates),
     Pack(crate::content::packs::PackCandidates),
+    SweepOrphanPacks(Vec<i64>),
 }
 
 async fn reclaim_step(log: &EventLog, stop: &CancellationToken) -> Result<bool, crate::StoreError> {
@@ -122,8 +123,9 @@ async fn reclaim_step(log: &EventLog, stop: &CancellationToken) -> Result<bool, 
                 Some(candidates) => return Ok(StepAction::Recompress(candidates)),
                 None => {}
             }
-            if crate::content::packs::sweep_orphan_packs(connection)? > 0 {
-                return Ok(StepAction::Continue);
+            let orphan_ids = crate::content::packs::list_orphan_pack_ids(connection, 256)?;
+            if !orphan_ids.is_empty() {
+                return Ok(StepAction::SweepOrphanPacks(orphan_ids));
             }
             match crate::content::packs::fetch_pack_candidates(
                 connection,
@@ -140,11 +142,10 @@ async fn reclaim_step(log: &EventLog, stop: &CancellationToken) -> Result<bool, 
         StepAction::Recompress(candidates) => candidates,
         StepAction::Pack(candidates) => {
             let advance_cursor = candidates.next_cursor;
-            let prepared = tokio::task::spawn_blocking(move || {
-                crate::content::packs::build_pack(candidates)
-            })
-            .await
-            .map_err(|err| crate::StoreError::Io(std::io::Error::other(err)))??;
+            let prepared =
+                tokio::task::spawn_blocking(move || crate::content::packs::build_pack(candidates))
+                    .await
+                    .map_err(|err| crate::StoreError::Io(std::io::Error::other(err)))??;
             let report = log
                 .connection
                 .run(move |connection| {
@@ -152,6 +153,16 @@ async fn reclaim_step(log: &EventLog, stop: &CancellationToken) -> Result<bool, 
                 })
                 .await?;
             return Ok(!report.done || report.packed_rows > 0);
+        }
+        StepAction::SweepOrphanPacks(orphan_ids) => {
+            log.connection.wait_reader_barrier().await?;
+            let deleted = log
+                .connection
+                .run(move |connection| {
+                    crate::content::packs::delete_orphan_pack_ids(connection, &orphan_ids)
+                })
+                .await?;
+            return Ok(deleted > 0);
         }
         StepAction::Continue => return Ok(true),
         StepAction::Done => return Ok(false),

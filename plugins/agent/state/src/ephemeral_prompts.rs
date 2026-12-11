@@ -194,9 +194,21 @@ pub(crate) fn reclaim_on_termination(
     compacted_in_run: bool,
 ) -> Result<bool, StoreError> {
     let run_str = run.to_string();
+    // Match sql_compaction::previous_proactive_summary exactly: only a local,
+    // non-risk-cancelled completed/cancelled Run whose proactive summary attempt
+    // closed with outcome='success' and cleanup.kind='confirmed' is consumable.
     let keep_step = match (terminal, proactive_summary) {
         (Terminal::Completed | Terminal::Cancelled, Some(attempt)) => c
-            .prepare_cached("SELECT step FROM agent_attempt_ids WHERE run=?1 AND attempt=?2")?
+            .prepare_cached(
+                "SELECT aid.step
+                 FROM agent_runs r
+                 JOIN agent_attempts a ON a.run = r.run AND a.key = ?2
+                 JOIN agent_attempt_ids aid ON aid.run = r.run AND aid.attempt = ?2
+                 WHERE r.run = ?1
+                   AND r.local = 1 AND r.cancelled_by_risk = 0
+                   AND json_extract(maka_content_text(a.body, a.body_encoding), '$.closed.outcome') = 'success'
+                   AND json_extract(maka_content_text(a.body, a.body_encoding), '$.cleanup.kind') = 'confirmed'",
+            )?
             .query_row(params![&run_str, attempt.to_string()], |r| {
                 r.get::<_, String>(0)
             })
@@ -206,9 +218,8 @@ pub(crate) fn reclaim_on_termination(
 
     let mut total = reclaim_for_run(c, &run_str, keep_step.as_deref())?;
 
-    // If this terminated Run produced a newer proactive summary or compacted the session,
-    // older terminated Runs in the same namespace can never be selected by
-    // `previous_proactive_summary` (which picks ORDER BY admission_sequence DESC LIMIT 1).
+    // Only reclaim older Runs' proactive summaries when this Run actually produced a
+    // consumable replacement proactive summary or compacted the session.
     if keep_step.is_some() || compacted_in_run {
         let older_runs: Vec<String> = {
             let mut stmt = c.prepare_cached(
@@ -228,24 +239,30 @@ pub(crate) fn reclaim_on_termination(
 }
 
 pub(crate) fn migrate_reclaim_all_terminated(c: &Connection) -> Result<(), StoreError> {
-    // Preserve only the single latest valid proactive_summary step per (owner, session),
+    // Preserve only the single latest consumable proactive_summary step per (owner, session),
     // matching `sql_compaction::previous_proactive_summary`.
     let mut keep_by_run: HashMap<String, String> = HashMap::new();
     {
         let mut stmt = c.prepare(
-            "SELECT r.run, a.step
+            "SELECT r.run, aid.step
              FROM agent_runs r
-             JOIN agent_attempt_ids a ON a.run = r.run AND a.attempt = r.proactive_summary
+             JOIN agent_attempts a ON a.run = r.run AND a.key = r.proactive_summary
+             JOIN agent_attempt_ids aid ON aid.run = r.run AND aid.attempt = r.proactive_summary
              WHERE r.local = 1 AND r.cancelled_by_risk = 0
                AND r.proactive_summary IS NOT NULL
                AND json_extract(r.terminal, '$') IN ('completed', 'cancelled')
+               AND json_extract(a.body, '$.closed.outcome') = 'success'
+               AND json_extract(a.body, '$.cleanup.kind') = 'confirmed'
                AND r.admission_sequence = (
                    SELECT MAX(r2.admission_sequence)
                    FROM agent_runs r2
+                   JOIN agent_attempts a2 ON a2.run = r2.run AND a2.key = r2.proactive_summary
                    WHERE r2.owner = r.owner AND r2.session = r.session
                      AND r2.local = 1 AND r2.cancelled_by_risk = 0
                      AND r2.proactive_summary IS NOT NULL
                      AND json_extract(r2.terminal, '$') IN ('completed', 'cancelled')
+                     AND json_extract(a2.body, '$.closed.outcome') = 'success'
+                     AND json_extract(a2.body, '$.cleanup.kind') = 'confirmed'
                )",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;

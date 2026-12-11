@@ -807,6 +807,12 @@ impl SessionHistory {
     }
     /// Explicit repair on the original writer; canonical facts and pins remain.
     pub async fn rebuild(&self) -> Result<HistoryCut, StoreError> {
+        crate::cold_archive::ensure_thawed(
+            &self.data,
+            &self.namespace.owner,
+            &self.namespace.session,
+        )
+        .await?;
         self.data.write(Rebuild(self.clone())).await
     }
 }
