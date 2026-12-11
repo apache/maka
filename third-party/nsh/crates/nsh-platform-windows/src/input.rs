@@ -1456,7 +1456,43 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Mod
             }
         })
         .collect();
-    match nsh_core::input::context_menu_target(&hops) {
+    let target = nsh_core::input::context_menu_target(&hops);
+    if hit.item.is_none() && !matches!(target, Some(nsh_core::input::ContextMenuTarget::Dismiss(_)))
+    {
+        let has_links = views[0]
+            .state()
+            .text
+            .as_ref()
+            .is_some_and(|text| !text.text.links.is_empty());
+        if has_links {
+            let (lx, ly) = local(&views[0], x, y);
+            let span = {
+                let state = views[0].state();
+                crate::text::char_at(&state, lx, ly).and_then(|at| {
+                    state
+                        .text
+                        .as_ref()
+                        .and_then(|text| nsh_core::input::context_menu_link(&text.text.links, at))
+                })
+            };
+            if let Some(link) = span {
+                surface.chrome.context_area.replace(menu_area(&views[0]));
+                let event = nsh_core::ContextMenuEvent::new(
+                    point(Points(lx), Points(ly)),
+                    point(Points(x), Points(y)),
+                    modifiers.core(),
+                    Some(nsh_core::PointerType::Mouse),
+                );
+                surface.event(
+                    link.node,
+                    EventKind::ContextMenu,
+                    EventPayload::ContextMenu(event),
+                );
+                return true;
+            }
+        }
+    }
+    match target {
         Some(nsh_core::input::ContextMenuTarget::Listener(i)) => {
             let v = &views[i];
             surface.chrome.context_area.replace(menu_area(&views[0]));
@@ -5477,6 +5513,171 @@ mod tests {
         );
         surface.tick();
         assert_eq!(scroll.state().scroll.as_ref().unwrap().zoom, 2.0);
+    }
+
+    #[test]
+    fn right_click_on_inline_link_dispatches_to_link_span_and_respects_dismiss() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            AttributedText, EventMask, ResolvedTextStyle, TextEngine, TextLink, TextPosition,
+        };
+
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 300.0, 120.0);
+
+        {
+            let mut mounter = surface.mounter.borrow_mut();
+            mounter.apply(
+                &surface,
+                &nsh_core::MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::View,
+                },
+            );
+            mounter.apply(
+                &surface,
+                &nsh_core::MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            );
+            mounter.apply(
+                &surface,
+                &nsh_core::MountItem::Create {
+                    id: 20,
+                    kind: ViewKind::Text,
+                },
+            );
+            mounter.apply(
+                &surface,
+                &nsh_core::MountItem::Insert {
+                    parent: 2,
+                    child: 20,
+                    before: None,
+                },
+            );
+        }
+        let outer = surface.view(2).expect("mounted outer view");
+        outer.state_mut().frame = rect(0.0, 0.0, 300.0, 120.0);
+        outer.state_mut().events.set(EventKind::ContextMenu, true);
+        let text_view = surface.view(20).expect("mounted text view");
+        text_view.state_mut().frame = rect(0.0, 0.0, 300.0, 40.0);
+
+        let mut link_events = EventMask::default();
+        link_events.set(EventKind::ContextMenu, true);
+        let mut hover_only = EventMask::default();
+        hover_only.set(EventKind::MouseEnter, true);
+
+        let mut attributed = AttributedText::default();
+        attributed.push(
+            "Plain link end",
+            ResolvedTextStyle {
+                font_size: Points(14.0),
+                ..Default::default()
+            },
+        );
+        // Outer link spans "link" (6..10); inner hover-only span covers "in" (7..9).
+        attributed.links = vec![
+            TextLink {
+                start: 6,
+                end: 10,
+                node: 99,
+                events: link_events,
+                focus_stop: true,
+            },
+            TextLink {
+                start: 7,
+                end: 9,
+                node: 100,
+                events: hover_only,
+                focus_stop: false,
+            },
+        ];
+
+        let engine = crate::text::DWriteTextEngine::new(crate::text::ui_family());
+        let prepared = engine.prepare(&attributed);
+        let measured = engine.measure(&prepared, Some(Points(300.0)));
+        let layout = engine.layout(&prepared, measured);
+        let link_caret = engine
+            .caret_rect(
+                &layout,
+                TextPosition::new(7, nsh_core::Affinity::Downstream),
+            )
+            .expect("caret inside link");
+        let plain_caret = engine
+            .caret_rect(
+                &layout,
+                TextPosition::new(1, nsh_core::Affinity::Downstream),
+            )
+            .expect("caret inside plain text");
+
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &nsh_core::MountItem::Text {
+                id: 20,
+                text: Arc::new(attributed),
+                layout,
+                content: rect(0.0, 0.0, measured.width.0, measured.height.0),
+            },
+        );
+        let _ = text_view;
+
+        let link_x = link_caret.origin.x.0 + 1.0;
+        let link_y = link_caret.origin.y.0 + link_caret.size.height.0 * 0.5;
+        let plain_x = plain_caret.origin.x.0 + 1.0;
+        let plain_y = plain_caret.origin.y.0 + plain_caret.size.height.0 * 0.5;
+
+        // 1. Right-click inside the nested hover-only span dispatches to the enclosing link span (99).
+        assert!(context_menu(&surface, link_x, link_y, Modifiers::default()));
+        let events = surface.take_events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|(_, kind, _)| *kind == EventKind::ContextMenu)
+                .map(|(id, _, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![99],
+            "expected inline link span 99 to receive ContextMenu: {events:?}"
+        );
+
+        // 2. Right-click on plain text falls through to outer View (2).
+        assert!(context_menu(
+            &surface,
+            plain_x,
+            plain_y,
+            Modifiers::default()
+        ));
+        let events = surface.take_events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|(_, kind, _)| *kind == EventKind::ContextMenu)
+                .map(|(id, _, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![2],
+            "expected outer view 2 to receive ContextMenu on non-link text: {events:?}"
+        );
+
+        // 3. When root is watching PressOutside (an open overlay), right-clicking the link only dismisses it.
+        surface
+            .root
+            .state_mut()
+            .events
+            .set(EventKind::PressOutside, true);
+        assert!(context_menu(&surface, link_x, link_y, Modifiers::default()));
+        let events = surface.take_events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|(_, kind, _)| *kind == EventKind::ContextMenu)
+                .map(|(id, _, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![ROOT_ID],
+            "expected Dismiss on ROOT_ID while overlay watches PressOutside: {events:?}"
+        );
     }
 
     #[test]

@@ -3578,6 +3578,73 @@ fn no_items_leave_a_links_right_click_to_the_platform() {
 }
 
 #[component]
+fn NestedAndBlankLinkMenu() -> impl IntoElement {
+    let heard = signal(Vec::<String>::new());
+    let markdown = concat!(
+        "Visit [**bold** and `code` link](https://example.com/nested?a=1&b=2), ",
+        "[blank link](<>), and ",
+        "[![linked logo](https://example.com/logo.png)](https://example.com/home)."
+    );
+    let doc = text_view()
+        .markdown(markdown)
+        .context_menu(vec![
+            TextViewMenuItem::new("copySelection")
+                .with_label("Copy selection")
+                .link_only(),
+            TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK).with_label("Open link"),
+            TextViewMenuItem::new(TextViewMenuItem::COPY_LINK).with_label("Copy link"),
+        ])
+        .on_context_menu_select(move |e: &TextViewContextMenuSelectEvent| {
+            let line = format!("{} {}", e.id, e.url.as_deref().unwrap_or("-"));
+            heard.update(|h| h.push(line));
+        });
+    view()
+        .child(doc)
+        .child(text(move || format!("Heard: {}", heard.get().join(", "))))
+}
+
+#[test]
+fn link_context_menu_handles_nested_formatting_link_only_items_and_ignores_blank_hrefs() {
+    let mut app = desktop::<NestedAndBlankLinkMenu>();
+    app.wait_for("bold and code link").unwrap();
+
+    // Right-clicking a link containing nested strong/code spans offers link-only items and copies the URL.
+    app.right_click("bold and code link").unwrap();
+    assert_eq!(labels(&app), ["Copy selection", "Open link", "Copy link"]);
+    app.choose_menu_item("Copy link").unwrap();
+    app.wait_for("Heard: copyLink https://example.com/nested?a=1&b=2")
+        .unwrap();
+    assert_eq!(
+        app.screen().clipboard(),
+        Some("https://example.com/nested?a=1&b=2")
+    );
+
+    // Empty hrefs must not open a link context menu.
+    app.right_click("blank link").unwrap();
+    assert!(
+        app.menu().is_none(),
+        "empty href links must not open a link context menu"
+    );
+
+    // Plain text outside links must not be hijacked by link_only items.
+    app.right_click("text:/Visit bold and code link/").unwrap();
+    assert!(
+        app.menu().is_none(),
+        "link_only items must not intercept non-link text"
+    );
+
+    // Linked image exposes the link context menu too.
+    app.right_click("linked logo").unwrap();
+    assert_eq!(labels(&app), ["Copy selection", "Open link", "Copy link"]);
+    app.choose_menu_item("Copy link").unwrap();
+    app.wait_for(
+        "Heard: copyLink https://example.com/nested?a=1&b=2, copyLink https://example.com/home",
+    )
+    .unwrap();
+    assert_eq!(app.screen().clipboard(), Some("https://example.com/home"));
+}
+
+#[component]
 fn DeferredMixedList() -> impl IntoElement {
     let markdown = (0..350)
         .map(|i| {

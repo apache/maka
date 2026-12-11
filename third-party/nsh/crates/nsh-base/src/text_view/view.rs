@@ -275,6 +275,11 @@ pub struct TextViewMenuItem {
     /// What it shows; a built-in item has its own.
     #[prop(skip_none)]
     pub label: Option<SharedString>,
+    /// Show this item only when opening the menu over a link (never on plain
+    /// text outside links). Built-in `"openLink"` and `"copyLink"` are always
+    /// link-only.
+    #[prop(default)]
+    pub link_only: bool,
 }
 
 impl TextViewMenuItem {
@@ -290,6 +295,7 @@ impl TextViewMenuItem {
         Self {
             id: id.into(),
             label: None,
+            link_only: false,
         }
     }
 
@@ -299,9 +305,16 @@ impl TextViewMenuItem {
         self
     }
 
-    /// Whether it is one of the link's built-in items.
+    /// Restrict this item to link context menus so it never intercepts right
+    /// clicks on non-link text.
+    pub fn link_only(mut self) -> Self {
+        self.link_only = true;
+        self
+    }
+
+    /// Whether this item appears only when right-clicking a link.
     fn of_link(&self) -> bool {
-        self.id == Self::OPEN_LINK || self.id == Self::COPY_LINK
+        self.link_only || self.id == Self::OPEN_LINK || self.id == Self::COPY_LINK
     }
 }
 
@@ -763,12 +776,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         reported: reported.clone(),
         list_ref,
     });
-    let text_menu = context_menu(
-        &props.context_menu.get_untracked(),
-        None,
-        cx,
-        TextViewLinks::Report,
-    );
+    let text_menu = context_menu(props.context_menu, None, cx, TextViewLinks::Report);
     dynamic(move || {
         parsed.track_source();
         // User choices belong to the source, not to a recycled list cell.
@@ -1328,7 +1336,7 @@ struct Cx {
     link: std::cell::RefCell<Option<LinkTo>>,
     highlighter: Option<CodeHighlighter>,
     links: TextViewLinks,
-    context_menu: Vec<TextViewMenuItem>,
+    has_context_menu: bool,
     scope: Scope<TextViewEvent>,
 }
 
@@ -1365,7 +1373,7 @@ impl Cx {
             line: std::cell::Cell::new(BODY_SIZE * BODY_LINE),
             link: std::cell::RefCell::new(None),
             links: props.links.get(),
-            context_menu: props.context_menu.get(),
+            has_context_menu: !props.context_menu.get_untracked().is_empty(),
             scope,
         }
     }
@@ -1419,7 +1427,15 @@ impl Cx {
         &self,
         url: Option<SharedString>,
     ) -> Option<impl Fn(&ContextMenuEvent) + Clone + 'static> {
-        context_menu(&self.context_menu, url, self.scope, self.links)
+        if !self.has_context_menu {
+            return None;
+        }
+        if let Some(ref href) = url
+            && !has_link_url(href)
+        {
+            return None;
+        }
+        context_menu(self.props.context_menu, url, self.scope, self.links)
     }
 
     fn mark_press(&self, id: SharedString) -> impl Fn(&PressEvent) + Clone + 'static {
@@ -3706,6 +3722,9 @@ impl Cx {
                 HintAt::Link,
             ))
         });
+        let link_menu = link
+            .as_ref()
+            .and_then(|(url, _)| self.link_menu(Some(url.clone())));
         let press_link = link.map(|(url, _)| self.link_press(url, target));
         // In a link it is the link's; else a press reports the image.
         let press = move |e: &PressEvent| match &press_link {
@@ -3729,6 +3748,7 @@ impl Cx {
                             .element_ref(&target)
                             .label(SharedString::from(image.alt.clone()))
                             .on_press(press)
+                            .when_some(link_menu.clone(), |v, menu| v.on_context_menu(menu))
                     })
                     .child(el.w_full().when(!is_link, |el| {
                         el.label(SharedString::from(image.alt.clone()))
@@ -3738,6 +3758,7 @@ impl Cx {
             }
             return el
                 .label(SharedString::from(image.alt.clone()))
+                .when_some(link_menu, |el, menu| el.on_context_menu(menu))
                 .into_element();
         }
         // A source no image loads from (an email's `cid:` part the app
@@ -3820,6 +3841,7 @@ impl Cx {
                     .focusable(true)
                     .element_ref(&target)
                     .on_press(press)
+                    .when_some(link_menu.clone(), |el, menu| el.on_context_menu(menu))
                     .when_some(hint, |el, hint| el.tooltip(hint));
                 let alt = image.alt.clone();
                 return view()
@@ -3846,6 +3868,7 @@ impl Cx {
             .focusable(true)
             .element_ref(&target)
             .on_press(press)
+            .when_some(link_menu, |el, menu| el.on_context_menu(menu))
             .when_some(hint, |el, hint| el.tooltip(hint));
         let alt = image.alt.clone();
         view()
@@ -3921,24 +3944,39 @@ fn press_link(
     }
 }
 
-/// What a right click shows of `items`: over the link to `url`, every
+/// Only empty or whitespace-only hrefs omit the link context menu; scheme
+/// validation belongs to link opening (`open_url` / host routing), while
+/// copying a link only writes plain text.
+fn has_link_url(url: &str) -> bool {
+    !url.trim().is_empty()
+}
+
+/// What a right click shows of `items_prop`: over the link to `url`, every
 /// item; outside links, all but the link's. None when that is nothing, so
-/// the platform's own menu shows.
+/// the platform's own menu shows. Items are read untracked at click time so
+/// reactive label or selection changes never re-render the document.
 fn context_menu(
-    items: &[TextViewMenuItem],
+    items_prop: Prop<Vec<TextViewMenuItem>>,
     url: Option<SharedString>,
     scope: Scope<TextViewEvent>,
     links: TextViewLinks,
 ) -> Option<impl Fn(&ContextMenuEvent) + Clone + 'static> {
-    let items: Vec<TextViewMenuItem> = items
+    let has_any = items_prop
+        .get_untracked()
         .iter()
-        .filter(|item| url.is_some() || !item.of_link())
-        .cloned()
-        .collect();
-    if items.is_empty() {
+        .any(|item| url.is_some() || !item.of_link());
+    if !has_any {
         return None;
     }
     Some(move |e: &ContextMenuEvent| {
+        let items: Vec<TextViewMenuItem> = items_prop
+            .get_untracked()
+            .into_iter()
+            .filter(|item| url.is_some() || !item.of_link())
+            .collect();
+        if items.is_empty() {
+            return;
+        }
         let menu = items
             .iter()
             .map(|item| {
@@ -3946,10 +3984,10 @@ fn context_menu(
                 let url = url.clone();
                 let chosen = move || {
                     match (&*id, &url) {
-                        (TextViewMenuItem::OPEN_LINK, Some(url)) => {
+                        (TextViewMenuItem::OPEN_LINK, Some(url)) if has_link_url(url) => {
                             press_link(scope, links, url, Modifiers::default())
                         }
-                        (TextViewMenuItem::COPY_LINK, Some(url)) => {
+                        (TextViewMenuItem::COPY_LINK, Some(url)) if has_link_url(url) => {
                             drop(set_clipboard_text(url.to_string()))
                         }
                         _ => {}

@@ -26,6 +26,7 @@ import { SpecView, markdownExtensions } from './SpecView';
 import { ThemeCard } from './ThemeCard';
 import { botPartPrefix } from './botTranscriptCore';
 import type { BotTranscriptMessage } from './botTranscript';
+import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
 import { tr } from './locale';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
 import type { replyMetrics } from './replyDetails';
@@ -272,6 +273,10 @@ export function BotReply(props: {
                                   contentStyle={{ rowGap: 16 }}
                                   options={{ preserveLineBreaks: true }}
                                   labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
+                                  contextMenu={textViewLinkContextMenu({ selection })}
+                                  onContextMenuSelect={(event) =>
+                                    handleTextViewLinkContextMenuSelect(event, { selection })
+                                  }
                                   onScrollIntent={props.userScroll}
                                   onLinkPress={(event) => {
                                     const target = event.target;

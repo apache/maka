@@ -18,7 +18,7 @@
  */
 
 import { formatCount } from './numberFormat';
-import { Clipboard, cleanup, computed, effect, Scroll, signal, Text, untracked, View } from 'nsh';
+import { cleanup, computed, effect, Scroll, signal, Text, untracked, View } from 'nsh';
 import { Popover } from 'nsh/base';
 
 import type {
@@ -26,12 +26,12 @@ import type {
   WorkspaceSourceItem,
 } from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import { type AnswerSource, AnswerSourceList } from './AnswerSources';
-import { toast } from './toastStore';
 import { useHost } from './host';
 import { accessibleLinkNames, inspectorAttachmentKinds, type SessionLink } from './sessionLinks';
 import { Icon } from './Icon';
+import { copyLinkToClipboard, LinkContextMenu } from './LinkContextMenu';
 import { tr } from './locale';
-import { createText, errorText, renderText } from './text';
+import { createText, errorText } from './text';
 import {
   basenameLabel,
   type GitHubPullSummary,
@@ -284,17 +284,8 @@ export function SessionInspector(props: {
                   const kind = attachmentKind(link);
                   const name = () => link().label || link().target;
                   const accessibleName = () => accessibleNames().get(link().key) || name();
-                  const copy = async () => {
-                    try {
-                      await Clipboard.writeText(link().target);
-                      toast.show({ id: 'session-link.copy', message: tr('Copied') });
-                    } catch (reason) {
-                      toast.show({
-                        id: 'session-link.copy',
-                        tone: 'danger',
-                        message: renderText(errorText(reason, 'Could not copy to the clipboard.')),
-                      });
-                    }
+                  const copy = () => {
+                    void copyLinkToClipboard(link().target);
                   };
                   return (
                     <View
@@ -308,14 +299,10 @@ export function SessionInspector(props: {
                         height: linkRowHeight,
                       }}
                     >
-                      <Button
-                        ref={(node) => {
-                          ref = node;
-                        }}
-                        role="link"
-                        accessibilityLabel={accessibleName() + ', ' + tr(kind())}
-                        tooltip={textTooltip(() => link().target)}
-                        onPress={() =>
+                      <LinkContextMenu
+                        style={{ flex: 1, minWidth: 0 }}
+                        url={() => link().target}
+                        onOpen={() =>
                           void props.openSessionLink(
                             link().target,
                             () => {
@@ -326,39 +313,60 @@ export function SessionInspector(props: {
                             link().sessionId,
                           )
                         }
-                        style={{
-                          ...menuRowStyle(),
-                          flex: 1,
-                          minWidth: 0,
-                          minHeight: linkRowHeight,
-                          paddingVertical: 0,
-                          alignItems: 'baseline',
-                        }}
-                        focusStyle={quietFocusStyle()}
-                      >
-                        <Text
-                          style={[
-                            {
-                              ...captionTextStyle,
-                              flex: 1,
+                        trigger={
+                          <Button
+                            ref={(node) => {
+                              ref = node;
+                            }}
+                            role="link"
+                            accessibilityLabel={accessibleName() + ', ' + tr(kind())}
+                            tooltip={textTooltip(() => link().target)}
+                            onPress={() =>
+                              void props.openSessionLink(
+                                link().target,
+                                () => {
+                                  if (!ref) return false;
+                                  ref.focus();
+                                  return true;
+                                },
+                                link().sessionId,
+                              )
+                            }
+                            style={{
+                              ...menuRowStyle(),
+                              width: '100%',
                               minWidth: 0,
-                              color: C.accentText,
-                            },
-                            { numberOfLines: 1, textOverflow: 'ellipsis' },
-                          ]}
-                        >
-                          {name()}
-                        </Text>
-                        <Text
-                          style={{
-                            ...menuDetailTextStyle,
-                            flexShrink: 0,
-                            color: C.secondary,
-                          }}
-                        >
-                          {tr(kind())}
-                        </Text>
-                      </Button>
+                              minHeight: linkRowHeight,
+                              paddingVertical: 0,
+                              alignItems: 'baseline',
+                            }}
+                            focusStyle={quietFocusStyle()}
+                          >
+                            <Text
+                              style={[
+                                {
+                                  ...captionTextStyle,
+                                  flex: 1,
+                                  minWidth: 0,
+                                  color: C.accentText,
+                                },
+                                { numberOfLines: 1, textOverflow: 'ellipsis' },
+                              ]}
+                            >
+                              {name()}
+                            </Text>
+                            <Text
+                              style={{
+                                ...menuDetailTextStyle,
+                                flexShrink: 0,
+                                color: C.secondary,
+                              }}
+                            >
+                              {tr(kind())}
+                            </Text>
+                          </Button>
+                        }
+                      />
                       <View style={{ opacity: hovered() || focused() ? 1 : 0 }}>
                         <IconButton
                           compact

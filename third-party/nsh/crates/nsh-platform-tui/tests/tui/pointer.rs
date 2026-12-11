@@ -1170,3 +1170,95 @@ fn a_clip_path_hides_its_cells_and_passes_their_clicks_through() {
     view.handle(mouse(MouseKind::Up(Left), 15, 0));
     draw_until(&mut view, &mut terminal, &rx, "pressed:clipped");
 }
+
+#[test]
+fn right_click_on_inline_link_and_linked_image_opens_link_context_menu() {
+    use nsh_core::clipboard::{ClipboardBackend, MemoryClipboard};
+    use nsh_platform_tui::{
+        AppOptions, AppView,
+        MouseButton::{Left, Right},
+    };
+    use std::sync::Arc;
+
+    let clipboard = Arc::new(MemoryClipboard::default());
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut options = AppOptions::default();
+    options.clipboard = Some(clipboard.clone());
+    options.cache = nsh_platform_tui::CacheOptions::off();
+    options.wake = Some(Arc::new(move || {
+        let _ = tx.send(());
+    }));
+    let mut view = AppView::new(options);
+
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, View, Text } from "nsh";
+        import { TextView } from "nsh/base";
+        const outer = signal(0);
+        const picked = signal("none");
+        mount(() => (
+            <View onContextMenu={() => outer.set(outer() + 1)}>
+                <TextView
+                    markdown={"Plain [**Guide** `docs`](https://example.com/tui-link) end\n\n[![Logo](https://example.com/logo.png)](https://example.com/tui-image)"}
+                    renderImage={(image) => <View><Text>{image.alt}</Text></View>}
+                    onContextMenuSelect={(e) => picked.set(`${e.id}:${e.url ?? "-"}`)}
+                />
+                <Text>outer:{outer()}|picked:{picked()}</Text>
+            </View>
+        ));
+    "#,
+        &[],
+    )
+    .unwrap();
+
+    let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "outer:0|picked:none");
+
+    // 1. Right-click inside nested bold formatting of an inline link -> link popup menu wins.
+    let (gx, gy) = word_at(&terminal, "Guide");
+    view.handle(mouse(MouseKind::Down(Right), gx, gy));
+    draw_until(&mut view, &mut terminal, &rx, "Copy Link");
+    let (cx, cy) = word_at(&terminal, "Copy Link");
+    view.handle(mouse(MouseKind::Down(Left), cx, cy));
+    view.handle(mouse(MouseKind::Up(Left), cx, cy));
+    draw_until(
+        &mut view,
+        &mut terminal,
+        &rx,
+        "outer:0|picked:copyLink:https://example.com/tui-link",
+    );
+    assert_eq!(
+        clipboard.text().as_deref(),
+        Some("https://example.com/tui-link")
+    );
+
+    // 2. Right-click on a linked image -> link popup menu opens and copies its URL.
+    let (lx, ly) = word_at(&terminal, "Logo");
+    view.handle(mouse(MouseKind::Down(Right), lx, ly));
+    draw_until(&mut view, &mut terminal, &rx, "Copy Link");
+    let (cx2, cy2) = word_at(&terminal, "Copy Link");
+    view.handle(mouse(MouseKind::Down(Left), cx2, cy2));
+    view.handle(mouse(MouseKind::Up(Left), cx2, cy2));
+    draw_until(
+        &mut view,
+        &mut terminal,
+        &rx,
+        "outer:0|picked:copyLink:https://example.com/tui-image",
+    );
+    assert_eq!(
+        clipboard.text().as_deref(),
+        Some("https://example.com/tui-image")
+    );
+
+    // 3. Right-click on plain non-link text -> falls through to outer View's onContextMenu.
+    let (px, py) = word_at(&terminal, "Plain");
+    view.handle(mouse(MouseKind::Down(Right), px, py));
+    draw_until(
+        &mut view,
+        &mut terminal,
+        &rx,
+        "outer:1|picked:copyLink:https://example.com/tui-image",
+    );
+}
