@@ -1685,6 +1685,9 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     "agent_memory_run_termination",
                     "agent_usage_call_session_time",
                 ] {
+                    if dropped == "agent_session_history_run_fk" && versions.contains(&93) {
+                        continue;
+                    }
                     let present: bool = conn
                         .query_row(
                             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
@@ -1789,6 +1792,9 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     "agent_facts_diagnostics_tail",
                     "agent_session_history_session",
                 ] {
+                    if dropped == "agent_session_history_session" && versions.contains(&93) {
+                        continue;
+                    }
                     let exists: bool = conn
                         .query_row(
                             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?)",
@@ -1835,6 +1841,25 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     bad_usage_origins, 0,
                     "v90 agent_usage_calls.origin_json decode invariant violated on {rel}"
                 );
+            }
+            if has_runs > 0 && versions.contains(&93) {
+                for (index_name, expected_col) in [
+                    ("agent_session_history_session", "namespace_id"),
+                    ("agent_session_history_run_fk", "run"),
+                ] {
+                    let cols: Vec<String> = conn
+                        .prepare(&format!("PRAGMA index_info('{index_name}')"))
+                        .unwrap()
+                        .query_map([], |row| row.get::<_, String>(2))
+                        .unwrap()
+                        .collect::<Result<_, _>>()
+                        .unwrap();
+                    assert_eq!(
+                        cols,
+                        vec![expected_col.to_string()],
+                        "v93 must restore {index_name}({expected_col}) on {rel}"
+                    );
+                }
             }
             if has_runs > 0 && versions.contains(&92) {
                 let has_archives_table: bool = conn
