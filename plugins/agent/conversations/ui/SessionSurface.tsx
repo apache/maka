@@ -55,6 +55,8 @@ import {
   SideReactions,
 } from '../../../../products/maka/workbench/app/SideQuestionCard';
 import {
+  interleavePeerGroups,
+  matchesBotMentionQuery,
   sessionInvocation,
   stripSessionReference,
 } from '../../composer/ui/composerCompletionSyntax';
@@ -63,7 +65,10 @@ import { ComputerStageView } from './ComputerStageView';
 import { createComputerStage, type ComputerSnapshot } from './computerStageController';
 import type { ComputerFrameSource } from './computerFrames';
 import type { UiSubscription } from '../../../../packages/plugin-sdk/src/workbench.js';
-import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
+import {
+  hasComposerContent,
+  type ComposerSessionCandidate,
+} from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { StageFloatingComposer } from '../../../../products/maka/workbench/app/StageFloatingComposer';
 import { ComposerUsageLimits } from '../../../../products/maka/workbench/app/ComposerUsageLimits';
 import type { WorkspacePullRequestTarget } from '../../../../packages/plugin-sdk/src/workspace-view.js';
@@ -216,6 +221,7 @@ import {
 import { workspaceSessions } from '../../../../products/maka/workbench/app/sessionNesting';
 import { sidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
 import { Automations } from '../../../../products/maka/workbench/app/Automations';
+import { ComputerSwitcher } from '../../../../products/maka/workbench/app/ComputerFilterPopover';
 import { isCompactViewport } from '../../../../products/maka/workbench/app/Workbench';
 import {
   WorkspaceBrowser,
@@ -719,7 +725,12 @@ export function createConversationUi(
   const composerSession = computed(() => {
     const owner = handle();
     return owner && owner.sessionId === selected()
-      ? projectComposerSession(owner, host, () => shell()?.roomDirectory)
+      ? projectComposerSession(
+          owner,
+          host,
+          () => shell()?.roomDirectory,
+          () => botSession() ?? null,
+        )
       : null;
   });
   let compactInput: InputRef | undefined;
@@ -1175,7 +1186,10 @@ export function createConversationUi(
   const automationsOpen = () => !side && automationsView() !== null;
   let automationsLeaveGuard: ((after: () => void, onCancel?: () => void) => boolean) | null = null;
   const closeAutomations = () => {
-    if (automationsView() !== null) automationsView.set(null);
+    if (automationsView() !== null) {
+      automationsView.set(null);
+      effectiveFleet()?.closeAutomations?.();
+    }
   };
   const withAutomationsLeave = (after: () => void): boolean => {
     if (automationsOpen() && automationsLeaveGuard) {
@@ -1521,6 +1535,7 @@ export function createConversationUi(
         host,
         { kind: 'draft', workspace },
         () => shell()?.roomDirectory,
+        () => botSession() ?? null,
       ),
       draft: pendingText,
       workspace: pendingWorkspaceLabel,
@@ -2168,6 +2183,10 @@ export function createConversationUi(
   const commandBot = (context: ActionContext) => {
     const sessionId = context.sessionId;
     if (!closeCommand(context)) return;
+    if (!side && effectiveFleet()?.openBotOn) {
+      effectiveFleet()!.openBotOn!();
+      return;
+    }
     withAutomationsLeave(() => {
       if (!alive) return;
       closeAutomations();
@@ -2958,18 +2977,27 @@ export function createConversationUi(
       if (ready && alive) open(build());
     });
   };
-  const openAutomations = (sessionFilter: string | null = null) => {
+  const openOwnAutomations = (sessionFilter: string | null = null) => {
     if (side) return;
     const current = overlay();
     if (current?.kind === 'sessions') closeOverlay(current.instance);
+    if (automationsOpen()) {
+      if ((automationsView()?.sessionId ?? null) === sessionFilter) return;
+      withAutomationsLeave(() => automationsView.set({ sessionId: sessionFilter }));
+      return;
+    }
+    automationsView.set({ sessionId: sessionFilter });
+  };
+  const openAutomations = (sessionFilter: string | null = null) => {
+    if (side) return;
+    const fleet = effectiveFleet();
+    if (fleet?.openAutomationsOn) {
+      fleet.openAutomationsOn(host.rootId, sessionFilter);
+      return;
+    }
     void ensureLocalSurface().then((ready) => {
       if (!ready || !alive) return;
-      if (automationsOpen()) {
-        if ((automationsView()?.sessionId ?? null) === sessionFilter) return;
-        withAutomationsLeave(() => automationsView.set({ sessionId: sessionFilter }));
-        return;
-      }
-      automationsView.set({ sessionId: sessionFilter });
+      openOwnAutomations(sessionFilter);
     });
   };
   let automationsLastSelected = selected();
@@ -2977,7 +3005,7 @@ export function createConversationUi(
     const next = selected();
     if (next !== automationsLastSelected) {
       automationsLastSelected = next;
-      automationsView.set(null);
+      closeAutomations();
     }
   });
   const commitSelectBrowsed = async (
@@ -3606,6 +3634,13 @@ export function createConversationUi(
       if (result.created) await browsing.refresh();
       return result.sessionId;
     },
+    openAutomations(sessionFilter = null) {
+      openOwnAutomations(sessionFilter);
+    },
+    closeAutomations() {
+      if (automationsView() !== null) automationsView.set(null);
+    },
+    automationsOpen,
     async leave() {
       if (
         (pendingSending() && pendingHandoff() === null) ||
@@ -4201,6 +4236,85 @@ export function createConversationUi(
                   <Conversation
                     chooseModel={() => open({ kind: 'models', sessionId: id() })}
                     openAutomations={side ? undefined : (sessionId) => openAutomations(sessionId)}
+                    botHeaderSlot={
+                      side || input.compact !== undefined
+                        ? undefined
+                        : () => {
+                            const fleet = effectiveFleet();
+                            if (
+                              !isBotSession() ||
+                              !fleet?.openBotOn ||
+                              (fleet.roots().length <= 1 && fleet.wslEnvs().length === 0)
+                            ) {
+                              return undefined;
+                            }
+                            return (
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: 8,
+                                  minWidth: 0,
+                                }}
+                              >
+                                <Text
+                                  style={[
+                                    {
+                                      color: C.text,
+                                      flexShrink: 1,
+                                      minWidth: 0,
+                                      fontWeight:
+                                        platform.idiom === 'terminal'
+                                          ? fontWeights.medium
+                                          : fontWeights.semibold,
+                                    },
+                                    { numberOfLines: 1, textOverflow: 'ellipsis' },
+                                  ]}
+                                >
+                                  {tr('Maka Bot')}
+                                </Text>
+                                <ComputerSwitcher
+                                  title={tr('Maka Bot')}
+                                  testID="bot-computer-switcher"
+                                  roots={() => effectiveFleet()?.roots() ?? []}
+                                  wslEnvs={() => effectiveFleet()?.wslEnvs() ?? []}
+                                  activeRootId={() => host.rootId}
+                                  activatingDistro={() =>
+                                    effectiveFleet()?.activatingBotWsl?.() ?? null
+                                  }
+                                  onSelectRoot={(nextRootId) =>
+                                    effectiveFleet()?.openBotOn?.(nextRootId)
+                                  }
+                                  onActivateWsl={(distro) =>
+                                    effectiveFleet()?.activateWslForBot?.(distro)
+                                  }
+                                  badgeForRoot={(candidateRootId) => {
+                                    const currentFleet = effectiveFleet();
+                                    if (!currentFleet) return null;
+                                    if (candidateRootId === host.rootId) {
+                                      if (unreadSummary().bot !== null) return 'unread';
+                                      return botWorkers
+                                        .sessions()
+                                        .some((s) => !s.archived && s.activity !== 'idle')
+                                        ? 'active'
+                                        : null;
+                                    }
+                                    const bot = currentFleet.catalog
+                                      .botStates()
+                                      .get(candidateRootId);
+                                    if (!bot) return null;
+                                    if (bot.unread) return 'unread';
+                                    return bot.workers.some(
+                                      (s) => !s.archived && s.activity !== 'idle',
+                                    )
+                                      ? 'active'
+                                      : null;
+                                  }}
+                                />
+                              </View>
+                            );
+                          }
+                    }
                     compact={input.compact !== undefined}
                     side={input.compact?.side !== undefined}
                     onTurnNavActive={(active) => transcriptNavActive.set(active)}
@@ -4651,6 +4765,58 @@ export function createConversationUi(
                   withAutomationsLeave(() => automationsView.set({ sessionId: null }))
                 }
                 browserHeader={() => browserHeader(selected())}
+                titleSlot={() => {
+                  const fleet = effectiveFleet();
+                  if (
+                    !fleet?.openAutomationsOn ||
+                    (fleet.roots().length <= 1 && fleet.wslEnvs().length === 0)
+                  ) {
+                    return undefined;
+                  }
+                  return (
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 8,
+                        minWidth: 0,
+                      }}
+                    >
+                      <Text
+                        style={[
+                          {
+                            color: C.text,
+                            flexShrink: 1,
+                            minWidth: 0,
+                            fontWeight:
+                              platform.idiom === 'terminal'
+                                ? fontWeights.medium
+                                : fontWeights.semibold,
+                          },
+                          { numberOfLines: 1, textOverflow: 'ellipsis' },
+                        ]}
+                      >
+                        {tr('Automations')}
+                      </Text>
+                      <ComputerSwitcher
+                        title={tr('Automations')}
+                        testID="automations-computer-switcher"
+                        roots={() => effectiveFleet()?.roots() ?? []}
+                        wslEnvs={() => effectiveFleet()?.wslEnvs() ?? []}
+                        activeRootId={() => host.rootId}
+                        activatingDistro={() =>
+                          effectiveFleet()?.activatingAutomationsWsl?.() ?? null
+                        }
+                        onSelectRoot={(nextRootId) =>
+                          effectiveFleet()?.openAutomationsOn?.(nextRootId, null)
+                        }
+                        onActivateWsl={(distro) =>
+                          effectiveFleet()?.activateWslForAutomations?.(distro)
+                        }
+                      />
+                    </View>
+                  );
+                }}
                 commands={() => invokeOwn('commands')}
                 registerLeaveGuard={(guard) => {
                   automationsLeaveGuard = guard;
@@ -4962,7 +5128,28 @@ function projectComposerCompletion(
   host: Host,
   target: AgentCompletionTarget,
   roomDirectory?: () => ConversationShell['roomDirectory'] | undefined,
+  currentBotSessionId?: () => string | null,
 ): ComposerCompletionSource {
+  const placeholderBotCandidate = (options: {
+    id: string;
+    rootId?: string;
+    rootName?: string;
+    resolveSessionId?: () => Promise<string | null>;
+  }): ComposerSessionCandidate =>
+    ({
+      id: options.id,
+      kind: 'agent',
+      title: tr('Maka Bot'),
+      updatedAt: 0,
+      pinned: false,
+      activity: 'idle',
+      workspace: { path: '' },
+      ...(options.rootId ? { rootId: options.rootId } : {}),
+      ...(options.rootName ? { rootName: options.rootName } : {}),
+      isBot: true,
+      ...(options.resolveSessionId ? { resolveSessionId: options.resolveSessionId } : {}),
+    }) as ComposerSessionCandidate;
+
   return {
     files:
       target.kind === 'draft' && target.workspace === null
@@ -4975,32 +5162,80 @@ function projectComposerCompletion(
             }),
     async sessions(query) {
       const directory = roomDirectory?.();
-      const currentRootId = directory?.rootId();
-      const peerRoots = directory
-        ? directory
-            .roots()
-            .filter(
-              (root) =>
-                root.rootId !== currentRootId && root.connected && root.endpoints.includes('agent'),
-            )
-        : [];
+      const currentRootId = host.rootId || directory?.rootId();
+      const allRoots = directory?.roots() ?? [];
+      const currentRoot = currentRootId
+        ? allRoots.find((root) => root.rootId === currentRootId)
+        : undefined;
+      const peerRoots = allRoots.filter(
+        (root) =>
+          root.rootId !== currentRootId && root.connected && root.endpoints.includes('agent'),
+      );
+      const ownBotId =
+        currentBotSessionId?.() ??
+        (currentRootId ? (directory?.botSessionId?.(currentRootId) ?? null) : null);
+      const botCandidates: ComposerSessionCandidate[] = [];
+      const ownComputerLabel = peerRoots.length > 0 ? currentRoot?.name : undefined;
+      if (
+        (ownBotId || (currentRootId && directory?.openBot)) &&
+        matchesBotMentionQuery(query, ownComputerLabel)
+      ) {
+        botCandidates.push(
+          placeholderBotCandidate({
+            id: ownBotId ?? '',
+            rootName: ownComputerLabel,
+            resolveSessionId:
+              ownBotId || !currentRootId || !directory?.openBot
+                ? undefined
+                : () => directory.openBot!(currentRootId),
+          }),
+        );
+      }
+      const peerBotIds = new Map<string, string>();
+      for (const root of peerRoots) {
+        const peerBotId = directory?.botSessionId?.(root.rootId) ?? null;
+        if (peerBotId) peerBotIds.set(root.rootId, peerBotId);
+        if ((peerBotId || directory?.openBot) && matchesBotMentionQuery(query, root.name)) {
+          botCandidates.push(
+            placeholderBotCandidate({
+              id: peerBotId ?? '',
+              rootId: root.rootId,
+              rootName: root.name,
+              resolveSessionId:
+                peerBotId || !directory?.openBot
+                  ? undefined
+                  : () => directory.openBot!(root.rootId),
+            }),
+          );
+        }
+      }
       const [rooms, conversations, ...peerLists] = await Promise.all([
         searchSessions(host, 'room', query),
         searchSessions(host, 'agent', query),
         ...peerRoots.map(async (root) => {
           try {
             const found = await directory!.searchAgents(root.rootId, query);
-            return found.map((session) => ({
-              ...session,
-              rootId: root.rootId,
-              rootName: root.name,
-            }));
+            const peerBotId = peerBotIds.get(root.rootId) ?? null;
+            return found
+              .filter((session) => session.id !== peerBotId)
+              .map((session) => ({
+                ...session,
+                rootId: root.rootId,
+                rootName: root.name,
+              }));
           } catch {
             return [];
           }
         }),
       ]);
-      return [...rooms, ...conversations, ...peerLists.flat()];
+      const filteredLocalConversations = ownBotId
+        ? conversations.filter((session) => session.id !== ownBotId)
+        : conversations;
+      const mergedConversations = interleavePeerGroups(
+        [filteredLocalConversations, ...peerLists],
+        12,
+      );
+      return [...botCandidates, ...rooms, ...mergedConversations];
     },
     async notes(query) {
       try {
@@ -5044,6 +5279,7 @@ function projectComposerSession(
   owner: ConversationHandle,
   host: Host,
   roomDirectory?: () => ConversationShell['roomDirectory'] | undefined,
+  currentBotSessionId?: () => string | null,
 ): ComposerSession<JSX.Element> {
   return {
     sessionId: owner.sessionId,
@@ -5058,6 +5294,7 @@ function projectComposerSession(
       host,
       { kind: 'session', sessionId: owner.sessionId },
       roomDirectory,
+      currentBotSessionId,
     ),
     checklist: {
       read: (offset, limit) =>

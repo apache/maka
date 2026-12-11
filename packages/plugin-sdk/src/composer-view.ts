@@ -234,6 +234,8 @@ export interface ComposerNoteCandidate {
 export type ComposerSessionCandidate = AgentSession & {
   readonly rootId?: string;
   readonly rootName?: string;
+  readonly isBot?: boolean;
+  readonly resolveSessionId?: () => Promise<string | null>;
 };
 
 export interface ComposerCompletionSource {

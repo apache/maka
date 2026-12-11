@@ -65,6 +65,14 @@ export type WorkspaceBrowserFleet = {
   openRemoteSettings(): void;
   openSettingsOn?(root: RootInfo): void;
   openRoomsOn?(root: RootInfo): void;
+  openBotOn?(rootId?: string | null): void;
+  activateWslForBot?(distro: string): void;
+  activatingBotWsl?(): string | null;
+  openAutomationsOn?(rootId?: string | null, sessionFilter?: string | null): void;
+  activateWslForAutomations?(distro: string): void;
+  activatingAutomationsWsl?(): string | null;
+  automationsActive?(): boolean;
+  closeAutomations?(): void;
   openOfflineMirror(root: RootInfo): void;
   searchAcrossComputers?(): void;
   onRemoteSessionRemoved?(ref: ScopedSessionRef): void;
@@ -583,13 +591,16 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
   );
 }
 
-export function SettingsComputerSwitcher(props: {
+export function ComputerSwitcher(props: {
+  title: string;
+  testID?: string;
   roots: () => readonly RootInfo[];
   wslEnvs: () => readonly WslEnvironmentInfo[];
   activeRootId: () => string | null;
   activatingDistro: () => string | null;
   onSelectRoot: (rootId: string) => void;
   onActivateWsl: (distro: string) => void;
+  badgeForRoot?: (rootId: string) => 'unread' | 'active' | null;
 }) {
   const open = signal(false);
 
@@ -655,14 +666,14 @@ export function SettingsComputerSwitcher(props: {
       }}
       trigger={
         <Button
-          testID="settings-computer-switcher"
+          testID={props.testID ?? 'computer-switcher'}
           accessibilityLabel={tr('{title} on {computer}', {
-            title: tr('Settings'),
+            title: props.title,
             computer: activeLabel(),
           })}
           tooltip={textTooltip(() =>
             tr('{title} on {computer}', {
-              title: tr('Settings'),
+              title: props.title,
               computer: activeLabel(),
             }),
           )}
@@ -833,6 +844,24 @@ export function SettingsComputerSwitcher(props: {
                   {statusLabel()}
                 </Text>
               </If>
+              <If
+                when={
+                  statusLabel() === null &&
+                  !isSelected() &&
+                  props.badgeForRoot?.(root().rootId) != null
+                }
+              >
+                <View
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: 3,
+                    flexShrink: 0,
+                    backgroundColor:
+                      props.badgeForRoot?.(root().rootId) === 'unread' ? C.accent : C.secondary,
+                  }}
+                />
+              </If>
               <If when={isSelected()}>
                 <Icon name="check" size={14} color={C.accentText} />
               </If>
@@ -842,4 +871,15 @@ export function SettingsComputerSwitcher(props: {
       </Each>
     </Popover>
   );
+}
+
+export function SettingsComputerSwitcher(props: {
+  roots: () => readonly RootInfo[];
+  wslEnvs: () => readonly WslEnvironmentInfo[];
+  activeRootId: () => string | null;
+  activatingDistro: () => string | null;
+  onSelectRoot: (rootId: string) => void;
+  onActivateWsl: (distro: string) => void;
+}) {
+  return <ComputerSwitcher {...props} title={tr('Settings')} testID="settings-computer-switcher" />;
 }

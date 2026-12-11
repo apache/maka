@@ -204,16 +204,50 @@ export function noteInvocation(note: { id: string; title: string; uri?: string }
 
 /** A session reference retains its title and stable ID in the message text. */
 export function sessionInvocation(
-  session: Pick<AgentSession, 'id' | 'title' | 'kind'> & { readonly rootId?: string },
+  session: Pick<AgentSession, 'id' | 'title' | 'kind'> & {
+    readonly rootId?: string;
+    readonly rootName?: string;
+    readonly isBot?: boolean;
+  },
 ): string {
-  const label = (session.title || session.id)
-    .replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ')
-    .replace(/[\\\]/]/g, '\\$&');
+  const baseTitle = session.title || (session.isBot ? 'Maka Bot' : session.id);
+  const displayTitle =
+    session.isBot && session.rootId && session.rootName
+      ? `${baseTitle} (${session.rootName})`
+      : baseTitle;
+  const label = displayTitle.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ').replace(/[\\\]/]/g, '\\$&');
   const marker = session.kind === 'room' ? '#' : '@';
   const target = session.rootId
     ? `maka://root/${session.rootId}/session/${session.id}`
     : `maka://session/${session.id}`;
   return `[${marker}${label}](${target})`;
+}
+
+export function matchesBotMentionQuery(rawQuery: string, computerName?: string): boolean {
+  const query = rawQuery.trim().toLowerCase();
+  if (!query) return true;
+  if ('maka bot'.includes(query)) return true;
+  if (computerName && computerName.toLowerCase().includes(query)) return true;
+  return Boolean(computerName && `maka bot ${computerName}`.toLowerCase().includes(query));
+}
+
+export function interleavePeerGroups<T>(groups: readonly (readonly T[])[], limit: number): T[] {
+  const out: T[] = [];
+  const cursors = groups.map(() => 0);
+  while (out.length < limit) {
+    let advanced = false;
+    for (let i = 0; i < groups.length && out.length < limit; i += 1) {
+      const group = groups[i]!;
+      const index = cursors[i]!;
+      if (index < group.length) {
+        out.push(group[index]!);
+        cursors[i] = index + 1;
+        advanced = true;
+      }
+    }
+    if (!advanced) break;
+  }
+  return out;
 }
 
 /**

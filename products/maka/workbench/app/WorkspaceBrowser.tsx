@@ -90,9 +90,13 @@ import { ComputerFilterPopover, type WorkspaceBrowserFleet } from './ComputerFil
 import { scopeRoot } from './rootClient';
 import {
   buildSessionSubtitle,
+  collectMultiComputerBotWorkers,
+  hasAnyBotUnread,
+  isAnyBotSelected,
   isRemoteRowKey,
   mergeMultiComputerSidebar,
   remoteRowKey,
+  type MultiComputerBotWorker,
   type UnifiedSessionEntry,
   type UnifiedSidebarGroup,
 } from './sidebarMultiComputer';
@@ -364,11 +368,19 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     color: selected && platform.idiom !== 'terminal' ? C.text : navText(),
     fontWeight: selected && platform.idiom !== 'terminal' ? fontWeights.medium : undefined,
   });
-  const automationsSelected = () => Boolean(props.automationsActive?.());
-  const botSelected = () =>
-    !automationsSelected() &&
-    props.botSession?.() != null &&
-    props.selected() === props.botSession?.();
+  const automationsSelected = () =>
+    Boolean(props.fleet?.automationsActive?.() || props.automationsActive?.());
+  const botSelected = () => {
+    const fleet = props.fleet;
+    return isAnyBotSelected({
+      automationsActive: automationsSelected(),
+      localRootId: fleet?.localRootId ?? null,
+      localBotSessionId: props.botSession?.() ?? null,
+      localSelectedId: props.selected(),
+      selectedRef: fleet?.selectedRef() ?? null,
+      botStates: fleet?.catalog.botStates() ?? new Map(),
+    });
+  };
   // Desktop rows hold one line; the terminal's also name the workspace.
   const rowHeight = () => (compact() ? 32 : platform.idiom === 'terminal' ? 48 : 36);
   const navigationRowHeight = () => (platform.idiom === 'terminal' && !compact() ? 40 : 32);
@@ -423,23 +435,86 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     }
     return ids;
   });
-  // Running and waiting first-hand work of the Bot, waiting first; the open
-  // one stays while it is open. The rest are on the Bot's page.
-  const activeBotWorkers = computed(() => {
-    if (platform.idiom === 'terminal') return [];
-    const selected = props.selected();
-    return (props.botWorkers?.() ?? [])
-      .filter(
-        (session) => !session.archived && (session.activity !== 'idle' || session.id === selected),
-      )
-      .sort(
-        (a, b) =>
-          Number(b.activity === 'waiting') - Number(a.activity === 'waiting') ||
-          b.updatedAt - a.updatedAt,
-      );
+  const botUnread = computed(() => {
+    const fleet = props.fleet;
+    const localBotUnread = unreadSummary().bot !== null;
+    if (!fleet) return localBotUnread;
+    return hasAnyBotUnread({
+      localRootId: fleet.localRootId,
+      localBotUnread,
+      roots: fleet.roots(),
+      botStates: fleet.catalog.botStates(),
+      computerFilter: fleet.computerFilter(),
+    });
   });
-  const shownBotWorkers = () => activeBotWorkers().slice(0, botWorkerCap);
-  const moreBotWorkers = () => Math.max(0, activeBotWorkers().length - botWorkerCap);
+  // Running and waiting first-hand work of the Bot across connected computers, waiting first;
+  // the open one stays while it is open. The rest are on each Bot's page.
+  const botWorkersSummary = computed<{
+    visible: MultiComputerBotWorker[];
+    overflowCount: number;
+  }>(() => {
+    if (platform.idiom === 'terminal') return { visible: [], overflowCount: 0 };
+    const fleet = props.fleet;
+    if (!fleet) {
+      const selected = props.selected();
+      const sorted = (props.botWorkers?.() ?? [])
+        .filter(
+          (session) =>
+            !session.archived && (session.activity !== 'idle' || session.id === selected),
+        )
+        .sort(
+          (a, b) =>
+            Number(b.activity === 'waiting') - Number(a.activity === 'waiting') ||
+            b.updatedAt - a.updatedAt,
+        )
+        .map(
+          (session): MultiComputerBotWorker => ({
+            key: session.id,
+            rootId: null,
+            sessionId: session.id,
+            title: session.title,
+            activity: session.activity,
+            updatedAt: session.updatedAt,
+            computerLabel: null,
+            rootKind: 'local',
+          }),
+        );
+      return {
+        visible: sorted.slice(0, botWorkerCap),
+        overflowCount: Math.max(0, sorted.length - botWorkerCap),
+      };
+    }
+    return collectMultiComputerBotWorkers({
+      localRootId: fleet.localRootId,
+      roots: fleet.roots(),
+      localWorkers: props.botWorkers?.() ?? [],
+      botStates: fleet.catalog.botStates(),
+      selectedRef: fleet.selectedRef(),
+      localSelectedId: props.selected(),
+      computerFilter: fleet.computerFilter(),
+      limit: botWorkerCap,
+    });
+  });
+  const shownBotWorkers = () => botWorkersSummary().visible;
+  const moreBotWorkers = () => botWorkersSummary().overflowCount;
+  const activeBotWorkers = () => shownBotWorkers();
+  const isBotWorkerSelected = (worker: MultiComputerBotWorker) => {
+    if (automationsSelected()) return false;
+    const fleet = props.fleet;
+    if (fleet && worker.rootId !== null) {
+      const ref = fleet.selectedRef();
+      return ref?.rootId === worker.rootId && ref.sessionId === worker.sessionId;
+    }
+    return props.selected() === worker.sessionId;
+  };
+  const openBotNav = (origin: string | null) => {
+    if (props.fleet?.openBotOn) props.fleet.openBotOn();
+    else props.openBot?.(origin);
+  };
+  const openAutomationsNav = () => {
+    if (props.fleet?.openAutomationsOn) props.fleet.openAutomationsOn();
+    else props.openAutomations?.();
+  };
   const choosingWorkspace = signal(false);
 
   const moreFeaturesOpen = signal(false);
@@ -1090,10 +1165,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     void browser.refresh();
   };
   const showBotNav = () =>
-    props.openBot !== undefined &&
+    (props.openBot !== undefined || props.fleet?.openBotOn !== undefined) &&
     (platform.idiom === 'terminal' ||
       sidebarPreferences.isPinned('bot') ||
       botSelected() ||
+      botUnread() ||
       activeBotWorkers().length > 0);
   const showAutomationsNav = () =>
     props.openAutomations !== undefined &&
@@ -1115,7 +1191,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       open(): void;
     }>
   >(() => [
-    ...(props.openBot !== undefined
+    ...(props.openBot !== undefined || props.fleet?.openBotOn !== undefined
       ? [
           {
             id: 'bot' as const,
@@ -1124,12 +1200,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             disabled: props.switching(),
             open: () => {
               setMoreFeaturesOpen(false);
-              props.openBot?.(props.selected());
+              openBotNav(props.selected());
             },
           },
         ]
       : []),
-    ...(props.openAutomations !== undefined
+    ...(props.openAutomations !== undefined || props.fleet?.openAutomationsOn !== undefined
       ? [
           {
             id: 'automations' as const,
@@ -1138,7 +1214,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             disabled: props.connectionLost(),
             open: () => {
               setMoreFeaturesOpen(false);
-              props.openAutomations?.();
+              openAutomationsNav();
             },
           },
         ]
@@ -1339,10 +1415,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           <Button
             accessibilityLabel={tr('Maka Bot')}
             disabled={props.switching()}
-            onPress={inputAction(
-              (origin: string | null) => props.openBot?.(origin),
-              props.selected(),
-            )}
+            onPress={inputAction((origin: string | null) => openBotNav(origin), props.selected())}
             style={{
               ...(!botSelected()
                 ? { backgroundColor: 'transparent' }
@@ -1364,14 +1437,25 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             disabledStyle={controlDisabledStyle}
           >
             <Icon name="bot" color={botSelected() ? C.text : C.secondary} filled={botSelected()} />
-            <Text style={selectedNavText(botSelected())}>{tr('Maka Bot')}</Text>
+            <Text style={[selectedNavText(botSelected()), { flex: 1 }]}>{tr('Maka Bot')}</Text>
+            <If when={botUnread() && !botSelected()}>
+              <View
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor: C.accent,
+                  flexShrink: 0,
+                }}
+              />
+            </If>
           </Button>
-          <Each of={shownBotWorkers()} key={(worker) => worker.id}>
+          <Each of={shownBotWorkers()} key={(worker) => worker.key}>
             {(worker) => (
               <View style={{ height: navigationRowHeight(), paddingLeft: nestInset }}>
                 <GuideLine
                   last={() =>
-                    moreBotWorkers() === 0 && shownBotWorkers().at(-1)?.id === worker().id
+                    moreBotWorkers() === 0 && shownBotWorkers().at(-1)?.key === worker().key
                   }
                   height={navigationRowHeight}
                 />
@@ -1379,16 +1463,31 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   accessibilityLabel={tr('Open conversation {title}', {
                     title: worker().title || tr('Untitled conversation'),
                   })}
-                  selected={!automationsSelected() && props.selected() === worker().id}
-                  onPress={inputAction(select, { id: worker().id, origin: props.selected() })}
+                  selected={isBotWorkerSelected(worker())}
+                  onPress={() => {
+                    const current = worker();
+                    if (
+                      props.fleet &&
+                      current.rootId !== null &&
+                      current.rootId !== props.fleet.localRootId
+                    ) {
+                      props.fleet.openSession({
+                        rootId: current.rootId,
+                        sessionId: current.sessionId,
+                        kind: 'agent',
+                      });
+                      return;
+                    }
+                    select({ id: current.sessionId, origin: props.selected() });
+                  }}
                   style={{
                     flex: 1,
                     flexDirection: 'row',
                     alignItems: 'center',
-                    gap: 8,
+                    gap: 6,
                     paddingHorizontal: 8,
                     borderRadius: radius(8),
-                    ...(!automationsSelected() && props.selected() === worker().id
+                    ...(isBotWorkerSelected(worker())
                       ? selectedRowStyle()
                       : { backgroundColor: 'transparent' }),
                   }}
@@ -1404,6 +1503,16 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   >
                     {worker().title || tr('Untitled conversation')}
                   </Text>
+                  <If when={worker().computerLabel !== null}>
+                    <Text
+                      style={[
+                        { ...captionTextStyle, color: C.muted, flexShrink: 0, maxWidth: 84 },
+                        { numberOfLines: 1, textOverflow: 'ellipsis' },
+                      ]}
+                    >
+                      {worker().computerLabel!}
+                    </Text>
+                  </If>
                   <Text
                     style={{
                       ...captionTextStyle,
@@ -1423,7 +1532,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 accessibilityLabel={tr('{count} more in Maka Bot', { count: moreBotWorkers() })}
                 disabled={props.switching()}
                 onPress={inputAction(
-                  (origin: string | null) => props.openBot?.(origin),
+                  (origin: string | null) => openBotNav(origin),
                   props.selected(),
                 )}
                 style={{
@@ -1447,7 +1556,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             accessibilityLabel={tr('Automations')}
             selected={automationsSelected()}
             disabled={props.connectionLost()}
-            onPress={() => props.openAutomations?.()}
+            onPress={openAutomationsNav}
             style={{
               ...(!automationsSelected()
                 ? { backgroundColor: 'transparent' }

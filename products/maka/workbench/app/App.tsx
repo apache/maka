@@ -143,6 +143,7 @@ import { SettingsComputerSwitcher, type WorkspaceBrowserFleet } from './Computer
 import { WorkspaceBrowser } from './WorkspaceBrowser';
 import { WorkspacePicker, type WorkspacePickerTarget } from './WorkspacePicker';
 import { createRootCatalog } from './rootCatalog';
+import { resolveMultiComputerTargetRoot } from './sidebarMultiComputer';
 import {
   activateWsl,
   connectRoot,
@@ -1404,10 +1405,53 @@ function App(
       return false;
     }
   };
+  const automationsTarget = signal<{ rootId: string; sessionId: string | null } | null>(null);
+  const activatingBotWsl = signal<string | null>(null);
+  const activatingAutomationsWsl = signal<string | null>(null);
+  let botWslGen = 0;
+  let automationsWslGen = 0;
+  const pendingOpenBot = new Map<string, Promise<string | null>>();
+
+  const ensureBotSession = (targetRootId: string): Promise<string | null> => {
+    const known = rootCatalog.botStates().get(targetRootId)?.sessionId ?? null;
+    if (known) return Promise.resolve(known);
+    const inFlight = pendingOpenBot.get(targetRootId);
+    if (inFlight) return inFlight;
+    const task = (async (): Promise<string | null> => {
+      try {
+        const head = await rootClient(targetRootId).query('agent', 'botOutbox', { limit: 0 });
+        if (head.isBot && head.sessionId) return head.sessionId;
+      } catch {
+        // Fall through to openBot when botOutbox is unavailable or empty.
+      }
+      const reply = await mutateRoot(rootWrite(targetRootId, 'openBot', {}));
+      if (reply.kind === 'rejected') throw new Error(reply.error);
+      if (reply.value.kind !== 'opened') {
+        throw new UiError('Bot could not be opened: {reason}', {
+          reason: reply.value.reason ?? reply.value.kind,
+        });
+      }
+      return reply.value.sessionId;
+    })().finally(() => {
+      if (pendingOpenBot.get(targetRootId) === task) pendingOpenBot.delete(targetRootId);
+    });
+    pendingOpenBot.set(targetRootId, task);
+    return task;
+  };
+
+  effect(() => {
+    const targetAutomations = automationsTarget();
+    const owner = activeViewOwner();
+    const currentSession = session();
+    if (!targetAutomations || !owner || !currentSession) return;
+    if (owner.rootId !== targetAutomations.rootId) return;
+    untracked(() => currentSession.openAutomations?.(targetAutomations.sessionId));
+  });
+
   const switchSelection = async (
     next: Selection,
     current: () => boolean,
-    options?: { preserveStageOpen?: boolean },
+    options?: { preserveStageOpen?: boolean; keepAutomations?: boolean },
   ) => {
     cancelRoomOpen();
     if (!options?.preserveStageOpen) cancelStageOpen();
@@ -1440,7 +1484,18 @@ function App(
         if (id !== null && sideCard()?.pane()?.id() === id && !(await closeSideCard()))
           return false;
         if (!current()) return false;
-        if (id !== original.sessionId && session() && !(await session()!.leave())) return false;
+        const leavingAutomations =
+          !options?.keepAutomations &&
+          (automationsTarget() !== null || Boolean(session()?.automationsOpen?.()));
+        if (
+          (id !== original.sessionId || leavingAutomations) &&
+          session() &&
+          !(await session()!.leave())
+        )
+          return false;
+        if (leavingAutomations && id === original.sessionId) {
+          session()?.closeAutomations?.();
+        }
       }
       if (!current() || selection() !== original) return false;
       if (changesRoot) {
@@ -1470,6 +1525,11 @@ function App(
         resetSettingsClosedState();
         activatingWsl.set(null);
         wslError.set(null);
+        if (!options?.keepAutomations) {
+          automationsTarget.set(null);
+          activatingAutomationsWsl.set(null);
+        }
+        activatingBotWsl.set(null);
         setSelection(next);
         if (changesRoot) {
           if (nextRoot?.kind === 'wsl') {
@@ -1524,6 +1584,133 @@ function App(
     const opened = await switchSelection(ref, current);
     if (opened && current() && target()?.rootId !== ref.rootId) chooseTarget(ref.rootId);
     return opened;
+  };
+  const resolveFeatureTargetRoot = (explicitRootId?: string | null): string | null =>
+    explicitRootId ??
+    resolveMultiComputerTargetRoot({
+      computerFilter: computerFilter(),
+      activeRootId: rootId(),
+      localRootId: platform.os === 'web' ? null : localRootId,
+      roots: roots(),
+    });
+  const openBotOn = (explicitRootId?: string | null) => {
+    if (!alive || blocked()) return;
+    const targetRootId = resolveFeatureTargetRoot(explicitRootId);
+    if (!targetRootId) return;
+    const generation = ++navigationGeneration;
+    const current = () => alive && !blocked() && navigationGeneration === generation;
+    if (isCompactViewport()) sidebarExpanded.set(false);
+    void (async () => {
+      try {
+        const botSessionId = await ensureBotSession(targetRootId);
+        if (!botSessionId || !current()) return;
+        const opened = await switchSelection(
+          { rootId: targetRootId, sessionId: botSessionId, kind: 'agent' },
+          current,
+        );
+        if (opened && current() && target()?.rootId !== targetRootId) chooseTarget(targetRootId);
+      } catch (reason) {
+        if (alive) {
+          toast.show({
+            tone: 'danger',
+            message: renderText(errorText(reason, 'Could not open Maka Bot.')),
+          });
+        }
+      }
+    })();
+  };
+  const activateWslForBot = (distro: string) => {
+    if (!alive || blocked()) return;
+    const gen = ++botWslGen;
+    activatingBotWsl.set(distro);
+    const syncWsl = () =>
+      void listWslEnvironments()
+        .then((latest) => {
+          if (alive) wslEnvs.set(latest);
+        })
+        .catch(() => {});
+    void activateWsl(distro)
+      .then((confirmed) => {
+        if (!alive) return;
+        replaceDistroRoot(distro, confirmed);
+        void refreshRoots().catch(reportRoots);
+        syncWsl();
+        if (botWslGen !== gen) return;
+        activatingBotWsl.set(null);
+        openBotOn(confirmed.rootId);
+      })
+      .catch((reason) => {
+        if (!alive) return;
+        syncWsl();
+        if (botWslGen !== gen) return;
+        activatingBotWsl.set(null);
+        toast.show({
+          tone: 'danger',
+          message: renderText(errorText(reason, 'Could not connect to WSL.')),
+        });
+      });
+  };
+  const openAutomationsOn = (
+    explicitRootId?: string | null,
+    sessionFilter: string | null = null,
+  ) => {
+    if (!alive || blocked()) return;
+    const targetRootId = resolveFeatureTargetRoot(explicitRootId);
+    if (!targetRootId) return;
+    if (isCompactViewport()) sidebarExpanded.set(false);
+    if (
+      workspaceMode() === 'conversations' &&
+      !settingsOpened() &&
+      rootId() === targetRootId &&
+      activeViewOwner()?.rootId === targetRootId
+    ) {
+      automationsTarget.set({ rootId: targetRootId, sessionId: sessionFilter });
+      session()?.openAutomations?.(sessionFilter);
+      return;
+    }
+    const generation = ++navigationGeneration;
+    const current = () => alive && !blocked() && navigationGeneration === generation;
+    void (async () => {
+      const opened = await switchSelection(
+        { rootId: targetRootId, sessionId: null, kind: 'agent' },
+        current,
+        { keepAutomations: true },
+      );
+      if (!opened || !current()) return;
+      if (target()?.rootId !== targetRootId) chooseTarget(targetRootId);
+      automationsTarget.set({ rootId: targetRootId, sessionId: sessionFilter });
+    })();
+  };
+  const activateWslForAutomations = (distro: string) => {
+    if (!alive || blocked()) return;
+    const gen = ++automationsWslGen;
+    activatingAutomationsWsl.set(distro);
+    const syncWsl = () =>
+      void listWslEnvironments()
+        .then((latest) => {
+          if (alive) wslEnvs.set(latest);
+        })
+        .catch(() => {});
+    void activateWsl(distro)
+      .then((confirmed) => {
+        if (!alive) return;
+        replaceDistroRoot(distro, confirmed);
+        void refreshRoots().catch(reportRoots);
+        syncWsl();
+        if (automationsWslGen !== gen) return;
+        activatingAutomationsWsl.set(null);
+        openAutomationsOn(confirmed.rootId, null);
+      })
+      .catch((reason) => {
+        if (!alive) return;
+        syncWsl();
+        if (automationsWslGen !== gen) return;
+        activatingAutomationsWsl.set(null);
+        toast.show({
+          tone: 'danger',
+          message: renderText(errorText(reason, 'Could not connect to WSL.')),
+        });
+      });
   };
   const showLocal = async (options?: { preserveStageOpen?: boolean }) => {
     const generation = ++navigationGeneration;
@@ -1881,6 +2068,17 @@ function App(
       if (opened && current() && target()?.rootId !== targetRootId) chooseTarget(targetRootId);
       return opened;
     },
+    botSessionId: (targetRootId) => rootCatalog.botStates().get(targetRootId)?.sessionId ?? null,
+    openBot: (targetRootId) =>
+      ensureBotSession(targetRootId).catch((reason) => {
+        if (alive) {
+          toast.show({
+            tone: 'danger',
+            message: renderText(errorText(reason, 'Could not open Maka Bot.')),
+          });
+        }
+        return null;
+      }),
   };
   const defaultSettingsRootId = (page?: string): string | null => {
     if (page === 'system-permissions' && platform.os !== 'web') return localRootId;
@@ -2053,6 +2251,9 @@ function App(
     flushSessionDraft,
     sessionRemoved,
     sessionChanged,
+    get fleet() {
+      return fleet;
+    },
   };
   cleanup(
     registerDesktopLeaseSystemPermissionsOpener(() => {
@@ -2339,6 +2540,17 @@ function App(
       openSettingsFor(root.rootId);
     },
     openRoomsOn: openRemoteRooms,
+    openBotOn,
+    activateWslForBot,
+    activatingBotWsl,
+    openAutomationsOn,
+    activateWslForAutomations,
+    activatingAutomationsWsl,
+    automationsActive: () =>
+      automationsTarget() !== null && workspaceMode() === 'conversations' && !settingsOpened(),
+    closeAutomations: () => {
+      if (automationsTarget() !== null) automationsTarget.set(null);
+    },
     openOfflineMirror: (root) => {
       chooseTarget(root.rootId);
       const generation = ++navigationGeneration;
