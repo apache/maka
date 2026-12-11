@@ -1102,6 +1102,11 @@ impl Surface {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
+    pub(crate) fn retry_state_for_test(&self) -> (u8, bool) {
+        (self.retry_count.get(), self.retry_armed.get())
+    }
+
     /// The view of node `id`.
     pub(crate) fn view(&self, id: NodeId) -> Option<NshView> {
         self.views.get(id)
@@ -1483,10 +1488,14 @@ impl Surface {
         let result = {
             self.painting.set(true);
             let _guard = PaintingGuard(&self.painting);
-            let result = crate::render::frame(self);
+            let mut result = crate::render::frame(self);
             // Lifted overlays that changed with the rest of the tree: their
             // popup windows draw them (each deferred on its own).
-            crate::popup::paint(self);
+            if result != crate::render::FrameResult::Retry
+                && crate::popup::paint(self, Some(self.hwnd()))
+            {
+                result = crate::render::FrameResult::Retry;
+            }
             result
         };
         let hwnd = self.hwnd();
