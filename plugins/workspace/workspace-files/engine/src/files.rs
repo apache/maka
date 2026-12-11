@@ -39,6 +39,13 @@ mod preview;
 pub use preview::{FileCapture, FileContent, FileSnapshot};
 mod range;
 pub use range::{FileRangeCapture, FileRangeSlice, MAX_RANGE_BASE64_BYTES, MAX_RANGE_BYTES};
+mod spreadsheet;
+pub use spreadsheet::{
+    DEFAULT_SPREADSHEET_PAGE_ROWS, MAX_SPREADSHEET_CELL_CHARS, MAX_SPREADSHEET_COLS,
+    MAX_SPREADSHEET_FILE_BYTES, MAX_SPREADSHEET_PAGE_BYTES, MAX_SPREADSHEET_PAGE_ROWS,
+    MAX_SPREADSHEET_ROWS, MAX_SPREADSHEET_SHEETS, SpreadsheetCapture, SpreadsheetInvalidReason,
+    SpreadsheetPreview, SpreadsheetReadOptions, excel_column_label, format_excel_float,
+};
 
 const PAGE_SIZE: usize = 128;
 const MAX_PAGE_BYTES: usize = 512 * 1024;

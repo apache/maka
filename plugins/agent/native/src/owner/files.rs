@@ -21,7 +21,10 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use maka_capabilities::call::Scope;
-use maka_fs_tools::files::{Directory, FileCapture, FileRangeCapture, MAX_RANGE_BYTES, Watch};
+use maka_fs_tools::files::{
+    Directory, FileCapture, FileRangeCapture, MAX_RANGE_BYTES, MAX_SPREADSHEET_PAGE_ROWS,
+    MAX_SPREADSHEET_ROWS, SpreadsheetCapture, SpreadsheetReadOptions, Watch,
+};
 use maka_host_runtime::application::Context;
 use std::{io, path::Path};
 
@@ -421,6 +424,102 @@ impl Owner {
                     FileRangeCapture::Absent => FileRangeResult::Absent,
                     FileRangeCapture::Unsupported { file_kind } => {
                         FileRangeResult::Unsupported { file_kind }
+                    }
+                })
+            })
+        })
+        .await
+    }
+
+    pub async fn preview_spreadsheet(
+        self: &Arc<Self>,
+        input: SpreadsheetPreviewRead,
+        scope: &Scope,
+    ) -> Result<SpreadsheetPreviewResult, String> {
+        require_user_file_client(&scope.identity)?;
+        if input.row_limit == 0
+            || input.row_limit > MAX_SPREADSHEET_PAGE_ROWS
+            || input.row_offset > MAX_SPREADSHEET_ROWS
+        {
+            return Err("agent_files_invalid_range".into());
+        }
+        self.resource_work(scope, move |owner, scope| {
+            Box::pin(async move {
+                let (original, directory) = owner
+                    .file_directory(&input.session_id, None, &scope)
+                    .await?;
+                let sandbox = owner
+                    .capture_sandbox(&original, scope.sandbox_floor())
+                    .await?;
+                let options = SpreadsheetReadOptions {
+                    sheet: input.sheet,
+                    row_offset: input.row_offset,
+                    row_limit: input.row_limit,
+                    expected_version: input.expected_version,
+                };
+                let capture = worktrees::blocking(&scope, &owner.stop, move |cancel| {
+                    match &input.path {
+                        FileReadPath::Workspace(path) => {
+                            let policy = read_policy(&sandbox)?;
+                            directory.preview_permitted_spreadsheet(
+                                path,
+                                &options,
+                                policy.as_ref(),
+                                &cancel,
+                            )
+                        }
+                        FileReadPath::External { absolute } => {
+                            require_local_preview_workspace(&sandbox)?;
+                            Directory::preview_external_spreadsheet(
+                                Path::new(absolute),
+                                &options,
+                                &cancel,
+                            )
+                        }
+                    }
+                    .map_err(file_failure)
+                })
+                .await;
+                owner
+                    .check_file_session(&input.session_id, &original, &scope)
+                    .await?;
+                Ok(match capture? {
+                    SpreadsheetCapture::Ready(preview) => SpreadsheetPreviewResult::Ready {
+                        version: preview.version,
+                        file_bytes: preview.file_bytes,
+                        sheets: preview.sheets,
+                        total_sheets: preview.total_sheets,
+                        sheets_truncated: preview.sheets_truncated,
+                        active_sheet: preview.active_sheet,
+                        active_sheet_index: preview.active_sheet_index,
+                        headers: preview.headers,
+                        rows: preview.rows,
+                        row_offset: preview.row_offset,
+                        total_rows: preview.total_rows,
+                        total_cols: preview.total_cols,
+                        rows_truncated: preview.rows_truncated,
+                        cols_truncated: preview.cols_truncated,
+                        omitted_rows: preview.omitted_rows,
+                        omitted_cols: preview.omitted_cols,
+                        cells_truncated: preview.cells_truncated,
+                        has_more_rows: preview.has_more_rows,
+                    },
+                    SpreadsheetCapture::VersionMismatch {
+                        current_version,
+                        total_bytes,
+                    } => SpreadsheetPreviewResult::VersionMismatch {
+                        current_version,
+                        total_bytes,
+                    },
+                    SpreadsheetCapture::TooLarge { bytes, max_bytes } => {
+                        SpreadsheetPreviewResult::TooLarge { bytes, max_bytes }
+                    }
+                    SpreadsheetCapture::Invalid { reason, bytes } => {
+                        SpreadsheetPreviewResult::Invalid { reason, bytes }
+                    }
+                    SpreadsheetCapture::Absent => SpreadsheetPreviewResult::Absent,
+                    SpreadsheetCapture::Unsupported { file_kind } => {
+                        SpreadsheetPreviewResult::Unsupported { file_kind }
                     }
                 })
             })
@@ -1202,7 +1301,7 @@ mod tests {
                         "consumer": [gateway_key],
                         "import": "agent",
                         "grant": {
-                            "methods": ["create", "readFileRange"],
+                            "methods": ["create", "readFileRange", "previewSpreadsheet"],
                             "recovery": false
                         }
                     }
@@ -1442,6 +1541,114 @@ mod tests {
                     "path": ws_path("../outside/external.pdf"),
                     "offset": 0,
                     "limit": 64,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(traversal, "agent_files_invalid_path");
+    }
+
+    #[tokio::test]
+    async fn preview_spreadsheet_rpc_enforces_auth_bounds_and_routing() {
+        let fx = FileRangeFixture::start().await;
+        let session_id = fx.create_session().await;
+
+        let corrupted_ws = fx.ws_dir.join("broken.xlsx");
+        std::fs::write(&corrupted_ws, b"not-a-valid-xlsx").expect("write broken xlsx");
+        let corrupted_ext = fx.outside_dir.join("ext_broken.xlsx");
+        std::fs::write(&corrupted_ext, b"not-a-valid-xlsx").expect("write ext broken xlsx");
+
+        // Workspace preview routes cleanly and maps corrupted bytes without erroring RPC.
+        let ws_raw = fx
+            .query(
+                &fx.native_req(),
+                "previewSpreadsheet",
+                json!({
+                    "sessionId": session_id,
+                    "path": ws_path("broken.xlsx"),
+                    "rowOffset": 0,
+                    "rowLimit": 100,
+                }),
+            )
+            .await
+            .expect("workspace previewSpreadsheet ok");
+        assert!(matches!(
+            serde_json::from_value::<SpreadsheetPreviewResult>(ws_raw).expect("decode result"),
+            SpreadsheetPreviewResult::Invalid {
+                reason: SpreadsheetInvalidReason::Corrupted,
+                bytes: 16
+            }
+        ));
+
+        // External preview routes cleanly for remote user client.
+        let ext_raw = fx
+            .query(
+                &fx.remote_req(),
+                "previewSpreadsheet",
+                json!({
+                    "sessionId": session_id,
+                    "path": { "absolute": corrupted_ext.to_string_lossy() },
+                }),
+            )
+            .await
+            .expect("external previewSpreadsheet ok");
+        assert!(matches!(
+            serde_json::from_value::<SpreadsheetPreviewResult>(ext_raw).expect("decode ext result"),
+            SpreadsheetPreviewResult::Invalid {
+                reason: SpreadsheetInvalidReason::Corrupted,
+                bytes: 16
+            }
+        ));
+
+        // Agent identity must be rejected by require_user_file_client.
+        let agent_err = fx
+            .query(
+                &fx.agent_req(&session_id),
+                "previewSpreadsheet",
+                json!({
+                    "sessionId": session_id,
+                    "path": ws_path("broken.xlsx"),
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            agent_err.contains("user client"),
+            "expected user client failure, got: {agent_err}"
+        );
+
+        // Out-of-bounds pagination parameters are rejected.
+        for (offset, limit) in [
+            (0_u32, 0_u32),
+            (0_u32, MAX_SPREADSHEET_PAGE_ROWS + 1),
+            (MAX_SPREADSHEET_ROWS + 1, 10_u32),
+        ] {
+            let res = fx
+                .query(
+                    &fx.remote_req(),
+                    "previewSpreadsheet",
+                    json!({
+                        "sessionId": session_id,
+                        "path": ws_path("broken.xlsx"),
+                        "rowOffset": offset,
+                        "rowLimit": limit,
+                    }),
+                )
+                .await;
+            assert!(
+                res.is_err(),
+                "expected rowOffset={offset} rowLimit={limit} to fail"
+            );
+        }
+
+        // Traversal path is rejected with static agent_files_invalid_path error.
+        let traversal = fx
+            .query(
+                &fx.remote_req(),
+                "previewSpreadsheet",
+                json!({
+                    "sessionId": session_id,
+                    "path": ws_path("../outside/ext_broken.xlsx"),
                 }),
             )
             .await

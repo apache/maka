@@ -57,6 +57,7 @@
     "cargo:async-task@4.7.1 registry+https://github.com/rust-lang/crates.io-index": "ffaefca31e4b8441da50a1d3fde68995dbabbdd8298ffaa80c1df59bf739dded",
     "cargo:async-trait@0.1.92 registry+https://github.com/rust-lang/crates.io-index": "26f452a0423d85115fb01ed945647f8b81621cf09eed26c9dd23012af3797863",
     "cargo:asyncband@0.8.0 registry+https://github.com/rust-lang/crates.io-index": "ad7261aaa02831d3a3db03c988b900c1573f133425941e3a7473fd1a7b04311c",
+    "cargo:atoi_simd@0.18.1 registry+https://github.com/rust-lang/crates.io-index": "afb8f44a03c1bc4ae10036dbeda2f5bed09b8a0c7596d7708b047fd38fa6ca0e",
     "cargo:atoi@2.0.0 registry+https://github.com/rust-lang/crates.io-index": "1d17dc5440aa5b61498ba2318f6b996934ae3eff2c0b3ddca449aeaaa6b9578c",
     "cargo:atomic-waker@1.1.2 registry+https://github.com/rust-lang/crates.io-index": "77fd45f93b2c7c3ff74b2ad946c6a0d994b91bd7c648b15a2bb5338e3e673cf6",
     "cargo:atspi-common@0.14.0 registry+https://github.com/rust-lang/crates.io-index": "4858121739a176a4931cb5078330bc117dc59942a932e00c1498f09446557c3b",
@@ -116,6 +117,7 @@
     "cargo:bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index": "311009cf5610f6c0d08235f0907ae6fc2382ef89797b7f3256fa4250e68cadf3",
     "cargo:cairo-rs@0.22.9 registry+https://github.com/rust-lang/crates.io-index": "60b51cca612a0aa39712ffe4f71fc2b1205302673419d93df1a4a6bf6ac8d3f9",
     "cargo:cairo-sys-rs@0.22.9 registry+https://github.com/rust-lang/crates.io-index": "86f44b113384e7bbf8d5de4f90d148200a71e8d833dc0646568587e9850caf8c",
+    "cargo:calamine@0.40.0 registry+https://github.com/rust-lang/crates.io-index": "71cfe92928502cd87400bfd5bdaf28d0f52f04049e77d925cdcbd90f1bf9c16d",
     "cargo:calendrical_calculations@0.2.4 registry+https://github.com/rust-lang/crates.io-index": "a204ca6ffe5f3e93ac12042863606be47e8d24ae9d2ae300a19fff2cde3020a2",
     "cargo:camino@1.2.6 registry+https://github.com/rust-lang/crates.io-index": "d8a4cd75352d1600a17a4bf78147470d55f1333c09eb0aa3ec4c84d1a22caa90",
     "cargo:cap-fs-ext@4.0.3 registry+https://github.com/rust-lang/crates.io-index": "b29d9106cd764a45120db6cb00940115a0ce2d4e0e8e39b8b2bd842e948f9153",
@@ -127,6 +129,7 @@
     "cargo:cbc@0.2.1 registry+https://github.com/rust-lang/crates.io-index": "9984a809c5a1d5e759d1105e701b110e31e81c6b87877a9ea07227abfc578f8c",
     "cargo:cc@1.11.3 registry+https://github.com/rust-lang/crates.io-index": "d33e3a2aa8a542a4e57a5a75343505446773699fd81cd3b9850387ed26126798",
     "cargo:cexpr@0.6.0 registry+https://github.com/rust-lang/crates.io-index": "51ddfd392d067310b6228527182b2d8a5e4d34d80ba826d1d6ffd9db522f0c4c",
+    "cargo:cfb@0.17.0 registry+https://github.com/rust-lang/crates.io-index": "5f3332386aa4bc6800ead02f21158c9fddec4dafcc7e19c5645037287238ac1b",
     "cargo:cfg_aliases@0.2.2 registry+https://github.com/rust-lang/crates.io-index": "ebccb7fa7ab8c44d50b8edc1d7c0838c0fcf52297765bdb1fb439b871e906662",
     "cargo:cfg-expr@0.20.10 registry+https://github.com/rust-lang/crates.io-index": "3360947226d7e370cdbe9524cb91fb25a0ff80a17cc5b33d2bb26a9ece76cd2c",
     "cargo:cfg-if@1.0.5 registry+https://github.com/rust-lang/crates.io-index": "d1018b9877477da37e9d349cf3f74339c52f6638b3005daf3b026b8412f85c08",
@@ -152,6 +155,7 @@
     "cargo:cmake@0.1.58 registry+https://github.com/rust-lang/crates.io-index": "b809d2c105791b5ebab069ff1173c83f83cf8a1b663978750f4adfa2c832bbaf",
     "cargo:cmov@0.5.4 registry+https://github.com/rust-lang/crates.io-index": "73d92d78d0200cf7832a2acffab2d534cad7e3baacd04d86ce8f7d3907a8e69f",
     "cargo:cobs@0.3.0 registry+https://github.com/rust-lang/crates.io-index": "8ee84fd2c439496cb45965b172c8ff7e94b97773711d8f410b1d7dae54551ede",
+    "cargo:codepage@0.1.3 registry+https://github.com/rust-lang/crates.io-index": "1bf522c03d30a1a4553161afff76416bc54924f8f246bd14e894cfcd2e34171d",
     "cargo:codespan-reporting@0.13.1 registry+https://github.com/rust-lang/crates.io-index": "bbdf718082cefd05a2994319b8df1d1a9da82743e98312aac957c549c5039419",
     "cargo:collection_literals@1.0.3 registry+https://github.com/rust-lang/crates.io-index": "6264d544d8f8bed5cd0a9e765b6a16a75e0d6ced317e44afa369d95eaf96fbcb",
     "cargo:color_quant@1.1.0 registry+https://github.com/rust-lang/crates.io-index": "9d2994f55dde4eb23c38926fe5e7415c3686bf245bff7c57d1aec3b8c8551d3a",
@@ -220,6 +224,7 @@
     "cargo:data-encoding-macro@0.1.21 registry+https://github.com/rust-lang/crates.io-index": "7b066817f5c3973c7376a3614718a4a2629e3331649920b9dbfe2c38834bcafc",
     "cargo:data-encoding@2.11.1 registry+https://github.com/rust-lang/crates.io-index": "a2d813f48155690afbc05f4dab2a973cca4df2c673a503f943a6b7a4b08f08d9",
     "cargo:data-url@0.3.1 registry+https://github.com/rust-lang/crates.io-index": "20d4dd3a249c74d1a5ab1acc8ff261fba7ebebf5fe9f510215ebb41805e08187",
+    "cargo:debug_unsafe@0.1.4 registry+https://github.com/rust-lang/crates.io-index": "829bc4c9f98f29f1eae593156e2d31a813ee7abbd5a8feca0bd74c1dd0b2947b",
     "cargo:debugid@0.8.0 registry+https://github.com/rust-lang/crates.io-index": "906b2de19156c69c9dcfe7c5c75d456429d7eeec89786b9881a770b38acbbd8d",
     "cargo:defmt-macros@1.2.0 registry+https://github.com/rust-lang/crates.io-index": "e73b9662e3333ed25490044bc5d3def54133317177bb6f2ec3e17d0f8fd70b7f",
     "cargo:defmt-parser@1.1.0 registry+https://github.com/rust-lang/crates.io-index": "a8b334ed268f6e6c8077cd55791221214eb1929d431d5e4fc9f4b9fed334b471",
@@ -297,6 +302,7 @@
     "cargo:fancy-regex@0.16.2 registry+https://github.com/rust-lang/crates.io-index": "f622f5809a568f0efa7e775a0a98d03a75a35f299a5a10622e6a1aa88f49b499",
     "cargo:fancy-regex@0.18.0 registry+https://github.com/rust-lang/crates.io-index": "318611a8136c14d2c5cb71aca292325d794cf186dc1b0a32cd2aa02ae0021bd6",
     "cargo:fancy-regex@0.20.2 registry+https://github.com/rust-lang/crates.io-index": "4d9347bd163653a59e582be7b5bf933ced32aecd7db309a16e89180cd8d29144",
+    "cargo:fast-float2@0.2.4 registry+https://github.com/rust-lang/crates.io-index": "67a1691da6e1d8ec8ca07e490b190cb2f55a8f36cdf88621751c0460cbf3f5d4",
     "cargo:fast-glob@1.1.2 registry+https://github.com/rust-lang/crates.io-index": "eb6c23766cd2f2f055b16176dab3490200a5f7086819b8274742aec000a3e770",
     "cargo:faster-hex@2.0.0 registry+https://github.com/rust-lang/crates.io-index": "d9e99d3cbdf571eb4523bd9788ee737ce3316d6c4c061d06cd2bb8f1a3707af9",
     "cargo:fastrand@2.5.0 registry+https://github.com/rust-lang/crates.io-index": "c5bb7a75c29bf0c5b1b2459532e23ee60ca7380742e322c152f7e36bcab53a69",
@@ -1336,5 +1342,5 @@
     "npm:preact@11.0.0-beta.0 https://registry.npmjs.org/preact/-/preact-11.0.0-beta.0.tgz sha512-IcODoASASYwJ9kxz7+MJeiJhvLriwSb4y4mHIyxdgaRZp6kPUud7xytrk/6GZw8U3y6EFJaRb5wi9SrEK+8+lg==": "da4f7ecf86f57891c776c0bef60deac13ff94c989832f12b1b5df88826fdf5eb",
     "npm:zod@4.6.7 https://registry.npmjs.org/zod/-/zod-4.6.7.tgz sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==": "8d405b2be44c8f37150acc9a7b5f1cf6103ddc26b043e56d34625b1c45d3a2ff"
   },
-  "sha256": "3e1c2a57e33f14f047c8a08456a3e6c2d91cda62393d56a3b31edf1c3897822a"
+  "sha256": "b5dbb88e5d9c1b675dd5b621e4324b4b848a8a3066b7dcaf6efd971666c98826"
 }

@@ -564,5 +564,17 @@
   "{rows} rows × {cols} columns · {delimiter}": "{rows} 行 × {cols} 欄 · {delimiter}",
   "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "部分儲存格超出預覽長度上限並已縮短。切換到原始碼可查看完整檔案。",
   "Reset default order": "重設預設次序",
-  "No fallback commands.": "暫無可用的回退命令。"
+  "No fallback commands.": "暫無可用的回退命令。",
+  "Showing the first {rows} rows and {cols} columns ({omittedRows} rows and {omittedCols} columns omitted).": "只顯示前 {rows} 行、{cols} 欄（已略過其餘 {omittedRows} 行及 {omittedCols} 欄）。",
+  "Showing the first {rows} rows ({omitted} more omitted).": "只顯示前 {rows} 行（已略過其餘 {omitted} 行）。",
+  "Showing the first {cols} columns ({omitted} more omitted).": "只顯示前 {cols} 欄（已略過其餘 {omitted} 欄）。",
+  "Some cells exceeded the preview length limit and were shortened.": "部分儲存格超出預覽長度上限並已縮短。",
+  "Showing the first {shown} of {total} sheets.": "只顯示前 {shown} 個工作表（共 {total} 個）。",
+  "{rows} rows × {cols} columns": "{rows} 行 × {cols} 欄",
+  "{rows} rows × {cols} columns · {shown}/{total} sheets": "{rows} 行 × {cols} 欄 · {shown}/{total} 個工作表",
+  "{rows} rows × {cols} columns · {sheets} sheets": "{rows} 行 × {cols} 欄 · {sheets} 個工作表",
+  "Loading rows…": "正在載入行…",
+  "This spreadsheet ({size}) exceeds the {limit} preview limit. Open it in the default app to view.": "此試算表（{size}）超出 {limit} 預覽大小上限，請使用預設應用程式開啟檢視。",
+  "This spreadsheet archive exceeded safety decompression limits and was not opened.": "此試算表壓縮檔超出安全解壓上限，已阻止開啟。",
+  "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "無法解析此試算表，檔案可能已損毀或不完整。"
 }

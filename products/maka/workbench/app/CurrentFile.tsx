@@ -107,6 +107,17 @@ import {
 import { CsvTableView } from './viewers/CsvTableView';
 import { isCsvFileName } from './viewers/csvParser';
 import {
+  formatSpreadsheetBytes,
+  isSpreadsheetFileName,
+  SPREADSHEET_PAGE_ROWS,
+} from './viewers/spreadsheet';
+import {
+  type SpreadsheetPageRequest,
+  type SpreadsheetPreviewOutput,
+  type SpreadsheetPreviewReady,
+  SpreadsheetView,
+} from './viewers/SpreadsheetView';
+import {
   isWorkspacePath,
   type WorkspaceFileAnchor,
   type WorkspaceFileTarget,
@@ -118,12 +129,24 @@ const AUTO_FORMAT_MARKDOWN_BYTES = 2 * 1024 * 1024;
 const AUTO_TABLE_CSV_BYTES = 2 * 1024 * 1024;
 
 type TextFile = Extract<FileView, { kind: 'text' }>;
+type SpreadsheetReadyFile = { kind: 'spreadsheet'; preview: SpreadsheetPreviewReady };
+type SpreadsheetTooLargeFile = { kind: 'spreadsheet_too_large'; bytes: number; maxBytes: number };
+type SpreadsheetInvalidFile = {
+  kind: 'spreadsheet_invalid';
+  reason: Extract<SpreadsheetPreviewOutput, { kind: 'invalid' }>['reason'];
+  bytes: number;
+};
+type CurrentFileView =
+  | FileView
+  | SpreadsheetReadyFile
+  | SpreadsheetTooLargeFile
+  | SpreadsheetInvalidFile;
 type FileBuffer = { view: TextFile; version: string; original: string; text: string };
 type FileState =
-  | FileView
+  | CurrentFileView
   | { kind: 'idle' }
-  | { kind: 'loading'; previous: FileView | null }
-  | { kind: 'error'; message: UiText; previous: FileView | null };
+  | { kind: 'loading'; previous: CurrentFileView | null }
+  | { kind: 'error'; message: UiText; previous: CurrentFileView | null };
 
 export type CurrentFileModel = {
   target: WorkspaceFileTarget;
@@ -145,6 +168,7 @@ export type CurrentFileModel = {
   suspend(): void;
   reveal?: () => Promise<void>;
   openInDefaultApp?: () => Promise<void>;
+  loadSpreadsheetPage?: (request: SpreadsheetPageRequest) => Promise<SpreadsheetPreviewOutput>;
   refresh(): void;
   dispose(): void;
 };
@@ -174,12 +198,29 @@ type Watching = {
 };
 type Reading = { stream: FileSubscription | null };
 
-const captured = (state: FileState): FileView | null =>
+const captured = (state: FileState): CurrentFileView | null =>
   state.kind === 'idle'
     ? null
     : state.kind === 'loading' || state.kind === 'error'
       ? state.previous
       : state;
+
+function mapSpreadsheetPreview(result: SpreadsheetPreviewOutput): CurrentFileView {
+  switch (result.kind) {
+    case 'ready':
+      return { kind: 'spreadsheet', preview: result };
+    case 'absent':
+      return { kind: 'absent' };
+    case 'unsupported':
+      return { kind: 'unsupported', fileKind: result.fileKind };
+    case 'version_mismatch':
+      return { kind: 'changed' };
+    case 'too_large':
+      return { kind: 'spreadsheet_too_large', bytes: result.bytes, maxBytes: result.maxBytes };
+    case 'invalid':
+      return { kind: 'spreadsheet_invalid', reason: result.reason, bytes: result.bytes };
+  }
+}
 
 const close = async (resource: { stream: { close(): Promise<void> } | null } | null) => {
   const stream = resource?.stream;
@@ -190,6 +231,7 @@ const close = async (resource: { stream: { close(): Promise<void> } | null } | n
 export function createCurrentFile(host: Host, target: WorkspaceFileTarget): CurrentFileModel {
   const externalPath = isWorkspacePath(target.path) ? undefined : target.path.absolute;
   const isExternal = externalPath !== undefined;
+  const isSpreadsheet = isSpreadsheetFileName(target.title);
   const state = signal<FileState>({ kind: 'idle' });
   const buffer = signal<FileBuffer | null>(null);
   const saving = signal(false);
@@ -240,6 +282,28 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     void (async () => {
       await close(previous);
       if (!ownsRead(request, watch)) return;
+      if (isSpreadsheet) {
+        const preview = await host.query('agent', 'previewSpreadsheet', {
+          sessionId: target.sessionId,
+          path: target.path,
+          rowOffset: 0,
+          rowLimit: SPREADSHEET_PAGE_ROWS,
+        });
+        if (!ownsRead(request, watch)) return;
+        const result = mapSpreadsheetPreview(preview);
+        const previousView = captured(state());
+        if (
+          result.kind !== 'spreadsheet' ||
+          previousView?.kind !== 'spreadsheet' ||
+          previousView.preview.version !== result.preview.version
+        ) {
+          revision.set(revision() + 1);
+        }
+        buffer.set(null);
+        stale.set((watch !== null && watch.changes !== changes) || result.kind === 'changed');
+        state.set(result);
+        return;
+      }
       const opened: FileSubscription = await host.readFile({
         sessionId: target.sessionId,
         path: target.path,
@@ -389,6 +453,17 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
       localDesktop && host.openWorkspaceFile
         ? () => host.openWorkspaceFile!(target.sessionId, target.path)
         : undefined,
+    loadSpreadsheetPage: isSpreadsheet
+      ? (request) =>
+          host.query('agent', 'previewSpreadsheet', {
+            sessionId: target.sessionId,
+            path: target.path,
+            sheet: request.sheet,
+            rowOffset: request.rowOffset,
+            rowLimit: request.rowLimit,
+            expectedVersion: request.expectedVersion,
+          })
+      : undefined,
     setAnchor(next) {
       anchor.set(next);
     },
@@ -521,7 +596,7 @@ export function CurrentFile(props: {
   };
   const readable = () => {
     const value = view();
-    return value?.kind === 'image' || value?.kind === 'text';
+    return value?.kind === 'image' || value?.kind === 'text' || value?.kind === 'spreadsheet';
   };
   const emptyHeight = signal(0);
   const error = () => {
@@ -540,6 +615,27 @@ export function CurrentFile(props: {
         return tr('Binary file · {bytes} bytes. A text preview is unavailable.', {
           bytes: value.bytes,
         });
+      case 'spreadsheet_too_large':
+        return tr(
+          'This spreadsheet ({size}) exceeds the {limit} preview limit. Open it in the default app to view.',
+          {
+            size: formatSpreadsheetBytes(value.bytes),
+            limit: formatSpreadsheetBytes(value.maxBytes),
+          },
+        );
+      case 'spreadsheet_invalid':
+        switch (value.reason) {
+          case 'password_protected':
+            return tr('This spreadsheet is password-protected and cannot be previewed.');
+          case 'unsafe_archive':
+            return tr(
+              'This spreadsheet archive exceeded safety decompression limits and was not opened.',
+            );
+          case 'unsupported_format':
+            return tr('This spreadsheet format is not supported for preview.');
+          default:
+            return tr('This spreadsheet could not be parsed. It may be corrupted or incomplete.');
+        }
       case 'unsupported':
         return tr('This {kind} cannot be previewed.', {
           kind:
@@ -559,6 +655,8 @@ export function CurrentFile(props: {
     const value = model.state();
     return (
       value.kind === 'binary' ||
+      value.kind === 'spreadsheet_too_large' ||
+      value.kind === 'spreadsheet_invalid' ||
       (value.kind === 'unsupported' &&
         (value.fileKind === 'directory' || (model.readOnly && value.fileKind === 'symlink')))
     );
@@ -566,7 +664,10 @@ export function CurrentFile(props: {
   const emptyOpenDefault = () => {
     const value = model.state();
     return (
-      value.kind === 'binary' || (value.kind === 'unsupported' && value.fileKind === 'directory')
+      value.kind === 'binary' ||
+      value.kind === 'spreadsheet_too_large' ||
+      value.kind === 'spreadsheet_invalid' ||
+      (value.kind === 'unsupported' && value.fileKind === 'directory')
     );
   };
   const emptyMessage = () => {
@@ -685,7 +786,9 @@ export function CurrentFile(props: {
       </If>
       <Each
         of={readable() && view() ? [view()!] : []}
-        key={(value) => (value.kind === 'text' ? 'editor' : value)}
+        key={(value) =>
+          value.kind === 'text' ? 'editor' : value.kind === 'spreadsheet' ? 'spreadsheet' : value
+        }
       >
         {(value) => {
           const snapshot = value();
@@ -698,6 +801,56 @@ export function CurrentFile(props: {
                 copied={copied}
                 navigation={props.navigation}
               />
+            );
+          if (snapshot.kind === 'spreadsheet')
+            return (
+              <View style={{ flex: 1, minHeight: 0, gap: 6 }}>
+                <If when={Boolean(model.externalPath)}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                    <ExternalPathLabel path={model.externalPath} />
+                  </View>
+                </If>
+                <CapturedFileStatus model={model} />
+                <SpreadsheetView
+                  initial={() => (value() as SpreadsheetReadyFile).preview}
+                  loadPage={(request) =>
+                    model.loadSpreadsheetPage
+                      ? model.loadSpreadsheetPage(request)
+                      : Promise.reject(new UiError('Could not load this sheet.'))
+                  }
+                  onRefresh={model.refresh}
+                  onOpenInDefaultApp={
+                    model.openInDefaultApp
+                      ? inputAction(async () => {
+                          try {
+                            await model.openInDefaultApp!();
+                          } catch (reason) {
+                            toast.show({
+                              id: 'current-file.open',
+                              tone: 'danger',
+                              message: renderText(errorText(reason, 'Could not open this item.')),
+                            });
+                          }
+                        }, null)
+                      : undefined
+                  }
+                  actions={
+                    model.reveal || model.openInDefaultApp ? (
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 4,
+                          flexShrink: 0,
+                        }}
+                      >
+                        <RevealFile model={model} />
+                        <OpenExternalFile model={model} />
+                      </View>
+                    ) : undefined
+                  }
+                />
+              </View>
             );
           if (snapshot.kind === 'image')
             return (

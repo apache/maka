@@ -1,0 +1,215 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { mount, signal, Text, View } from 'nsh';
+import { formatMessage } from '../../../../../packages/plugin-sdk/src/index.js';
+import { createCurrentFile, CurrentFile, type CurrentFileModel } from '../../app/CurrentFile';
+import type { Host } from '../../app/host';
+import { registerWorkbenchLocaleRuntime } from '../../app/locale';
+import type {
+  SpreadsheetPageRequest,
+  SpreadsheetPreviewOutput,
+  SpreadsheetPreviewReady,
+} from '../../app/viewers/SpreadsheetView';
+import en from '../../locales/en.json' with { type: 'json' };
+
+const messages = en as Record<string, string>;
+registerWorkbenchLocaleRuntime((locale, key, values) =>
+  formatMessage(messages[key] ?? key, locale, values),
+);
+
+function makeReady(
+  partial: Partial<SpreadsheetPreviewReady> & Pick<SpreadsheetPreviewReady, 'activeSheet' | 'rows'>,
+): SpreadsheetPreviewReady {
+  const cols = partial.headers?.length ?? partial.rows[0]?.length ?? 0;
+  return {
+    kind: 'ready',
+    version: 'sha256:' + 'a'.repeat(64),
+    fileBytes: 4096,
+    sheets: ['Sales', 'Summary', 'Empty'],
+    totalSheets: 3,
+    sheetsTruncated: false,
+    activeSheetIndex: 0,
+    headers: ['A', 'B', 'C'].slice(0, cols),
+    rowOffset: 0,
+    totalRows: partial.rows.length,
+    totalCols: cols,
+    rowsTruncated: false,
+    colsTruncated: false,
+    omittedRows: 0,
+    omittedCols: 0,
+    cellsTruncated: false,
+    hasMoreRows: false,
+    ...partial,
+  };
+}
+
+function makeSpreadsheetModel(
+  title: string,
+  initial: ReturnType<CurrentFileModel['state']>,
+  loader?: (req: SpreadsheetPageRequest) => Promise<SpreadsheetPreviewOutput>,
+) {
+  const state = signal<ReturnType<CurrentFileModel['state']>>(initial);
+  const host = {
+    localFolderPicker: true,
+    openWorkspaceFile: async () => {},
+    revealWorkspaceFile: async () => {},
+  } as unknown as Host;
+  const base = createCurrentFile(host, {
+    sessionId: 'session-xlsx',
+    path: { bytesBase64: 'cmVwb3J0Lnhsc3g=' },
+    parent: null,
+    title,
+  });
+  const model: CurrentFileModel = {
+    ...base,
+    state,
+    openInDefaultApp: async () => {},
+    loadSpreadsheetPage: loader,
+  };
+  return { model, state };
+}
+
+mount(() => {
+  const openCount = signal(0);
+
+  const multiSheetData: Record<string, SpreadsheetPreviewReady> = {
+    Sales: makeReady({
+      activeSheet: 'Sales',
+      activeSheetIndex: 0,
+      headers: ['A', 'B', 'C'],
+      rows: [
+        ['Region', 'Revenue', 'Date'],
+        ['APAC', '128500', '2026-01-15'],
+        ['EMEA', '94200', '2026-01-16'],
+      ],
+    }),
+    Summary: makeReady({
+      activeSheet: 'Summary',
+      activeSheetIndex: 1,
+      headers: ['A', 'B'],
+      rows: [
+        ['Metric', 'Total'],
+        ['Grand Total', '222700'],
+      ],
+    }),
+    Empty: makeReady({
+      activeSheet: 'Empty',
+      activeSheetIndex: 2,
+      headers: [],
+      rows: [],
+      totalRows: 0,
+      totalCols: 0,
+    }),
+  };
+
+  const multi = makeSpreadsheetModel(
+    'quarterly.xlsx',
+    { kind: 'spreadsheet', preview: multiSheetData.Sales },
+    async (req) => {
+      const sheet = req.sheet ?? 'Sales';
+      return multiSheetData[sheet] ?? multiSheetData.Sales;
+    },
+  );
+  multi.model.openInDefaultApp = async () => {
+    openCount.set(openCount() + 1);
+  };
+
+  const truncated = makeSpreadsheetModel(
+    'huge.xlsx',
+    {
+      kind: 'spreadsheet',
+      preview: makeReady({
+        sheets: ['Data'],
+        totalSheets: 1,
+        activeSheet: 'Data',
+        headers: ['A', 'B'],
+        rows: Array.from({ length: 400 }, (_, i) => [`row_${i + 1}`, String((i + 1) * 10)]),
+        rowOffset: 0,
+        totalRows: 20_000,
+        totalCols: 2,
+        rowsTruncated: true,
+        omittedRows: 500,
+        hasMoreRows: true,
+      }),
+    },
+    async (req) => {
+      const start = req.rowOffset;
+      const count = Math.min(req.rowLimit, 20_000 - start);
+      return makeReady({
+        sheets: ['Data'],
+        totalSheets: 1,
+        activeSheet: 'Data',
+        headers: ['A', 'B'],
+        rows: Array.from({ length: count }, (_, i) => [
+          `row_${start + i + 1}`,
+          String((start + i + 1) * 10),
+        ]),
+        rowOffset: start,
+        totalRows: 20_000,
+        totalCols: 2,
+        rowsTruncated: true,
+        omittedRows: 500,
+        hasMoreRows: start + count < 20_000,
+      });
+    },
+  );
+
+  const locked = makeSpreadsheetModel('secret.xlsx', {
+    kind: 'spreadsheet_invalid',
+    reason: 'password_protected',
+    bytes: 8192,
+  });
+
+  const active = signal<CurrentFileModel>(multi.model);
+
+  return (
+    <View style={{ flex: 1, minHeight: 0, padding: 8, gap: 8 }}>
+      <View style={{ flexDirection: 'row', gap: 6 }}>
+        <View
+          role="button"
+          accessibilityLabel="Open Multi Sheet"
+          onPress={() => active.set(multi.model)}
+        >
+          <Text>Open Multi Sheet</Text>
+        </View>
+        <View
+          role="button"
+          accessibilityLabel="Open Truncated Paged"
+          onPress={() => active.set(truncated.model)}
+        >
+          <Text>Open Truncated Paged</Text>
+        </View>
+        <View
+          role="button"
+          accessibilityLabel="Open Locked Sheet"
+          onPress={() => active.set(locked.model)}
+        >
+          <Text>Open Locked Sheet</Text>
+        </View>
+        <Text>{`opened:${openCount()}`}</Text>
+      </View>
+      <View style={{ flex: 1, minHeight: 0 }}>
+        <Each of={[active()]} key={(m) => m}>
+          {(model) => <CurrentFile model={model()} openImageViewer={() => {}} />}
+        </Each>
+      </View>
+    </View>
+  );
+});
