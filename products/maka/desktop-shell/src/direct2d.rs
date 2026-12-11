@@ -131,8 +131,6 @@ fn run_deferred(
     let updater_slot: Arc<std::sync::Mutex<Option<Arc<crate::updater::Controller>>>> =
         Arc::default();
     let updater_store = Arc::clone(&updater_slot);
-    let startup_error: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
-    let startup_error_store = Arc::clone(&startup_error);
     let handle = runtime.handle().clone();
     let coordinator = runtime.spawn(async move {
         let Some(outcome) = crate::startup_progress::await_with_progress(
@@ -154,9 +152,6 @@ fn run_deferred(
                     "maka-desktop-shell: startup failed: {error}"
                 ));
                 eprintln!("maka-desktop-shell: startup failed: {error}");
-                *startup_error_store
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(error);
                 return None;
             }
         };
@@ -211,13 +206,6 @@ fn run_deferred(
         runtime.block_on(host::quit(bindings));
     }
     runtime.shutdown_background();
-    if let Some(error) = startup_error
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
-        return Err(error);
-    }
     if result == std::process::ExitCode::SUCCESS {
         Ok(())
     } else {

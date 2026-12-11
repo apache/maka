@@ -137,6 +137,7 @@ function StartupProgressEntry() {
         controlsOffset: WINDOW_CONTROLS_OFFSET,
       }}
       minSize={WINDOW_MIN_SIZE}
+      onClosePress={() => shell.post('desktop.quit')}
       restoreBounds
     >
       <View

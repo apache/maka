@@ -1377,6 +1377,10 @@ mod tests {
         config.host.handle("startup.ready", move |_| {
             let _ = ready_tx.send(());
         });
+        let (quit_tx, quit_rx) = std::sync::mpsc::channel();
+        config.host.handle("desktop.quit", move |_| {
+            let _ = quit_tx.send(());
+        });
         let host = config.host.clone();
         let mut app = nsh_testing::Headless::start(config).unwrap();
         app.wait_for("role:progressbar[Loading…]").unwrap();
@@ -1418,5 +1422,9 @@ mod tests {
         app.wait_for("text:Failed to start Maka").unwrap();
         app.wait_for("text:disk full").unwrap();
         app.wait_for("role:button[Close]").unwrap();
+        app.press_window_close("main").unwrap();
+        quit_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("closing the startup window must emit desktop.quit");
     }
 }

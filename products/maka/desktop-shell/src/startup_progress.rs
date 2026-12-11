@@ -193,7 +193,9 @@ mod tests {
             result
         });
 
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
         assert!(
             !handed_off.load(Ordering::SeqCst),
             "must not hand off before startup view reports ready"
@@ -220,7 +222,9 @@ mod tests {
             await_with_progress(root, started, host, ready_rx, connect_rx, &mut quit_rx).await
         });
 
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
         quit_tx.send(true).unwrap();
         let result = tokio::time::timeout(Duration::from_secs(2), task)
             .await
