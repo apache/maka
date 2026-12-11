@@ -23,8 +23,8 @@ use maka_remote_client::{
     DeviceIdentity, FleetRouter, HostProfile, MirrorRequest, PairingNameError,
     PendingOperationJournal, PendingPairing, RelayAuthorization, RemoteCallHandle,
     RemoteClientError, RemoteHostConnection, RemoteSubscription, RootId, SavedHosts,
-    ServerConnection, ServerDirectory, ServerEnrollment, ServerHostEntry, TlsTrust,
-    validate_pairing_name,
+    ServerConnectFailure, ServerConnection, ServerDirectory, ServerEnrollment, ServerHostEntry,
+    TlsTrust, validate_pairing_name,
 };
 use nsh_engine::{HostCall, HostChannel, HostSender};
 use serde::{Deserialize, Serialize};
@@ -179,7 +179,7 @@ enum Admission {
     Error {
         reason: String,
         can_retry: bool,
-        server_failure: Option<maka_remote_client::ServerConnectFailure>,
+        server_failure: Option<ServerConnectFailure>,
     },
 }
 
@@ -797,7 +797,7 @@ impl Bridge {
                 *self.server.lock().unwrap() = Some(server);
                 Ok(Value::Null)
             }
-            "ios.refreshServer" => self.refresh_directory().await,
+            "ios.refreshServer" => self.refresh_directory(None).await,
             "ios.readMirror" => {
                 let server = self
                     .server
@@ -1220,7 +1220,10 @@ impl Bridge {
         Ok(snapshot)
     }
 
-    async fn refresh_directory(self: &Arc<Self>) -> Result<Value, String> {
+    async fn refresh_directory(
+        self: &Arc<Self>,
+        manual_root: Option<&str>,
+    ) -> Result<Value, String> {
         let _update = self.server_update.lock().await;
         let server = self.server.lock().unwrap().clone();
         let Some(server) = server else {
@@ -1255,13 +1258,23 @@ impl Bridge {
                 state.clear_admission(root.as_str());
                 self.remove_connection(&mut state, &root);
             }
+            let access_changed = state
+                .directory
+                .as_ref()
+                .is_some_and(|previous| previous.device_denial(&self.identity) != device_denial);
             let mut admissions = Vec::new();
             for host in &directory.hosts {
                 let root = host.root_id.as_str();
                 if host.online
                     && !state.reconnect_paused(root, host.peer_id.as_str())
                     && !state.connections.contains_key(root)
-                    && !matches!(state.admissions.get(root), Some(Admission::Connecting(_)))
+                    && match state.admissions.get(root) {
+                        Some(Admission::Connecting(_)) => false,
+                        Some(Admission::Error {
+                            can_retry: false, ..
+                        }) => manual_root == Some(root) || access_changed,
+                        _ => true,
+                    }
                 {
                     let cancel = self.shutdown.child_token();
                     let id = state.start_admission(root, cancel.clone());
@@ -1278,7 +1291,8 @@ impl Bridge {
             let directory = directory.clone();
             dials.spawn(async move {
                 let root: RootId = host.root_id.clone().into();
-                let mut server_failure = maka_remote_client::ServerConnectFailure::Unknown;
+                let mut can_retry = true;
+                let mut server_failure = ServerConnectFailure::Unknown;
                 let result = async {
                     let dial = async {
                         match device_denial {
@@ -1291,7 +1305,8 @@ impl Bridge {
                         .await
                         .ok_or("connection cancelled")?
                         .map_err(|cause| {
-                            server_failure = cause.server_connect_failure();
+                            can_retry = retryable(&cause);
+                            server_failure = directory_failure(&cause);
                             error(cause)
                         })?;
                     bridge.install(id, connection, "quic", None).await
@@ -1303,7 +1318,7 @@ impl Bridge {
                         id,
                         &cancel,
                         &result,
-                        false,
+                        can_retry,
                         Some(server_failure),
                     )
                     .await;
@@ -1340,7 +1355,7 @@ impl Bridge {
                 }
                 self.set_directory_pause(root, &peer, false).await?;
                 drop(edit);
-                return self.refresh_directory().await;
+                return self.refresh_directory(Some(root)).await;
             }
             let supplied = match (request.relay_url, request.relay_token) {
                 (None, None) => None,
@@ -1439,7 +1454,7 @@ impl Bridge {
         cancel: &CancellationToken,
         result: &Result<Value, String>,
         can_retry: bool,
-        server_failure: Option<maka_remote_client::ServerConnectFailure>,
+        server_failure: Option<ServerConnectFailure>,
     ) {
         let Err(reason) = result else {
             return;
@@ -1725,24 +1740,17 @@ impl Bridge {
                         let mut state = self.state.lock().await;
                         if state.current(root, id).is_some() {
                             self.remove_connection(&mut state, &root_id);
-                            let error = disconnected.err();
-                            if let Some(cause) = &error
-                                && state.profiles.contains_key(root)
+                            let mirrored = state.directory_host(root).is_some();
+                            if let Err(cause) = disconnected
+                                && (mirrored || state.profiles.contains_key(root))
                             {
                                 state.admissions.entry(root.to_owned()).or_insert_with(|| Admission::Error {
                                     reason: cause.to_string(),
-                                    can_retry: retryable(cause),
-                                    server_failure: None,
+                                    can_retry: retryable(&cause),
+                                    server_failure: mirrored.then(|| directory_failure(&cause)),
                                 });
                             }
-                            let mut snapshot = self.snapshot(&state);
-                            if let Some(error) = error
-                                && state.profiles.contains_key(root)
-                            {
-                                snapshot["disconnectedRootId"] = json!(root);
-                                snapshot["disconnectReason"] = json!(error.to_string());
-                            }
-                            self.emit("ios.hostState", snapshot);
+                            self.emit("ios.hostState", self.snapshot(&state));
                         }
                         return;
                     }
@@ -1942,11 +1950,19 @@ fn decode<T: serde::de::DeserializeOwned>(data: Value) -> Result<T, String> {
     serde_json::from_value(data).map_err(error)
 }
 
+fn directory_failure(cause: &RemoteClientError) -> ServerConnectFailure {
+    match cause {
+        RemoteClientError::RelayAuth(_) => ServerConnectFailure::AccessDenied,
+        _ => cause.server_connect_failure(),
+    }
+}
+
 fn retryable(cause: &RemoteClientError) -> bool {
     !matches!(
         cause,
         RemoteClientError::RelayAuth(_)
             | RemoteClientError::PeerAccessRevoked
+            | RemoteClientError::ServerDeviceDenied(_)
             | RemoteClientError::LocalAccessBlocked
     )
 }

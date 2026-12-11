@@ -78,7 +78,6 @@ export const clearDeepLink = () => deepLinkRequest.set(null);
 
 // Inline notices & transient feedback toast.
 const recoveryNotices = signal(new Map<string, OperationRecovery>());
-const disconnectNotices = signal(new Map<string, string>());
 const toastMessage = signal<string | null>(null);
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -125,8 +124,26 @@ export function hostRecoveryNotice(rootId: string): OperationRecovery | undefine
   if (notice?.session === activeHostInfo(rootId)?.session) return notice;
 }
 
-export function hostDisconnectNotice(rootId: string): string | undefined {
-  if (!hostConnectionProgress(rootId)) return disconnectNotices().get(rootId);
+export function manualHostConnection(rootId: string) {
+  const state = hostConnectionState(rootId);
+  return (state.status === 'offline' || state.status === 'error') && state.autoReconnect === false
+    ? state
+    : null;
+}
+
+export function hostListStatus(hosts: SavedHostItem[]) {
+  if (!hosts.length) return 'empty';
+  if (hosts.some(({ rootId }) => isHostConnected(rootId))) return 'connected';
+  if (hosts.some(({ rootId }) => manualHostConnection(rootId))) return 'needsConnect';
+  for (const { rootId, mirrored } of hosts) {
+    const retry = reconnects().get(rootId);
+    const state = hostConnectionState(rootId);
+    if (retry?.kind === 'manual' && state.status === 'connecting') return 'connecting';
+    if (mirrored || state.status === 'error') continue;
+    if (retry?.kind === 'scheduled' && reconnectAvailable()) return 'connecting';
+    if (retry?.kind === 'dialing' && retry.error === undefined) return 'connecting';
+  }
+  return 'offline';
 }
 
 const paths = signal<Record<string, { generation: number; pathSummary: PathSummary | null }>>({});
@@ -253,14 +270,6 @@ export function dismissRecoveryNotice(rootId: string) {
   });
 }
 
-export function dismissDisconnectNotice(rootId: string) {
-  disconnectNotices.update((previous) => {
-    const next = new Map(previous);
-    next.delete(rootId);
-    return next;
-  });
-}
-
 export function selectScope(scope: string | null) {
   hapticSelection();
   selectedScope.set(scope);
@@ -315,16 +324,6 @@ function applySnapshot(next: HostStateSnapshot) {
     for (const rootId of recoveryNotices().keys()) {
       if (!roots.has(rootId)) dismissRecoveryNotice(rootId);
     }
-    for (const rootId of disconnectNotices().keys()) {
-      if (!roots.has(rootId) || isHostConnected(rootId)) dismissDisconnectNotice(rootId);
-    }
-    if (next.disconnectedRootId && next.disconnectReason && roots.has(next.disconnectedRootId)) {
-      const { disconnectedRootId, disconnectReason } = next;
-      disconnectNotices.update((previous) =>
-        new Map(previous).set(disconnectedRootId, disconnectReason),
-      );
-    }
-
     syncReconnect();
   });
 
