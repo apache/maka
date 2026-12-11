@@ -1393,6 +1393,22 @@ async fn cold_archived_session_recall_search_works_without_thaw_and_removal_clea
         .await
         .unwrap();
 
+    let history = SessionHistory::new(data.clone(), fx.owner.clone(), session.into());
+    let cut_before_freeze = history.capture().await.unwrap();
+    struct ReadFirstSeqAndFact(i64);
+    impl Query for ReadFirstSeqAndFact {
+        type Output = (u64, String);
+        fn execute(self, c: &Connection) -> Result<Self::Output, maka_event_log::StoreError> {
+            c.query_row(
+                "SELECT sequence, fact_id FROM agent_session_history WHERE namespace_id=?1 ORDER BY sequence ASC LIMIT 1",
+                [self.0],
+                |r| Ok((u64::try_from(r.get::<_, i64>(0)?).unwrap(), r.get(1)?)),
+            )
+            .map_err(Into::into)
+        }
+    }
+    let (first_seq, expected_fact_id) = data.query(ReadFirstSeqAndFact(ns_id)).await.unwrap();
+
     // Freeze + Tier 2 prune (slims Recall into packed blocks and snapshots fact_id).
     let now_ms = t0 + 100 * MS_PER_DAY;
     let sweep = apply_storage_lifecycle(
@@ -1451,6 +1467,44 @@ async fn cold_archived_session_recall_search_works_without_thaw_and_removal_clea
             .await
             .unwrap(),
         "RecallStore::search must not thaw cold-archived sessions"
+    );
+
+    // SessionHistory::capture() (used by mirror_sync) MUST return the exact HistoryCut WITHOUT thawing.
+    let cut_while_cold = history.capture().await.unwrap();
+    assert_eq!(cut_while_cold, cut_before_freeze);
+    assert!(
+        data.query(AssertStillArchived(owner_json.clone(), session.into()))
+            .await
+            .unwrap(),
+        "SessionHistory::capture() must not thaw cold-archived sessions"
+    );
+
+    // Memory evidence resolution (memory::CaptureEvidence) MUST succeed on cold-archived + Tier 2
+    // slimmed sessions via d.fact_id WITHOUT thawing.
+    let evidence = data
+        .query(maka_agent_state::memory::CaptureEvidence {
+            scope: maka_agent_state::memory::Scope {
+                namespace: owner_json.clone(),
+                location: "global".into(),
+                binding: None,
+            },
+            selection: maka_agent_facts::memory::MemorySourceSelection {
+                session_id: session.into(),
+                sequence: first_seq,
+                item_index: 0,
+                start: 0,
+                end: "unique_quantum_banana_recall_needle".len() as u32,
+                quote: "unique_quantum_banana_recall_needle".into(),
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(evidence.fact_id.to_string(), expected_fact_id);
+    assert!(
+        data.query(AssertStillArchived(owner_json.clone(), session.into()))
+            .await
+            .unwrap(),
+        "memory::CaptureEvidence must not thaw cold-archived sessions"
     );
 
     // Mark the session retired (just as SessionControl does before release_removed_session),
@@ -1512,4 +1566,295 @@ async fn cold_archived_session_recall_search_works_without_thaw_and_removal_clea
     data.query(AssertCleaned(ns_id, owner_json, session.into()))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn cold_archive_auto_thaws_artifacts_history_views_and_inspection() {
+    use maka_agent_facts::artifact::{Artifact, ArtifactKind, ArtifactSource, ToolReturn};
+    use maka_agent_facts::durable::{ModelAttemptId, ToolKey};
+    use maka_agent_state::artifacts::{ArtifactScope, ArtifactStore, SessionScope};
+
+    let fx = Fixture::open().await;
+    let session = "s-cold-reads-and-artifacts";
+    let t0 = 1_700_000_000_000u64;
+    let (run, head, claim) = fx.admit_at(session, t0).await;
+    let turn_id = fx.store.find_run(run).await.unwrap().unwrap().spec.turn_id;
+
+    let step = StepId::new();
+    let attempt = ModelAttemptId::new();
+    let surface_blob = ContentBlob::json(&CompositionSurface {
+        system_prompt: None,
+        tools: Vec::new(),
+        sources: Vec::new(),
+    })
+    .unwrap();
+    let req_blob = ContentBlob::json(&step_spec(
+        step,
+        surface_blob.reference().clone(),
+        fx.empty.reference().clone(),
+    ))
+    .unwrap();
+
+    let data = fx.root.data_writer().unwrap();
+    let artifacts = ArtifactStore::new(data.clone());
+    let session_scope = SessionScope {
+        owner: fx.owner.clone(),
+        session: session.into(),
+    };
+    let artifact_bytes = b"cold-archive-artifact-payload-bytes-0123456789".to_vec();
+    let uploaded = artifacts
+        .upload(maka_agent_state::artifacts::Upload::new(
+            session_scope.clone(),
+            "op-upload-cold-1".into(),
+            "logical-cold-1".into(),
+            Artifact {
+                id: maka_agent_facts::artifact::upload_artifact_id(session, "logical-cold-1"),
+                session_id: session.into(),
+                turn_id,
+                created_at: t0 + 10,
+                name: "note.txt".into(),
+                kind: ArtifactKind::File,
+                size_bytes: artifact_bytes.len() as u64,
+                mime_type: Some("text/plain".into()),
+                summary: Some(maka_agent_facts::artifact::content_digest(&artifact_bytes)),
+                source: ArtifactSource::UserUpload,
+            },
+            artifact_bytes.clone(),
+        ))
+        .await
+        .unwrap();
+    let artifact_id = uploaded.artifact.id.clone();
+    let published = uploaded.clone();
+    let tool = ToolKey {
+        attempt,
+        call: "call-art-1".into(),
+    };
+    let tool_return = ToolReturn {
+        schema_version: SCHEMA_VERSION,
+        artifacts: vec![published.clone()],
+        body: json!({
+            "kind": "completed",
+            "is_error": false,
+            "value": "created artifact"
+        }),
+    };
+    let tool_return_blob = ContentBlob::json(&tool_return).unwrap();
+    let accepted_env = ContentBlob::json(&json!({
+        "kind": "local",
+        "result": tool_return_blob.reference(),
+    }))
+    .unwrap();
+
+    let admitted_tool = fx
+        .store
+        .append(
+            &claim,
+            head,
+            vec![
+                Change::new(
+                    Fact::StepPrepared {
+                        step,
+                        request: req_blob.reference().clone(),
+                        adjudications: vec![],
+                    },
+                    UnixMillis((t0 + 2) as i64),
+                ),
+                Change::new(
+                    Fact::ModelAttemptPrepared { attempt, step },
+                    UnixMillis((t0 + 3) as i64),
+                ),
+                Change::new(
+                    Fact::ModelAttemptAdmitted {
+                        attempt,
+                        upstream: json!({}),
+                    },
+                    UnixMillis((t0 + 4) as i64),
+                ),
+                Change::new(
+                    Fact::ModelObserved {
+                        attempt,
+                        index: 0,
+                        part: maka_agent_facts::model::ModelPart::ToolCall {
+                            call: maka_agent_facts::model::ModelToolCall {
+                                id: "call-art-1".into(),
+                                name: "Shell".into(),
+                                input: maka_agent_facts::model::ToolInput::Json(
+                                    json!({"command": "echo hi"}),
+                                ),
+                                provider_options: None,
+                                provider_executed: false,
+                            },
+                        },
+                        continuation: None,
+                    },
+                    UnixMillis((t0 + 5) as i64),
+                ),
+                Change::new(
+                    Fact::ModelClosed {
+                        attempt,
+                        outcome: maka_agent_facts::accounting::Outcome::Success,
+                        diagnostic: None,
+                        usage: maka_agent_facts::model::ModelUsage::default(),
+                        protocol: json!({}),
+                    },
+                    UnixMillis((t0 + 6) as i64),
+                ),
+                Change::new(
+                    Fact::ModelCleanupObserved {
+                        attempt,
+                        cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                    },
+                    UnixMillis((t0 + 7) as i64),
+                ),
+                Change::new(
+                    Fact::ToolDecided {
+                        tool: tool.clone(),
+                        decision: maka_agent_facts::durable::ToolDecision::Approved {
+                            input: fx.empty.reference().clone(),
+                            resources: vec![],
+                            approval: None,
+                            display: maka_agent_facts::durable::ToolDisplay {
+                                title: None,
+                                presentation: None,
+                            },
+                            semantics: maka_agent_facts::tools::ToolSemantics::Parallel,
+                        },
+                    },
+                    UnixMillis((t0 + 8) as i64),
+                ),
+                Change::new(
+                    Fact::ToolAdmitted { tool: tool.clone() },
+                    UnixMillis((t0 + 9) as i64),
+                ),
+            ],
+            vec![fx.empty.clone(), surface_blob, req_blob],
+        )
+        .await
+        .unwrap()
+        .head;
+    let tail = fx
+        .store
+        .append(
+            &claim,
+            admitted_tool,
+            vec![
+                Change::new(
+                    Fact::LocalToolReturned {
+                        tool: tool.clone(),
+                        settlement: maka_agent_facts::tool_call::ToolSettlement::Returned,
+                        result: tool_return_blob.reference().clone(),
+                        is_error: false,
+                        cell_observation: None,
+                    },
+                    UnixMillis((t0 + 10) as i64),
+                ),
+                Change::new(
+                    Fact::ToolResultAccepted {
+                        tool,
+                        result: accepted_env.reference().clone(),
+                        outcome: maka_agent_facts::durable::AcceptedResult::Succeeded,
+                    },
+                    UnixMillis((t0 + 15) as i64),
+                ),
+                Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Completed,
+                        diagnostic: None,
+                    },
+                    UnixMillis((t0 + 20) as i64),
+                ),
+            ],
+            vec![tool_return_blob, accepted_env],
+        )
+        .await
+        .unwrap()
+        .head;
+
+    let owner_json = serde_json::to_string(&fx.owner).unwrap();
+    let history = SessionHistory::new(data.clone(), fx.owner.clone(), session.into());
+    let cut = history.capture().await.unwrap();
+    let now_ms = t0 + 100 * MS_PER_DAY;
+
+    let refreeze = || {
+        let data = data.clone();
+        let owner_json = owner_json.clone();
+        async move {
+            let out = maka_agent_state::cold_archive::freeze_session(
+                &data,
+                owner_json,
+                session.into(),
+                now_ms,
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(
+                    out,
+                    maka_agent_state::cold_archive::FreezeOutcome::Frozen { .. }
+                ),
+                "got {out:?}"
+            );
+        }
+    };
+
+    // 1. ArtifactStore::get (run-scoped) auto-thaws
+    refreeze().await;
+    let run_scope = ArtifactScope {
+        owner: fx.owner.clone(),
+        session: session.into(),
+        run,
+        through: tail.revision,
+    };
+    let got = artifacts
+        .get(run_scope.clone(), artifact_id.clone())
+        .await
+        .unwrap()
+        .expect("run-scoped artifact must be readable after cold archive");
+    assert_eq!(got.payload, published.payload);
+
+    // 2. ArtifactStore::resolve (session-scoped) auto-thaws
+    refreeze().await;
+    let resolved = artifacts
+        .resolve(session_scope, artifact_id.clone())
+        .await
+        .unwrap()
+        .expect("session-scoped artifact resolve must auto-thaw");
+    assert_eq!(resolved.id, artifact_id);
+
+    // 3. ArtifactStore::with_content (FnOnce streaming) auto-thaws
+    refreeze().await;
+    let streamed = artifacts
+        .with_content(run_scope, artifact_id, |_art, reader| {
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf).unwrap();
+            buf
+        })
+        .await
+        .unwrap()
+        .expect("with_content must auto-thaw and stream artifact bytes");
+    assert_eq!(streamed, artifact_bytes);
+
+    // 4. SessionHistory::{view_at, first_message, latest, project_base_plan} auto-thaw
+    refreeze().await;
+    let view = history.view_at(&cut, run).await.unwrap();
+    assert_eq!(view.terminal, Some(Terminal::Completed));
+
+    let expected_first = history.first_message(&cut).await.unwrap().map(|s| s.run);
+    refreeze().await;
+    let first = history.first_message(&cut).await.unwrap();
+    assert_eq!(first.map(|s| s.run), expected_first);
+
+    refreeze().await;
+    let latest = history.latest(&cut).await.unwrap();
+    assert_eq!(latest.map(|s| s.run), Some(run));
+
+    refreeze().await;
+    let _plan = history.project_base_plan(&cut).await.unwrap();
+
+    // 5. session_history::inspection::read auto-thaws across all owners
+    refreeze().await;
+    let inspected = maka_agent_state::session_history::inspection::read(&data, session)
+        .await
+        .unwrap();
+    assert!(!inspected.facts.is_empty());
 }

@@ -26,9 +26,7 @@ use std::collections::BTreeMap;
 
 impl SessionHistory {
     pub async fn fork_cut(&self, position: ForkPosition) -> Result<HistoryCut, StoreError> {
-        self.ensure_thawed().await?;
-        self.data
-            .query(ForkCut(self.namespace.clone(), position))
+        self.query_hot(ForkCut(self.namespace.clone(), position))
             .await
     }
 }
@@ -244,12 +242,16 @@ impl<S: Statement> Statement for GuardedFork<S> {
     }
     fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         self.guard.validate(c)?;
+        let owner = serde_json::to_string(&self.history.owner)?;
+        let thawed = crate::cold_archive::ensure_thawed_in_tx(c, &owner, &self.history.session)?;
         if let Some(marker) = self.baseline {
             validate_baseline(c, &self.history, &self.cut, marker)?;
         } else {
             validate_current(c, &self.history, &self.cut)?;
         }
-        self.statement.execute(c)
+        let mut prepared = self.statement.execute(c)?;
+        prepared.changed |= thawed;
+        Ok(prepared)
     }
     fn committed(value: Self::Value) -> Self::Output {
         S::committed(value)

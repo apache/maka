@@ -295,6 +295,25 @@ pub(crate) fn capture(
     before: Option<RunId>,
 ) -> Result<HistoryCut, StoreError> {
     let owner = scope_key(history)?;
+    if before.is_none()
+        && let Some((through_sequence, digest)) = c
+            .prepare_cached(
+                "SELECT tail_sequence, tail_prefix_digest
+                 FROM agent_session_archives
+                 WHERE owner=?1 AND session=?2",
+            )?
+            .query_row(params![&owner, &history.session], |r| {
+                Ok((read_u64(r, 0)?, read_prefix_digest(r, 1)?))
+            })
+            .optional()?
+    {
+        return Ok(HistoryCut {
+            owner: history.owner.clone(),
+            session: history.session.clone(),
+            through_sequence,
+            digest,
+        });
+    }
     let bound = if let Some(run) = before {
         spec(c, history, run)?;
         admission_sequence(c, run)?

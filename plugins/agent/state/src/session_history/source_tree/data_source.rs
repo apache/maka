@@ -22,8 +22,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(queries::RunAt(history.namespace.clone(), cut.clone(), run))
+                    .query_hot(queries::RunAt(history.namespace.clone(), cut.clone(), run))
                     .await
             }
             Self::Snapshot(source) => source.run_source(run).await,
@@ -43,8 +42,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(queries::RecoveryFailureAt(
+                    .query_hot(queries::RecoveryFailureAt(
                         history.namespace.clone(),
                         cut.clone(),
                         recorded.run,
@@ -67,8 +65,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(ExecutorViewAt(history.clone(), cut.clone(), run))
+                    .query_hot(ExecutorViewAt(history.clone(), cut.clone(), run))
                     .await
             }
             Self::Snapshot(snapshot) => snapshot.executor_view(run).await,
@@ -82,8 +79,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(queries::TerminatedAt(
+                    .query_hot(queries::TerminatedAt(
                         history.namespace.clone(),
                         cut.clone(),
                         run,
@@ -97,8 +93,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(queries::FinalAttemptAt(
+                    .query_hot(queries::FinalAttemptAt(
                         history.namespace.clone(),
                         cut.clone(),
                         run,
@@ -121,8 +116,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(queries::CompletedWorkAt {
+                    .query_hot(queries::CompletedWorkAt {
                         namespace: history.namespace.clone(),
                         cut: cut.clone(),
                         run,
@@ -143,8 +137,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(queries::ImageSourcesAt {
+                    .query_hot(queries::ImageSourcesAt {
                         namespace: history.namespace.clone(),
                         cut: cut.clone(),
                         run,
@@ -165,8 +158,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(queries::ReportedModelAt(
+                    .query_hot(queries::ReportedModelAt(
                         history.namespace.clone(),
                         cut.clone(),
                         run,
@@ -186,8 +178,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(queries::ProjectedToolAt(
+                    .query_hot(queries::ProjectedToolAt(
                         history.namespace.clone(),
                         cut.clone(),
                         run,
@@ -207,8 +198,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(queries::ProjectedCellAt(
+                    .query_hot(queries::ProjectedCellAt(
                         history.namespace.clone(),
                         cut.clone(),
                         run,
@@ -223,8 +213,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(RequestAt(history.namespace.clone(), cut.clone(), run, step))
+                    .query_hot(RequestAt(history.namespace.clone(), cut.clone(), run, step))
                     .await
             }
             Self::Snapshot(source) => source.request(run, step).await,
@@ -297,8 +286,7 @@ impl HistoryDataSource {
             Self::Snapshot(source) => source.tool_positions(id, after, min_admission, limit).await,
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(LiveToolPositions(
+                    .query_hot(LiveToolPositions(
                         history.namespace.clone(),
                         cut.clone(),
                         id.to_owned(),
@@ -354,8 +342,7 @@ impl HistoryDataSource {
             }
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(LivePositions(
+                    .query_hot(LivePositions(
                         history.namespace.clone(),
                         cut.clone(),
                         anchor,
@@ -383,8 +370,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, .. } => {
                 match history
-                    .data
-                    .query(CompactionDuration(
+                    .query_hot(CompactionDuration(
                         self.clone(),
                         run,
                         summary_run,

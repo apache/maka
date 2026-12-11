@@ -1051,10 +1051,33 @@ pub(crate) fn migrate_v91_app_tables(c: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Pack newly accumulated application_operations & application_intents rows during compact_storage().
-pub(crate) fn pack_app_tables_one_step_sync(conn: &mut Connection) -> Result<bool, StoreError> {
+pub(crate) enum AppPackKind {
+    Operations { rowids: Vec<i64> },
+    Intents { cursors: Vec<i64> },
+}
+
+pub(crate) struct AppPackCandidates {
+    kind: AppPackKind,
+    raw_buf: Vec<u8>,
+    slices: Vec<(usize, usize)>,
+    stored_sum: usize,
+    next_cursor: i64,
+}
+
+pub(crate) struct PreparedAppPack {
+    kind: AppPackKind,
+    logical_bytes: usize,
+    compressed: Option<Vec<u8>>,
+    slices: Vec<(usize, usize)>,
+    next_cursor: i64,
+}
+
+/// Fetch one bounded batch of unpacked application_operations / application_intents rows.
+pub(crate) fn fetch_app_pack_candidates(
+    conn: &Connection,
+) -> Result<Option<AppPackCandidates>, StoreError> {
     if conn.path().is_none_or(|p| p.is_empty()) || !has_pack_tables(conn)? {
-        return Ok(false);
+        return Ok(None);
     }
     let (ops_cursor, intents_cursor): (i64, i64) = conn
         .prepare_cached(
@@ -1062,7 +1085,6 @@ pub(crate) fn pack_app_tables_one_step_sync(conn: &mut Connection) -> Result<boo
         )?
         .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
 
-    // Try one batch of application_operations
     let op_rows: Vec<(i64, Vec<u8>, i64)> = {
         let mut stmt = conn.prepare_cached(
             "SELECT rowid, request_json, request_encoding
@@ -1101,29 +1123,15 @@ pub(crate) fn pack_app_tables_one_step_sync(conn: &mut Connection) -> Result<boo
             rowids.push(rowid);
             next_cursor = rowid;
         }
-        let comp = zstd::bulk::compress(&raw_buf, PACK_ZSTD_LEVEL)?;
-        let worth_packing = (comp.len() + rowids.len() * PACK_POINTER_BYTES).saturating_mul(10)
-            < stored_sum.saturating_mul(9);
-        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        if worth_packing {
-            let ptrs = insert_app_pack(&tx, raw_buf.len(), &comp, &slices)?;
-            let mut upd = tx.prepare_cached(
-                "UPDATE application_operations SET request_json = ?1, request_encoding = ?2
-                 WHERE rowid = ?3 AND request_encoding != 4",
-            )?;
-            for (rowid, ptr) in rowids.into_iter().zip(ptrs) {
-                upd.execute(params![ptr.as_slice(), ENCODING_PACKED, rowid])?;
-            }
-        }
-        tx.execute(
-            "UPDATE content_pack_state SET ops_cursor_rowid = MAX(ops_cursor_rowid, ?1) WHERE singleton = 1",
-            [next_cursor],
-        )?;
-        tx.commit().map_err(StoreError::CommitUnknown)?;
-        return Ok(true);
+        return Ok(Some(AppPackCandidates {
+            kind: AppPackKind::Operations { rowids },
+            raw_buf,
+            slices,
+            stored_sum,
+            next_cursor,
+        }));
     }
 
-    // Try one batch of application_intents
     let intent_rows: Vec<(i64, Vec<u8>, i64, Vec<u8>, i64)> = {
         let mut stmt = conn.prepare_cached(
             "SELECT cursor, reference_json, reference_encoding, recovery_json, recovery_encoding
@@ -1180,44 +1188,117 @@ pub(crate) fn pack_app_tables_one_step_sync(conn: &mut Connection) -> Result<boo
             cursors.push(cursor);
             next_cursor = cursor;
         }
-        let comp = zstd::bulk::compress(&raw_buf, PACK_ZSTD_LEVEL)?;
-        let worth_packing = (comp.len() + slices.len() * PACK_POINTER_BYTES).saturating_mul(10)
-            < stored_sum.saturating_mul(9);
-        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        if worth_packing {
-            let ptrs = insert_app_pack(&tx, raw_buf.len(), &comp, &slices)?;
-            let mut upd = tx.prepare_cached(
-                "UPDATE application_intents
-                 SET reference_json = ?1, reference_encoding = ?2,
-                     recovery_json = ?3, recovery_encoding = ?4
-                 WHERE cursor = ?5",
-            )?;
-            for (idx, cursor) in cursors.into_iter().enumerate() {
-                upd.execute(params![
-                    ptrs[idx * 2].as_slice(),
-                    ENCODING_PACKED,
-                    ptrs[idx * 2 + 1].as_slice(),
-                    ENCODING_PACKED,
-                    cursor,
-                ])?;
-            }
-        }
-        tx.execute(
-            "UPDATE content_pack_state SET intents_cursor = MAX(intents_cursor, ?1) WHERE singleton = 1",
-            [next_cursor],
-        )?;
-        tx.commit().map_err(StoreError::CommitUnknown)?;
-        return Ok(true);
+        return Ok(Some(AppPackCandidates {
+            kind: AppPackKind::Intents { cursors },
+            raw_buf,
+            slices,
+            stored_sum,
+            next_cursor,
+        }));
     }
 
-    Ok(false)
+    Ok(None)
 }
 
-/// Repack one bounded batch of fragmented content_packs (owned_by_apps = 0) whose live rows
-/// occupy < 50% of the pack's logical bytes, reclaiming dead bytes trapped by surviving siblings.
-pub(crate) fn repack_sparse_packs_one_step_sync(conn: &mut Connection) -> Result<bool, StoreError> {
+/// Pure CPU zstd compression for an app-table pack (safe to run off the SQLite writer thread).
+pub(crate) fn build_app_pack(candidates: AppPackCandidates) -> Result<PreparedAppPack, StoreError> {
+    let comp = zstd::bulk::compress(&candidates.raw_buf, PACK_ZSTD_LEVEL)?;
+    let worth_packing = (comp.len() + candidates.slices.len() * PACK_POINTER_BYTES)
+        .saturating_mul(10)
+        < candidates.stored_sum.saturating_mul(9);
+    Ok(PreparedAppPack {
+        kind: candidates.kind,
+        logical_bytes: candidates.raw_buf.len(),
+        compressed: worth_packing.then_some(comp),
+        slices: candidates.slices,
+        next_cursor: candidates.next_cursor,
+    })
+}
+
+/// Commit a pre-compressed app-table pack on the SQLite writer thread.
+pub(crate) fn apply_app_pack(
+    conn: &mut Connection,
+    prepared: PreparedAppPack,
+) -> Result<(), StoreError> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    match prepared.kind {
+        AppPackKind::Operations { rowids } => {
+            if let Some(comp) = &prepared.compressed {
+                let ptrs = insert_app_pack(&tx, prepared.logical_bytes, comp, &prepared.slices)?;
+                let mut upd = tx.prepare_cached(
+                    "UPDATE application_operations SET request_json = ?1, request_encoding = ?2
+                     WHERE rowid = ?3 AND request_encoding != 4",
+                )?;
+                for (rowid, ptr) in rowids.into_iter().zip(ptrs) {
+                    upd.execute(params![ptr.as_slice(), ENCODING_PACKED, rowid])?;
+                }
+            }
+            tx.execute(
+                "UPDATE content_pack_state SET ops_cursor_rowid = MAX(ops_cursor_rowid, ?1) WHERE singleton = 1",
+                [prepared.next_cursor],
+            )?;
+        }
+        AppPackKind::Intents { cursors } => {
+            if let Some(comp) = &prepared.compressed {
+                let ptrs = insert_app_pack(&tx, prepared.logical_bytes, comp, &prepared.slices)?;
+                let mut upd = tx.prepare_cached(
+                    "UPDATE application_intents
+                     SET reference_json = ?1, reference_encoding = ?2,
+                         recovery_json = ?3, recovery_encoding = ?4
+                     WHERE cursor = ?5 AND (reference_encoding != 4 OR recovery_encoding != 4)",
+                )?;
+                for (idx, cursor) in cursors.into_iter().enumerate() {
+                    upd.execute(params![
+                        ptrs[idx * 2].as_slice(),
+                        ENCODING_PACKED,
+                        ptrs[idx * 2 + 1].as_slice(),
+                        ENCODING_PACKED,
+                        cursor,
+                    ])?;
+                }
+            }
+            tx.execute(
+                "UPDATE content_pack_state SET intents_cursor = MAX(intents_cursor, ?1) WHERE singleton = 1",
+                [prepared.next_cursor],
+            )?;
+        }
+    }
+    tx.commit().map_err(StoreError::CommitUnknown)?;
+    Ok(())
+}
+
+struct SparsePackInput {
+    pack_id: i64,
+    logical_bytes: i64,
+    stored_bytes: usize,
+    payload: Vec<u8>,
+    live_rows: Vec<(i64, String, PackPointer)>,
+}
+
+pub(crate) struct RepackCandidates {
+    sparse_packs: Vec<SparsePackInput>,
+    acc_live_bytes: usize,
+    next_cursor: i64,
+}
+
+pub(crate) enum RepackFetch {
+    Done,
+    AdvancedOnly,
+    Ready(RepackCandidates),
+}
+
+pub(crate) struct PreparedRepack {
+    logical_bytes: usize,
+    compressed: Option<Vec<u8>>,
+    relocated: Vec<(i64, String, i64, usize, usize)>,
+    next_cursor: i64,
+}
+
+/// Fetch one bounded batch of fragmented content_packs (owned_by_apps = 0) whose live rows
+/// occupy < 50% of the pack's logical bytes, returning raw compressed payloads for off-thread work.
+pub(crate) fn fetch_repack_candidates(conn: &mut Connection) -> Result<RepackFetch, StoreError> {
     if !has_pack_tables(conn)? {
-        return Ok(false);
+        return Ok(RepackFetch::Done);
     }
     let cursor: i64 = conn
         .prepare_cached("SELECT repack_cursor_pack_id FROM content_pack_state WHERE singleton = 1")?
@@ -1249,17 +1330,10 @@ pub(crate) fn repack_sparse_packs_one_step_sync(conn: &mut Connection) -> Result
                 [],
             )?;
         }
-        return Ok(false);
+        return Ok(RepackFetch::Done);
     }
 
-    struct SparsePack {
-        pack_id: i64,
-        logical_bytes: i64,
-        stored_bytes: usize,
-        live_rows: Vec<(i64, String, PackPointer)>,
-    }
-
-    let mut sparse_packs: Vec<SparsePack> = Vec::new();
+    let mut sparse_packs: Vec<SparsePackInput> = Vec::new();
     let mut acc_live_bytes = 0usize;
     let mut next_cursor = cursor;
 
@@ -1267,6 +1341,8 @@ pub(crate) fn repack_sparse_packs_one_step_sync(conn: &mut Connection) -> Result
         let mut live_stmt = conn.prepare_cached(
             "SELECT id, content_sha256, payload, logical_bytes FROM contents WHERE pack_id = ?1 AND encoding = 4",
         )?;
+        let mut fetch_payload =
+            conn.prepare_cached("SELECT payload FROM content_packs WHERE id = ?1")?;
         for (pack_id, pack_logical, pack_stored) in packs {
             next_cursor = pack_id;
             let rows: Vec<(i64, String, Vec<u8>, i64)> = live_stmt
@@ -1288,16 +1364,23 @@ pub(crate) fn repack_sparse_packs_one_step_sync(conn: &mut Connection) -> Result
                 next_cursor = pack_id - 1;
                 break;
             }
+            let Some(payload): Option<Vec<u8>> = fetch_payload
+                .query_row([pack_id], |r| r.get(0))
+                .optional()?
+            else {
+                continue;
+            };
             let mut parsed = Vec::with_capacity(rows.len());
             for (cid, digest, ptr_bytes, _) in rows {
                 let ptr = PackPointer::decode(&ptr_bytes).map_err(StoreError::Io)?;
                 parsed.push((cid, digest, ptr));
             }
             acc_live_bytes = acc_live_bytes.saturating_add(live_usize);
-            sparse_packs.push(SparsePack {
+            sparse_packs.push(SparsePackInput {
                 pack_id,
                 logical_bytes: pack_logical,
                 stored_bytes: pack_stored,
+                payload,
                 live_rows: parsed,
             });
             if sparse_packs.len() >= 16 || acc_live_bytes >= PACK_TARGET_LOGICAL_BYTES {
@@ -1311,38 +1394,37 @@ pub(crate) fn repack_sparse_packs_one_step_sync(conn: &mut Connection) -> Result
             "UPDATE content_pack_state SET repack_cursor_pack_id = ?1 WHERE singleton = 1",
             [next_cursor],
         )?;
-        return Ok(true);
+        return Ok(RepackFetch::AdvancedOnly);
     }
 
-    let mut raw_buf = Vec::with_capacity(acc_live_bytes);
+    Ok(RepackFetch::Ready(RepackCandidates {
+        sparse_packs,
+        acc_live_bytes,
+        next_cursor,
+    }))
+}
+
+/// Pure CPU decompress + re-compress of sparse packs (safe to run off the SQLite writer thread).
+pub(crate) fn build_repack(candidates: RepackCandidates) -> Result<PreparedRepack, StoreError> {
+    let mut raw_buf = Vec::with_capacity(candidates.acc_live_bytes);
     let mut relocated: Vec<(i64, String, i64, usize, usize)> = Vec::new();
     let mut old_stored_sum = 0usize;
     let mut old_pack_count = 0usize;
 
-    {
-        let mut fetch_payload =
-            conn.prepare_cached("SELECT payload FROM content_packs WHERE id = ?1")?;
-        for sp in sparse_packs {
-            let Some(comp): Option<Vec<u8>> = fetch_payload
-                .query_row([sp.pack_id], |r| r.get(0))
-                .optional()?
-            else {
-                continue;
-            };
-            let Some((_, _, first_ptr)) = sp.live_rows.first() else {
-                continue;
-            };
-            let decompressed =
-                decompress_pack(&comp, sp.logical_bytes, first_ptr.tag).map_err(StoreError::Io)?;
-            old_stored_sum = old_stored_sum.saturating_add(sp.stored_bytes);
-            old_pack_count += 1;
-            for (cid, digest, ptr) in sp.live_rows {
-                let slice = slice_pack(&decompressed, ptr).map_err(StoreError::Io)?;
-                let offset = raw_buf.len();
-                let len = slice.len();
-                raw_buf.extend_from_slice(&slice);
-                relocated.push((cid, digest, sp.pack_id, offset, len));
-            }
+    for sp in candidates.sparse_packs {
+        let Some((_, _, first_ptr)) = sp.live_rows.first() else {
+            continue;
+        };
+        let decompressed = decompress_pack(&sp.payload, sp.logical_bytes, first_ptr.tag)
+            .map_err(StoreError::Io)?;
+        old_stored_sum = old_stored_sum.saturating_add(sp.stored_bytes);
+        old_pack_count += 1;
+        for (cid, digest, ptr) in sp.live_rows {
+            let slice = slice_pack(&decompressed, ptr).map_err(StoreError::Io)?;
+            let offset = raw_buf.len();
+            let len = slice.len();
+            raw_buf.extend_from_slice(&slice);
+            relocated.push((cid, digest, sp.pack_id, offset, len));
         }
     }
 
@@ -1357,13 +1439,26 @@ pub(crate) fn repack_sparse_packs_one_step_sync(conn: &mut Connection) -> Result
         None
     };
 
+    Ok(PreparedRepack {
+        logical_bytes: raw_buf.len(),
+        compressed,
+        relocated,
+        next_cursor: candidates.next_cursor,
+    })
+}
+
+/// Commit a pre-compressed sparse-pack repack on the SQLite writer thread.
+pub(crate) fn apply_repack(
+    conn: &mut Connection,
+    prepared: PreparedRepack,
+) -> Result<(), StoreError> {
     // Leave emptied old packs unreferenced rather than deleting them in this transaction;
     // callers delete orphan packs only after a QSBR reader barrier so concurrent WAL readers
     // holding older snapshots never observe a missing pack via PackReader.
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    if let Some(comp) = compressed {
+    if let Some(comp) = prepared.compressed {
         let tag = pack_tag(&comp);
-        let logical_i64 = i64::try_from(raw_buf.len())
+        let logical_i64 = i64::try_from(prepared.logical_bytes)
             .map_err(|_| StoreError::InvalidTransition("repacked logical size overflow".into()))?;
         let new_pack_id: i64 = tx.query_row(
             "INSERT INTO content_packs(logical_bytes, payload, owned_by_apps)
@@ -1377,7 +1472,7 @@ pub(crate) fn repack_sparse_packs_one_step_sync(conn: &mut Connection) -> Result
                 "UPDATE contents SET payload = ?1, pack_id = ?2
                  WHERE id = ?3 AND content_sha256 = ?4 AND pack_id = ?5 AND encoding = 4",
             )?;
-            for (cid, digest, old_pack_id, offset, len) in relocated {
+            for (cid, digest, old_pack_id, offset, len) in prepared.relocated {
                 let ptr = PackPointer {
                     pack_id: new_pack_id,
                     offset,
@@ -1400,28 +1495,10 @@ pub(crate) fn repack_sparse_packs_one_step_sync(conn: &mut Connection) -> Result
     }
     tx.execute(
         "UPDATE content_pack_state SET repack_cursor_pack_id = ?1 WHERE singleton = 1",
-        [next_cursor],
+        [prepared.next_cursor],
     )?;
     tx.commit().map_err(StoreError::CommitUnknown)?;
-    Ok(true)
-}
-
-/// Synchronous one-pack step used by compact_storage() (yields between packs).
-pub(crate) fn pack_one_step_sync(
-    conn: &mut Connection,
-    min_rows: usize,
-    min_logical_bytes: usize,
-) -> Result<PackBatchReport, StoreError> {
-    let Some(candidates) = fetch_pack_candidates(conn, min_rows, min_logical_bytes)? else {
-        return Ok(PackBatchReport {
-            packed_rows: 0,
-            bytes_saved: 0,
-            done: true,
-        });
-    };
-    let advance_cursor = candidates.next_cursor;
-    let prepared = build_pack(candidates)?;
-    apply_pack(conn, prepared, advance_cursor)
+    Ok(())
 }
 
 #[cfg(test)]

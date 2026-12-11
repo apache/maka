@@ -339,14 +339,13 @@ impl SessionHistory {
         view_revision: u64,
         prev_prefix: Option<(HistoryCut, u64)>,
     ) -> Result<StepPrepareSnapshot, StoreError> {
-        self.data
-            .query(PrepareStepSnapshot {
-                history: self.clone(),
-                run,
-                view_revision,
-                prev_prefix,
-            })
-            .await
+        self.query_hot(PrepareStepSnapshot {
+            history: self.clone(),
+            run,
+            view_revision,
+            prev_prefix,
+        })
+        .await
     }
     pub fn new(data: DataWriter, owner: RunOwner, session: String) -> Self {
         Self {
@@ -355,14 +354,22 @@ impl SessionHistory {
         }
     }
 
-    pub(crate) async fn ensure_thawed(&self) -> Result<(), StoreError> {
-        let _ = crate::cold_archive::ensure_thawed(
+    pub(in crate::session_history) async fn query_hot<Q>(
+        &self,
+        query: Q,
+    ) -> Result<Q::Output, StoreError>
+    where
+        Q: Query + Send + 'static,
+        Q::Output: Send + 'static,
+    {
+        crate::cold_archive::query_session_or_thaw(
             &self.data,
             &self.namespace.owner,
             &self.namespace.session,
+            false,
+            query,
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     pub async fn resolve_tool_result(
@@ -370,13 +377,12 @@ impl SessionHistory {
         cut: &HistoryCut,
         locator: &str,
     ) -> Result<Option<ToolResultSource>, StoreError> {
-        self.data
-            .query(ResolveToolResult(
-                self.clone(),
-                cut.clone(),
-                locator.to_owned(),
-            ))
-            .await
+        self.query_hot(ResolveToolResult(
+            self.clone(),
+            cut.clone(),
+            locator.to_owned(),
+        ))
+        .await
     }
     /// Read a sparse window of original facts within the captured session.
     pub async fn items(
@@ -384,9 +390,7 @@ impl SessionHistory {
         cut: &HistoryCut,
         sequences: Vec<u64>,
     ) -> Result<std::collections::BTreeMap<u64, HistoryItem>, StoreError> {
-        self.ensure_thawed().await?;
-        self.data
-            .query(WindowItems(self.namespace.clone(), cut.clone(), sequences))
+        self.query_hot(WindowItems(self.namespace.clone(), cut.clone(), sequences))
             .await
     }
     pub async fn tool_result_metadata(
@@ -394,22 +398,19 @@ impl SessionHistory {
         cut: &HistoryCut,
         sequence: u64,
     ) -> Result<Option<ToolResultMetadata>, StoreError> {
-        self.data
-            .query(ReadToolResultMetadata(
-                self.namespace.clone(),
-                cut.clone(),
-                sequence,
-            ))
-            .await
+        self.query_hot(ReadToolResultMetadata(
+            self.namespace.clone(),
+            cut.clone(),
+            sequence,
+        ))
+        .await
     }
     pub async fn capture(&self) -> Result<HistoryCut, StoreError> {
-        self.ensure_thawed().await?;
         self.data.query(Capture(self.clone(), None)).await
     }
     /// Current pending requests and the latest original Run share one read snapshot.
     pub async fn live_observation(&self) -> Result<LiveObservation, StoreError> {
-        self.ensure_thawed().await?;
-        self.data.query(ReadLiveObservation(self.clone())).await
+        self.query_hot(ReadLiveObservation(self.clone())).await
     }
     /// Ordinary next-message context ends before this Run's original admission,
     /// never at today's latest sequence and never at a UUID/clock approximation.
@@ -421,20 +422,18 @@ impl SessionHistory {
         offset: u64,
         limit: u32,
     ) -> Result<Vec<u8>, StoreError> {
-        self.data
-            .query(Chunk(
-                self.clone(),
-                cut.clone(),
-                run,
-                reference.clone(),
-                offset,
-                limit,
-            ))
-            .await
+        self.query_hot(Chunk(
+            self.clone(),
+            cut.clone(),
+            run,
+            reference.clone(),
+            offset,
+            limit,
+        ))
+        .await
     }
     pub async fn capture_at(&self, through: u64) -> Result<HistoryCut, StoreError> {
-        self.ensure_thawed().await?;
-        self.data.query(CaptureAt(self.clone(), through)).await
+        self.query_hot(CaptureAt(self.clone(), through)).await
     }
     pub async fn fact_sequence(
         &self,
@@ -442,9 +441,7 @@ impl SessionHistory {
         run: RunId,
         fact: FactId,
     ) -> Result<Option<u64>, StoreError> {
-        self.ensure_thawed().await?;
-        self.data
-            .query(FactSequence(self.clone(), cut.clone(), run, fact))
+        self.query_hot(FactSequence(self.clone(), cut.clone(), run, fact))
             .await
     }
     pub async fn item(
@@ -452,27 +449,22 @@ impl SessionHistory {
         cut: &HistoryCut,
         sequence: u64,
     ) -> Result<Option<HistoryItem>, StoreError> {
-        self.ensure_thawed().await?;
-        self.data
-            .query(Item(self.clone(), cut.clone(), sequence))
+        self.query_hot(Item(self.clone(), cut.clone(), sequence))
             .await
     }
     pub async fn first_message(&self, cut: &HistoryCut) -> Result<Option<RunSource>, StoreError> {
-        self.data
-            .query(FirstMessage(self.clone(), cut.clone()))
+        self.query_hot(FirstMessage(self.clone(), cut.clone()))
             .await
     }
     pub async fn latest(&self, cut: &HistoryCut) -> Result<Option<RunSource>, StoreError> {
-        self.data.query(Latest(self.clone(), cut.clone())).await
+        self.query_hot(Latest(self.clone(), cut.clone())).await
     }
     pub async fn view_at(
         &self,
         cut: &HistoryCut,
         run: RunId,
     ) -> Result<crate::fold::RunView, StoreError> {
-        self.data
-            .query(ViewAt(self.clone(), cut.clone(), run))
-            .await
+        self.query_hot(ViewAt(self.clone(), cut.clone(), run)).await
     }
     /// Recover committed preview state for one attempt at the watch's cut.
     pub async fn preview_evidence(
@@ -480,15 +472,14 @@ impl SessionHistory {
         cut: &HistoryCut,
         binding: &maka_agent_facts::model::assembly::AttemptBinding,
     ) -> Result<Vec<HistoryItem>, StoreError> {
-        self.data
-            .query(PreviewEvidence {
-                namespace: self.namespace.clone(),
-                cut: cut.clone(),
-                run: binding.execution.run_id,
-                step: binding.step_id,
-                attempt: binding.attempt_id,
-            })
-            .await
+        self.query_hot(PreviewEvidence {
+            namespace: self.namespace.clone(),
+            cut: cut.clone(),
+            run: binding.execution.run_id,
+            step: binding.step_id,
+            attempt: binding.attempt_id,
+        })
+        .await
     }
     pub async fn tool_call(
         &self,
@@ -496,8 +487,7 @@ impl SessionHistory {
         run: RunId,
         key: &ToolKey,
     ) -> Result<maka_agent_facts::model::ModelToolCall, StoreError> {
-        self.data
-            .query(ToolCall(self.clone(), cut.clone(), run, key.clone()))
+        self.query_hot(ToolCall(self.clone(), cut.clone(), run, key.clone()))
             .await
     }
     pub async fn tool_position(
@@ -511,8 +501,7 @@ impl SessionHistory {
             &self.namespace.session,
         )
         .await?;
-        self.data
-            .query(ToolPosition(self.clone(), cut.clone(), id.into()))
+        self.query_hot(ToolPosition(self.clone(), cut.clone(), id.into()))
             .await
     }
     pub async fn tool_page(
@@ -528,13 +517,11 @@ impl SessionHistory {
             &self.namespace.session,
         )
         .await?;
-        self.data
-            .query(ToolPage(self.clone(), cut.clone(), id.into(), after, limit))
+        self.query_hot(ToolPage(self.clone(), cut.clone(), id.into(), after, limit))
             .await
     }
     pub async fn capture_before(&self, run: RunId) -> Result<HistoryCut, StoreError> {
-        self.ensure_thawed().await?;
-        self.data.query(Capture(self.clone(), Some(run))).await
+        self.query_hot(Capture(self.clone(), Some(run))).await
     }
     pub async fn page(
         &self,
@@ -542,14 +529,11 @@ impl SessionHistory {
         after_sequence: u64,
         limit: u32,
     ) -> Result<HistoryPage, StoreError> {
-        self.ensure_thawed().await?;
-        self.data
-            .query(Page(self.clone(), cut.clone(), after_sequence, limit))
+        self.query_hot(Page(self.clone(), cut.clone(), after_sequence, limit))
             .await
     }
     pub async fn run_source(&self, run: RunId) -> Result<RunSource, StoreError> {
-        self.ensure_thawed().await?;
-        self.data.query(Source(self.clone(), run)).await
+        self.query_hot(Source(self.clone(), run)).await
     }
     pub async fn request(
         &self,
@@ -567,13 +551,11 @@ impl SessionHistory {
         run: RunId,
         step: StepId,
     ) -> Result<(RequestSpec, UnixMillis), StoreError> {
-        self.data
-            .query(Request(self.clone(), cut.clone(), run, step))
+        self.query_hot(Request(self.clone(), cut.clone(), run, step))
             .await
     }
     pub async fn content(&self, run: RunId, reference: &ContentRef) -> Result<Vec<u8>, StoreError> {
-        self.data
-            .query(Content(self.clone(), run, reference.clone()))
+        self.query_hot(Content(self.clone(), run, reference.clone()))
             .await
     }
     /// Runs on the original Root's blocking read lane. The reader cannot escape
@@ -587,15 +569,14 @@ impl SessionHistory {
         reference: &ContentRef,
         consume: impl FnOnce(&mut dyn std::io::Read) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<T, StoreError> {
-        self.data
-            .query(StreamContent(
-                self.clone(),
-                cut.clone(),
-                run,
-                reference.clone(),
-                consume,
-            ))
-            .await
+        self.query_hot(StreamContent(
+            self.clone(),
+            cut.clone(),
+            run,
+            reference.clone(),
+            consume,
+        ))
+        .await
     }
     /// Verify cut validity and Run-scoped content ownership/length metadata for a
     /// frozen prompt (whole reference or chunk list) in one read snapshot without
@@ -623,15 +604,14 @@ impl SessionHistory {
                 ));
             }
         }
-        self.data
-            .query(VerifyPromptRefs {
-                history: self.namespace.clone(),
-                cut: cut.clone(),
-                run,
-                reference: reference.clone(),
-                chunks: chunks.to_vec(),
-            })
-            .await
+        self.query_hot(VerifyPromptRefs {
+            history: self.namespace.clone(),
+            cut: cut.clone(),
+            run,
+            reference: reference.clone(),
+            chunks: chunks.to_vec(),
+        })
+        .await
     }
     /// Stream a bounded batch in reference order under one read snapshot and cut check.
     /// The `with_content` callback restrictions apply. Read each blob to EOF for
@@ -650,16 +630,15 @@ impl SessionHistory {
         if !(1..=CONTENT_READ_BATCH_SIZE).contains(&references.len()) {
             return Err(crate::store::invalid("invalid history content batch size"));
         }
-        self.data
-            .query(StreamContentBatch {
-                history: self.namespace.clone(),
-                cut: cut.clone(),
-                run,
-                references: references.to_vec(),
-                state,
-                consume,
-            })
-            .await
+        self.query_hot(StreamContentBatch {
+            history: self.namespace.clone(),
+            cut: cut.clone(),
+            run,
+            references: references.to_vec(),
+            state,
+            consume,
+        })
+        .await
     }
     /// Newest-first keyset selection, returned in ascending canonical order.
     /// `next` is an exclusive before-sequence for the next older page.
@@ -669,8 +648,7 @@ impl SessionHistory {
         before_sequence: Option<u64>,
         limit: u32,
     ) -> Result<HistoryPage, StoreError> {
-        self.data
-            .query(Previous(self.clone(), cut.clone(), before_sequence, limit))
+        self.query_hot(Previous(self.clone(), cut.clone(), before_sequence, limit))
             .await
     }
     pub async fn verify_single_run_tail(
@@ -680,19 +658,17 @@ impl SessionHistory {
         run: RunId,
         boundary: &HistoryCut,
     ) -> Result<bool, StoreError> {
-        self.data
-            .query(VerifySingleRunTail(
-                self.namespace.clone(),
-                cut.clone(),
-                after_cut_sequence,
-                run,
-                boundary.clone(),
-            ))
-            .await
+        self.query_hot(VerifySingleRunTail(
+            self.namespace.clone(),
+            cut.clone(),
+            after_cut_sequence,
+            run,
+            boundary.clone(),
+        ))
+        .await
     }
     pub async fn project_base_plan(&self, cut: &HistoryCut) -> Result<ProjectBasePlan, StoreError> {
-        self.data
-            .query(ReadProjectBasePlan(self.namespace.clone(), cut.clone()))
+        self.query_hot(ReadProjectBasePlan(self.namespace.clone(), cut.clone()))
             .await
     }
     pub async fn run_order_after(
@@ -700,13 +676,12 @@ impl SessionHistory {
         cut: &HistoryCut,
         after_sequence: u64,
     ) -> Result<std::collections::BTreeMap<u64, (RunId, u64)>, StoreError> {
-        self.data
-            .query(ReadRunOrderAfter(
-                self.namespace.clone(),
-                cut.clone(),
-                after_sequence,
-            ))
-            .await
+        self.query_hot(ReadRunOrderAfter(
+            self.namespace.clone(),
+            cut.clone(),
+            after_sequence,
+        ))
+        .await
     }
     pub async fn runs_replay_batch(
         &self,
@@ -715,15 +690,14 @@ impl SessionHistory {
         runs: Vec<(u64, RunId, u64)>,
         byte_budget: usize,
     ) -> Result<RunReplayBatch, StoreError> {
-        self.data
-            .query(LoadRunsReplayBatch(
-                self.namespace.clone(),
-                cut.clone(),
-                covered,
-                runs,
-                byte_budget,
-            ))
-            .await
+        self.query_hot(LoadRunsReplayBatch(
+            self.namespace.clone(),
+            cut.clone(),
+            covered,
+            runs,
+            byte_budget,
+        ))
+        .await
     }
     pub async fn run_revision_through(
         &self,
@@ -731,22 +705,20 @@ impl SessionHistory {
         run: RunId,
         through_sequence: u64,
     ) -> Result<u64, StoreError> {
-        self.data
-            .query(RunRevisionThrough(
-                self.clone(),
-                cut.clone(),
-                run,
-                through_sequence,
-            ))
-            .await
+        self.query_hot(RunRevisionThrough(
+            self.clone(),
+            cut.clone(),
+            run,
+            through_sequence,
+        ))
+        .await
     }
     pub async fn has_risk_adjudication(
         &self,
         cut: &HistoryCut,
         run: RunId,
     ) -> Result<bool, StoreError> {
-        self.data
-            .query(HasRiskAdjudication(self.clone(), cut.clone(), run))
+        self.query_hot(HasRiskAdjudication(self.clone(), cut.clone(), run))
             .await
     }
     /// Exact queue snapshots consumed by the fact at sequence, in original
@@ -758,15 +730,14 @@ impl SessionHistory {
         after_position: Option<u64>,
         limit: u32,
     ) -> Result<QueueSourcePage, StoreError> {
-        self.data
-            .query(Sources(
-                self.clone(),
-                cut.clone(),
-                sequence,
-                after_position,
-                limit,
-            ))
-            .await
+        self.query_hot(Sources(
+            self.clone(),
+            cut.clone(),
+            sequence,
+            after_position,
+            limit,
+        ))
+        .await
     }
     pub async fn source_content(
         &self,
@@ -775,15 +746,14 @@ impl SessionHistory {
         position: u64,
         reference: &ContentRef,
     ) -> Result<Vec<u8>, StoreError> {
-        self.data
-            .query(SourceContent(
-                self.clone(),
-                cut.clone(),
-                sequence,
-                position,
-                reference.clone(),
-            ))
-            .await
+        self.query_hot(SourceContent(
+            self.clone(),
+            cut.clone(),
+            sequence,
+            position,
+            reference.clone(),
+        ))
+        .await
     }
     /// Uses the same blocking read lane and callback restrictions as `with_content`.
     pub async fn with_source<T: Send + 'static>(
@@ -794,25 +764,18 @@ impl SessionHistory {
         reference: &ContentRef,
         consume: impl FnOnce(&mut dyn std::io::Read) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<T, StoreError> {
-        self.data
-            .query(StreamSourceContent(
-                self.clone(),
-                cut.clone(),
-                sequence,
-                position,
-                reference.clone(),
-                consume,
-            ))
-            .await
+        self.query_hot(StreamSourceContent(
+            self.clone(),
+            cut.clone(),
+            sequence,
+            position,
+            reference.clone(),
+            consume,
+        ))
+        .await
     }
     /// Explicit repair on the original writer; canonical facts and pins remain.
     pub async fn rebuild(&self) -> Result<HistoryCut, StoreError> {
-        crate::cold_archive::ensure_thawed(
-            &self.data,
-            &self.namespace.owner,
-            &self.namespace.session,
-        )
-        .await?;
         self.data.write(Rebuild(self.clone())).await
     }
 }
@@ -1006,6 +969,8 @@ impl Statement for Rebuild {
     type Value = HistoryCut;
     type Output = HistoryCut;
     fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let owner = serde_json::to_string(&self.0.namespace.owner)?;
+        let _ = crate::cold_archive::ensure_thawed_in_tx(c, &owner, &self.0.namespace.session)?;
         let value = sql::rebuild(c, &self.0.namespace)?;
         Ok(Prepared {
             value,

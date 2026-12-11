@@ -556,7 +556,7 @@ fn evidence_source(
         Option<i64>,
         Option<i64>,
         Option<i64>,
-        String,
+        Option<String>,
         i64,
         String,
         Option<String>,
@@ -565,8 +565,8 @@ fn evidence_source(
     );
     let source: Option<EvidenceSourceRow> = c
         .query_row(
-            "SELECT maka_content_text(d.body,d.body_encoding),d.body_ref_sequence,d.body_ref_start,d.body_ref_end,h.fact_id,d.at,s.configuration,q.request,d.block_id,d.block_slot
-             FROM agent_recall_messages d JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence
+            "SELECT maka_content_text(d.body,d.body_encoding),d.body_ref_sequence,d.body_ref_start,d.body_ref_end,COALESCE(h.fact_id,d.fact_id),d.at,s.configuration,q.request,d.block_id,d.block_slot
+             FROM agent_recall_messages d LEFT JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence
              JOIN session_control s ON s.id=?2
              LEFT JOIN agent_queue_items q ON q.session=?2 AND q.message=d.message AND q.owner=?5
                     AND q.accepted_run=d.run AND q.state='delivered' AND d.role='\"user\"'
@@ -602,6 +602,9 @@ fn evidence_source(
         block_slot,
     )) = source
     else {
+        return Err(invalid("memory evidence source unavailable"));
+    };
+    let Some(fact) = fact else {
         return Err(invalid("memory evidence source unavailable"));
     };
     if let (Some(bid), Some(bslot)) = (block_id, block_slot) {

@@ -32,34 +32,23 @@ pub struct ContinuationSource {
 
 impl SessionHistory {
     pub async fn successor(&self, source: RunId) -> Result<Option<RunId>, StoreError> {
-        crate::cold_archive::query_session_or_thaw(
-            &self.data,
-            &self.namespace.owner,
-            &self.namespace.session,
-            Successor(self.namespace.clone(), source),
-        )
-        .await
+        self.query_hot(Successor(self.namespace.clone(), source))
+            .await
     }
     pub async fn ancestry_root(&self, run: RunId) -> Result<RunId, StoreError> {
-        crate::cold_archive::query_session_or_thaw(
-            &self.data,
-            &self.namespace.owner,
-            &self.namespace.session,
-            AncestryRoot(self.namespace.clone(), run),
-        )
-        .await
+        self.query_hot(AncestryRoot(self.namespace.clone(), run))
+            .await
     }
     pub async fn continuation_source(
         &self,
         source: RunId,
         through: u64,
     ) -> Result<ContinuationSource, StoreError> {
-        crate::cold_archive::query_session_or_thaw(
-            &self.data,
-            &self.namespace.owner,
-            &self.namespace.session,
-            ReadContinuationSource(self.namespace.clone(), source, through),
-        )
+        self.query_hot(ReadContinuationSource(
+            self.namespace.clone(),
+            source,
+            through,
+        ))
         .await
     }
 }

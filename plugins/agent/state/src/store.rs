@@ -562,18 +562,26 @@ impl Store {
         run: RunId,
         key: maka_agent_facts::external_publication::ExternalPublicationKey,
     ) -> Result<Option<crate::external_publication::PublicationItem>, StoreError> {
-        self.data
-            .query(crate::external_publication::ReadItem(run, key))
-            .await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            crate::external_publication::ReadItem(run, key),
+        )
+        .await
     }
     pub async fn publication_for_task(
         &self,
         run: RunId,
         task: ExternalTaskId,
     ) -> Result<Option<crate::external_publication::ExternalPublication>, StoreError> {
-        self.data
-            .query(crate::external_publication::ReadPublication(run, task))
-            .await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            crate::external_publication::ReadPublication(run, task),
+        )
+        .await
     }
     pub async fn compaction_fallback(
         &self,
@@ -703,9 +711,13 @@ impl Store {
         run: RunId,
         key: maka_agent_facts::external_effects::ExternalEffectKey,
     ) -> Result<Option<crate::external_effects::ExternalEffect>, StoreError> {
-        self.data
-            .query(crate::external_effects::ReadEffect(run, key))
-            .await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            crate::external_effects::ReadEffect(run, key),
+        )
+        .await
     }
     pub async fn observe_artifacts(
         &self,
@@ -799,9 +811,13 @@ impl Store {
         run: RunId,
         key: maka_agent_facts::external_effects::ExternalEffectKey,
     ) -> Result<maka_agent_facts::external_effects::ExternalEffectDescriptor, StoreError> {
-        self.data
-            .query(crate::external_effects::ReadDescriptor(run, key))
-            .await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            crate::external_effects::ReadDescriptor(run, key),
+        )
+        .await
     }
 
     pub async fn read_external_return(
@@ -809,9 +825,13 @@ impl Store {
         run: RunId,
         reference: ContentRef,
     ) -> Result<maka_agent_facts::external_effects::ExternalReturn, StoreError> {
-        self.data
-            .query(crate::external_effects::ReadReturn(run, reference))
-            .await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            crate::external_effects::ReadReturn(run, reference),
+        )
+        .await
     }
     pub fn new(data: DataWriter, domain: DriverDomain) -> Result<Self, StoreError> {
         if !data.same_root(&domain.inner.data) {
@@ -1087,7 +1107,13 @@ impl Store {
         offset: u64,
         limit: u32,
     ) -> Result<Option<RunObservation>, StoreError> {
-        self.data.query(ReadWork { run, offset, limit }).await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            ReadWork { run, offset, limit },
+        )
+        .await
     }
     pub async fn admit(&self, admission: Admission) -> Result<Commit, StoreError> {
         self.data.write(Admit(admission)).await
@@ -1415,49 +1441,84 @@ impl Store {
         after_revision: u64,
         limit: u32,
     ) -> Result<Vec<RecordedFact>, StoreError> {
-        self.data
-            .query(ReadHistory {
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            ReadHistory {
                 run,
                 after_revision,
                 limit,
-            })
-            .await
+            },
+        )
+        .await
     }
     pub async fn tool_admission_revision(
         &self,
         run: RunId,
         tool: ToolKey,
     ) -> Result<Option<u64>, StoreError> {
-        self.data.query(ReadToolAdmissionRevision(run, tool)).await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            ReadToolAdmissionRevision(run, tool),
+        )
+        .await
     }
     pub async fn model_attempt(
         &self,
         run: RunId,
         attempt: ModelAttemptId,
     ) -> Result<crate::fold::Attempt, StoreError> {
-        self.data.query(ReadModelAttempt(run, attempt)).await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            ReadModelAttempt(run, attempt),
+        )
+        .await
     }
     pub async fn step_requests(&self, run: RunId) -> Result<Vec<ContentRef>, StoreError> {
-        self.data.query(ReadStepRequests(run)).await
+        crate::cold_archive::query_run_or_thaw(&self.data, run, false, ReadStepRequests(run)).await
     }
     pub async fn external_steering_descriptors(
         &self,
         run: RunId,
     ) -> Result<Vec<ContentRef>, StoreError> {
-        self.data.query(ReadExternalSteeringDescriptors(run)).await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            ReadExternalSteeringDescriptors(run),
+        )
+        .await
     }
     pub async fn request(&self, run: RunId, step: StepId) -> Result<RequestSpec, StoreError> {
-        self.data.query(ReadRequest { run, step }).await
+        crate::cold_archive::query_run_or_thaw(&self.data, run, false, ReadRequest { run, step })
+            .await
     }
     pub async fn content(&self, run: RunId, reference: ContentRef) -> Result<Vec<u8>, StoreError> {
-        self.data.query(ReadContent { run, reference }).await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            ReadContent { run, reference },
+        )
+        .await
     }
     pub async fn verify_owned_content(
         &self,
         run: RunId,
         reference: ContentRef,
     ) -> Result<(), StoreError> {
-        self.data.query(VerifyOwnedContent { run, reference }).await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            VerifyOwnedContent { run, reference },
+        )
+        .await
     }
     pub async fn due_waits(
         &self,

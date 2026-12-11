@@ -334,7 +334,165 @@ struct FreezeSnapshot {
     last_activity_ms: i64,
     tail_sequence: i64,
     tail_prefix_digest: [u8; 32],
+    watermark: FreezeWatermark,
     archive: DecodedArchive,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FreezeWatermark {
+    history_count: i64,
+    history_tail: Option<i64>,
+    run_count: i64,
+    history_content_refs: i64,
+    content_pins: i64,
+    request_specs: i64,
+    model_items: i64,
+    answer_parts: i64,
+    cells: i64,
+    steps: i64,
+    attempts: i64,
+    attempt_ids: i64,
+    tools: i64,
+    approvals: i64,
+    blockers: i64,
+    waits: i64,
+    operation_pins: i64,
+    external_effects: i64,
+    external_publications: i64,
+    external_publication_items: i64,
+    external_steering_count: i64,
+    external_steering_admitted: i64,
+    continuation_successors: i64,
+    diagnostics: i64,
+    diagnostic_coverage_count: i64,
+    diagnostic_coverage_max_seq: i64,
+    artifact_run_bindings: i64,
+    snapshot_adoptions: i64,
+}
+
+fn capture_freeze_watermark(
+    c: &Connection,
+    ns_id: i64,
+    owner_json: &str,
+    session: &str,
+    runs: &[String],
+) -> Result<FreezeWatermark, StoreError> {
+    let (history_count, history_tail): (i64, Option<i64>) = c
+        .prepare_cached(
+            "SELECT COUNT(*), MAX(sequence) FROM agent_session_history WHERE namespace_id=?1",
+        )?
+        .query_row([ns_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let run_count: i64 = c
+        .prepare_cached("SELECT COUNT(*) FROM agent_run_specs WHERE owner=?1 AND session=?2")?
+        .query_row(params![owner_json, session], |r| r.get(0))?;
+    let mut history_content_refs = 0i64;
+    let mut diagnostics = 0i64;
+    let mut cells = 0i64;
+    let mut content_pins = 0i64;
+    let mut request_specs = 0i64;
+    let mut model_items = 0i64;
+    let mut answer_parts = 0i64;
+    let mut steps = 0i64;
+    let mut attempts = 0i64;
+    let mut attempt_ids = 0i64;
+    let mut tools = 0i64;
+    let mut approvals = 0i64;
+    let mut blockers = 0i64;
+    let mut waits = 0i64;
+    let mut operation_pins = 0i64;
+    let mut external_effects = 0i64;
+    let mut external_publications = 0i64;
+    let mut external_publication_items = 0i64;
+    let mut external_steering_count = 0i64;
+    let mut external_steering_admitted = 0i64;
+    let mut continuation_successors = 0i64;
+    let mut diagnostic_coverage_count = 0i64;
+    let mut diagnostic_coverage_max_seq = 0i64;
+    let mut artifact_run_bindings = 0i64;
+    let mut snapshot_adoptions = 0i64;
+
+    for run in runs {
+        let count_run = |sql: &str| -> Result<i64, StoreError> {
+            Ok(c.prepare_cached(sql)?.query_row([run], |r| r.get(0))?)
+        };
+        history_content_refs +=
+            count_run("SELECT COUNT(*) FROM agent_history_content_refs WHERE run=?1")?;
+        cells += count_run("SELECT COUNT(*) FROM agent_cells WHERE run=?1")?;
+        diagnostics += count_run("SELECT COUNT(*) FROM agent_diagnostics WHERE run=?1")?;
+        content_pins += count_run("SELECT COUNT(*) FROM agent_content_pins WHERE run=?1")?;
+        request_specs += count_run("SELECT COUNT(*) FROM agent_request_specs WHERE run=?1")?;
+        model_items += count_run("SELECT COUNT(*) FROM agent_model_items WHERE run=?1")?;
+        answer_parts += count_run("SELECT COUNT(*) FROM agent_answer_parts WHERE run=?1")?;
+        steps += count_run("SELECT COUNT(*) FROM agent_steps WHERE run=?1")?;
+        attempts += count_run("SELECT COUNT(*) FROM agent_attempts WHERE run=?1")?;
+        attempt_ids += count_run("SELECT COUNT(*) FROM agent_attempt_ids WHERE run=?1")?;
+        tools += count_run("SELECT COUNT(*) FROM agent_tools WHERE run=?1")?;
+        approvals += count_run("SELECT COUNT(*) FROM agent_approvals WHERE run=?1")?;
+        blockers += count_run("SELECT COUNT(*) FROM agent_blockers WHERE run=?1")?;
+        waits += count_run("SELECT COUNT(*) FROM agent_waits WHERE run=?1")?;
+        operation_pins += count_run("SELECT COUNT(*) FROM agent_operation_pins WHERE run=?1")?;
+        external_effects += count_run("SELECT COUNT(*) FROM agent_external_effects WHERE run=?1")?;
+        external_publications +=
+            count_run("SELECT COUNT(*) FROM agent_external_publications WHERE run=?1")?;
+        external_publication_items +=
+            count_run("SELECT COUNT(*) FROM agent_external_publication_items WHERE run=?1")?;
+        let (st_cnt, st_adm): (i64, i64) = c
+            .prepare_cached(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN admitted_fact IS NOT NULL THEN 1 ELSE 0 END), 0)
+                 FROM agent_external_steering WHERE run=?1",
+            )?
+            .query_row([run], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        external_steering_count += st_cnt;
+        external_steering_admitted += st_adm;
+        continuation_successors += c
+            .prepare_cached(
+                "SELECT COUNT(*) FROM agent_continuation_successors WHERE run=?1 OR source_run=?1",
+            )?
+            .query_row([run], |r| r.get::<_, i64>(0))?;
+        let (cov_cnt, cov_seq): (i64, i64) = c
+            .prepare_cached(
+                "SELECT COUNT(*), COALESCE(MAX(sequence), 0)
+                 FROM agent_diagnostic_coverage WHERE run=?1",
+            )?
+            .query_row([run], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        diagnostic_coverage_count += cov_cnt;
+        diagnostic_coverage_max_seq = diagnostic_coverage_max_seq.max(cov_seq);
+        artifact_run_bindings +=
+            count_run("SELECT COUNT(*) FROM agent_artifact_run_bindings WHERE run=?1")?;
+        snapshot_adoptions +=
+            count_run("SELECT COUNT(*) FROM agent_history_snapshot_adoptions WHERE run=?1")?;
+    }
+
+    Ok(FreezeWatermark {
+        history_count,
+        history_tail,
+        run_count,
+        history_content_refs,
+        content_pins,
+        request_specs,
+        model_items,
+        answer_parts,
+        cells,
+        steps,
+        attempts,
+        attempt_ids,
+        tools,
+        approvals,
+        blockers,
+        waits,
+        operation_pins,
+        external_effects,
+        external_publications,
+        external_publication_items,
+        external_steering_count,
+        external_steering_admitted,
+        continuation_successors,
+        diagnostics,
+        diagnostic_coverage_count,
+        diagnostic_coverage_max_seq,
+        artifact_run_bindings,
+        snapshot_adoptions,
+    })
 }
 
 struct EncodedArchive {
@@ -1095,6 +1253,7 @@ fn capture_freeze_snapshot(
         snapshot_adoptions,
     };
 
+    let watermark = capture_freeze_watermark(c, ns_id, owner_json, session, &runs)?;
     Ok(Some(FreezeSnapshot {
         ns_id,
         owner: owner_json.to_owned(),
@@ -1104,6 +1263,7 @@ fn capture_freeze_snapshot(
         last_activity_ms,
         tail_sequence,
         tail_prefix_digest,
+        watermark,
         archive: DecodedArchive {
             meta,
             blobs: loaded_blobs,
@@ -1111,6 +1271,7 @@ fn capture_freeze_snapshot(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commit_freeze_in_tx(
     c: &Connection,
     ns_id: i64,
@@ -1119,6 +1280,7 @@ fn commit_freeze_in_tx(
     runs: &[String],
     expected_tail_sequence: i64,
     expected_fact_count: i64,
+    expected_watermark: &FreezeWatermark,
     last_activity_ms: i64,
     tail_prefix_digest: &[u8; 32],
     encoded: &EncodedArchive,
@@ -1131,13 +1293,13 @@ fn commit_freeze_in_tx(
         return Ok(FreezeOutcome::SkippedBusy);
     }
 
-    // Optimistic concurrency guard: abort cleanly if any fact arrived while compressing off-lock.
-    let (cur_count, cur_tail): (i64, Option<i64>) = c
-        .prepare_cached(
-            "SELECT COUNT(*), MAX(sequence) FROM agent_session_history WHERE namespace_id=?1",
-        )?
-        .query_row([ns_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    if cur_count != expected_fact_count || cur_tail != Some(expected_tail_sequence) {
+    // Optimistic concurrency guard: abort cleanly if any fact or archived auxiliary table
+    // changed while compressing off-lock so we never delete rows missing from the snapshot.
+    let cur_watermark = capture_freeze_watermark(c, ns_id, owner_json, session, runs)?;
+    if cur_watermark != *expected_watermark
+        || cur_watermark.history_count != expected_fact_count
+        || cur_watermark.history_tail != Some(expected_tail_sequence)
+    {
         return Ok(FreezeOutcome::SkippedBusy);
     }
 
@@ -1327,6 +1489,7 @@ pub fn freeze_session_sync(
         &snap.runs,
         snap.tail_sequence,
         snap.fact_count,
+        &snap.watermark,
         snap.last_activity_ms,
         &snap.tail_prefix_digest,
         &encoded,
@@ -1812,9 +1975,13 @@ impl Statement for CommitThaw {
     }
 }
 
-enum RunSnapshot<T> {
+enum RunSnapshot<Q, T> {
     Hot(T),
-    Cold { owner_json: String, session: String },
+    Cold {
+        owner_json: String,
+        session: String,
+        query: Q,
+    },
 }
 
 struct WithRunArchiveCheck<Q> {
@@ -1823,7 +1990,7 @@ struct WithRunArchiveCheck<Q> {
 }
 
 impl<Q: Query> Query for WithRunArchiveCheck<Q> {
-    type Output = RunSnapshot<Q::Output>;
+    type Output = RunSnapshot<Q, Q::Output>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         let archived: Option<(String, String)> = c
             .prepare_cached(
@@ -1839,6 +2006,7 @@ impl<Q: Query> Query for WithRunArchiveCheck<Q> {
             return Ok(RunSnapshot::Cold {
                 owner_json,
                 session,
+                query: self.query,
             });
         }
         self.query.execute(c).map(RunSnapshot::Hot)
@@ -1846,22 +2014,22 @@ impl<Q: Query> Query for WithRunArchiveCheck<Q> {
 }
 
 /// Runs a `RunId`-keyed query and its cold-archive check inside the same SQLite read snapshot.
-/// Hot runs take a single reader round-trip; cold runs thaw and retry cleanly.
+/// Returns the unconsumed query on cold hit so even `FnOnce` streaming queries avoid `Clone`.
 pub(crate) async fn query_run_or_thaw<Q>(
     data: &DataWriter,
     run: maka_agent_facts::durable::RunId,
     barrier: bool,
-    query: Q,
+    mut query: Q,
 ) -> Result<Q::Output, StoreError>
 where
-    Q: Query + Clone + Send + 'static,
+    Q: Query + Send + 'static,
     Q::Output: Send + 'static,
 {
     let run_str = run.to_string();
     for _ in 0..4 {
         let wrapped = WithRunArchiveCheck {
             run: run_str.clone(),
-            query: query.clone(),
+            query,
         };
         let result = if barrier {
             data.query_barrier(wrapped).await?
@@ -1873,14 +2041,21 @@ where
             RunSnapshot::Cold {
                 owner_json,
                 session,
+                query: returned,
             } => {
                 let _ = ensure_thawed_owner_json(data, &owner_json, &session).await?;
+                query = returned;
             }
         }
     }
     Err(invalid(
         "cold session archive refroze concurrently while reading run",
     ))
+}
+
+enum SessionSnapshot<Q, T> {
+    Hot(T),
+    Cold(Q),
 }
 
 struct WithSessionArchiveCheck<Q> {
@@ -1890,24 +2065,26 @@ struct WithSessionArchiveCheck<Q> {
 }
 
 impl<Q: Query> Query for WithSessionArchiveCheck<Q> {
-    type Output = Option<Q::Output>;
+    type Output = SessionSnapshot<Q, Q::Output>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         if is_archived_sync(c, &self.owner_json, &self.session)? {
-            return Ok(None);
+            return Ok(SessionSnapshot::Cold(self.query));
         }
-        self.query.execute(c).map(Some)
+        self.query.execute(c).map(SessionSnapshot::Hot)
     }
 }
 
 /// Runs a session-scoped query and its cold-archive check inside the same SQLite read snapshot.
+/// Returns the unconsumed query on cold hit so even `FnOnce` streaming queries avoid `Clone`.
 pub(crate) async fn query_session_or_thaw<Q>(
     data: &DataWriter,
     owner: &RunOwner,
     session: &str,
-    query: Q,
+    barrier: bool,
+    mut query: Q,
 ) -> Result<Q::Output, StoreError>
 where
-    Q: Query + Clone + Send + 'static,
+    Q: Query + Send + 'static,
     Q::Output: Send + 'static,
 {
     let owner_json = serde_json::to_string(owner)?;
@@ -1915,15 +2092,89 @@ where
         let wrapped = WithSessionArchiveCheck {
             owner_json: owner_json.clone(),
             session: session.to_owned(),
-            query: query.clone(),
+            query,
         };
-        if let Some(value) = data.query(wrapped).await? {
-            return Ok(value);
+        let result = if barrier {
+            data.query_barrier(wrapped).await?
+        } else {
+            data.query(wrapped).await?
+        };
+        match result {
+            SessionSnapshot::Hot(value) => return Ok(value),
+            SessionSnapshot::Cold(returned) => {
+                let _ = ensure_thawed_owner_json(data, &owner_json, session).await?;
+                query = returned;
+            }
         }
-        let _ = ensure_thawed_owner_json(data, &owner_json, session).await?;
     }
     Err(invalid(
         "cold session archive refroze concurrently while reading session",
+    ))
+}
+
+enum SessionOwnersSnapshot<Q, T> {
+    Hot(T),
+    Cold { owners: Vec<String>, query: Q },
+}
+
+struct WithAllOwnersArchiveCheck<Q> {
+    session: String,
+    query: Q,
+}
+
+impl<Q: Query> Query for WithAllOwnersArchiveCheck<Q> {
+    type Output = SessionOwnersSnapshot<Q, Q::Output>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let owners: Vec<String> = c
+            .prepare_cached("SELECT owner FROM agent_session_archives WHERE session=?1")?
+            .query_map([&self.session], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        if !owners.is_empty() {
+            return Ok(SessionOwnersSnapshot::Cold {
+                owners,
+                query: self.query,
+            });
+        }
+        self.query.execute(c).map(SessionOwnersSnapshot::Hot)
+    }
+}
+
+/// Runs a session-wide (all-owners) query and its cold-archive check in one SQLite snapshot.
+pub(crate) async fn query_session_all_owners_or_thaw<Q>(
+    data: &DataWriter,
+    session: &str,
+    barrier: bool,
+    mut query: Q,
+) -> Result<Q::Output, StoreError>
+where
+    Q: Query + Send + 'static,
+    Q::Output: Send + 'static,
+{
+    for _ in 0..4 {
+        let wrapped = WithAllOwnersArchiveCheck {
+            session: session.to_owned(),
+            query,
+        };
+        let result = if barrier {
+            data.query_barrier(wrapped).await?
+        } else {
+            data.query(wrapped).await?
+        };
+        match result {
+            SessionOwnersSnapshot::Hot(value) => return Ok(value),
+            SessionOwnersSnapshot::Cold {
+                owners,
+                query: returned,
+            } => {
+                for owner_json in owners {
+                    let _ = ensure_thawed_owner_json(data, &owner_json, session).await?;
+                }
+                query = returned;
+            }
+        }
+    }
+    Err(invalid(
+        "cold session archive refroze concurrently while inspecting session",
     ))
 }
 
@@ -2032,6 +2283,7 @@ struct CommitFreeze {
     runs: Vec<String>,
     tail_sequence: i64,
     fact_count: i64,
+    watermark: FreezeWatermark,
     last_activity_ms: i64,
     tail_prefix_digest: [u8; 32],
     encoded: EncodedArchive,
@@ -2050,6 +2302,7 @@ impl Statement for CommitFreeze {
             &self.runs,
             self.tail_sequence,
             self.fact_count,
+            &self.watermark,
             self.last_activity_ms,
             &self.tail_prefix_digest,
             &self.encoded,
@@ -2101,6 +2354,7 @@ pub async fn freeze_session(
         runs: snap.runs,
         tail_sequence: snap.tail_sequence,
         fact_count: snap.fact_count,
+        watermark: snap.watermark,
         last_activity_ms: snap.last_activity_ms,
         tail_prefix_digest: snap.tail_prefix_digest,
         encoded,
@@ -2377,5 +2631,201 @@ impl Query for ReadArchiveLastActivity {
         )?
         .query_row(params![self.owner_json, self.session], |r| r.get(0))
         .optional()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::{
+        durable::{
+            BackendSpec, Budget, Fact, RunId, RunOrigin, RunSpec, SCHEMA_VERSION, Terminal,
+            Trigger, UnixMillis,
+        },
+        execution::{CollaborationMode, ModelBinding},
+        input::{DeliveredMessage, MessageInput, RunInput},
+        language::Language,
+        message::{MessageDisposition, Placement, RootSourceMessage},
+    };
+    use maka_event_log::{
+        RootStore,
+        root::{RootNamespaces, RootOwner},
+    };
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn commit_freeze_aborts_when_non_history_archived_table_mutates() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let root_owner = RootOwner::create(
+            &base.join("root"),
+            &RootNamespaces {
+                ownership: base.join("owners"),
+                control: base.join("control"),
+            },
+        )
+        .unwrap();
+        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(crate::MIGRATIONS)
+            .copied()
+            .collect();
+        let root = Arc::new(
+            RootStore::open(Arc::new(root_owner), &catalog)
+                .await
+                .unwrap(),
+        );
+        let data = root.data_writer().unwrap();
+        let store = crate::Store::new(
+            data.clone(),
+            crate::DriverDomain::new(data.clone()).unwrap(),
+        )
+        .unwrap();
+        let owner: RunOwner = serde_json::from_value(serde_json::json!({
+            "deployment": Uuid::new_v4(),
+            "namespace": [Uuid::new_v4()]
+        }))
+        .unwrap();
+        let owner_json = serde_json::to_string(&owner).unwrap();
+        let session = "s-watermark-race".to_string();
+        let t0 = 1_700_000_000_000i64;
+        let empty = crate::ContentBlob::json(&serde_json::json!({})).unwrap();
+        let input_text = MessageInput::from("hello-watermark");
+        let msg = RootSourceMessage {
+            message: DeliveredMessage {
+                message_id: format!("m-{}", Uuid::new_v4()),
+                submitted_content_digest: input_text.content_digest().unwrap(),
+                content: input_text.clone(),
+                origin: None,
+            },
+            unprepared_content: input_text,
+            submitted_placement: Placement::CurrentTurn,
+            disposition: MessageDisposition::Steering,
+            submitted_intent: None,
+            from_channel: false,
+        };
+        let input = crate::ContentBlob::json(&RunInput::Message {
+            content: msg.message.content.clone(),
+            request_fingerprint: None,
+            source_messages: vec![msg],
+        })
+        .unwrap();
+        let blob = empty.reference().clone();
+        let spec = RunSpec {
+            schema_version: SCHEMA_VERSION,
+            session_id: session.clone(),
+            owner: owner.clone(),
+            turn_id: Uuid::new_v4().to_string(),
+            origin: RunOrigin::Local,
+            trigger: Trigger::Message {
+                message_id: format!("m-{}", Uuid::new_v4()),
+            },
+            workspace: "/tmp".into(),
+            permission_basis: maka_sandbox::workspace::PermissionBasis {
+                boundary_revision: 1,
+                binding: maka_sandbox::workspace::BindingStamp {
+                    id: Uuid::new_v4(),
+                    permission_epoch: 1,
+                },
+            },
+            permission_ceiling: maka_sandbox::Permissions {
+                sandbox: maka_sandbox::Sandbox::Disabled,
+                approval: maka_sandbox::Approval::Never,
+            },
+            network_approval_ceiling: None,
+            filesystem_approval_ceiling: None,
+            backend: BackendSpec::Model {
+                binding: ModelBinding {
+                    connection_id: "conn-1".into(),
+                    connection_slug: "fixture".into(),
+                    model: "fixture".into(),
+                },
+                descriptor: blob.clone(),
+            },
+            collaboration: CollaborationMode::Agent,
+            language: Language::EN,
+            tool_discovery: false,
+            allowed_tools: None,
+            mcp_revision: None,
+            compaction_prompt: None,
+            memory_projection: None,
+            memory_admission: Default::default(),
+            automatic_memory_epoch: None,
+            system_prompt: blob.clone(),
+            tool_selection: blob,
+            input: input.reference().clone(),
+            budget: Budget {
+                tokens: None,
+                retries: 2,
+                deadline: None,
+            },
+            budget_basis: None,
+        };
+        let run = RunId::new();
+        let head = store
+            .admit(crate::Admission::with_identity(
+                run,
+                spec,
+                UnixMillis(t0),
+                vec![input, empty],
+            ))
+            .await
+            .unwrap()
+            .head;
+        let claim = store.claim(run).await.unwrap();
+        store
+            .append(
+                &claim,
+                head,
+                vec![crate::Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Completed,
+                        diagnostic: None,
+                    },
+                    UnixMillis(t0 + 10),
+                )],
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        // 1. Capture freeze snapshot before diagnostics coverage is populated.
+        let snap = data
+            .query(ReadFreezeSnapshot {
+                owner_json: owner_json.clone(),
+                session: session.clone(),
+            })
+            .await
+            .unwrap()
+            .expect("session must be eligible for freeze");
+        let encoded = encode_archive(&snap.archive).unwrap().unwrap();
+
+        // 2. Concurrently mutate a non-history archived table (agent_diagnostic_coverage)
+        //    WITHOUT appending any new history fact.
+        let diag =
+            crate::diagnostics::DiagnosticsStore::new(data.clone(), owner.clone(), session.clone())
+                .unwrap();
+        let _ = diag.head().await.unwrap();
+
+        // 3. Committing the stale snapshot MUST abort with SkippedBusy instead of dropping
+        //    the newly written diagnostic coverage rows.
+        let outcome = data
+            .write(CommitFreeze {
+                ns_id: snap.ns_id,
+                owner_json: snap.owner,
+                session: snap.session,
+                runs: snap.runs,
+                tail_sequence: snap.tail_sequence,
+                fact_count: snap.fact_count,
+                watermark: snap.watermark,
+                last_activity_ms: snap.last_activity_ms,
+                tail_prefix_digest: snap.tail_prefix_digest,
+                encoded,
+                now_ms: (t0 as u64) + 100 * MS_PER_DAY,
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome, FreezeOutcome::SkippedBusy);
     }
 }

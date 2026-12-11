@@ -63,11 +63,16 @@ pub async fn read_page(
     after: Option<u64>,
 ) -> Result<Inspection, StoreError> {
     maka_agent_facts::interaction::entity_id(session).map_err(invalid)?;
-    data.query_barrier(Read {
-        session: session.to_owned(),
-        through,
-        after,
-    })
+    crate::cold_archive::query_session_all_owners_or_thaw(
+        data,
+        session,
+        true,
+        Read {
+            session: session.to_owned(),
+            through,
+            after,
+        },
+    )
     .await
 }
 

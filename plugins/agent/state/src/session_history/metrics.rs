@@ -90,8 +90,7 @@ impl SessionHistory {
         stop: Option<&CancellationToken>,
     ) -> Result<Option<CurrentModelContext>, StoreError> {
         run_with_snapshot_rebuild(stop, || {
-            self.data
-                .query(ReadCurrentContext(self.clone(), cut.clone()))
+            self.query_hot(ReadCurrentContext(self.clone(), cut.clone()))
         })
         .await
     }
@@ -102,7 +101,7 @@ impl SessionHistory {
         stop: Option<&CancellationToken>,
     ) -> Result<Option<SessionModelMetrics>, StoreError> {
         run_with_snapshot_rebuild(stop, || {
-            self.data.query(ReadMetrics(self.clone(), cut.clone()))
+            self.query_hot(ReadMetrics(self.clone(), cut.clone()))
         })
         .await
     }
@@ -112,7 +111,7 @@ impl SessionHistory {
         stop: Option<&CancellationToken>,
     ) -> Result<Option<ModelCalibrationSample>, StoreError> {
         run_with_snapshot_rebuild(stop, || {
-            self.data.query(ReadCalibration(self.clone(), cut.clone()))
+            self.query_hot(ReadCalibration(self.clone(), cut.clone()))
         })
         .await
     }
@@ -199,8 +198,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(ReadMainModelUsage(
+                    .query_hot(ReadMainModelUsage(
                         history.namespace.clone(),
                         cut.clone(),
                         run,
@@ -235,7 +233,7 @@ impl HistoryDataSource {
     ) -> Result<ModelRequestTracePage, StoreError> {
         let query = ReadRequestTraces(self.clone(), run, after, limit);
         match self {
-            Self::Live { history, .. } => match history.data.query(query).await? {
+            Self::Live { history, .. } => match history.query_hot(query).await? {
                 IndexedRead::Ready(page) => Ok(page),
                 IndexedRead::NeedsRebuild(_) => Err(invalid(
                     "live request traces unexpectedly requested snapshot rebuild",
