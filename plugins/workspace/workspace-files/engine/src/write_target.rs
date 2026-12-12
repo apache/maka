@@ -47,7 +47,7 @@ pub(crate) enum ReadMode {
 fn identity(metadata: &Metadata) -> Identity {
     (metadata.dev(), metadata.ino())
 }
-fn io_error(error: io::Error) -> ToolError {
+pub(crate) fn io_error(error: io::Error) -> ToolError {
     ToolError::Io {
         kind: error.kind(),
         message: format!("Write filesystem error: {error}"),
