@@ -19,6 +19,7 @@
 
 import { cleanup, effect, keymap, platform, signal, View, type JSX } from 'nsh';
 import type { UiRuntime } from '../../../../packages/plugin-sdk/src/workbench.js';
+import type { ModelSelection } from '../../../../packages/plugin-sdk/src/index.js';
 import type { RoomWorkspaceInput } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import type { RoomComposerPromptAction } from '../../../../products/maka/workbench/app/RoomComposer';
 import { createWindowForeground } from '../../../../products/maka/workbench/app/activation';
@@ -62,7 +63,7 @@ export type RoomSidePaneFactory = (options: {
   blocked: () => boolean;
   attach: (handle: RoomSidePaneHandle) => void;
   openSession: (id: string | null) => Promise<boolean>;
-  openSettings: () => void;
+  openSettings: (model?: ModelSelection, page?: string) => void;
   close: () => void;
   flushSessionDraft?: (sessionId: string) => Promise<boolean>;
   sessionRemoved?: (sessionId: string) => Promise<boolean>;

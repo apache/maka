@@ -1116,7 +1116,9 @@ export function createConversationUi(
     const { sessionId } = request;
     if (!alive || selected() !== sessionId) return;
     const target: OverlayTarget =
-      request.kind === 'models' && sessionId === null ? { kind: 'settings', sessionId } : request;
+      request.kind === 'models' && sessionId === null
+        ? { kind: 'settings', sessionId, page: 'connections' }
+        : request;
     if (target.kind === 'settings') {
       overlay.set(null);
       shell()?.openSettings(target.model, target.page);
@@ -1161,7 +1163,7 @@ export function createConversationUi(
       handle()?.sessionId === sessionId &&
       closeOverlay(instance)
     )
-      open({ kind: 'settings', sessionId });
+      open({ kind: 'settings', sessionId, page: 'connections' });
   };
   const chooseModel = async (
     owner: ConversationHandle,
@@ -2284,7 +2286,8 @@ export function createConversationUi(
     open({ kind: 'models', sessionId: context.sessionId });
   };
   const commandSettings = (context: ActionContext) => {
-    if (closeCommand(context)) open({ kind: 'settings', sessionId: context.sessionId });
+    if (closeCommand(context))
+      open({ kind: 'settings', sessionId: context.sessionId, page: 'connections' });
   };
   const commandFiles = (context: ActionContext) => {
     if (closeCommand(context) && context.sessionId)
@@ -2893,7 +2896,9 @@ export function createConversationUi(
       latest: () => window.command('latest'),
       nextSession: () => stepSession(1),
       previousSession: () => stepSession(-1),
-      settings: () => invokeOwn('settings'),
+      settings: () => {
+        if (shell() && !reloading()) open({ kind: 'settings', sessionId: selected() });
+      },
       openUpdates: () => {
         overlay.set(null);
         shell()?.openSettings(undefined, 'general');
@@ -3318,7 +3323,9 @@ export function createConversationUi(
     bubbledChildren,
     onSelectBubble: (bubble) => stickyBubble.set(bubble),
     selectedRoot,
-    settings: (sessionId) => invokeCommand({ id: 'settings', sessionId }),
+    settings: (sessionId) => {
+      if (shell() && !reloading()) open({ kind: 'settings', sessionId });
+    },
     search: () => {
       void ensureLocalSurface().then((ready) => {
         if (ready && alive) invokeCommand({ id: 'sessions', sessionId: selected() });
@@ -4208,7 +4215,7 @@ export function createConversationUi(
                 session={composerSession}
                 stop={() => stopAction()()}
                 expand={input.compact!.expand}
-                chooseModel={() => shell()?.openSettings()}
+                chooseModel={() => shell()?.openSettings(undefined, 'connections')}
                 attach={(node) => {
                   compactInput = node;
                 }}
@@ -4677,7 +4684,7 @@ export function createConversationUi(
                           manage={({ instance }) => {
                             if (pendingModelInstance() !== instance) return;
                             pendingModelInstance.set(null);
-                            shell()?.openSettings();
+                            shell()?.openSettings(undefined, 'connections');
                           }}
                           select={async (_instance, backend, label) => {
                             if (pendingSending()) return;

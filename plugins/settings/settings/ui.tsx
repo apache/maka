@@ -135,7 +135,8 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const runtime = context.runtime;
   const host = createHost(context.application);
   const operations = createSettingsOperations(host);
-  const defaultRoute: SettingsRoute = { instance: context.instance, id: 'connections' };
+  const defaultRoute: SettingsRoute = { instance: context.instance, id: 'general' };
+  const connectionsRoute: SettingsRoute = { instance: context.instance, id: 'connections' };
   const pluginsRoute: SettingsRoute = { instance: context.instance, id: 'plugins' };
   const isOwnExternalAgents = (candidate: SettingsRoute | null | undefined) =>
     candidate?.id === 'external-agents' && sameValue(candidate.instance, context.instance);
@@ -144,7 +145,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const route = signal<SettingsRoute | null>(
     restored?.route
       ? isOwnExternalAgents(restored.route)
-        ? defaultRoute
+        ? connectionsRoute
         : isOwnMarketplace(restored.route)
           ? pluginsRoute
           : restored.route
@@ -164,6 +165,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           credential: null,
           discovery: 'idle',
           confirmation: null,
+          selectedExternal: null,
           initialModel: null,
         }
       : restored?.connections;
@@ -434,30 +436,23 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           const input = props.input as SettingsViewInput;
           closeSettings = input.close;
           openStageFromSettings = input.openStageUri ?? null;
-          let restoreOpen = restored !== null && input.opened();
           effect(() => {
             if (!input.opened()) return;
             untracked(() => {
-              if (input.page) {
-                if (input.page === 'external-agents') {
-                  route.set(defaultRoute);
-                  decisionModel.close();
-                  if (externalAgents.confirmation()) externalAgents.cancel(externalAgents.action());
-                  connections.leave(() => {
-                    connections.connectionQuery.set('');
-                    connections.reset();
-                  });
-                } else {
-                  route.set({ instance: context.instance, id: input.page });
-                }
-                restoreOpen = false;
-              } else if (restoreOpen) restoreOpen = false;
-              else {
-                route.set(defaultRoute);
-                if (input.model) {
-                  decisionModel.close();
-                  connections.openModel(input.model);
-                }
+              if (input.page === 'external-agents') {
+                route.set(connectionsRoute);
+                decisionModel.close();
+                if (externalAgents.confirmation()) externalAgents.cancel(externalAgents.action());
+                connections.leave(() => {
+                  connections.connectionQuery.set('');
+                  connections.reset();
+                });
+              } else if (input.page) {
+                route.set({ instance: context.instance, id: input.page });
+              } else if (input.model) {
+                route.set(connectionsRoute);
+                decisionModel.close();
+                connections.openModel(input.model);
               }
             });
           });
