@@ -22,8 +22,14 @@ use maka_event_log::root::windows::PrivateSecurity;
 use std::{
     io,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
+
+const ERROR_PIPE_BUSY: i32 = 231;
+const PIPE_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+const PIPE_BUSY_INITIAL_BACKOFF: Duration = Duration::from_millis(5);
+const PIPE_BUSY_MAX_BACKOFF: Duration = Duration::from_millis(50);
 
 mod stream;
 pub use stream::LocalStream;
@@ -80,9 +86,18 @@ fn create(path: &Path, first: bool) -> io::Result<NamedPipeServer> {
     }
 }
 
-/// Retry only the OS busy condition; cancellation drops this same opening.
+/// Retry transient `ERROR_PIPE_BUSY` while a live listener replaces its
+/// accepted instance, failing with `ConnectionRefused` once the deadline
+/// elapses (for example when a retiring Host dropped its listener while
+/// draining existing pipe handles).
 pub async fn connect(path: &Path) -> Result<LocalStream, Error> {
+    connect_with_timeout(path, PIPE_BUSY_TIMEOUT).await
+}
+
+async fn connect_with_timeout(path: &Path, busy_timeout: Duration) -> Result<LocalStream, Error> {
     validate_path(path)?;
+    let deadline = Instant::now() + busy_timeout;
+    let mut backoff = PIPE_BUSY_INITIAL_BACKOFF;
     loop {
         match tokio::net::windows::named_pipe::ClientOptions::new().open(path) {
             Ok(client) => {
@@ -93,10 +108,101 @@ pub async fn connect(path: &Path) -> Result<LocalStream, Error> {
                 maka_event_log::root::windows::validate_private(&held)?;
                 return Ok(LocalStream::client(client));
             }
-            Err(error) if error.raw_os_error() == Some(231) => {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "local pipe is busy and no listener became available",
+                    )
+                    .into());
+                };
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "local pipe is busy and no listener became available",
+                    )
+                    .into());
+                }
+                tokio::time::sleep(backoff.min(remaining)).await;
+                backoff = (backoff * 2).min(PIPE_BUSY_MAX_BACKOFF);
             }
             Err(error) => return Err(error.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_pipe_path(label: &str) -> PathBuf {
+        PathBuf::from(format!(
+            r"\\.\pipe\maka-ipc-test-{label}-{}",
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    #[tokio::test]
+    async fn connect_returns_connection_refused_when_listener_drops_while_session_drains() {
+        let pipe = test_pipe_path("retiring");
+        let mut listener = LocalListener::bind(&pipe).unwrap();
+
+        let pipe_for_client = pipe.clone();
+        let (server_stream, client_stream) =
+            tokio::try_join!(async { listener.accept().await.map_err(Error::from) }, async {
+                connect(&pipe_for_client).await
+            })
+            .unwrap();
+
+        // Simulate Host shutdown: drop the listening instance while an active
+        // connected server handle continues draining.
+        drop(listener);
+
+        let started = Instant::now();
+        let err = connect_with_timeout(&pipe, Duration::from_millis(80))
+            .await
+            .err()
+            .expect("connecting to a retiring pipe must fail instead of hanging");
+        let io_err = err
+            .downcast_ref::<io::Error>()
+            .expect("busy timeout should return an io::Error");
+        assert_eq!(io_err.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "expected bounded wait, elapsed {:?}",
+            started.elapsed()
+        );
+
+        drop(client_stream);
+        drop(server_stream);
+    }
+
+    #[tokio::test]
+    async fn connect_succeeds_across_concurrent_burst_while_listener_is_alive() {
+        let pipe = test_pipe_path("burst");
+        let mut listener = LocalListener::bind(&pipe).unwrap();
+        let count = 8usize;
+
+        let accept_task = tokio::spawn(async move {
+            let mut accepted = Vec::with_capacity(count);
+            for _ in 0..count {
+                accepted.push(listener.accept().await.unwrap());
+            }
+            accepted
+        });
+
+        let mut clients = Vec::with_capacity(count);
+        for _ in 0..count {
+            let path = pipe.clone();
+            clients.push(tokio::spawn(async move { connect(&path).await.unwrap() }));
+        }
+
+        let mut connected = Vec::with_capacity(count);
+        for task in clients {
+            connected.push(task.await.unwrap());
+        }
+        let accepted = accept_task.await.unwrap();
+        assert_eq!(accepted.len(), count);
+        assert_eq!(connected.len(), count);
     }
 }
