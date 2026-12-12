@@ -20,8 +20,7 @@
 import { computed, Scroll, Text, token, View, windowSize } from 'nsh';
 import { Sheet } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
-import { type createChatProjects, projectName } from '../../state/chatProjects';
-import { hostById } from '../../state/hostPool';
+import { checkoutLabel, type createChatProjects, projectName } from '../../state/chatProjects';
 import {
   canLoadMoreSessions,
   hasMoreSessions,
@@ -147,11 +146,7 @@ export function ProjectFilter(props: { projects: Projects }) {
               {(group, index) => (
                 <GroupRow
                   title={projectName(group())}
-                  subtitle={group()
-                    .checkouts.map(({ rootId, path }) =>
-                      [hostById(rootId)?.hostName, path].join(' · '),
-                    )
-                    .join('\n')}
+                  subtitle={group().checkouts.map(checkoutLabel).join('\n')}
                   value={partial() ? undefined : formatCount(group().sessions.length)}
                   leading={<Icon name="folder" size={18} color={token('muted-foreground')} />}
                   selected={projects.selected()?.key === group().key}

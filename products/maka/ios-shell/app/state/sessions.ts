@@ -229,38 +229,27 @@ export const catalogSessions = computed(() => {
   );
 });
 
-export const filteredSessions = computed(() => {
+export function filteredSessions(projectName: (item: ScopedSession) => string | undefined) {
   const q = searchQuery().trim().toLowerCase();
   if (!q) return catalogSessions();
   return catalogSessions().filter((item) => {
-    const hay = [item.session.title, item.session.workspace?.path ?? '', item.hostName]
+    const hay = [
+      item.session.title,
+      item.session.workspace?.path ?? '',
+      item.hostName,
+      projectName(item),
+    ]
       .join(' ')
       .toLowerCase();
     return hay.includes(q);
   });
-});
+}
 
-function chatSection({ session }: ScopedSession) {
+export function chatSection({ session }: ScopedSession) {
   if (session.activity === 'waiting') return 'attention';
   if (session.activity === 'working' || session.hasActiveChildren) return 'working';
   return session.pinned && !session.archived ? 'pinned' : 'recent';
 }
-
-export const needsAttentionSessions = computed(() =>
-  filteredSessions().filter((item) => chatSection(item) === 'attention'),
-);
-
-export const workingSessions = computed(() =>
-  filteredSessions().filter((item) => chatSection(item) === 'working'),
-);
-
-export const pinnedSessions = computed(() =>
-  filteredSessions().filter((item) => chatSection(item) === 'pinned'),
-);
-
-export const recentSessions = computed(() =>
-  filteredSessions().filter((item) => chatSection(item) === 'recent'),
-);
 
 export function hostSessions(rootId: string): readonly ScopedSession[] {
   return sessionsByHost()[rootId]?.snapshot?.items ?? [];
