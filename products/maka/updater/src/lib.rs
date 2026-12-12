@@ -627,21 +627,53 @@ struct ManifestHighlightsPayload {
     release_url: Option<String>,
 }
 
+const RELEASE_NOTES_END_HEADINGS: &[&str] = &[
+    "## Downloads",
+    "## Install (Current Nightly)",
+    "## Previous Nightly",
+    "## Apache Incubator Disclaimer",
+];
+
 /// Extracts only the user-facing `## Notes` section produced by `nightly-manifest.mjs`,
-/// ignoring build metadata tables, install instructions, and ASF incubator boilerplate.
+/// preserving user `## ` subheadings and stopping only at subsequent template sections
+/// outside fenced code blocks.
 fn extract_user_notes_section(body: &str) -> Option<String> {
     let normalized = body.replace("\r\n", "\n");
     let mut in_notes = false;
+    let mut active_fence: Option<(char, usize)> = None;
     let mut lines = Vec::new();
     for line in normalized.lines() {
         let trimmed = line.trim();
+        if let Some((fence_char, fence_len)) = active_fence {
+            if in_notes {
+                lines.push(line);
+            }
+            let close_len = trimmed
+                .bytes()
+                .take_while(|&b| b == fence_char as u8)
+                .count();
+            if close_len >= fence_len && trimmed[close_len..].trim().is_empty() {
+                active_fence = None;
+            }
+            continue;
+        }
+        if let Some(first) = trimmed.chars().next().filter(|&c| c == '`' || c == '~') {
+            let len = trimmed.bytes().take_while(|&b| b == first as u8).count();
+            if len >= 3 && (first == '~' || !trimmed[len..].contains('`')) {
+                active_fence = Some((first, len));
+                if in_notes {
+                    lines.push(line);
+                }
+                continue;
+            }
+        }
         if !in_notes {
             if trimmed == "## Notes" {
                 in_notes = true;
             }
             continue;
         }
-        if trimmed.starts_with("## ") {
+        if RELEASE_NOTES_END_HEADINGS.contains(&trimmed) {
             break;
         }
         lines.push(line);
@@ -1916,13 +1948,18 @@ mod tests {
         }"###;
         assert!(parse_github_release_notes(boilerplate_only, "0.4.0", "apache/maka").is_none());
 
-        // Real RELEASE_NOTES.md template with ## Notes extracts only that section.
-        let with_notes = br###"{
-            "body": "## Build Info\n- Version: 0.4.0\n\n## Notes\n\n- Added PDF preview\n- Faster search\n\n## Downloads\n| macOS |",
+        // Real RELEASE_NOTES.md template with ## Notes preserves nested ## subheadings
+        // (such as ## Highlights / ## Bug Fixes) and fenced code blocks until the template
+        // section boundary (## Downloads / ## Install (Current Nightly) / etc.).
+        let with_subheadings = br###"{
+            "body": "## Release Info\n- **Version**: `0.4.0`\n\n## Notes\n\n## Highlights\n- Faster startup\n- Added PDF preview\n\n## Bug Fixes\n- Fixed reconnect loop\n\n```md\n## Downloads\n```\n\n## Downloads\n| macOS |\n\n## Apache Incubator Disclaimer\nApache Maka is undergoing incubation.",
             "html_url": "https://github.com/apache/maka/releases/tag/v0.4.0-incubating"
         }"###;
-        let parsed = parse_github_release_notes(with_notes, "0.4.0", "apache/maka").unwrap();
-        assert_eq!(parsed.notes, "- Added PDF preview\n- Faster search");
+        let parsed = parse_github_release_notes(with_subheadings, "0.4.0", "apache/maka").unwrap();
+        assert_eq!(
+            parsed.notes,
+            "## Highlights\n- Faster startup\n- Added PDF preview\n\n## Bug Fixes\n- Fixed reconnect loop\n\n```md\n## Downloads\n```"
+        );
         assert_eq!(
             parsed.url.as_deref(),
             Some("https://github.com/apache/maka/releases/tag/v0.4.0-incubating")
