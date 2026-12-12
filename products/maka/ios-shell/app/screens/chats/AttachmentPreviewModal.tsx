@@ -19,6 +19,7 @@
 
 import {
   cleanup,
+  computed,
   createAnimatedValue,
   effect,
   Image,
@@ -91,16 +92,20 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
       await iosAttachments.share(source, file.name);
     } catch (cause) {
       console.warn('Could not share attachment', cause);
-      shareFailed.set(true);
+      if (url() === source) shareFailed.set(true);
     } finally {
       sharing.set(false);
     }
   };
   const size = signal({ width: 0, height: 0 });
+  const pageWidth = computed(() => size().width);
   effect(() => {
-    size().width;
+    pageWidth();
     url();
     zoomed.set(false);
+  });
+  effect(() => {
+    props.preview.state()?.request;
     shareFailed.set(false);
   });
   const content = () => (
@@ -193,7 +198,7 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
                 testID="chat-image-preview-zoom"
                 minimumZoomScale={1}
                 maximumZoomScale={4}
-                onScroll={({ zoomScale }) => zoomed.set(zoomScale > 1)}
+                onScroll={({ zoomScale }) => zoomed.set(zoomScale > 1.01)}
                 centerContent
                 bounces={false}
                 scrollbar={false}
@@ -271,8 +276,8 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
         <PreviewButton name="close" label={tr('Close')} onPress={props.preview.close} />
       </View>
       <View style={{ flex: 1 }} onLayout={({ bounds }) => size.set(bounds.size)}>
-        <If when={gallery() && size().width > 0} else={content()}>
-          <Each of={[size().width]} key={(width) => width}>
+        <If when={gallery() && pageWidth() > 0} else={content()}>
+          <Each of={[pageWidth()]} key={(width) => width}>
             {(width) => (
               <List
                 testID="chat-image-pager"
