@@ -1022,7 +1022,8 @@ async fn lost_checkpoint_skips_unchanged_history_via_source_digest_and_syncs_lat
     options.admin_token = Some(ADMIN.into());
     let (server, ready) = MakaServer::bind(options).await.unwrap();
     let client = MakaServerClient::new(&ready.server_url, TlsTrust::System).unwrap();
-    let (_proxy, proxy_addr, mut history_pushes) = observe_history_pushes(&client).await;
+    let (_proxy, proxy_addr, mut history_pushes, mut sync_replies) =
+        observe_mirror_traffic(&client).await;
     let proxy_api = MakaServerClient::new(&proxy_addr, TlsTrust::System).unwrap();
     let root_id = join(&bin, &sandbox, &proxy_api, "Mac", false).await;
     let invite = client
@@ -1061,18 +1062,49 @@ async fn lost_checkpoint_skips_unchanged_history_via_source_digest_and_syncs_lat
 
         // Stop the Host and remove its local derived checkpoint to force inventory reconciliation.
         host.retire(&mut rpc, &socket).await.unwrap();
-        let _ = tokio::fs::remove_file(sandbox.root.join("mirror-sync-checkpoint.json")).await;
+        let checkpoint_path = sandbox.root.join("mirror-sync-checkpoint.json");
+        match tokio::fs::remove_file(&checkpoint_path).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("failed to remove mirror checkpoint: {err}"),
+        }
+        assert!(!checkpoint_path.exists());
         while history_pushes.try_recv().is_ok() {}
+        while sync_replies.try_recv().is_ok() {}
 
-        // Restart Host and create a second room so we know reconciliation and a full sync cycle completed.
+        // Restart Host and create a second room; wait until the full reconciliation pass finishes
+        // and persists a fresh checkpoint containing both rooms (proving all inventory digests were consumed).
         host = spawn_isolated(&bin, &sandbox);
         let (mut rpc, socket) = host.ready().await.unwrap();
         let fresh_room = room(&rpc, &sandbox.workspace, &proj, "Fresh Room", false, &[], "freshbeta").await;
         eventually(|| async {
             let search = client.mirror_search(&device_token, "freshbeta", None).await.unwrap();
-            (search.hits.len() == 1 && search.hits[0].session_id == fresh_room).then_some(())
+            if search.hits.len() != 1 || search.hits[0].session_id != fresh_room {
+                return None;
+            }
+            let bytes = tokio::fs::read(&checkpoint_path).await.ok()?;
+            let cp: Value = serde_json::from_slice(&bytes).ok()?;
+            let sessions = cp.get("sessions")?.as_object()?;
+            (sessions.get(&unchanged_room).is_some_and(|v| !v.is_null())
+                && sessions.get(&fresh_room).is_some_and(|v| !v.is_null()))
+            .then_some(())
         })
         .await;
+
+        let mut saw_inventory_digest = false;
+        while let Ok(sync_reply) = sync_replies.try_recv() {
+            if sync_reply
+                .inventory
+                .as_ref()
+                .is_some_and(|inv| inv.history_digests.contains_key(&unchanged_room))
+            {
+                saw_inventory_digest = true;
+            }
+        }
+        assert!(
+            saw_inventory_digest,
+            "expected restarted Host reconcile to receive inventory with unchanged_room history digest"
+        );
 
         let mut restarted_pushes = Vec::new();
         while let Ok(push) = history_pushes.try_recv() {
@@ -1112,6 +1144,64 @@ async fn lost_checkpoint_skips_unchanged_history_via_source_digest_and_syncs_lat
         Ok(result) => result.expect("lost checkpoint mirror test timed out"),
         Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+async fn observe_mirror_traffic(
+    client: &MakaServerClient,
+) -> (
+    JoinSet<()>,
+    String,
+    mpsc::UnboundedReceiver<MirrorHistory>,
+    mpsc::UnboundedReceiver<maka_remote_transport::maka_server::MirrorSync>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = client.server_url().trim_end_matches('/').to_owned();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let (send_hist, recv_hist) = mpsc::unbounded_channel();
+    let (send_sync, recv_sync) = mpsc::unbounded_channel();
+    let proxy = test_http(listener, move |request| {
+        let upstream = upstream.clone();
+        let http = http.clone();
+        let send_hist = send_hist.clone();
+        let send_sync = send_sync.clone();
+        async move {
+            let (mut parts, body) = request.into_parts();
+            let bytes = body.collect().await.unwrap().to_bytes();
+            let is_sync =
+                parts.method == hyper::Method::GET && parts.uri.path() == "/api/v1/mirror/push";
+            if parts.method == hyper::Method::POST
+                && parts.uri.path() == "/api/v1/mirror/push"
+                && let MirrorPush::Update { delta, .. } = serde_json::from_slice(&bytes).unwrap()
+                && let Some(history) = delta.history
+            {
+                send_hist.send(history).unwrap();
+            }
+            parts.headers.remove(hyper::header::HOST);
+            let response = http
+                .request(parts.method, format!("{upstream}{}", parts.uri))
+                .headers(parts.headers)
+                .body(bytes)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let resp_bytes = response.bytes().await.unwrap();
+            if is_sync
+                && status.is_success()
+                && let Ok(sync) = serde_json::from_slice::<
+                    maka_remote_transport::maka_server::MirrorSync,
+                >(&resp_bytes)
+            {
+                let _ = send_sync.send(sync);
+            }
+            Response::builder()
+                .status(status)
+                .body(Full::new(resp_bytes))
+                .unwrap()
+        }
+    });
+    (proxy, address, recv_hist, recv_sync)
 }
 
 fn spawn_isolated(bin: &Path, sandbox: &Sandbox) -> Host {

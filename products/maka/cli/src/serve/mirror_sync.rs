@@ -699,6 +699,9 @@ impl Publisher<'_> {
     }
 
     async fn persist_checkpoint(&mut self, force: bool) {
+        if !self.remote_history_digests.is_empty() {
+            return;
+        }
         if let Some(store) = self.checkpoint.as_mut() {
             store
                 .save(self.cursor, &self.projects, &self.sessions, force)
@@ -820,6 +823,7 @@ impl Publisher<'_> {
                 let _ = client.close().await;
             }
             loop_result?;
+            self.remote_history_digests.clear();
             self.catalog_dirty = false;
         }
         if self.cursor.is_none() || !enabled && self.cursor == previous_cursor {
