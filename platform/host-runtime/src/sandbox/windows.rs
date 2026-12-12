@@ -289,7 +289,16 @@ impl Installation {
         reads: &[Rule],
         writes: &[WriteRule],
     ) -> io::Result<ExecutionAccount> {
-        let _preparation = reads::Foreground::acquire()?;
+        self.execution_in_foreground(reads::Foreground::acquire()?, network, reads, writes)
+    }
+
+    fn execution_in_foreground(
+        &self,
+        _preparation: reads::Foreground,
+        network: Network,
+        reads: &[Rule],
+        writes: &[WriteRule],
+    ) -> io::Result<ExecutionAccount> {
         let lease = store::shared_lease(&self.root.join("lifecycle.lock"))?;
         if self.root.join("removing").try_exists()? {
             return Err(io::Error::other("Windows sandbox is being removed"));
