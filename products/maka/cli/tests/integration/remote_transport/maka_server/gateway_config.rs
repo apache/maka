@@ -2011,6 +2011,7 @@ async fn storage_management_enforces_retention_pause_exclusions_orphans_and_comp
                                             offset: 0,
                                         }],
                                         truncate_after: Some(0),
+                                        source_digest: None,
                                     }),
                                     ..Default::default()
                                 }),
@@ -2142,6 +2143,7 @@ async fn storage_management_enforces_retention_pause_exclusions_orphans_and_comp
                                     },
                                 ],
                                 truncate_after: Some(1),
+                                    source_digest: None,
                             }),
                             ..Default::default()
                         }),
@@ -2817,6 +2819,7 @@ async fn storage_archive_unarchive_outbox_replay_and_atomic_partial_policy() {
                                             offset: 0,
                                         }],
                                         truncate_after: Some(0),
+                                    source_digest: None,
                                     }),
                                     ..Default::default()
                                 }),
@@ -2876,6 +2879,7 @@ async fn storage_archive_unarchive_outbox_replay_and_atomic_partial_policy() {
                                     offset: 0,
                                 }],
                                 truncate_after: Some(0),
+                                    source_digest: None,
                             }),
                             ..Default::default()
                         }),
@@ -2966,6 +2970,7 @@ async fn storage_archive_unarchive_outbox_replay_and_atomic_partial_policy() {
                                     offset: 0,
                                 }],
                                 truncate_after: Some(0),
+                                    source_digest: None,
                             }),
                             ..Default::default()
                         }),
@@ -3057,6 +3062,7 @@ async fn storage_archive_unarchive_outbox_replay_and_atomic_partial_policy() {
                                     offset: 0,
                                 }],
                                 truncate_after: Some(0),
+                                    source_digest: None,
                             }),
                             ..Default::default()
                         }),
@@ -3188,6 +3194,7 @@ async fn storage_archive_unarchive_outbox_replay_and_atomic_partial_policy() {
                                         offset: 0,
                                     }],
                                     truncate_after: Some(0),
+                                    source_digest: None,
                                 }),
                                 ..Default::default()
                             }),

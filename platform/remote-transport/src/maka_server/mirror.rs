@@ -420,11 +420,11 @@ impl Store {
 }
 
 fn open_database(path: &Path) -> Result<Connection> {
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     let open = || -> rusqlite::Result<Option<(Connection, u32)>> {
         let db = Connection::open(path)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
-        if version == VERSION {
+        if version == VERSION || version == 2 {
             db.prepare("SELECT rowid FROM mirror_messages_fts LIMIT 0")?;
             Ok(Some((db, version)))
         } else if version == 1 {
@@ -461,8 +461,12 @@ fn open_database(path: &Path) -> Result<Connection> {
     let mut migrated_from_v1 = false;
     if version == 1 {
         migrate_v1_to_v2(&mut db)?;
-        version = VERSION;
+        version = 2;
         migrated_from_v1 = true;
+    }
+    if version == 2 {
+        migrate_v2_to_v3(&mut db)?;
+        version = VERSION;
     }
     if version != VERSION {
         db.pragma_update(None, "page_size", 16384)?;
@@ -648,6 +652,16 @@ fn migrate_v1_to_v2(db: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+fn migrate_v2_to_v3(db: &mut Connection) -> Result<()> {
+    let tx = db.transaction()?;
+    tx.execute_batch(
+        "ALTER TABLE mirror_sessions ADD COLUMN history_source_digest TEXT;
+         PRAGMA user_version = 3;",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn remove_database(path: &Path) -> std::io::Result<()> {
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut file = path.as_os_str().to_owned();
@@ -692,9 +706,17 @@ pub(in crate::maka_server) fn sync(
                 .query_map([root], |row| row.get(0))?
                 .collect()
         };
+        let history_digests = db
+            .prepare_cached(
+                "SELECT session_id, history_source_digest FROM mirror_sessions
+                 WHERE root_id=?1 AND history_source_digest IS NOT NULL",
+            )?
+            .query_map([root], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<BTreeMap<String, String>>>()?;
         Some(MirrorInventory {
             project_ids: ids("SELECT project_id FROM mirror_projects WHERE root_id=?1")?,
             session_ids: ids("SELECT session_id FROM mirror_sessions WHERE root_id=?1")?,
+            history_digests,
         })
     } else {
         None
@@ -704,6 +726,7 @@ pub(in crate::maka_server) fn sync(
         mirror_enabled,
         inventory,
         policy: Some(policy),
+        supports_history_digests: true,
     })
 }
 
@@ -944,12 +967,26 @@ fn apply_delta(
                     history.messages,
                     history.truncate_after,
                 )?;
+                let next_digest = if history.truncate_after.is_some() {
+                    history.source_digest.as_deref()
+                } else {
+                    None
+                };
                 if history_changed {
                     db.prepare_cached(
-                        "UPDATE mirror_sessions SET history_revision=lower(hex(randomblob(16)))
+                        "UPDATE mirror_sessions
+                         SET history_revision=lower(hex(randomblob(16))),
+                             history_source_digest=?2
                          WHERE id=?1",
                     )?
-                    .execute([sid])?;
+                    .execute(params![sid, next_digest])?;
+                } else if let Some(digest) = next_digest {
+                    db.prepare_cached(
+                        "UPDATE mirror_sessions
+                         SET history_source_digest=?2
+                         WHERE id=?1 AND history_source_digest IS NOT ?2",
+                    )?
+                    .execute(params![sid, digest])?;
                 }
             }
         }
@@ -1394,7 +1431,7 @@ mod tests {
         let ver: u32 = db
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 2);
+        assert_eq!(ver, 3);
 
         let root_id_hex = "a".repeat(64);
         let cursor: String = db
@@ -1599,6 +1636,296 @@ mod tests {
         assert!(
             shrunk + 1024 * 1024 <= grown,
             "upgraded mirror must shrink on delete without VACUUM: grown={grown}, shrunk={shrunk}"
+        );
+    }
+
+    #[test]
+    fn v2_mirror_migrates_in_place_to_v3_and_tracks_completed_source_digests() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("mirror_v2.sqlite");
+        let root_hex = "c".repeat(64);
+        let root_id: RegisteredRootId =
+            serde_json::from_value(serde_json::Value::String(root_hex.clone())).unwrap();
+
+        // Seed a v2 mirror database (without history_source_digest) containing an existing session.
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.pragma_update(None, "journal_mode", "DELETE").unwrap();
+            db.pragma_update(None, "foreign_keys", true).unwrap();
+            const FROZEN_V2_SCHEMA: &str = r#"CREATE TABLE mirror_list_revision (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    revision TEXT NOT NULL
+) STRICT;
+INSERT INTO mirror_list_revision VALUES (1, lower(hex(randomblob(16))));
+
+CREATE TABLE mirror_roots (
+    root_id TEXT PRIMARY KEY,
+    synced_cursor TEXT NOT NULL,
+    last_synced_at_ms INTEGER NOT NULL,
+    mirror_enabled INTEGER NOT NULL,
+    list_revision TEXT NOT NULL
+) STRICT;
+CREATE TABLE mirror_projects (
+    root_id TEXT NOT NULL REFERENCES mirror_roots ON DELETE CASCADE,
+    project_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    path TEXT,
+    repo_identity TEXT,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (root_id, project_id)
+) WITHOUT ROWID, STRICT;
+CREATE INDEX mirror_project_identity ON mirror_projects(repo_identity) WHERE repo_identity IS NOT NULL;
+CREATE TABLE mirror_sessions (
+    id INTEGER PRIMARY KEY,
+    root_id TEXT NOT NULL REFERENCES mirror_roots ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    project_id TEXT,
+    title TEXT NOT NULL,
+    kind INTEGER NOT NULL CHECK (kind IN (0, 1)),
+    activity INTEGER NOT NULL CHECK (activity IN (0, 1, 2)),
+    archived INTEGER NOT NULL,
+    pending_approvals_count INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    history_revision TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))),
+    message_count INTEGER NOT NULL DEFAULT 0 CHECK (message_count >= 0),
+    body_bytes INTEGER NOT NULL DEFAULT 0 CHECK (body_bytes >= 0),
+    UNIQUE (root_id, session_id)
+) STRICT;
+CREATE INDEX mirror_session_project ON mirror_sessions(root_id, project_id, updated_at_ms DESC, session_id);
+CREATE INDEX mirror_session_timeline ON mirror_sessions(updated_at_ms DESC, root_id, session_id);
+CREATE INDEX mirror_session_root_timeline ON mirror_sessions(root_id, updated_at_ms DESC, session_id);
+CREATE TABLE mirror_message_blocks (
+    id INTEGER PRIMARY KEY,
+    session_row_id INTEGER NOT NULL REFERENCES mirror_sessions(id) ON DELETE CASCADE,
+    first_seq INTEGER NOT NULL CHECK (first_seq >= 0),
+    last_seq INTEGER NOT NULL CHECK (last_seq >= first_seq),
+    part_count INTEGER NOT NULL CHECK (part_count > 0),
+    body_bytes INTEGER NOT NULL CHECK (body_bytes >= 0),
+    first_source_id TEXT NOT NULL,
+    last_source_id TEXT NOT NULL,
+    distinct_sources INTEGER NOT NULL CHECK (distinct_sources >= 0),
+    encoding INTEGER NOT NULL CHECK (encoding IN (0, 1, 2, 3)),
+    logical_bytes INTEGER,
+    payload BLOB NOT NULL,
+    UNIQUE (session_row_id, first_seq)
+) STRICT;
+CREATE INDEX mirror_message_blocks_session_last
+    ON mirror_message_blocks(session_row_id, last_seq);
+CREATE TABLE mirror_approvals (
+    root_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (root_id, request_id),
+    FOREIGN KEY (root_id, session_id) REFERENCES mirror_sessions(root_id, session_id) ON DELETE CASCADE
+) WITHOUT ROWID, STRICT;
+CREATE INDEX mirror_approval_session ON mirror_approvals(root_id, session_id, created_at_ms, request_id);
+CREATE VIRTUAL TABLE mirror_messages_fts USING fts5(
+    title, body_text, content='', contentless_delete=1, detail=none, tokenize='unicode61'
+);
+INSERT INTO mirror_messages_fts(mirror_messages_fts, rank) VALUES('secure-delete', 1);
+-- Negative FTS rowids hold session titles; positive rowids hold compressed message blocks.
+CREATE TRIGGER mirror_title_insert AFTER INSERT ON mirror_sessions BEGIN
+    INSERT INTO mirror_messages_fts(rowid, title, body_text)
+    VALUES(-new.id, new.title, '');
+END;
+CREATE TRIGGER mirror_title_update AFTER UPDATE OF title ON mirror_sessions WHEN old.title<>new.title BEGIN
+    DELETE FROM mirror_messages_fts WHERE rowid=-old.id;
+    INSERT INTO mirror_messages_fts(rowid, title, body_text)
+    VALUES(-new.id, new.title, '');
+END;
+CREATE TRIGGER mirror_title_delete AFTER DELETE ON mirror_sessions BEGIN
+    DELETE FROM mirror_messages_fts WHERE rowid=-old.id;
+END;
+PRAGMA user_version = 2;
+"#;
+            db.execute_batch(FROZEN_V2_SCHEMA).unwrap();
+            db.execute(
+                "INSERT INTO mirror_roots VALUES (?1, ?2, 100, 1, 'r1')",
+                params![&root_hex, Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO mirror_sessions (root_id, session_id, title, kind, activity, archived, pending_approvals_count, updated_at_ms)
+                 VALUES (?1, 'sess-legacy', 'Legacy', 0, 0, 0, 0, 100)",
+                params![&root_hex],
+            )
+            .unwrap();
+            let sid = db.last_insert_rowid();
+            blocks::upsert_history_parts(
+                &db,
+                sid,
+                vec![MirrorMessagePart {
+                    message: MirrorMessage {
+                        message_id: "m1".into(),
+                        sequence: 1,
+                        role: "user".into(),
+                        body_text: "legacybody".into(),
+                        created_at_ms: Some(101),
+                    },
+                    offset: 0,
+                }],
+                Some(1),
+            )
+            .unwrap();
+        }
+
+        let mut db = open_database(&db_path).unwrap();
+        let ver: u32 = db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 3);
+
+        let policy = MirrorSyncPolicy::default();
+        let synced = sync(&db, &root_id, None, MirrorSyncPolicy::default()).unwrap();
+        assert!(synced.supports_history_digests);
+        let inv = synced.inventory.unwrap();
+        assert_eq!(inv.session_ids, vec!["sess-legacy".to_owned()]);
+        assert!(inv.history_digests.is_empty());
+        let mut cur = synced.cursor;
+
+        let push_history = |db: &mut Connection,
+                            cur: &mut Option<Uuid>,
+                            messages: Vec<MirrorMessagePart>,
+                            truncate_after: Option<u64>,
+                            source_digest: Option<&str>| {
+            let next = Uuid::new_v4();
+            let tx = db.transaction().unwrap();
+            let res = apply_push(
+                &tx,
+                &root_id,
+                MirrorPush::Update {
+                    previous_cursor: *cur,
+                    cursor: next,
+                    delta: Box::new(MirrorDelta {
+                        history: Some(MirrorHistory {
+                            session_id: "sess-legacy".into(),
+                            messages,
+                            truncate_after,
+                            source_digest: source_digest.map(str::to_owned),
+                        }),
+                        ..Default::default()
+                    }),
+                },
+                &policy,
+            )
+            .unwrap();
+            assert!(matches!(res, MirrorPushed::Applied { cursor } if cursor == next));
+            tx.commit().unwrap();
+            *cur = Some(next);
+        };
+
+        let msg = |seq: u64, body: &str| MirrorMessagePart {
+            message: MirrorMessage {
+                message_id: format!("m{seq}"),
+                sequence: seq,
+                role: "user".into(),
+                body_text: body.into(),
+                created_at_ms: Some(100 + seq),
+            },
+            offset: 0,
+        };
+
+        let rev_before: String = db
+            .query_row(
+                "SELECT history_revision FROM mirror_sessions WHERE session_id='sess-legacy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        // Non-final batch (truncate_after=None) must never record a completed digest.
+        push_history(
+            &mut db,
+            &mut cur,
+            vec![msg(1, "legacybody")],
+            None,
+            Some("ignored"),
+        );
+        assert!(
+            sync(&db, &root_id, None, MirrorSyncPolicy::default())
+                .unwrap()
+                .inventory
+                .unwrap()
+                .history_digests
+                .is_empty()
+        );
+
+        // Final batch matching existing blocks records the completed digest without bumping history_revision.
+        push_history(
+            &mut db,
+            &mut cur,
+            vec![msg(1, "legacybody")],
+            Some(1),
+            Some("digest-v1"),
+        );
+        let rev_after_same: String = db
+            .query_row(
+                "SELECT history_revision FROM mirror_sessions WHERE session_id='sess-legacy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rev_after_same, rev_before);
+        let inv = sync(&db, &root_id, None, MirrorSyncPolicy::default())
+            .unwrap()
+            .inventory
+            .unwrap();
+        assert_eq!(
+            inv.history_digests.get("sess-legacy").map(String::as_str),
+            Some("digest-v1")
+        );
+
+        // Non-final batch that mutates content clears the completed digest atomically.
+        push_history(
+            &mut db,
+            &mut cur,
+            vec![msg(2, "second")],
+            None,
+            Some("premature"),
+        );
+        assert!(
+            sync(&db, &root_id, None, MirrorSyncPolicy::default())
+                .unwrap()
+                .inventory
+                .unwrap()
+                .history_digests
+                .is_empty()
+        );
+
+        // Final batch commits the new digest.
+        push_history(
+            &mut db,
+            &mut cur,
+            vec![msg(2, "second")],
+            Some(2),
+            Some("digest-v2"),
+        );
+        let inv = sync(&db, &root_id, None, MirrorSyncPolicy::default())
+            .unwrap()
+            .inventory
+            .unwrap();
+        assert_eq!(
+            inv.history_digests.get("sess-legacy").map(String::as_str),
+            Some("digest-v2")
+        );
+
+        // Legacy client overwrite without source_digest clears the digest.
+        push_history(
+            &mut db,
+            &mut cur,
+            vec![msg(2, "second-legacy")],
+            Some(2),
+            None,
+        );
+        assert!(
+            sync(&db, &root_id, None, MirrorSyncPolicy::default())
+                .unwrap()
+                .inventory
+                .unwrap()
+                .history_digests
+                .is_empty()
         );
     }
 }
