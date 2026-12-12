@@ -17,6 +17,8 @@
  * under the License.
  */
 
+/// <reference path="./speech.d.ts" />
+
 import 'maka/host';
 
 declare module 'maka/host' {

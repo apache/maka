@@ -38,7 +38,7 @@ Desktop `Input` uses the platform's native editing path; Windows uses upstream's
 windowless RichEdit/TSF composition and window-specific IME association. The
 structured skill composer uses RichEditor's schema and node-view model, as
 upstream's structured editors do. NSH 0.7 moves `Speech` to `nsh-extra`; Maka
-dictation uses its own host binding.
+desktop dictation uses its own host binding.
 
 Lists (including `display: none` retention), reactive item publication,
 component event traversal, caller-scoped `HostCall::sender()` (`HostSender`),
@@ -81,6 +81,10 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
 ## Retained local capabilities
 
 - **Diff controls:** DiffView reserves scroll padding for floating iOS chrome and reports hunk bounds and scroll offsets in content coordinates. Changing padding moves hunk bounds but does not itself scroll the view. The iOS quote view opts in to tap selection in the code as well as the gutter; both report the displayed file number separately from the diff's internal text index.
+- **iOS dictation:** The iOS shell registers only `nsh-extra`’s Speech feature.
+  Its iOS backend rejects recognizers without on-device support, requires
+  on-device recognition, reports stop failures/timeouts instead of promoting partial
+  text, and restores the prior audio session configuration after recording.
 - **iOS accessibility:** Input labels and identifiers belong to the UIKit editor, not its decoration container, and survive an editor swap. A Sheet grabber can style its visible decoration independently of its touch and accessibility frame.
 
 - **Picker uploads:** `JsHost::blob_bytes` shares bytes from a live object URL

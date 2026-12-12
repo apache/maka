@@ -37,6 +37,7 @@ nsh-base.workspace = true
 nsh-core.workspace = true
 nsh-engine = { workspace = true, features = ["crypto", "js-core"] }
 nsh-system-controls.workspace = true
+nsh-extra = { path = "../../../third-party/nsh/crates/nsh-extra", features = ["speech"] }
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 sha2.workspace = true
@@ -49,6 +50,7 @@ uuid.workspace = true
 [build-dependencies]
 maka-ui-build.workspace = true
 nsh-system-controls.workspace = true
+nsh-extra = { path = "../../../third-party/nsh/crates/nsh-extra", features = ["speech"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 block2 = "0.6.2"

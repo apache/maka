@@ -775,5 +775,16 @@
   "Failed": "Failed",
   "All projects": "All projects",
   "Clear project filter": "Clear project filter",
-  "No projects in loaded chats": "No projects in loaded chats"
+  "No projects in loaded chats": "No projects in loaded chats",
+  "Dictate message": "Dictate message",
+  "Cancel dictation": "Cancel dictation",
+  "Finish dictation": "Finish dictation",
+  "Starting dictation…": "Starting dictation…",
+  "Listening…": "Listening…",
+  "Finishing dictation…": "Finishing dictation…",
+  "No speech detected.": "No speech detected.",
+  "Allow microphone and speech recognition access in iOS Settings to dictate.": "Allow microphone and speech recognition access in iOS Settings to dictate.",
+  "On-device dictation is unavailable. You can still type.": "On-device dictation is unavailable. You can still type.",
+  "Use the microphone to dictate a chat message.": "Use the microphone to dictate a chat message.",
+  "Turn speech into editable message text on this device.": "Turn speech into editable message text on this device."
 }

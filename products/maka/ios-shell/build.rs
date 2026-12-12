@@ -36,7 +36,10 @@ fn main() {
             &output.join(name),
             Some(repo),
             &compiler,
-            vec![nsh_system_controls::registry().into()],
+            vec![
+                nsh_system_controls::registry().into(),
+                nsh_extra::registry().into(),
+            ],
         )
         .unwrap_or_else(|error| panic!("bundle {entry}: {error}"));
         for input in &module.inputs {

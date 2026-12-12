@@ -157,6 +157,7 @@ import { CommandSheet } from './CommandSheet';
 import { DraftQuoteStrip, HistoryQuotes, MessageBody, ReplyActions } from './ChatQuotes';
 import { ChatSheet } from './ChatSheet';
 import { ChatContextLabel, GoalContinuation, GoalSheet } from './GoalSheet';
+import { createDictation, DictationButton, DictationRow } from './Dictation';
 import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
@@ -808,6 +809,19 @@ export function ChatScreen(
   const quoteLimitReached = () => quotes().length >= quoteLimit;
   const composing = signal(false);
   const hasContent = () => ctrl.hasDraftEdits() || composing();
+  const generation = computed(() => activeHostInfo(rootId)?.generation);
+  const dictation = createDictation(
+    () =>
+      props.active() && !sideDraft && !ctrl.isRoom() && !composing() && !ctrl.sending()
+        ? generation()
+        : undefined,
+    (text) => {
+      const draft = composerText();
+      inputRef!.setSelection(draft.length, draft.length);
+      inputRef!.insertText(draft && !/\s$/.test(draft) ? '\n' + text : text);
+    },
+    showToast,
+  );
   const picker = signal<{
     source: string;
     range: Selection;
@@ -855,7 +869,12 @@ export function ChatScreen(
     delivery: SendDelivery = 'steer',
     target?: NonNullable<ReturnType<typeof ctrl.runTarget>>,
   ) => {
-    if (!props.active() || composing() || (sideDraft ? !sideDraft.canSend() : !ctrl.canDeliver()))
+    if (
+      !props.active() ||
+      composing() ||
+      dictation.active() ||
+      (sideDraft ? !sideDraft.canSend() : !ctrl.canDeliver())
+    )
       return;
     const command =
       delivery === 'steer' &&
@@ -916,7 +935,6 @@ export function ChatScreen(
     if (id === actions.queue.id && !actions.queue.disabled) send('queue', actions.target);
   };
 
-  const generation = computed(() => activeHostInfo(rootId)?.generation);
   const attachments = sideDraft
     ? undefined
     : createAttachmentComposer(rootId, sessionId, props.active, generation);
@@ -1122,6 +1140,7 @@ export function ChatScreen(
     () =>
       availableHeight() <
       228 +
+        (dictation.active() ? 50 : 0) +
         (attachmentCount() ? attachmentStripReserve() : 0) +
         (hasReferences() ? (canAskFromTray() ? 148 : 104) : 0) +
         // Reserve the expanded dock too, so opening it cannot change the mode.
@@ -1921,7 +1940,7 @@ export function ChatScreen(
       return {
         kind: 'send',
         run,
-        enabled: ctrl.canDeliver() && !composing(),
+        enabled: ctrl.canDeliver() && !composing() && !dictation.active(),
       } as const;
     };
     const actionKey = computed(() => {
@@ -2422,7 +2441,7 @@ export function ChatScreen(
               sessionId={sessionId}
               ctrl={ctrl}
               active={props.active()}
-              occupied={hasContent()}
+              occupied={hasContent() || dictation.active()}
               insert={editComposer}
             />
           </If>
@@ -2452,6 +2471,7 @@ export function ChatScreen(
           <If when={attachments && !compact() && attachmentCount()}>
             <AttachmentStrip composer={attachments!} onPreview={openDraftPreview} />
           </If>
+          <DictationRow dictation={dictation} />
           <View
             style={{
               flexDirection: 'row',
@@ -2622,6 +2642,12 @@ export function ChatScreen(
                         : Math.max(116, composerInputHeight()),
                     }}
                   />
+                  <If when={!sideDraft && !ctrl.isRoom()}>
+                    <DictationButton
+                      dictation={dictation}
+                      disabled={composing() || ctrl.sending()}
+                    />
+                  </If>
                   <If when={composerMenu().length > 0} else={primaryButton()}>
                     <ContextMenu
                       trigger={primaryButton()}
