@@ -230,8 +230,6 @@ pub struct Composition {
     pub composing: bool,
     /// The text being composed, empty once the composition ends.
     pub text: String,
-    /// Start of the marked range in UTF-16 units, when reported by the platform.
-    pub start: Option<u32>,
 }
 
 /// Where a web view is (`on_navigation_state_change`, `on_load`).
@@ -684,10 +682,6 @@ pub(crate) fn caret(p: &EventPayload) -> Option<Cow<'_, CaretEvent>> {
 pub(crate) fn composition(p: &EventPayload) -> Option<Cow<'_, Composition>> {
     Some(Cow::Owned(Composition {
         composing: flag(p, "composing"),
-        start: match field(p, "start") {
-            Some(PayloadValue::Number(n)) => Some(*n as u32),
-            _ => None,
-        },
         text: string(p, "text").unwrap_or_default().to_owned(),
     }))
 }

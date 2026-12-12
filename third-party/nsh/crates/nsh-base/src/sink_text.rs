@@ -5,7 +5,24 @@
 //! (an input method that types a pair of brackets and puts its caret
 //! between them).
 
+use nsh_core::{EventPayload, PayloadValue};
 use unicode_segmentation::UnicodeSegmentation;
+
+pub(crate) fn sink_composition(payload: &EventPayload) -> Option<(bool, &str, Option<usize>)> {
+    let EventPayload::Map(fields) = payload else {
+        return None;
+    };
+    let (mut composing, mut text, mut start) = (None, None, None);
+    for (key, value) in fields {
+        match (*key, value) {
+            ("composing", PayloadValue::Bool(b)) => composing = Some(*b),
+            ("text", PayloadValue::Str(s)) => text = Some(s.as_str()),
+            ("start", PayloadValue::Number(n)) if *n >= 0.0 => start = Some(*n as usize),
+            _ => {}
+        }
+    }
+    Some((composing?, text?, start))
+}
 
 /// What a change of the sink's text does at the editor's caret.
 #[derive(Debug, Clone, PartialEq, Eq)]

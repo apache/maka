@@ -642,6 +642,7 @@ impl Ctx {
                 });
             }
         }
+        // AppKit can report marked text without textDidChange: until commit.
         self.send(EventKind::CompositionChange, || {
             EventPayload::Map(match marked {
                 Some((start, text)) => vec![

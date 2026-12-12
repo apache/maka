@@ -66,9 +66,10 @@ mod toggle;
 mod toolbar;
 mod tree;
 
+use std::time::Duration;
+
 use nsh_core::{EventKind, EventPayload, PayloadValue};
 use nsh_testing::Headless;
-use std::time::Duration;
 
 /// An input method's composition in the editor's sink: started or
 /// changed (`composing`) with `text`, or ended. The headless driver has

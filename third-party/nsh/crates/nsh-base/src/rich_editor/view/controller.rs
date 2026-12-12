@@ -1768,13 +1768,11 @@ impl Rv {
     /// An input method's composition started, changed or ended: its text
     /// shows at the caret, the document waits for the commit (one
     /// transaction, grouped in the history with the composition's).
-    pub(crate) fn composition_changed(&self, event: &Composition) {
-        let composing = event.composing;
+    pub(crate) fn composition_changed(&self, composing: bool, text: &str, start: Option<usize>) {
         let (held, changed) = {
             let mut sink = self.sink.borrow_mut();
-            // AppKit reports marked text without textDidChange: until the commit.
-            if let Some(start) = event.start {
-                sink.emptied.retain(|old| utf16_len(old) == start as usize);
+            if let Some(start) = start {
+                sink.emptied.retain(|old| utf16_len(old) == start);
             }
             let changed = sink.composing != composing;
             if composing && sink.composition.is_none() {
@@ -1784,7 +1782,7 @@ impl Rv {
             }
             sink.composing = composing;
             sink.composed = if composing {
-                event.text.clone()
+                text.to_owned()
             } else {
                 String::new()
             };
