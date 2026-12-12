@@ -610,7 +610,9 @@ fn read_and_verify_zip_entry_by_index(
 ) -> io::Result<ZipEntryRead> {
     let mut entry = match archive.by_index(idx) {
         Ok(entry) => entry,
-        Err(zip::result::ZipError::UnsupportedArchive(_)) => {
+        Err(zip::result::ZipError::UnsupportedArchive(msg))
+            if msg.to_ascii_lowercase().contains("password") =>
+        {
             return Ok(ZipEntryRead::Invalid(
                 SpreadsheetInvalidReason::PasswordProtected,
             ));
@@ -659,7 +661,9 @@ fn stream_verify_zip_entry_by_index(
 ) -> io::Result<Option<SpreadsheetInvalidReason>> {
     let mut entry = match archive.by_index(idx) {
         Ok(entry) => entry,
-        Err(zip::result::ZipError::UnsupportedArchive(_)) => {
+        Err(zip::result::ZipError::UnsupportedArchive(msg))
+            if msg.to_ascii_lowercase().contains("password") =>
+        {
             return Ok(Some(SpreadsheetInvalidReason::PasswordProtected));
         }
         Err(_) => {
