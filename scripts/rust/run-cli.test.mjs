@@ -28,10 +28,26 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { runCli } from './run-cli.mjs';
+import { needsDesktopShell, runCli } from './run-cli.mjs';
 
 const launcher = fileURLToPath(new URL('./run-cli.mjs', import.meta.url));
 const root = fileURLToPath(new URL('../../', import.meta.url));
+
+test('the launcher builds the macOS shell for interactive entries but not for help or subcommands', () => {
+  assert.equal(needsDesktopShell([], 'darwin'), true);
+  assert.equal(needsDesktopShell(['--root', '/tmp/root'], 'darwin'), true);
+  assert.equal(needsDesktopShell(['--timeout-ms', '5000', '--no-pixels'], 'darwin'), true);
+  assert.equal(needsDesktopShell(['terminal-shell', '--no-pixels'], 'darwin'), true);
+  assert.equal(needsDesktopShell(['--help'], 'darwin'), false);
+  assert.equal(needsDesktopShell(['-h'], 'darwin'), false);
+  assert.equal(needsDesktopShell(['--version'], 'darwin'), false);
+  assert.equal(needsDesktopShell(['run', '--help'], 'darwin'), false);
+  assert.equal(needsDesktopShell(['run'], 'darwin'), false);
+  assert.equal(needsDesktopShell(['desktop'], 'darwin'), true);
+  assert.equal(needsDesktopShell([], 'linux'), false);
+  assert.equal(needsDesktopShell(['terminal-shell'], 'linux'), false);
+  assert.equal(needsDesktopShell(['desktop'], 'linux'), true);
+});
 
 test('development builds select capabilities once for the CLI and worker, then run the Cargo artifact', async (t) => {
   const invocations = [];
