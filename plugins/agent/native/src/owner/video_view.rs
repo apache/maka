@@ -93,7 +93,7 @@ struct VideoViewInput {
 
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct VideoMetadata {
-    pub duration_seconds: f64,
+    pub duration_seconds: Option<f64>,
     pub width: u32,
     pub height: u32,
     pub source_fps: Option<f64>,
@@ -159,7 +159,7 @@ pub(in crate::owner) fn declaration() -> ToolRegistration {
             output_schema: None,
             freeform: None,
         },
-        nesting: ToolNesting::Nestable,
+        nesting: ToolNesting::DirectOnly,
         semantics: ToolSemantics::Parallel,
         handler: ToolHandler::Declaration(NAME.into()),
     }
@@ -211,27 +211,13 @@ impl RequestBinding for VideoViewBinding {
                 return Ok(result);
             }
 
-            let codex_connection_id = match model.connection_id.as_deref() {
-                Some(connection_id) => owner
-                    .configuration
-                    .observe_enabled_connection(connection_id.to_owned())
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|material| {
-                        (material.connection.provider.package_id == maka_providers::codex::ID)
-                            .then_some(connection_id.to_owned())
-                    }),
-                None => None,
-            };
-
             result.insert(
                 NAME.into(),
                 BoundTool::Prepared(Arc::new(BoundVideoView {
                     owner,
                     access,
                     supports_audio: model.input_modalities.audio,
-                    codex_connection_id,
+                    connection_id: model.connection_id.clone(),
                 })),
             );
             Ok(result)
@@ -243,7 +229,7 @@ struct BoundVideoView {
     owner: Arc<Owner>,
     access: Arc<RunAccess>,
     supports_audio: bool,
-    codex_connection_id: Option<String>,
+    connection_id: Option<String>,
 }
 
 fn parse_view_request(
@@ -321,7 +307,7 @@ impl ToolPreparer for BoundVideoView {
         let owner = self.owner.clone();
         let access = self.access.clone();
         let supports_audio = self.supports_audio;
-        let codex_connection_id = self.codex_connection_id.clone();
+        let connection_id = self.connection_id.clone();
         Box::pin(async move {
             if cancellation.is_cancelled() {
                 return Err(ToolRejection::Cancelled);
@@ -351,7 +337,7 @@ impl ToolPreparer for BoundVideoView {
 
                     let output = inspect_with_routing(
                         &owner,
-                        codex_connection_id.as_deref(),
+                        connection_id.as_deref(),
                         &session_id,
                         &source,
                         &view_req,
@@ -366,15 +352,37 @@ impl ToolPreparer for BoundVideoView {
     }
 }
 
+fn local_exec_context(owner: &Arc<Owner>) -> Result<local::LocalExecContext, ToolError> {
+    #[cfg(windows)]
+    {
+        let root = owner
+            .store
+            .owned_root()
+            .map_err(|e| ToolError::Failed(format!("State root unavailable: {e}")))?;
+        return Ok(local::LocalExecContext {
+            backend: Some(Arc::new(maka_host_runtime::sandbox::windows::Backend::new(
+                root.canonical_path(),
+                &owner.helper,
+            ))),
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = owner;
+        Ok(local::LocalExecContext::default())
+    }
+}
+
 async fn inspect_with_routing(
     owner: &Arc<Owner>,
-    codex_connection_id: Option<&str>,
+    connection_id: Option<&str>,
     session_id: &str,
     source: &PreparedVideoSource,
     req: &VideoViewRequest,
     cancellation: &CancellationToken,
 ) -> Result<VideoViewOutput, ToolError> {
-    if let Some(connection_id) = codex_connection_id {
+    let is_local_cursor = req.cursor.as_deref().is_some_and(local::is_local_cursor);
+    if !is_local_cursor && let Some(connection_id) = connection_id {
         match codex_cloud::inspect(owner, connection_id, session_id, source, req, cancellation)
             .await
         {
@@ -382,7 +390,13 @@ async fn inspect_with_routing(
             Err(codex_cloud::CloudInspectError::Cancelled) => {
                 return Err(ToolError::Failed("VideoView cancelled".into()));
             }
+            Err(codex_cloud::CloudInspectError::NotApplicable) => {}
             Err(codex_cloud::CloudInspectError::Fallback(reason)) => {
+                if req.cursor.is_some() {
+                    return Err(ToolError::Failed(format!(
+                        "Codex cloud VideoView pagination failed ({reason}); pass explicit start/end seconds to continue locally"
+                    )));
+                }
                 tracing::warn!(
                     stage = "video_view_codex_fallback",
                     reason = %reason,
@@ -391,7 +405,8 @@ async fn inspect_with_routing(
             }
         }
     }
-    local::inspect(source, req, cancellation).await
+    let exec_ctx = local_exec_context(owner)?;
+    local::inspect(source, req, &exec_ctx, cancellation).await
 }
 
 fn build_tool_success(output: VideoViewOutput) -> ToolSuccess {
@@ -600,11 +615,24 @@ async fn load_video_source(
                     )));
                 }
                 let suffix = extension_for_video_mime(&mime);
-                let (temp, size_bytes, sha256_hex) = spool_and_hash(reader, suffix, &cancel)?;
+                let (mut temp, size_bytes, sha256_hex) = spool_and_hash(reader, suffix, &cancel)?;
+                let probed =
+                    probe_temp_file_mime(temp.as_file_mut(), size_bytes)?.ok_or_else(|| {
+                        ToolError::Failed(format!(
+                            "Attachment {} is not a recognized video container",
+                            artifact.name
+                        ))
+                    })?;
+                if !probed.starts_with("video/") {
+                    return Err(ToolError::Failed(format!(
+                        "Attachment {} is not a video (detected MIME: {probed})",
+                        artifact.name
+                    )));
+                }
                 Ok(PreparedVideoSource {
                     file: temp,
                     file_name: artifact.name.clone(),
-                    mime_type: mime,
+                    mime_type: probed.to_owned(),
                     size_bytes,
                     sha256_hex,
                 })
@@ -791,9 +819,12 @@ mod tests {
             audio_omitted_for_model: false,
             cursor: None,
         };
-        let page1 = local::inspect(&source, &req, &cancel).await.unwrap();
+        let exec_ctx = local::LocalExecContext::default();
+        let page1 = local::inspect(&source, &req, &exec_ctx, &cancel)
+            .await
+            .unwrap();
         assert_eq!(page1.backend, "local_ffmpeg");
-        assert!(page1.metadata.duration_seconds >= 2.5);
+        assert!(page1.metadata.duration_seconds.is_some_and(|d| d >= 2.5));
         assert_eq!(page1.metadata.width, 160);
         assert_eq!(page1.metadata.height, 120);
         assert!(page1.metadata.has_audio);
@@ -802,14 +833,29 @@ mod tests {
         let audio = page1.audio.as_ref().expect("24kHz wav audio");
         assert!(audio.bytes.starts_with(b"RIFF"));
         let next_cursor = page1.next_cursor.expect("should paginate past 12 frames");
+        assert!(local::is_local_cursor(&next_cursor));
 
         let page2_req = VideoViewRequest {
             cursor: Some(next_cursor),
-            ..req
+            ..req.clone()
         };
-        let page2 = local::inspect(&source, &page2_req, &cancel).await.unwrap();
+        let page2 = local::inspect(&source, &page2_req, &exec_ctx, &cancel)
+            .await
+            .unwrap();
         assert!(!page2.frames.is_empty());
         assert!(page2.next_cursor.is_none());
+
+        let past_end_req = VideoViewRequest {
+            end: Some(1.0),
+            cursor: Some("local:v1:1000".into()),
+            ..req
+        };
+        let past_end = local::inspect(&source, &past_end_req, &exec_ctx, &cancel)
+            .await
+            .unwrap();
+        assert!(past_end.frames.is_empty());
+        assert_eq!(past_end.audio_status, "out_of_range");
+        assert!(past_end.next_cursor.is_none());
     }
 
     #[tokio::test]

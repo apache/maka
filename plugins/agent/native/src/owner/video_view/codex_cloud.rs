@@ -112,6 +112,7 @@ impl Drop for InflightGuard<'_> {
 
 pub(super) enum CloudInspectError {
     Cancelled,
+    NotApplicable,
     Fallback(String),
 }
 
@@ -210,7 +211,11 @@ async fn authorize_codex(
                 )
                 .await
                 .map_err(|_| {
-                    CloudInspectError::Fallback("Codex OAuth token refresh failed".into())
+                    if cancellation.is_cancelled() {
+                        CloudInspectError::Cancelled
+                    } else {
+                        CloudInspectError::Fallback("Codex OAuth token refresh failed".into())
+                    }
                 })?;
             let retry = OAuthRetry {
                 binding,
@@ -233,7 +238,13 @@ async fn authorize_codex(
     let credentials = definition
         .authorize(connection, credential, session_id.to_owned())
         .await
-        .map_err(|e| CloudInspectError::Fallback(format!("Codex authorization failed: {e}")))?;
+        .map_err(|e| {
+            if cancellation.is_cancelled() {
+                CloudInspectError::Cancelled
+            } else {
+                CloudInspectError::Fallback(format!("Codex authorization failed: {e}"))
+            }
+        })?;
     let headers = extract_headers(credentials)?;
     let account_scope = headers
         .get("chatgpt-account-id")
@@ -273,10 +284,7 @@ pub(super) async fn inspect(
     cancellation: &CancellationToken,
 ) -> Result<VideoViewOutput, CloudInspectError> {
     if !matches!(source.mime_type.as_str(), "video/mp4" | "video/webm") {
-        return Err(CloudInspectError::Fallback(format!(
-            "Codex cloud video_view supports MP4/WebM; got {}",
-            source.mime_type
-        )));
+        return Err(CloudInspectError::NotApplicable);
     }
     let mut auth = authorize_codex(owner, connection_id, session_id, cancellation).await?;
     let endpoints = CodexCloudEndpoints::default();
@@ -319,7 +327,11 @@ pub(super) async fn inspect(
                 )
                 .await
                 .map_err(|_| {
-                    CloudInspectError::Fallback("Codex OAuth force refresh failed".into())
+                    if cancellation.is_cancelled() {
+                        CloudInspectError::Cancelled
+                    } else {
+                        CloudInspectError::Fallback("Codex OAuth force refresh failed".into())
+                    }
                 })?;
             let credentials = retry
                 .definition
@@ -484,15 +496,43 @@ fn apply_codex_headers(
     req
 }
 
+fn sanitize_reqwest_error(stage: &str, err: reqwest::Error) -> RawCloudError {
+    // Hazard: reqwest::Error Display embeds the full URL including Azure Blob SAS query credentials.
+    RawCloudError::Fallback(format!("{stage}: {}", err.without_url()))
+}
+
 async fn send_cancellable(
+    stage: &str,
     fut: impl std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
     cancellation: &CancellationToken,
 ) -> Result<reqwest::Response, RawCloudError> {
     tokio::select! {
         biased;
         _ = cancellation.cancelled() => Err(RawCloudError::Cancelled),
-        res = fut => res.map_err(|e| RawCloudError::Fallback(format!("Codex cloud HTTP request failed: {e}"))),
+        res = fut => res.map_err(|e| sanitize_reqwest_error(stage, e)),
     }
+}
+
+async fn read_text_cancellable(
+    stage: &str,
+    res: reqwest::Response,
+    cancellation: &CancellationToken,
+) -> Result<String, RawCloudError> {
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(RawCloudError::Cancelled),
+        body = res.text() => body.map_err(|e| sanitize_reqwest_error(stage, e)),
+    }
+}
+
+async fn read_json_cancellable<T: serde::de::DeserializeOwned>(
+    stage: &str,
+    res: reqwest::Response,
+    cancellation: &CancellationToken,
+) -> Result<T, RawCloudError> {
+    let body = read_text_cancellable(stage, res, cancellation).await?;
+    serde_json::from_str(&body)
+        .map_err(|e| RawCloudError::Fallback(format!("{stage} invalid JSON: {e}")))
 }
 
 fn streaming_file_body(path: &Path) -> Result<reqwest::Body, RawCloudError> {
@@ -532,7 +572,12 @@ async fn upload_video_file(
         "file_size": source.size_bytes,
         "use_case": "multimodal",
     }));
-    let create_res = send_cancellable(create_req.send(), cancellation).await?;
+    let create_res = send_cancellable(
+        "Codex /files request failed",
+        create_req.send(),
+        cancellation,
+    )
+    .await?;
     if create_res.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Err(RawCloudError::Unauthorized);
     }
@@ -542,10 +587,8 @@ async fn upload_video_file(
             create_res.status()
         )));
     }
-    let created: CreateFileResponse = create_res
-        .json()
-        .await
-        .map_err(|e| RawCloudError::Fallback(format!("Invalid Codex /files response: {e}")))?;
+    let created: CreateFileResponse =
+        read_json_cancellable("Codex /files response", create_res, cancellation).await?;
     if created.status != "success" {
         return Err(RawCloudError::Fallback(format!(
             "Codex /files create status: {}",
@@ -571,7 +614,8 @@ async fn upload_video_file(
         .header("content-type", &source.mime_type)
         .header("content-length", source.size_bytes.to_string())
         .body(body);
-    let put_res = send_cancellable(put_req.send(), cancellation).await?;
+    let put_res =
+        send_cancellable("Codex blob upload failed", put_req.send(), cancellation).await?;
     if !put_res.status().is_success() {
         return Err(RawCloudError::Fallback(format!(
             "Codex blob upload returned HTTP {}",
@@ -581,7 +625,12 @@ async fn upload_video_file(
 
     let uploaded_url = format!("{}/{file_id}/uploaded", endpoints.files_url);
     let done_req = apply_codex_headers(client.post(&uploaded_url), headers).json(&json!({}));
-    let done_res = send_cancellable(done_req.send(), cancellation).await?;
+    let done_res = send_cancellable(
+        "Codex /files/uploaded request failed",
+        done_req.send(),
+        cancellation,
+    )
+    .await?;
     if done_res.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Err(RawCloudError::Unauthorized);
     }
@@ -591,9 +640,8 @@ async fn upload_video_file(
             done_res.status()
         )));
     }
-    let finalized: UploadedResponse = done_res.json().await.map_err(|e| {
-        RawCloudError::Fallback(format!("Invalid Codex /files/uploaded response: {e}"))
-    })?;
+    let finalized: UploadedResponse =
+        read_json_cancellable("Codex /files/uploaded response", done_res, cancellation).await?;
     if finalized.status != "success" {
         return Err(RawCloudError::Fallback(format!(
             "Codex /files/uploaded status: {}",
@@ -606,11 +654,13 @@ async fn upload_video_file(
 
 fn is_stale_source_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    lower.contains("not found")
-        || lower.contains("no such file")
-        || lower.contains("expired")
-        || lower.contains("source_ref")
+    lower.contains("source_ref")
         || lower.contains("sediment://")
+        || lower.contains("no such file")
+        || (lower.contains("file")
+            && (lower.contains("not found")
+                || lower.contains("expired")
+                || lower.contains("missing")))
 }
 
 async fn call_video_view(
@@ -664,7 +714,12 @@ async fn call_video_view(
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream")
         .json(&payload);
-    let mcp_res = send_cancellable(mcp_req.send(), cancellation).await?;
+    let mcp_res = send_cancellable(
+        "Codex wham/apps request failed",
+        mcp_req.send(),
+        cancellation,
+    )
+    .await?;
     if mcp_res.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Err(RawCloudError::Unauthorized);
     }
@@ -679,9 +734,8 @@ async fn call_video_view(
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
-    let body_text = mcp_res.text().await.map_err(|e| {
-        RawCloudError::Fallback(format!("Failed reading Codex wham/apps body: {e}"))
-    })?;
+    let body_text =
+        read_text_cancellable("Codex wham/apps body read failed", mcp_res, cancellation).await?;
     let rpc: Value = parse_wham_rpc_body(&body_text, is_sse)?;
 
     if let Some(err) = rpc.get("error") {
@@ -757,7 +811,7 @@ fn parse_cloud_content(
     req: &VideoViewRequest,
 ) -> Result<VideoViewOutput, RawCloudError> {
     let mut meta = VideoMetadata {
-        duration_seconds: 0.0,
+        duration_seconds: None,
         width: 0,
         height: 0,
         source_fps: None,
@@ -792,7 +846,7 @@ fn parse_cloud_content(
                         .get("duration_seconds")
                         .or_else(|| header.get("video_duration_seconds"))
                         .and_then(Value::as_f64)
-                        .unwrap_or(0.0);
+                        .filter(|d| d.is_finite() && *d > 0.0);
                     meta.width = header
                         .get("width")
                         .and_then(Value::as_u64)
@@ -836,18 +890,20 @@ fn parse_cloud_content(
                 let Some(data) = block.get("data").and_then(Value::as_str) else {
                     continue;
                 };
-                let mime_type = block
-                    .get("mimeType")
-                    .and_then(Value::as_str)
-                    .unwrap_or("image/png")
-                    .to_owned();
                 let bytes = STANDARD.decode(data).map_err(|e| {
                     RawCloudError::Fallback(format!("Invalid base64 image from Codex cloud: {e}"))
                 })?;
+                let Some(sniffed) = maka_agent_facts::attachment::sniff_mime(&bytes)
+                    .filter(|m| m.starts_with("image/"))
+                else {
+                    return Err(RawCloudError::Fallback(
+                        "Codex cloud returned unrecognized image frame bytes".into(),
+                    ));
+                };
                 let timestamp_seconds = pending_frame_ts.take().unwrap_or(frames.len() as f64);
                 frames.push(VideoFrame {
                     timestamp_seconds,
-                    mime_type,
+                    mime_type: sniffed.to_owned(),
                     bytes,
                 });
             }
@@ -855,14 +911,27 @@ fn parse_cloud_content(
                 let Some(data) = block.get("data").and_then(Value::as_str) else {
                     continue;
                 };
-                let mime_type = block
-                    .get("mimeType")
-                    .and_then(Value::as_str)
-                    .unwrap_or("audio/wav")
-                    .to_owned();
                 let bytes = STANDARD.decode(data).map_err(|e| {
                     RawCloudError::Fallback(format!("Invalid base64 audio from Codex cloud: {e}"))
                 })?;
+                if bytes.is_empty() {
+                    audio_status = "no_audio_in_window".into();
+                    continue;
+                }
+                let declared = block
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .map(maka_agent_facts::attachment::normalize_media_mime)
+                    .unwrap_or_else(|| "audio/wav".to_owned());
+                let mime_type = maka_agent_facts::attachment::sniff_mime(&bytes)
+                    .filter(|m| m.starts_with("audio/"))
+                    .map(str::to_owned)
+                    .unwrap_or(declared);
+                if !maka_agent_facts::tool_output::audio::valid_mime(&mime_type) {
+                    return Err(RawCloudError::Fallback(format!(
+                        "Codex cloud returned unsupported audio MIME: {mime_type}"
+                    )));
+                }
                 let label = pending_audio_label
                     .take()
                     .unwrap_or_else(|| "Audio track segment.".into());

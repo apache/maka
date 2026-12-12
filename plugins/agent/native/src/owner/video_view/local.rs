@@ -22,16 +22,28 @@ use super::{
     VideoViewRequest,
 };
 use maka_agent_facts::tools::ToolError;
+use maka_sandbox::{
+    Network, Sandbox,
+    filesystem::{Access, Policy, Rule},
+};
 use serde::Deserialize;
-use std::path::Path;
-use std::process::Stdio;
-use tokio::process::Command;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 const MAX_FRAMES_PER_PAGE: usize = 12;
 const OVERVIEW_TARGET_FRAMES: f64 = 8.0;
-const MAX_AUDIO_WINDOW_SECS: f64 = 120.0;
+const MAX_AUDIO_WINDOW_SECS: f64 = 60.0;
 const AUDIO_SAMPLE_RATE_HZ: u32 = 24_000;
+const LOCAL_CURSOR_PREFIX: &str = "local:v1:";
+const TIME_EPSILON_SECS: f64 = 1e-6;
+
+#[derive(Default)]
+pub(super) struct LocalExecContext {
+    #[cfg(windows)]
+    pub(super) backend: Option<std::sync::Arc<dyn maka_process::bootstrap::Backend>>,
+}
 
 #[derive(Deserialize)]
 struct FfprobeOutput {
@@ -41,91 +53,288 @@ struct FfprobeOutput {
 }
 
 #[derive(Deserialize)]
-struct FfprobeStream {
-    codec_type: Option<String>,
-    width: Option<u32>,
-    height: Option<u32>,
-    avg_frame_rate: Option<String>,
-    r_frame_rate: Option<String>,
-    duration: Option<String>,
-}
-
-#[derive(Deserialize)]
 struct FfprobeFormat {
     duration: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct FfprobeStream {
+    codec_type: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    duration: Option<String>,
+    avg_frame_rate: Option<String>,
+    r_frame_rate: Option<String>,
+}
+
 fn parse_fraction(raw: &str) -> Option<f64> {
-    let (num, den) = raw.split_once('/')?;
-    let n: f64 = num.trim().parse().ok()?;
-    let d: f64 = den.trim().parse().ok()?;
-    if d > 0.0 && n > 0.0 {
-        let v = n / d;
-        v.is_finite().then_some(v)
-    } else {
-        None
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "0/0" {
+        return None;
     }
-}
-
-pub(super) fn parse_cursor(cursor: &str) -> Result<f64, String> {
-    let rest = cursor
-        .trim()
-        .strip_prefix("v1:")
-        .ok_or_else(|| "invalid VideoView cursor".to_owned())?;
-    let ms: u64 = rest
-        .parse()
-        .map_err(|_| "invalid VideoView cursor timestamp".to_owned())?;
-    Ok(ms as f64 / 1000.0)
-}
-
-fn encode_cursor(next_start_secs: f64) -> String {
-    let ms = (next_start_secs.max(0.0) * 1000.0).round() as u64;
-    format!("v1:{ms}")
-}
-
-async fn run_command(
-    mut cmd: Command,
-    binary_label: &str,
-    cancellation: &CancellationToken,
-) -> Result<std::process::Output, ToolError> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let child = cmd.spawn().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            ToolError::Failed(format!(
-                "Local video inspection requires `{binary_label}` on PATH (install ffmpeg to inspect local videos)."
-            ))
-        } else {
-            ToolError::Failed(format!("Failed to start {binary_label}: {err}"))
+    if let Some((num, den)) = trimmed.split_once('/') {
+        let n: f64 = num.parse().ok()?;
+        let d: f64 = den.parse().ok()?;
+        if d > 0.0 && n > 0.0 && n.is_finite() && d.is_finite() {
+            return Some(n / d);
         }
+        return None;
+    }
+    let val: f64 = trimmed.parse().ok()?;
+    (val > 0.0 && val.is_finite()).then_some(val)
+}
+
+pub(super) fn is_local_cursor(raw: &str) -> bool {
+    raw.starts_with(LOCAL_CURSOR_PREFIX)
+}
+
+fn encode_cursor(seconds: f64) -> String {
+    let ms = (seconds.max(0.0) * 1000.0).round() as u64;
+    format!("{LOCAL_CURSOR_PREFIX}{ms}")
+}
+
+fn parse_cursor(raw: &str) -> Result<f64, String> {
+    let Some(ms_str) = raw.strip_prefix(LOCAL_CURSOR_PREFIX) else {
+        return Err(
+            "Invalid or cloud-only cursor; specify explicit start/end seconds instead".into(),
+        );
+    };
+    let ms: u64 = ms_str.parse().map_err(|_| {
+        "Invalid cursor value; specify explicit start/end seconds instead".to_owned()
     })?;
-    tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => Err(ToolError::Failed("VideoView cancelled".into())),
-        output = child.wait_with_output() => {
-            output.map_err(|err| ToolError::Failed(format!("{binary_label} execution failed: {err}")))
+    Ok((ms as f64) / 1000.0)
+}
+
+fn resolve_binary_on_path(binary: &str) -> Result<PathBuf, ToolError> {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        #[cfg(windows)]
+        let candidate = if candidate.extension().is_none() {
+            candidate.with_extension("exe")
+        } else {
+            candidate
+        };
+        if candidate.is_file() {
+            return maka_sandbox::canonical_policy_path(&candidate)
+                .map_err(|e| ToolError::Failed(format!("Failed to resolve {binary} path: {e}")));
         }
     }
+    Err(ToolError::Failed(format!(
+        "{binary} is required for local video inspection but was not found in PATH"
+    )))
+}
+
+fn build_decoder_sandbox(
+    executable: &Path,
+    canonical_input: &Path,
+    canonical_work_dir: &Path,
+) -> Result<Sandbox, ToolError> {
+    let mut read_roots = BTreeSet::<PathBuf>::new();
+
+    #[cfg(target_os = "macos")]
+    let system_dirs: &[&str] = &[
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/System",
+        "/Library",
+        "/opt",
+        "/dev",
+        "/private/etc",
+        "/private/var/db",
+    ];
+    #[cfg(target_os = "linux")]
+    let system_dirs: &[&str] = &[
+        "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/dev", "/nix",
+    ];
+    #[cfg(windows)]
+    let system_dirs: &[&str] = &[];
+
+    for dir in system_dirs {
+        let path = Path::new(dir);
+        if path.exists()
+            && let Ok(canonical) = maka_sandbox::canonical_policy_path(path)
+        {
+            read_roots.insert(canonical);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        for var in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(val) = std::env::var_os(var) {
+                let p = PathBuf::from(val);
+                if p.exists()
+                    && let Ok(canonical) = maka_sandbox::canonical_policy_path(&p)
+                {
+                    read_roots.insert(canonical);
+                }
+            }
+        }
+    }
+
+    // Allow dynamically linked libraries shipped alongside a non-standard ffmpeg prefix (e.g. Homebrew/Nix/mise).
+    if let Some(bin_dir) = executable.parent() {
+        let prefix = bin_dir
+            .file_name()
+            .is_some_and(|n| n == "bin")
+            .then(|| bin_dir.parent())
+            .flatten()
+            .unwrap_or(bin_dir);
+        if prefix.parent().is_some() {
+            read_roots.insert(prefix.to_path_buf());
+        }
+    }
+
+    let mut rules: Vec<Rule> = read_roots
+        .into_iter()
+        .map(|root| Rule::subtree(root, Access::Read))
+        .collect();
+    #[cfg(target_os = "macos")]
+    {
+        // Hazard: macOS Seatbelt with default-deny requires literal directory traversal on ancestors
+        // (never subtrees) for dyld and path resolution; Linux bwrap mounts ancestors automatically
+        // and rejects Scope::Exact on directories.
+        let mut ancestors = BTreeSet::<PathBuf>::new();
+        for leaf in [executable, canonical_input, canonical_work_dir] {
+            for anc in leaf.ancestors().skip(1) {
+                ancestors.insert(anc.to_path_buf());
+            }
+        }
+        for anc in ancestors {
+            rules.push(Rule::exact(anc, Access::Read));
+        }
+    }
+    rules.push(Rule::exact(canonical_input.to_path_buf(), Access::Read));
+    rules.push(Rule::subtree(
+        canonical_work_dir.to_path_buf(),
+        Access::Write,
+    ));
+
+    Ok(Sandbox::Managed {
+        filesystem: Policy {
+            default: Access::Deny,
+            rules,
+            deny_globs: Vec::new(),
+        },
+        network: Network::Denied,
+    })
+}
+
+struct CapturedOutput {
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+async fn run_sandboxed_tool(
+    binary: &'static str,
+    args: Vec<std::ffi::OsString>,
+    canonical_input: &Path,
+    canonical_work_dir: &Path,
+    exec_ctx: &LocalExecContext,
+    cancellation: &CancellationToken,
+) -> Result<CapturedOutput, ToolError> {
+    if cancellation.is_cancelled() {
+        return Err(ToolError::Failed("VideoView cancelled".into()));
+    }
+    let exe = tokio::task::spawn_blocking(move || resolve_binary_on_path(binary))
+        .await
+        .map_err(|e| ToolError::Failed(format!("Failed to locate {binary}: {e}")))??;
+    let sandbox = build_decoder_sandbox(&exe, canonical_input, canonical_work_dir)?;
+
+    let mut cmd = maka_process::Command::new(&exe, canonical_work_dir);
+    for arg in args {
+        cmd.arg(arg);
+    }
+    #[cfg(windows)]
+    if let Some(backend) = &exec_ctx.backend {
+        cmd = cmd
+            .with_backend(backend.clone())
+            .with_startup_cancellation(cancellation.clone());
+    }
+    #[cfg(not(windows))]
+    let _ = exec_ctx;
+    let cmd = cmd
+        .sandbox(&sandbox)
+        .map_err(|e| ToolError::Failed(format!("Failed to configure {binary} sandbox: {e}")))?;
+
+    let spawned = maka_process::pipe::spawn(cmd).await?;
+    let maka_process::pipe::Spawned {
+        mut child,
+        stdin,
+        mut stdout,
+        mut stderr,
+    } = spawned;
+    drop(stdin);
+
+    let read_out = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).await.map(|_| buf)
+    });
+    let read_err = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        stderr.read_to_end(&mut buf).await.map(|_| buf)
+    });
+
+    let status = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => {
+            let _ = child.terminate().await;
+            let _ = child.wait().await;
+            read_out.abort();
+            read_err.abort();
+            return Err(ToolError::Failed("VideoView cancelled".into()));
+        }
+        status = child.wait() => {
+            status.map_err(|e| ToolError::Failed(format!("{binary} execution failed: {e}")))?
+        }
+    };
+
+    let stdout_bytes = read_out
+        .await
+        .map_err(|e| ToolError::Failed(format!("{binary} stdout read failed: {e}")))?
+        .map_err(|e| ToolError::Failed(format!("{binary} stdout read failed: {e}")))?;
+    let stderr_bytes = read_err
+        .await
+        .map_err(|e| ToolError::Failed(format!("{binary} stderr read failed: {e}")))?
+        .map_err(|e| ToolError::Failed(format!("{binary} stderr read failed: {e}")))?;
+
+    Ok(CapturedOutput {
+        success: status.success(),
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    })
 }
 
 async fn probe_metadata(
-    path: &Path,
+    canonical_input: &Path,
+    canonical_work_dir: &Path,
+    exec_ctx: &LocalExecContext,
     cancellation: &CancellationToken,
 ) -> Result<VideoMetadata, ToolError> {
-    let mut cmd = Command::new("ffprobe");
-    cmd.args([
-        "-v",
-        "quiet",
-        "-print_format",
-        "json",
-        "-show_format",
-        "-show_streams",
-    ])
-    .arg(path);
-    let out = run_command(cmd, "ffprobe", cancellation).await?;
-    if !out.status.success() {
+    let args = vec![
+        "-v".into(),
+        "error".into(),
+        "-protocol_whitelist".into(),
+        "file".into(),
+        "-print_format".into(),
+        "json".into(),
+        "-show_format".into(),
+        "-show_streams".into(),
+        canonical_input.as_os_str().to_owned(),
+    ];
+    let out = run_sandboxed_tool(
+        "ffprobe",
+        args,
+        canonical_input,
+        canonical_work_dir,
+        exec_ctx,
+        cancellation,
+    )
+    .await?;
+    if !out.success {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(ToolError::Failed(format!(
             "ffprobe failed to inspect video: {}",
@@ -154,8 +363,7 @@ async fn probe_metadata(
                 .and_then(|s| s.duration.as_deref())
                 .and_then(|d| d.parse::<f64>().ok())
         })
-        .filter(|d| d.is_finite() && *d >= 0.0)
-        .unwrap_or(0.0);
+        .filter(|d| d.is_finite() && *d > 0.0);
 
     let width = video_stream.and_then(|s| s.width).unwrap_or(0);
     let height = video_stream.and_then(|s| s.height).unwrap_or(0);
@@ -178,10 +386,23 @@ async fn probe_metadata(
 pub(super) async fn inspect(
     source: &PreparedVideoSource,
     req: &VideoViewRequest,
+    exec_ctx: &LocalExecContext,
     cancellation: &CancellationToken,
 ) -> Result<VideoViewOutput, ToolError> {
-    let path = source.path();
-    let meta = probe_metadata(path, cancellation).await?;
+    let temp_dir = tempfile::tempdir()
+        .map_err(|err| ToolError::Failed(format!("Failed to create video work dir: {err}")))?;
+    let canonical_input = maka_sandbox::canonical_policy_path(source.path())
+        .map_err(|err| ToolError::Failed(format!("Failed to resolve input video path: {err}")))?;
+    let canonical_work_dir = maka_sandbox::canonical_policy_path(temp_dir.path())
+        .map_err(|err| ToolError::Failed(format!("Failed to resolve video work dir: {err}")))?;
+
+    let meta = probe_metadata(
+        &canonical_input,
+        &canonical_work_dir,
+        exec_ctx,
+        cancellation,
+    )
+    .await?;
 
     if !req.want_frames && !req.want_audio {
         return Ok(VideoViewOutput {
@@ -199,17 +420,22 @@ pub(super) async fn inspect(
         });
     }
 
-    let duration = meta.duration_seconds;
     let base_start = match req.cursor.as_deref() {
         Some(cursor) => parse_cursor(cursor).map_err(ToolError::Failed)?,
         None => req.start.unwrap_or(0.0),
     };
-    let req_end = req
-        .end
-        .map(|e| if duration > 0.0 { e.min(duration) } else { e })
-        .unwrap_or(duration);
 
-    if duration > 0.0 && base_start >= duration {
+    let known_duration = meta.duration_seconds;
+    let req_end = match (known_duration, req.end) {
+        (Some(dur), Some(end)) => Some(end.min(dur)),
+        (Some(dur), None) => Some(dur),
+        (None, Some(end)) => Some(end),
+        (None, None) => None,
+    };
+
+    if known_duration.is_some_and(|dur| base_start >= dur - TIME_EPSILON_SECS)
+        || req_end.is_some_and(|end| base_start >= end - TIME_EPSILON_SECS)
+    {
         return Ok(VideoViewOutput {
             metadata: meta,
             window_seconds: Some([base_start, base_start]),
@@ -221,16 +447,12 @@ pub(super) async fn inspect(
         });
     }
 
-    let window_total = (req_end - base_start).max(0.0);
     let effective_fps = match req.fps {
         Some(fps) => fps,
-        None if req.start.is_none() && req.end.is_none() && req.cursor.is_none() => {
-            if window_total > 0.0 {
-                (OVERVIEW_TARGET_FRAMES / window_total).clamp(0.05, 1.0)
-            } else {
-                1.0
-            }
-        }
+        None if req.start.is_none() && req.end.is_none() => match known_duration {
+            Some(dur) => (OVERVIEW_TARGET_FRAMES / dur).clamp(0.05, 1.0),
+            None => 1.0,
+        },
         None => 1.0,
     };
 
@@ -244,21 +466,15 @@ pub(super) async fn inspect(
     } else {
         f64::INFINITY
     };
-    let page_duration = if window_total > 0.0 {
-        window_total.min(max_page_secs).min(audio_bound)
-    } else {
-        1.0
+    let page_cap = max_page_secs.min(audio_bound);
+    let page_duration = match req_end {
+        Some(end) => (end - base_start).max(0.0).min(page_cap),
+        None => page_cap,
     };
-    let page_end = if window_total > 0.0 {
-        (base_start + page_duration).min(req_end)
-    } else {
-        base_start + page_duration
+    let page_end = match req_end {
+        Some(end) => (base_start + page_duration).min(end),
+        None => base_start + page_duration,
     };
-    let has_more = window_total > 0.0 && page_end + 0.05 < req_end;
-    let next_cursor = has_more.then(|| encode_cursor(page_end));
-
-    let temp_dir = tempfile::tempdir()
-        .map_err(|err| ToolError::Failed(format!("Failed to create video work dir: {err}")))?;
 
     let mut frames = Vec::new();
     if req.want_frames {
@@ -267,20 +483,38 @@ pub(super) async fn inspect(
             "scale='if(gte(iw,ih),-2,min(iw,{short_side}))':'if(gte(iw,ih),min(ih,{short_side}),-2)'"
         );
         let vf = format!("fps={effective_fps},{scale_expr}");
-        let pattern = temp_dir.path().join("frame_%04d.png");
+        let pattern = canonical_work_dir.join("frame_%04d.png");
 
-        let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
-            .args(["-ss", &format!("{base_start:.6}")])
-            .args(["-t", &format!("{page_duration:.6}")])
-            .arg("-i")
-            .arg(path)
-            .args(["-vf", &vf])
-            .args(["-frames:v", &MAX_FRAMES_PER_PAGE.to_string()])
-            .arg(&pattern);
+        let args = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-nostdin".into(),
+            "-protocol_whitelist".into(),
+            "file".into(),
+            "-ss".into(),
+            format!("{base_start:.6}").into(),
+            "-t".into(),
+            format!("{page_duration:.6}").into(),
+            "-i".into(),
+            canonical_input.as_os_str().to_owned(),
+            "-vf".into(),
+            vf.into(),
+            "-frames:v".into(),
+            MAX_FRAMES_PER_PAGE.to_string().into(),
+            pattern.into_os_string(),
+        ];
 
-        let out = run_command(cmd, "ffmpeg", cancellation).await?;
-        if !out.status.success() {
+        let out = run_sandboxed_tool(
+            "ffmpeg",
+            args,
+            &canonical_input,
+            &canonical_work_dir,
+            exec_ctx,
+            cancellation,
+        )
+        .await?;
+        if !out.success {
             let stderr = String::from_utf8_lossy(&out.stderr);
             return Err(ToolError::Failed(format!(
                 "ffmpeg failed to extract video frames: {}",
@@ -288,7 +522,7 @@ pub(super) async fn inspect(
             )));
         }
 
-        let dir_path = temp_dir.path().to_path_buf();
+        let dir_path = canonical_work_dir.clone();
         let extracted = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<Vec<u8>>> {
             let mut entries: Vec<_> = std::fs::read_dir(&dir_path)?
                 .filter_map(|e| e.ok())
@@ -331,26 +565,40 @@ pub(super) async fn inspect(
     } else if !meta.has_audio {
         (None, "no_audio_track".into())
     } else {
-        let wav_path = temp_dir.path().join("audio.wav");
-        let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
-            .args(["-ss", &format!("{base_start:.6}")])
-            .args(["-t", &format!("{page_duration:.6}")])
-            .arg("-i")
-            .arg(path)
-            .args([
-                "-vn",
-                "-ac",
-                "1",
-                "-ar",
-                &AUDIO_SAMPLE_RATE_HZ.to_string(),
-                "-f",
-                "wav",
-            ])
-            .arg(&wav_path);
+        let wav_path = canonical_work_dir.join("audio.wav");
+        let args = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-nostdin".into(),
+            "-protocol_whitelist".into(),
+            "file".into(),
+            "-ss".into(),
+            format!("{base_start:.6}").into(),
+            "-t".into(),
+            format!("{page_duration:.6}").into(),
+            "-i".into(),
+            canonical_input.as_os_str().to_owned(),
+            "-vn".into(),
+            "-ac".into(),
+            "1".into(),
+            "-ar".into(),
+            AUDIO_SAMPLE_RATE_HZ.to_string().into(),
+            "-f".into(),
+            "wav".into(),
+            wav_path.clone().into_os_string(),
+        ];
 
-        let out = run_command(cmd, "ffmpeg", cancellation).await?;
-        if !out.status.success() {
+        let out = run_sandboxed_tool(
+            "ffmpeg",
+            args,
+            &canonical_input,
+            &canonical_work_dir,
+            exec_ctx,
+            cancellation,
+        )
+        .await?;
+        if !out.success {
             let stderr = String::from_utf8_lossy(&out.stderr);
             return Err(ToolError::Failed(format!(
                 "ffmpeg failed to extract video audio: {}",
@@ -361,17 +609,50 @@ pub(super) async fn inspect(
             .await
             .map_err(|err| ToolError::Failed(format!("Failed to read extracted audio: {err}")))?;
         let sample_count = wav_bytes.len().saturating_sub(44) / 2;
-        (
-            Some(VideoAudioClip {
-                label: format!(
-                    "Audio [{base_start:.2}s, {page_end:.2}s] ({sample_count} samples at {AUDIO_SAMPLE_RATE_HZ} Hz)."
-                ),
-                mime_type: "audio/wav".into(),
-                bytes: wav_bytes,
-            }),
-            "present".into(),
-        )
+        if sample_count == 0 {
+            (None, "no_audio_in_window".into())
+        } else {
+            (
+                Some(VideoAudioClip {
+                    label: format!(
+                        "Audio [{base_start:.2}s, {page_end:.2}s] ({sample_count} samples at {AUDIO_SAMPLE_RATE_HZ} Hz)."
+                    ),
+                    mime_type: "audio/wav".into(),
+                    bytes: wav_bytes,
+                }),
+                "present".into(),
+            )
+        }
     };
+
+    let has_more = match req_end {
+        Some(end) => {
+            if req.want_frames && page_end >= end - TIME_EPSILON_SECS {
+                false
+            } else if page_end + TIME_EPSILON_SECS < end {
+                // Only paginate further if unknown-duration didn't already hit EOF (for known duration, end <= duration).
+                if known_duration.is_some() {
+                    true
+                } else {
+                    !frames.is_empty() || audio.is_some()
+                }
+            } else {
+                false
+            }
+        }
+        None => {
+            let frames_full = req.want_frames && frames.len() >= MAX_FRAMES_PER_PAGE;
+            let audio_full = req.want_audio
+                && meta.has_audio
+                && audio.as_ref().is_some_and(|clip| {
+                    let secs = (clip.bytes.len().saturating_sub(44) as f64)
+                        / (2.0 * f64::from(AUDIO_SAMPLE_RATE_HZ));
+                    secs >= page_duration - 0.1
+                });
+            frames_full || audio_full
+        }
+    };
+    let next_cursor = has_more.then(|| encode_cursor(page_end));
 
     Ok(VideoViewOutput {
         metadata: meta,

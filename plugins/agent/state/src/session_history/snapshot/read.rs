@@ -668,9 +668,10 @@ fn artifact(
     let raw:Vec<String>=c.prepare_cached("SELECT entry_json FROM agent_history_snapshot_entries INDEXED BY agent_history_snapshot_artifact WHERE snapshot=?1 AND kind='artifact' AND json_extract(entry_json,'$.owner')=?2 AND json_extract(entry_json,'$.session')=?3 AND json_extract(entry_json,'$.record.artifact.id')=?4 AND (?5 IS NULL OR run=?5) ORDER BY sequence LIMIT 2")?.query_map(params![snapshot.id.to_string(),serde_json::to_string(owner)?,session,id,run.map(|r|r.to_string())],|r|r.get(0))?.collect::<Result<_,_>>()?;
     let mut found = None;
     for raw in raw {
-        let Entry::Artifact { record, .. } = serde_json::from_str(&raw)? else {
+        let Entry::Artifact { mut record, .. } = serde_json::from_str(&raw)? else {
             return Err(invalid("snapshot artifact index has another entry kind"));
         };
+        crate::migrate_v96::normalize_media_kind(&mut record);
         record.artifact.validate().map_err(invalid)?;
         if record.artifact.id != id
             || record.artifact.session_id != session
