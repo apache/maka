@@ -160,6 +160,8 @@ export const suites = {
           'plugins/agent/conversations/navigationTriggers.ts',
           'plugins/agent/composer/ui/composerCompletionSyntax.ts',
           'products/maka/workbench/app/composerCommands.ts',
+          'products/maka/workbench/app/promptHistory.ts',
+          'products/maka/workbench/app/promptTemplatesCore.ts',
           'products/maka/workbench/app/scopedRoots.ts',
         ],
         packages: ['maka-ios-shell'],

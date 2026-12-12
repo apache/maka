@@ -1,0 +1,260 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { type AgentBackendPreference, type ServiceMethods, watchHost } from '../../bridge';
+import { tr } from '../../locale';
+import { settingsRpc } from '../../state/settings/rpc';
+import { modelBackend, readDefaultModel } from '../../state/settings/models';
+import { hostSessions, scopedBots } from '../../state/sessions';
+import {
+  fileInvocation,
+  matchesBotMentionQuery,
+  noteInvocation,
+  sessionInvocation,
+  type CompletionToken,
+} from '../../../../../../plugins/agent/composer/ui/composerCompletionSyntax';
+import {
+  resolveSlashCompletionItems,
+  promptTemplateDetail,
+} from '../../../../workbench/app/promptTemplatesCore';
+
+export type Command = { trigger: string; title: string; run(): void };
+export type Candidate = { title: string; detail?: string } & (
+  | { kind: 'files' }
+  | { kind: 'command'; command: Command }
+  | { kind: 'template' | 'insert' | 'directory' | 'history'; text: string }
+);
+
+type Request = {
+  token: CompletionToken;
+  generation: number;
+  backend: AgentBackendPreference | null;
+  endpoints: readonly string[];
+};
+
+let streamId = 0;
+export function fileCandidates(
+  rootId: string,
+  sessionId: string,
+  read: Request,
+  publish: (rows: Candidate[], done: boolean, error?: unknown) => void,
+) {
+  const { query } = read.token;
+  const slash = query.lastIndexOf('/');
+  const directory = slash > 0 ? query.slice(0, slash) : null;
+  const term = directory ? query.slice(slash + 1) : query;
+  const files = new Map<string, Candidate>();
+  const done = (error?: unknown) => publish([...files.values()], true, error);
+  const stop = watchHost<ServiceMethods['agent']['fileCandidates']['output']>(
+    rootId,
+    read.generation,
+    'suggest:' + ++streamId,
+    'fileCandidates',
+    {
+      target: { kind: 'session', sessionId },
+      directory: directory ? { bytesBase64: Buffer.from(directory).toString('base64') } : null,
+      query: !directory && term.length < 2 ? '' : term,
+    },
+    (batch) => {
+      if (!batch) {
+        stop();
+        done();
+        return;
+      }
+      for (const { path, kind } of batch.entries) {
+        const key = path.bytesBase64;
+        if (files.has(key)) continue;
+        const name = Buffer.from(key, 'base64').toString('utf8');
+        if (Buffer.from(name).toString('base64') !== key) continue;
+        if (!directory && term.length === 1 && !name.toLowerCase().includes(term.toLowerCase()))
+          continue;
+        const folder = kind === 'directory';
+        const invocation = fileInvocation(name + (folder ? '/' : ''));
+        files.set(key, {
+          kind: folder ? 'directory' : 'insert',
+          text: folder && invocation.startsWith('@"') ? invocation.slice(0, -1) : invocation,
+          title: name + (folder ? '/' : ''),
+          detail: tr('Files'),
+        });
+        if (files.size === 12) {
+          stop();
+          done();
+          return;
+        }
+      }
+      publish([...files.values()], false);
+    },
+    done,
+    undefined,
+    'agent',
+    () => done(),
+  );
+  return stop;
+}
+
+export function candidateSources(rootId: string, sessionId: string) {
+  const rpc = settingsRpc(rootId);
+  const preferences = () => rpc.query('settings', 'assistantPreferences', {});
+  const roles = () => rpc.query('agent', 'roles', { sessionId });
+  let templates: ReturnType<typeof preferences> | undefined;
+  let roleList: ReturnType<typeof roles> | undefined;
+  let model: ReturnType<typeof readDefaultModel> | undefined;
+  return (read: Request, commands: Command[], current: () => boolean) => {
+    const { token, backend, endpoints } = read;
+    const { query } = token;
+    const sources: Promise<Candidate[]>[] = [];
+    if (token.kind === 'file') {
+      const bot = scopedBots().find((item) => item.host.rootId === rootId)?.outbox?.sessionId;
+      if (!query) {
+        const rows: Candidate[] = [];
+        if (bot && bot !== sessionId)
+          rows.push({
+            kind: 'insert',
+            title: 'Maka Bot',
+            text: sessionInvocation({ kind: 'agent', title: 'Maka Bot', id: bot, isBot: true }),
+          });
+        for (const { session } of hostSessions(rootId)) {
+          if (session.id !== sessionId && session.id !== bot && !session.archived)
+            rows.push({
+              kind: 'insert',
+              title: session.title || session.id,
+              text: sessionInvocation(session),
+              detail: session.kind === 'agent' ? tr('Chat') : tr('Room'),
+            });
+          if (rows.length >= 10) break;
+        }
+        return [Promise.resolve(rows)];
+      }
+      const sessions = async (kind: 'agent' | 'room'): Promise<Candidate[]> => {
+        const page = await rpc.query('agent', 'list', {
+          kind,
+          filter: 'all',
+          scope: { kind: 'all' },
+          position: { kind: 'start' },
+          titleQuery: query,
+        });
+        const rows: Candidate[] = page.sessions
+          .filter((s) => s.id !== sessionId && s.id !== bot)
+          .slice(0, 6)
+          .map((s) => ({
+            kind: 'insert',
+            text: sessionInvocation(s),
+            title: s.title || s.id,
+            detail: kind === 'agent' ? tr('Chat') : tr('Room'),
+          }));
+        if (kind === 'agent' && bot && bot !== sessionId && matchesBotMentionQuery(query)) {
+          const title = 'Maka Bot';
+          rows.unshift({
+            kind: 'insert',
+            title,
+            detail: tr('Chat'),
+            text: sessionInvocation({ kind, id: bot, title, isBot: true }),
+          });
+        }
+        return rows;
+      };
+      sources.push(sessions('agent'), sessions('room'));
+      if (endpoints.includes('notes'))
+        sources.push(
+          rpc.query('notes', 'search', { query: query || undefined, limit: 8 }).then(({ notes }) =>
+            notes.map((note) => ({
+              kind: 'insert' as const,
+              text: noteInvocation(note),
+              title: note.title || note.id,
+              detail: 'note://' + note.id,
+            })),
+          ),
+        );
+      sources.push(
+        (roleList ??= roles()).then(({ roles }) =>
+          roles
+            .filter(
+              (r) =>
+                !r.overridden &&
+                r.availability.kind === 'available' &&
+                [r.name, r.slug, r.description].some((value) =>
+                  value?.toLowerCase().includes(query.toLowerCase()),
+                ),
+            )
+            .slice(0, 6)
+            .map((r) => ({
+              kind: 'insert' as const,
+              title: r.name,
+              detail: tr('Role'),
+              text: '[@' + r.name.replace(/([\[\]\\])/g, '\\$1') + '](maka://role/' + r.slug + ')',
+            })),
+        ),
+      );
+    } else {
+      const settings = endpoints.includes('settings');
+      if (token.kind === 'slash') {
+        const slash = async (): Promise<Candidate[]> => {
+          const prompts = settings ? (await (templates ??= preferences())).promptTemplates : [];
+          return slashCandidates(token, commands, prompts);
+        };
+        return [slash()];
+      }
+      const skills = async (): Promise<Candidate[]> => {
+        let selected = backend;
+        if (!selected && settings) {
+          const choice = await (model ??= readDefaultModel(rpc));
+          if (choice) selected = modelBackend(choice);
+        }
+        if (!selected || !current()) return [];
+        const result = await rpc.query('agent', 'skillCandidates', {
+          target: { kind: 'session', sessionId },
+          backend: selected,
+          query,
+        });
+        return result.skills.slice(0, 12).map((skill) => ({
+          kind: 'insert',
+          title: skill.invocation,
+          detail: skill.description || skill.name,
+          text: skill.invocation,
+        }));
+      };
+      sources.push(skills());
+    }
+    return sources;
+  };
+}
+
+export function slashCandidates(
+  token: CompletionToken,
+  commands: Command[],
+  templates: ServiceMethods['settings']['assistantPreferences']['output']['promptTemplates'],
+): Candidate[] {
+  return resolveSlashCompletionItems(commands, templates, token.query, token.leading)
+    .slice(0, 12)
+    .map((item) =>
+      item.kind === 'command'
+        ? {
+            kind: 'command',
+            command: item.command,
+            title: '/' + item.command.trigger,
+            detail: item.command.title,
+          }
+        : {
+            kind: 'template',
+            title: '/' + item.template.name,
+            detail: promptTemplateDetail(item.template),
+            text: item.template.content,
+          },
+    );
+}
