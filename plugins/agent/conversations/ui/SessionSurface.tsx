@@ -261,6 +261,12 @@ import {
   TerminalInterrupt,
 } from '../../../../products/maka/workbench/app/TerminalInterrupt';
 import { viewRuntimeContext } from '../../../../products/maka/workbench/app/plugins/viewContext';
+import { capabilityHintsFor } from '../../../../products/maka/workbench/app/composerCapabilityHints';
+import {
+  observePredictionPreferences,
+  predictionPreferences,
+  subscribePredictionPreferences,
+} from '../../../../products/maka/workbench/app/messagePrediction';
 import { projectComposerAttachments } from '../../../../products/maka/workbench/app/composerSession';
 import { watchBotHead } from '../../../../products/maka/workbench/app/botNotificationHead';
 import {
@@ -579,7 +585,10 @@ export function createConversationUi(
       'assistantPreferences',
       {},
     )) as SettingsAssistantPreferences;
-    if (alive) promptTemplates.observe(value, host.rootId);
+    if (alive) {
+      promptTemplates.observe(value, host.rootId);
+      if (value?.predictions) observePredictionPreferences(value, host.rootId);
+    }
     return value;
   };
   const refreshDefaultAccess = () => {
@@ -592,6 +601,31 @@ export function createConversationUi(
       }
     });
   };
+  const predictionPrefsVersion = signal(0);
+  cleanup(
+    subscribePredictionPreferences(
+      () => predictionPrefsVersion.set(predictionPrefsVersion() + 1),
+      host.rootId,
+    ),
+  );
+  let refreshingPendingPredictionPrefs = false;
+  effect(() => {
+    predictionPrefsVersion();
+    if (
+      !alive ||
+      selected() !== null ||
+      pendingWorkspace() === null ||
+      predictionPreferences(host.rootId) !== null ||
+      refreshingPendingPredictionPrefs
+    )
+      return;
+    refreshingPendingPredictionPrefs = true;
+    void preferences()
+      .catch(() => {})
+      .finally(() => {
+        refreshingPendingPredictionPrefs = false;
+      });
+  });
   // What the draft shows is what its conversation gets: submission applies it
   // even when the Host default changed after it was read.
   const draftAccess = () => pendingAccess() ?? defaultAccess();
@@ -1748,6 +1782,7 @@ export function createConversationUi(
               instance: null,
             });
             if (switched) {
+              capabilityHintsFor(host.rootId).recordSent(`pending/${generation}`, text, tr);
               await browsing.refresh();
             } else {
               abandonHandoff(attempt, id);

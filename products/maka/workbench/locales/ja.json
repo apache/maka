@@ -4519,5 +4519,12 @@
   "This Word document was truncated for preview.": "プレビューのため、この Word ドキュメントは途中で省略されました。",
   "This Word document is password-protected or encrypted and cannot be previewed.": "この Word ドキュメントはパスワード保護または暗号化されているためプレビューできません。",
   "This Word document is too large to preview safely.": "この Word ドキュメントは大きすぎるため安全にプレビューできません。",
-  "This Word document appears to be corrupted or unreadable.": "この Word ドキュメントは破損しているか読み取れないようです。"
+  "This Word document appears to be corrupted or unreadable.": "この Word ドキュメントは破損しているか読み取れないようです。",
+  "composer.hint.makabot.channels": "スマホから通知を受け取れるようにメッセージ連携を設定して",
+  "composer.hint.makabot.schedule": "毎日の定時チェックタスクを作って近況をまとめて",
+  "composer.hint.makabot.quickTools": "クイックツールのショートカットをカスタマイズしたい",
+  "composer.hint.makabot.notes": "個人メモを見直して整理して",
+  "composer.hint.workspace.overview": "このワークスペースの構成をざっと教えて",
+  "composer.hint.workspace.changes": "未コミットの変更を確認して要点をまとめて",
+  "composer.hint.workspace.nextSteps": "最近の変更を見て次に進めるべき作業を提案して"
 }

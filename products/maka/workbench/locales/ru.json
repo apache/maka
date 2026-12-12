@@ -4519,5 +4519,12 @@
   "This Word document was truncated for preview.": "Этот документ Word был обрезан для предпросмотра.",
   "This Word document is password-protected or encrypted and cannot be previewed.": "Этот документ Word защищён паролем или зашифрован и не может быть показан в предпросмотре.",
   "This Word document is too large to preview safely.": "Этот документ Word слишком велик для безопасного предпросмотра.",
-  "This Word document appears to be corrupted or unreadable.": "Этот документ Word повреждён или не читается."
+  "This Word document appears to be corrupted or unreadable.": "Этот документ Word повреждён или не читается.",
+  "composer.hint.makabot.channels": "Подключи мессенджер, чтобы получать уведомления на телефон",
+  "composer.hint.makabot.schedule": "Настрой ежедневную задачу со сводкой моих новостей",
+  "composer.hint.makabot.quickTools": "Помоги настроить горячие клавиши для Быстрых инструментов",
+  "composer.hint.makabot.notes": "Просмотри и приведи в порядок мои личные заметки",
+  "composer.hint.workspace.overview": "Сделай краткий обзор структуры этого рабочего пространства",
+  "composer.hint.workspace.changes": "Проверь незафиксированные изменения и кратко опиши их",
+  "composer.hint.workspace.nextSteps": "Посмотри недавние изменения и предложи следующие шаги"
 }

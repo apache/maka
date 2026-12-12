@@ -4519,5 +4519,12 @@
   "This Word document was truncated for preview.": "Este documento de Word se truncó para la vista previa.",
   "This Word document is password-protected or encrypted and cannot be previewed.": "Este documento de Word está protegido con contraseña o cifrado y no se puede previsualizar.",
   "This Word document is too large to preview safely.": "Este documento de Word es demasiado grande para previsualizarlo de forma segura.",
-  "This Word document appears to be corrupted or unreadable.": "Este documento de Word parece estar dañado o ilegible."
+  "This Word document appears to be corrupted or unreadable.": "Este documento de Word parece estar dañado o ilegible.",
+  "composer.hint.makabot.channels": "Conecta una app de mensajería para recibir notificaciones en el móvil",
+  "composer.hint.makabot.schedule": "Programa una revisión diaria para resumir mis novedades",
+  "composer.hint.makabot.quickTools": "Ayúdame a personalizar los atajos de Herramientas rápidas",
+  "composer.hint.makabot.notes": "Revisa y organiza mis notas personales",
+  "composer.hint.workspace.overview": "Dame un resumen rápido de la estructura de este espacio de trabajo",
+  "composer.hint.workspace.changes": "Revisa mis cambios sin confirmar y resume qué cambió",
+  "composer.hint.workspace.nextSteps": "Revisa los cambios recientes y sugiere qué abordar después"
 }
