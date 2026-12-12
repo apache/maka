@@ -83,7 +83,6 @@ import {
   removeDraftQuote,
   setDraft,
   type DraftQuote,
-  type RunTarget,
   type SideAnchor,
   type HistoryRow,
   type HistoryFence,
@@ -140,7 +139,7 @@ import {
 import { ChatDetails } from './ChatDetails';
 import { UserMessageBody } from './UserMessageBody';
 import { PredictionRow } from './PredictionRow';
-import { ComputerPreview } from './ComputerPreview';
+import { ComputerPreview, createPreviewViewport, type PreviewScope } from './ComputerPreview';
 import { ThinkingSlider } from './ThinkingSlider';
 import { navigationTriggers } from '../../../../../../plugins/agent/conversations/navigationTriggers';
 import {
@@ -365,7 +364,7 @@ type ActivityRead = {
 function CollapsibleActivity(props: {
   activity: readonly ActivityEntry[];
   live?: boolean;
-  previewRun?: RunTarget | null;
+  preview?: PreviewScope | null;
   history?: {
     summary?: ActivitySummary;
     expanded: boolean;
@@ -377,7 +376,7 @@ function CollapsibleActivity(props: {
 }) {
   const localExpanded = signal(false);
   const expanded = () => props.history?.expanded ?? localExpanded();
-  const preview = () => (expanded() ? props.previewRun : null);
+  const preview = () => (expanded() ? props.preview : null);
   const summary = computed(() =>
     props.history ? props.history.summary : summarizeActivity(props.activity),
   );
@@ -447,7 +446,9 @@ function CollapsibleActivity(props: {
           />
         </View>
 
-        <If when={preview()}>{(run) => <ComputerPreview run={run()} />}</If>
+        <If when={preview()}>
+          {(scope) => <ComputerPreview run={scope().run} viewport={scope().viewport} />}
+        </If>
         <If when={expanded() && (props.history || props.activity.length > 0)}>
           <View
             style={{
@@ -2030,6 +2031,14 @@ export function ChatScreen(
       if (measured?.compact === compact()) return measured.height;
       return compact() ? composerMinHeight() + bottomGap() : 92;
     };
+    const viewport = createPreviewViewport(transcriptRef, () => ({
+      top: insets().top,
+      bottom: composerHeight() + bottomInset(),
+    }));
+    const previewScope = () => {
+      const run = previewRun();
+      return run && { run, viewport };
+    };
     // List keeps a gap even before its empty footer slot. Reuse that space on short pages.
     const tailGap = () =>
       compact() && !hasLivePreview() && !inlineInteractions().length ? 4 - transcriptGap : 8;
@@ -2409,7 +2418,10 @@ export function ChatScreen(
 
     return (
       <View
-        onLayout={({ bounds }) => pageHeight.set(bounds.size.height)}
+        onLayout={({ bounds }) => {
+          pageHeight.set(bounds.size.height);
+          viewport.changed()?.();
+        }}
         style={{ flex: 1, backgroundColor: token('canvas') }}
       >
         <List
@@ -2432,6 +2444,7 @@ export function ChatScreen(
             if (offset.y <= 1 && !transcriptCanScroll) loadEarlierFromDrag();
           }}
           onScroll={({ offset, delta, size, contentSize }) => {
+            viewport.changed()?.();
             transcriptCanScroll = contentSize.height - size.height > 1;
             const nearEnd = contentSize.height - offset.y - size.height <= 64;
             atBottom.set(nearEnd);
@@ -2502,7 +2515,7 @@ export function ChatScreen(
             </View>
           }
           footer={
-            <View style={{ gap: 16 }}>
+            <View onLayout={viewport.changed()} style={{ gap: 16 }}>
               <Each of={ctrl.optimisticSends()} key={(send) => send.id}>
                 {(send) => {
                   const expanded = signal(false);
@@ -2543,7 +2556,7 @@ export function ChatScreen(
               {/* Live Streaming Preview */}
               <If when={hasLivePreview()}>
                 <View style={{ width: '100%', gap: 4 }}>
-                  <CollapsibleActivity activity={liveActivity()} live previewRun={previewRun()} />
+                  <CollapsibleActivity activity={liveActivity()} live preview={previewScope()} />
                   <If when={ctrl.livePreview().body.trim().length > 0}>
                     <TextView
                       markdown={ctrl.livePreview().body}

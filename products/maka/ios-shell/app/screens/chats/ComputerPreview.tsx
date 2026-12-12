@@ -20,6 +20,7 @@
 import {
   cleanup,
   computed,
+  effect,
   lifecycle,
   nativeComponent,
   network,
@@ -28,6 +29,7 @@ import {
   token,
   View,
   windowSize,
+  type ViewRef,
 } from 'nsh';
 import type { ComputerStageSnapshot } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import { watchHost } from '../../bridge';
@@ -49,19 +51,58 @@ const LiveFrame = nativeComponent<{ source: Source }, { ready: {}; unavailable: 
 
 let watchId = 0;
 
-export function ComputerPreview(props: { run: RunTarget }) {
+// List keeps its footer mounted. A long reply can push the frame above the
+// viewport even while the list is following the bottom.
+export function createPreviewViewport(
+  list: () => ViewRef | undefined,
+  insets: () => { top: number; bottom: number },
+) {
+  const changed = signal<(() => void) | undefined>(undefined);
+  return {
+    changed,
+    observe(panel: () => ViewRef, close: () => void) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const schedule = () => {
+        if (timer !== undefined) return;
+        timer = setTimeout(async () => {
+          timer = undefined;
+          const [area, frame] = await Promise.all([list()?.measure(), panel().measure()]);
+          if (changed() !== schedule) return;
+          if (!area || !frame) return close();
+          const y = frame.pagePosition.y - area.pagePosition.y;
+          const { top, bottom } = insets();
+          const end = area.bounds.size.height - bottom;
+          if (end <= top || y + frame.bounds.size.height <= top || y >= end) close();
+        }, 120);
+      };
+      changed.set(schedule);
+      effect(() => {
+        insets();
+        schedule();
+      });
+      cleanup(() => {
+        if (changed() === schedule) changed.set(undefined);
+        clearTimeout(timer);
+      });
+    },
+  };
+}
+
+export type PreviewScope = { run: RunTarget; viewport: ReturnType<typeof createPreviewViewport> };
+
+export function ComputerPreview(props: PreviewScope) {
   const runs = computed(() => (lifecycle() === 'active' && network().online ? [props.run] : []));
   return (
     <Each
       of={runs()}
       key={(run) => JSON.stringify([run.rootId, run.generation, run.sessionId, run.runId])}
     >
-      {(run) => <PreviewAction run={run()} />}
+      {(run) => <PreviewAction run={run()} viewport={props.viewport} />}
     </Each>
   );
 }
 
-function PreviewAction(props: { run: RunTarget }) {
+function PreviewAction(props: PreviewScope) {
   const open = signal(false);
   return (
     <>
@@ -85,13 +126,15 @@ function PreviewAction(props: { run: RunTarget }) {
         <Icon name={open() ? 'close' : 'laptop'} size={18} color={token('muted-foreground')} />
       </Button>
       <If when={open()}>
-        <Stage run={props.run} />
+        <Stage run={props.run} viewport={props.viewport} close={() => open.set(false)} />
       </If>
     </>
   );
 }
 
-function Stage(props: { run: RunTarget }) {
+function Stage(props: PreviewScope & { close(): void }) {
+  let panel!: ViewRef;
+  props.viewport.observe(() => panel, props.close);
   const { rootId, generation, sessionId } = props.run;
   const state = signal<'waiting' | 'unavailable' | 'ended' | Source>('waiting');
   const source = () => {
@@ -149,7 +192,13 @@ function Stage(props: { run: RunTarget }) {
   const timer = setTimeout(() => placeholder.set(true), 150);
   cleanup(() => clearTimeout(timer));
   return (
-    <View style={{ marginTop: 6, alignItems: 'flex-start' }}>
+    <View
+      ref={(view) => {
+        panel = view;
+      }}
+      onLayout={props.viewport.changed()}
+      style={{ marginTop: 6, alignItems: 'flex-start' }}
+    >
       <If when={state() === 'waiting' && placeholder()}>
         <Text style={{ ...type.footnote, color: token('muted-foreground') }}>{tr('Loading…')}</Text>
       </If>
