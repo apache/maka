@@ -2641,3 +2641,351 @@ async fn channel_inbox_contains_operation_identifies_admitted_messages() {
             .unwrap()
     );
 }
+
+#[tokio::test]
+async fn channels_summary_aggregates_counts_and_redacts_secrets_and_pii() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigurationStore::for_root(support::root(dir.path()))
+        .await
+        .unwrap();
+    let dep = Uuid::new_v4();
+    let other_dep = Uuid::new_v4();
+    let inst = InstanceId(vec![Uuid::new_v4()]);
+
+    let empty = store.channels_summary(dep).await.unwrap();
+    assert!(!empty.configured);
+    assert_eq!(empty.total_accounts, 0);
+    assert_eq!(empty.enabled_accounts, 0);
+    assert_eq!(empty.connected_accounts, 0);
+    assert_eq!(empty.pending_pairings, 0);
+    assert_eq!(empty.approved_pairings, 0);
+    assert!(empty.by_kind.is_empty());
+
+    let tg_connected = Uuid::new_v4();
+    let tg_disabled = Uuid::new_v4();
+    let wechat_connecting = Uuid::new_v4();
+    let deleted_slack = Uuid::new_v4();
+    let other_dep_feishu = Uuid::new_v4();
+
+    let sensitive_config = json!({
+        "token": "inline-config-token-111",
+        "secret": "inline-config-secret-222",
+        "apiBaseUrl": "https://internal-proxy.corp.local/v1",
+        "webhookUrl": "https://hooks.internal.corp.local/secret-hook",
+        "accountName": "Executive Private Bot",
+        "displayName": "Alice Private Display"
+    });
+
+    let Updated::Applied {
+        revision: tg_rev,
+        generation: tg_gen,
+    } = store
+        .save_channel(
+            dep,
+            Save {
+                id: tg_connected,
+                expected_revision: 0,
+                installation_id: inst.clone(),
+                provider_package: PROVIDER_A.into(),
+                channel_kind: "telegram".into(),
+                enabled: true,
+                config: sensitive_config.clone(),
+                credential: CredentialAction::Replace,
+                reset_generation: false,
+                reset_pairings: false,
+            },
+            Some("vault-super-secret-token-999".into()),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected applied save for telegram connected");
+    };
+    assert_eq!(
+        store
+            .channel_status_report(
+                dep,
+                PROVIDER_A.into(),
+                tg_connected,
+                tg_gen,
+                "connected".into(),
+                Some("https://status-detail-leak.internal/debug".into()),
+            )
+            .await
+            .unwrap(),
+        FenceResult::Applied
+    );
+
+    let Updated::Applied {
+        revision: tg_rev, ..
+    } = store
+        .pair_channel(
+            dep,
+            Pair {
+                id: tg_connected,
+                expected_revision: tg_rev,
+                conversation_id: "conv-secret-room-1".into(),
+                sender_id: "sender-alice-pii".into(),
+                decision: PairingDecision::Approved,
+                proactive_enabled: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected applied approved pairing 1");
+    };
+    let Updated::Applied {
+        revision: tg_rev, ..
+    } = store
+        .pair_channel(
+            dep,
+            Pair {
+                id: tg_connected,
+                expected_revision: tg_rev,
+                conversation_id: "conv-secret-room-2".into(),
+                sender_id: "sender-bob-pii".into(),
+                decision: PairingDecision::Approved,
+                proactive_enabled: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected applied approved pairing 2");
+    };
+    let Updated::Applied { .. } = store
+        .pair_channel(
+            dep,
+            Pair {
+                id: tg_connected,
+                expected_revision: tg_rev,
+                conversation_id: "conv-denied-room".into(),
+                sender_id: "sender-denied-pii".into(),
+                decision: PairingDecision::Denied,
+                proactive_enabled: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected applied denied pairing");
+    };
+    assert!(matches!(
+        store
+            .channel_admit(
+                dep,
+                PROVIDER_A.into(),
+                tg_connected,
+                tg_gen,
+                Incoming {
+                    conversation_id: "conv-pending-tg".into(),
+                    sender_id: "sender-pending-tg-pii".into(),
+                    external_message_id: "ext-tg-pending".into(),
+                    text: "hello".into(),
+                    reply_target: json!({}),
+                },
+            )
+            .await
+            .unwrap(),
+        Admission::PairingRequired
+    ));
+
+    let Updated::Applied { .. } = store
+        .save_channel(
+            dep,
+            Save {
+                id: tg_disabled,
+                expected_revision: 0,
+                installation_id: inst.clone(),
+                provider_package: PROVIDER_A.into(),
+                channel_kind: "telegram".into(),
+                enabled: false,
+                config: sensitive_config.clone(),
+                credential: CredentialAction::Keep,
+                reset_generation: false,
+                reset_pairings: false,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected applied save for telegram disabled");
+    };
+
+    let Updated::Applied {
+        generation: wc_gen, ..
+    } = store
+        .save_channel(
+            dep,
+            Save {
+                id: wechat_connecting,
+                expected_revision: 0,
+                installation_id: inst.clone(),
+                provider_package: PROVIDER_B.into(),
+                channel_kind: "wechat.ilink".into(),
+                enabled: true,
+                config: sensitive_config.clone(),
+                credential: CredentialAction::Replace,
+                reset_generation: false,
+                reset_pairings: false,
+            },
+            Some("wechat-ilink-secret-888".into()),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected applied save for wechat");
+    };
+    assert_eq!(
+        store
+            .channel_status_report(
+                dep,
+                PROVIDER_B.into(),
+                wechat_connecting,
+                wc_gen,
+                "connecting".into(),
+                None,
+            )
+            .await
+            .unwrap(),
+        FenceResult::Applied
+    );
+    assert!(matches!(
+        store
+            .channel_admit(
+                dep,
+                PROVIDER_B.into(),
+                wechat_connecting,
+                wc_gen,
+                Incoming {
+                    conversation_id: "conv-pending-wc".into(),
+                    sender_id: "sender-pending-wc-pii".into(),
+                    external_message_id: "ext-wc-pending".into(),
+                    text: "hi".into(),
+                    reply_target: json!({}),
+                },
+            )
+            .await
+            .unwrap(),
+        Admission::PairingRequired
+    ));
+
+    let Updated::Applied {
+        revision: del_rev, ..
+    } = store
+        .save_channel(
+            dep,
+            Save {
+                id: deleted_slack,
+                expected_revision: 0,
+                installation_id: inst.clone(),
+                provider_package: PROVIDER_A.into(),
+                channel_kind: "slack.socket".into(),
+                enabled: true,
+                config: json!({}),
+                credential: CredentialAction::Keep,
+                reset_generation: false,
+                reset_pairings: false,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected applied save for deleted slack");
+    };
+    assert!(matches!(
+        store
+            .remove_channel(
+                dep,
+                Remove {
+                    id: deleted_slack,
+                    expected_revision: del_rev,
+                },
+            )
+            .await
+            .unwrap(),
+        Updated::Applied { .. }
+    ));
+
+    assert!(matches!(
+        store
+            .save_channel(
+                other_dep,
+                Save {
+                    id: other_dep_feishu,
+                    expected_revision: 0,
+                    installation_id: inst,
+                    provider_package: PROVIDER_A.into(),
+                    channel_kind: "feishu".into(),
+                    enabled: true,
+                    config: json!({}),
+                    credential: CredentialAction::Keep,
+                    reset_generation: false,
+                    reset_pairings: false,
+                },
+                None,
+            )
+            .await
+            .unwrap(),
+        Updated::Applied { .. }
+    ));
+
+    let summary = store.channels_summary(dep).await.unwrap();
+    assert!(summary.configured);
+    assert_eq!(summary.total_accounts, 3);
+    assert_eq!(summary.enabled_accounts, 2);
+    assert_eq!(summary.connected_accounts, 1);
+    assert_eq!(summary.pending_pairings, 2);
+    assert_eq!(summary.approved_pairings, 2);
+    assert_eq!(summary.by_kind.len(), 2);
+
+    assert_eq!(summary.by_kind[0].channel_kind, "telegram");
+    assert_eq!(summary.by_kind[0].account_count, 2);
+    assert_eq!(summary.by_kind[0].enabled_count, 1);
+    assert_eq!(summary.by_kind[0].connected_count, 1);
+    assert_eq!(summary.by_kind[0].pending_pairings_count, 1);
+    assert_eq!(summary.by_kind[0].approved_pairings_count, 2);
+
+    assert_eq!(summary.by_kind[1].channel_kind, "wechat.ilink");
+    assert_eq!(summary.by_kind[1].account_count, 1);
+    assert_eq!(summary.by_kind[1].enabled_count, 1);
+    assert_eq!(summary.by_kind[1].connected_count, 0);
+    assert_eq!(summary.by_kind[1].pending_pairings_count, 1);
+    assert_eq!(summary.by_kind[1].approved_pairings_count, 0);
+
+    let serialized = serde_json::to_string(&summary).unwrap();
+    for forbidden in [
+        "token",
+        "secret",
+        "webhook",
+        "apiBaseUrl",
+        "senderId",
+        "conversationId",
+        "accountName",
+        "displayName",
+        "statusDetail",
+        "internal-proxy.corp.local",
+        "hooks.internal.corp.local",
+        "status-detail-leak.internal",
+        "Executive Private Bot",
+        "Alice Private Display",
+        "sender-alice-pii",
+        "sender-bob-pii",
+        "sender-pending-tg-pii",
+        "sender-pending-wc-pii",
+        "conv-secret-room",
+        "conv-pending-",
+        "vault-super-secret",
+        "wechat-ilink-secret",
+        "slack.socket",
+        "feishu",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "channels summary leaked forbidden token/PII {forbidden:?}: {serialized}"
+        );
+    }
+}

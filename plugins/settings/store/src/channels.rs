@@ -23,6 +23,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -44,6 +45,31 @@ pub const MAX_PENDING_PROACTIVE_MESSAGES: i64 = 32;
 pub const MAX_OUTBOX_ATTEMPTS: u32 = 8;
 const RETRY_BASE_DELAY_MS: i64 = 2_000;
 const RETRY_MAX_DELAY_MS: i64 = 60_000;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsChannelKindSummary")]
+pub struct ChannelKindSummary {
+    pub channel_kind: String,
+    pub account_count: u64,
+    pub enabled_count: u64,
+    pub connected_count: u64,
+    pub pending_pairings_count: u64,
+    pub approved_pairings_count: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsChannelsSummary")]
+pub struct ChannelsSummary {
+    pub configured: bool,
+    pub total_accounts: u64,
+    pub enabled_accounts: u64,
+    pub connected_accounts: u64,
+    pub pending_pairings: u64,
+    pub approved_pairings: u64,
+    pub by_kind: Vec<ChannelKindSummary>,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -814,6 +840,84 @@ fn insert_rejected_inbox(
 }
 
 impl ConfigurationStore {
+    pub async fn channels_summary(&self, deployment: Uuid) -> Result<ChannelsSummary> {
+        let deployment = deployment.to_string();
+        self.transaction(TransactionMode::Deferred, move |tx| {
+            let mut accounts_stmt = tx.prepare_cached(
+                "SELECT channel_kind,
+                        COUNT(*),
+                        COALESCE(SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN enabled = 1 AND status = 'connected' THEN 1 ELSE 0 END), 0)
+                 FROM channel_accounts
+                 WHERE deployment = ? AND deleted = 0
+                 GROUP BY channel_kind
+                 ORDER BY channel_kind",
+            )?;
+            let mut by_kind = BTreeMap::new();
+            let mut account_rows = accounts_stmt.query([&deployment])?;
+            while let Some(row) = account_rows.next()? {
+                let channel_kind: String = row.get(0)?;
+                let account_count = crate::database::unsigned(row.get::<_, i64>(1)?)?;
+                let enabled_count = crate::database::unsigned(row.get::<_, i64>(2)?)?;
+                let connected_count = crate::database::unsigned(row.get::<_, i64>(3)?)?;
+                by_kind.insert(
+                    channel_kind.clone(),
+                    ChannelKindSummary {
+                        channel_kind,
+                        account_count,
+                        enabled_count,
+                        connected_count,
+                        pending_pairings_count: 0,
+                        approved_pairings_count: 0,
+                    },
+                );
+            }
+
+            if !by_kind.is_empty() {
+                let mut pairings_stmt = tx.prepare_cached(
+                    "SELECT a.channel_kind,
+                            COALESCE(SUM(CASE WHEN p.decision = 'pending' THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN p.decision = 'approved' THEN 1 ELSE 0 END), 0)
+                     FROM channel_accounts a
+                     INNER JOIN channel_pairings p ON p.account_id = a.id
+                     WHERE a.deployment = ? AND a.deleted = 0
+                     GROUP BY a.channel_kind",
+                )?;
+                let mut pairing_rows = pairings_stmt.query([&deployment])?;
+                while let Some(row) = pairing_rows.next()? {
+                    let channel_kind: String = row.get(0)?;
+                    let pending_pairings_count =
+                        crate::database::unsigned(row.get::<_, i64>(1)?)?;
+                    let approved_pairings_count =
+                        crate::database::unsigned(row.get::<_, i64>(2)?)?;
+                    if let Some(entry) = by_kind.get_mut(&channel_kind) {
+                        entry.pending_pairings_count = pending_pairings_count;
+                        entry.approved_pairings_count = approved_pairings_count;
+                    }
+                }
+            }
+
+            let mut summary = ChannelsSummary {
+                by_kind: by_kind.into_values().collect(),
+                ..ChannelsSummary::default()
+            };
+            for kind in &summary.by_kind {
+                summary.total_accounts = summary.total_accounts.saturating_add(kind.account_count);
+                summary.enabled_accounts =
+                    summary.enabled_accounts.saturating_add(kind.enabled_count);
+                summary.connected_accounts =
+                    summary.connected_accounts.saturating_add(kind.connected_count);
+                summary.pending_pairings =
+                    summary.pending_pairings.saturating_add(kind.pending_pairings_count);
+                summary.approved_pairings =
+                    summary.approved_pairings.saturating_add(kind.approved_pairings_count);
+            }
+            summary.configured = summary.total_accounts > 0;
+            Ok(summary)
+        })
+        .await
+    }
+
     pub async fn channels(
         &self,
         deployment: Uuid,

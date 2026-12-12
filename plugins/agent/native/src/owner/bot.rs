@@ -1335,6 +1335,14 @@ pub(super) fn bot_prompt(language: Language, held: &[String]) -> String {
     let sessions = has(&["SessionCreate"]) && has(&["SessionSend"]);
     let schedules = has(&["ScheduledTask"]);
     let skills = has(&["Skill", "SkillSearch"]);
+    let settings_read: Vec<&str> = [settings_tools::GET, super::quick_tools_tools::GET]
+        .into_iter()
+        .filter(|name| held.iter().any(|h| h == name))
+        .collect();
+    let settings_update: Vec<&str> = [settings_tools::UPDATE, super::quick_tools_tools::UPDATE]
+        .into_iter()
+        .filter(|name| held.iter().any(|h| h == name))
+        .collect();
 
     let tools_list = tools.join(maka_agent_facts::i18n::bot::list_separator(language));
     let mut text = maka_agent_facts::i18n::bot::prompt_intro(language, &tools_list);
@@ -1348,6 +1356,21 @@ pub(super) fn bot_prompt(language: Language, held: &[String]) -> String {
     }
     if schedules {
         text.push_str(maka_agent_facts::i18n::bot::prompt_schedules(language));
+    }
+    if !settings_read.is_empty() {
+        let read_tools = settings_read.join(" / ");
+        if !settings_update.is_empty() {
+            let update_tools = settings_update.join(" / ");
+            text.push_str(&maka_agent_facts::i18n::bot::prompt_settings_guide(
+                language,
+                &read_tools,
+                &update_tools,
+            ));
+        } else {
+            text.push_str(
+                &maka_agent_facts::i18n::bot::prompt_settings_guide_readonly(language, &read_tools),
+            );
+        }
     }
     if has(&["DiscoveryMemory"]) {
         text.push_str(maka_agent_facts::i18n::bot::prompt_discovery_memory(
@@ -1367,5 +1390,76 @@ fn storage(error: StoreError) -> ToolError {
     match error {
         StoreError::OutcomeUnknown(message) => ToolError::OutcomeUnknown(message),
         other => ToolError::Failed(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+
+    fn held(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn bot_prompt_guides_live_settings_and_channels_only_when_held() {
+        let full = held(&[
+            settings_tools::GET,
+            settings_tools::UPDATE,
+            super::super::quick_tools_tools::GET,
+            super::super::quick_tools_tools::UPDATE,
+        ]);
+        let en = bot_prompt(Language::EN, &full);
+        assert!(en.contains("SettingsGet / QuickToolsSettingsGet"), "{en}");
+        assert!(
+            en.contains("SettingsUpdate / QuickToolsSettingsUpdate"),
+            "{en}"
+        );
+        assert!(en.contains("Settings → Channels"), "{en}");
+
+        let zh = bot_prompt(Language::ZH_CN, &full);
+        assert!(zh.contains("SettingsGet / QuickToolsSettingsGet"), "{zh}");
+        assert!(
+            zh.contains("SettingsUpdate / QuickToolsSettingsUpdate"),
+            "{zh}"
+        );
+        assert!(zh.contains("设置 → 通道"), "{zh}");
+
+        let readonly = bot_prompt(Language::EN, &held(&[settings_tools::GET]));
+        assert!(readonly.contains("SettingsGet"), "{readonly}");
+        assert!(readonly.contains("Settings → Channels"), "{readonly}");
+        assert!(!readonly.contains("SettingsUpdate"), "{readonly}");
+        assert!(!readonly.contains("QuickToolsSettingsGet"), "{readonly}");
+        assert!(!readonly.contains("QuickToolsSettingsUpdate"), "{readonly}");
+
+        let without_settings = bot_prompt(Language::EN, &held(&["ScheduledTask"]));
+        assert!(
+            !without_settings.contains("Settings → Channels"),
+            "{without_settings}"
+        );
+        assert!(
+            !without_settings.contains("SettingsGet"),
+            "{without_settings}"
+        );
+        assert!(
+            !without_settings.contains("SettingsUpdate"),
+            "{without_settings}"
+        );
+
+        let ordinary = maka_assistant::prompt::compose(
+            maka_agent_ports::preferences::Snapshot {
+                revision: 0,
+                personalization: Default::default(),
+                workspace_instructions: false,
+            },
+            Language::EN,
+            "",
+        );
+        assert!(!ordinary.text.contains("SendUser"), "{}", ordinary.text);
+        assert!(
+            !ordinary.text.contains("Settings → Channels"),
+            "{}",
+            ordinary.text
+        );
     }
 }

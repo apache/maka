@@ -55,6 +55,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 pub(crate) const GET: &str = "SettingsGet";
 pub(crate) const UPDATE: &str = "SettingsUpdate";
@@ -121,7 +122,7 @@ pub(in crate::owner) fn declarations() -> Vec<ToolRegistration> {
     [
         (
             GET,
-            "Read current non-sensitive Maka application settings (personalization, language, memory, workspace instructions, composer predictions, compaction prompt, shell titles, and recommendation toggles) along with the current revision for optimistic concurrency.",
+            "Read current non-sensitive Maka application settings (personalization, language, memory, workspace instructions, composer predictions, compaction prompt, shell titles, and recommendation toggles), a redacted messaging channels summary (channel kinds and account/connection/pairing counts only, never credentials or PII), and the current revision for optimistic concurrency.",
             schema_for::<GetInput>(),
             ToolSemantics::Parallel,
         ),
@@ -728,14 +729,30 @@ fn approval_method(changes: &[PreferenceChange]) -> String {
     format!("update[{}]", summary.join(", "))
 }
 
-async fn read_non_sensitive_settings(store: &ConfigurationStore) -> Result<Value, ToolError> {
+async fn read_non_sensitive_settings(
+    store: &ConfigurationStore,
+    deployment: Uuid,
+) -> Result<Value, ToolError> {
     let snapshot = store.runtime_policy().await.map_err(|error| {
         ToolError::Failed(format!("Failed to read application settings: {error}"))
     })?;
-    Ok(json!({
+    let mut payload = json!({
         "revision": snapshot.revision,
         "settings": NonSensitivePreferences::from_policy(&snapshot.policy),
-    }))
+    });
+    match store.channels_summary(deployment).await {
+        Ok(summary) => {
+            payload["channelsSummary"] =
+                serde_json::to_value(summary).expect("channels summary is JSON-serializable");
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "SettingsGet omitted channelsSummary because channel store read failed"
+            );
+        }
+    }
+    Ok(payload)
 }
 
 async fn execute_get(
@@ -746,7 +763,7 @@ async fn execute_get(
         return Err(ToolError::Failed("SettingsGet cancelled".into()));
     }
     Ok(ToolSuccess::from(
-        read_non_sensitive_settings(&owner.configuration).await?,
+        read_non_sensitive_settings(&owner.configuration, owner.data_source.deployment).await?,
     ))
 }
 
@@ -906,7 +923,6 @@ mod tests {
     use maka_plugin_core::composition::InstanceId;
     use maka_sandbox::Sandbox;
     use std::time::Duration;
-    use uuid::Uuid;
 
     fn sample_ref() -> ContentRef {
         serde_json::from_value(json!({
@@ -1202,6 +1218,218 @@ mod tests {
                 .to_string()
                 .contains("revision conflict")
         );
+    }
+
+    #[tokio::test]
+    async fn settings_get_includes_redacted_channels_summary_and_degrades_gracefully() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root_path = temp.path().join("root");
+        let root = Arc::new(
+            RootOwner::create(
+                &root_path,
+                &RootNamespaces {
+                    ownership: temp.path().join("ownership"),
+                    control: temp.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let store = ConfigurationStore::for_root(root)
+            .await
+            .expect("open store");
+        let deployment = Uuid::new_v4();
+
+        let empty = read_non_sensitive_settings(&store, deployment)
+            .await
+            .expect("empty SettingsGet");
+        assert_eq!(empty["revision"], 0);
+        assert!(empty["settings"].is_object());
+        assert_eq!(empty["channelsSummary"]["configured"], false);
+        assert_eq!(empty["channelsSummary"]["totalAccounts"], 0);
+        assert_eq!(empty["channelsSummary"]["byKind"], json!([]));
+
+        let feishu_id = Uuid::new_v4();
+        let discord_id = Uuid::new_v4();
+        let Updated::Applied {
+            revision: feishu_rev,
+            generation: feishu_gen,
+        } = store
+            .save_channel(
+                deployment,
+                Save {
+                    id: feishu_id,
+                    expected_revision: 0,
+                    installation_id: InstanceId(vec![AGENT_KEY]),
+                    provider_package: "maka.channel.feishu".into(),
+                    channel_kind: "feishu".into(),
+                    enabled: true,
+                    config: json!({
+                        "token": "feishu-inline-token",
+                        "secret": "feishu-inline-secret",
+                        "apiBaseUrl": "https://intranet.feishu.local/open-apis",
+                        "webhookUrl": "https://hooks.intranet.local/feishu",
+                        "accountName": "Corp Feishu Bot",
+                        "displayName": "Private User Name"
+                    }),
+                    credential: CredentialAction::Replace,
+                    reset_generation: false,
+                    reset_pairings: false,
+                },
+                Some("vault-feishu-app-secret-42".into()),
+            )
+            .await
+            .expect("save feishu channel")
+        else {
+            panic!("expected applied feishu save");
+        };
+        assert_eq!(
+            store
+                .channel_status_report(
+                    deployment,
+                    "maka.channel.feishu".into(),
+                    feishu_id,
+                    feishu_gen,
+                    "connected".into(),
+                    Some("https://debug.internal/feishu".into()),
+                )
+                .await
+                .expect("report feishu connected"),
+            maka_config::channels::FenceResult::Applied
+        );
+        let Updated::Applied { .. } = store
+            .pair_channel(
+                deployment,
+                Pair {
+                    id: feishu_id,
+                    expected_revision: feishu_rev,
+                    conversation_id: "oc_private_chat_1".into(),
+                    sender_id: "ou_private_sender_1".into(),
+                    decision: PairingDecision::Approved,
+                    proactive_enabled: None,
+                },
+            )
+            .await
+            .expect("approve feishu pairing")
+        else {
+            panic!("expected applied feishu pairing");
+        };
+        assert!(matches!(
+            store
+                .channel_admit(
+                    deployment,
+                    "maka.channel.feishu".into(),
+                    feishu_id,
+                    feishu_gen,
+                    Incoming {
+                        conversation_id: "oc_pending_chat_2".into(),
+                        sender_id: "ou_pending_sender_2".into(),
+                        external_message_id: "msg-feishu-pending".into(),
+                        text: "hello".into(),
+                        reply_target: json!({}),
+                    },
+                )
+                .await
+                .expect("admit pending feishu sender"),
+            Admission::PairingRequired
+        ));
+
+        let Updated::Applied { .. } = store
+            .save_channel(
+                deployment,
+                Save {
+                    id: discord_id,
+                    expected_revision: 0,
+                    installation_id: InstanceId(vec![AGENT_KEY]),
+                    provider_package: "maka.channel.discord".into(),
+                    channel_kind: "discord".into(),
+                    enabled: false,
+                    config: json!({ "accountName": "Disabled Discord Bot" }),
+                    credential: CredentialAction::Keep,
+                    reset_generation: false,
+                    reset_pairings: false,
+                },
+                None,
+            )
+            .await
+            .expect("save disabled discord channel")
+        else {
+            panic!("expected applied discord save");
+        };
+
+        let populated = read_non_sensitive_settings(&store, deployment)
+            .await
+            .expect("populated SettingsGet");
+        let summary = &populated["channelsSummary"];
+        assert_eq!(summary["configured"], true);
+        assert_eq!(summary["totalAccounts"], 2);
+        assert_eq!(summary["enabledAccounts"], 1);
+        assert_eq!(summary["connectedAccounts"], 1);
+        assert_eq!(summary["pendingPairings"], 1);
+        assert_eq!(summary["approvedPairings"], 1);
+        assert_eq!(
+            summary["byKind"],
+            json!([
+                {
+                    "channelKind": "discord",
+                    "accountCount": 1,
+                    "enabledCount": 0,
+                    "connectedCount": 0,
+                    "pendingPairingsCount": 0,
+                    "approvedPairingsCount": 0
+                },
+                {
+                    "channelKind": "feishu",
+                    "accountCount": 1,
+                    "enabledCount": 1,
+                    "connectedCount": 1,
+                    "pendingPairingsCount": 1,
+                    "approvedPairingsCount": 1
+                }
+            ])
+        );
+
+        let serialized_summary = serde_json::to_string(summary).expect("serialize channelsSummary");
+        for forbidden in [
+            "token",
+            "secret",
+            "webhook",
+            "apiBaseUrl",
+            "senderId",
+            "conversationId",
+            "accountName",
+            "displayName",
+            "statusDetail",
+            "feishu-inline",
+            "vault-feishu",
+            "intranet.feishu.local",
+            "hooks.intranet.local",
+            "debug.internal",
+            "Corp Feishu Bot",
+            "Disabled Discord Bot",
+            "Private User Name",
+            "ou_private_sender_1",
+            "ou_pending_sender_2",
+            "oc_private_chat_1",
+            "oc_pending_chat_2",
+        ] {
+            assert!(
+                !serialized_summary.contains(forbidden),
+                "SettingsGet channelsSummary leaked {forbidden:?}: {serialized_summary}"
+            );
+        }
+
+        let conn = rusqlite::Connection::open(root_path.join("configuration-rust.sqlite"))
+            .expect("open sqlite");
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE channel_accounts;")
+            .expect("drop channel_accounts");
+        drop(conn);
+
+        let degraded = read_non_sensitive_settings(&store, deployment)
+            .await
+            .expect("SettingsGet must degrade gracefully when channel store fails");
+        assert_eq!(degraded["revision"], 0);
+        assert!(degraded["settings"].is_object());
+        assert!(degraded.get("channelsSummary").is_none());
     }
 
     use crate::owner::settings_test_support::*;
