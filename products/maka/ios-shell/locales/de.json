@@ -701,6 +701,7 @@
   "{window} token window": "Kontextfenster: {window} Token",
   "“{title}” on {computer} will be permanently deleted.": "„{title}“ auf {computer} wird dauerhaft gelöscht.",
   "Computer preview": "Computervorschau",
+  "Computer preview ended": "Computervorschau beendet",
   "Preview {name}": "{name} in der Vorschau öffnen",
   "Adjust sheet height": "Höhe des Bedienfelds anpassen",
   "Add attachments": "Anhänge hinzufügen",

@@ -701,6 +701,7 @@
   "{window} token window": "Ventana de {window} tokens",
   "“{title}” on {computer} will be permanently deleted.": "“{title}” en {computer} se eliminará permanentemente.",
   "Computer preview": "Vista previa del equipo",
+  "Computer preview ended": "La vista previa del equipo ha finalizado",
   "Preview {name}": "Vista previa de {name}",
   "Adjust sheet height": "Ajustar la altura del panel",
   "Add attachments": "Añadir archivos adjuntos",

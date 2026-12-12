@@ -701,6 +701,7 @@
   "{window} token window": "Janela de {window} tokens",
   "“{title}” on {computer} will be permanently deleted.": "“{title}” em {computer} será excluída permanentemente.",
   "Computer preview": "Prévia do computador",
+  "Computer preview ended": "Prévia do computador encerrada",
   "Preview {name}": "Visualizar {name}",
   "Adjust sheet height": "Ajustar a altura do painel",
   "Add attachments": "Adicionar anexos",

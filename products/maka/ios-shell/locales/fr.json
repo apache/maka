@@ -701,6 +701,7 @@
   "{window} token window": "Fenêtre de {window} jetons",
   "“{title}” on {computer} will be permanently deleted.": "« {title} » sur {computer} sera supprimé définitivement.",
   "Computer preview": "Aperçu de l’ordinateur",
+  "Computer preview ended": "Aperçu de l’ordinateur terminé",
   "Preview {name}": "Aperçu de {name}",
   "Adjust sheet height": "Ajuster la hauteur du panneau",
   "Add attachments": "Ajouter des pièces jointes",

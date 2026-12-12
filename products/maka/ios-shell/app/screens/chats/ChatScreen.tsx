@@ -83,6 +83,7 @@ import {
   removeDraftQuote,
   setDraft,
   type DraftQuote,
+  type RunTarget,
   type SideAnchor,
   type HistoryRow,
   type HistoryFence,
@@ -364,6 +365,7 @@ type ActivityRead = {
 function CollapsibleActivity(props: {
   activity: readonly ActivityEntry[];
   live?: boolean;
+  previewRun?: RunTarget | null;
   history?: {
     summary?: ActivitySummary;
     expanded: boolean;
@@ -375,6 +377,7 @@ function CollapsibleActivity(props: {
 }) {
   const localExpanded = signal(false);
   const expanded = () => props.history?.expanded ?? localExpanded();
+  const preview = () => (expanded() ? props.previewRun : null);
   const summary = computed(() =>
     props.history ? props.history.summary : summarizeActivity(props.activity),
   );
@@ -414,6 +417,7 @@ function CollapsibleActivity(props: {
           class="active:opacity-70"
           style={{
             alignSelf: 'flex-start',
+            marginRight: preview() ? spacing.rowMinHeight : 0,
             minHeight: 32,
             paddingHorizontal: 10,
             paddingVertical: 5,
@@ -443,7 +447,8 @@ function CollapsibleActivity(props: {
           />
         </View>
 
-        <If when={expanded()}>
+        <If when={preview()}>{(run) => <ComputerPreview run={run()} />}</If>
+        <If when={expanded() && (props.history || props.activity.length > 0)}>
           <View
             style={{
               marginTop: 6,
@@ -1403,6 +1408,19 @@ export function ChatScreen(
   };
 
   const detailsOpen = signal(false);
+  const previewRun = () =>
+    !pending &&
+    composerAvailable() &&
+    !attachmentPreview.state() &&
+    !detailsOpen() &&
+    !goalOpen() &&
+    !familyOpen() &&
+    !sideList() &&
+    !thinkingOpen() &&
+    !composerSheet() &&
+    activeHostInfo(rootId)?.endpoints.includes('computer')
+      ? ctrl.runTarget()
+      : null;
   const openDetails = () => {
     if (!props.active() || ctrl.isRoom()) return;
     closeThinking();
@@ -2525,8 +2543,7 @@ export function ChatScreen(
               {/* Live Streaming Preview */}
               <If when={hasLivePreview()}>
                 <View style={{ width: '100%', gap: 4 }}>
-                  <CollapsibleActivity activity={liveActivity()} live />
-                  <ComputerPreview active={props.active() && !pending} run={ctrl.runTarget()} />
+                  <CollapsibleActivity activity={liveActivity()} live previewRun={previewRun()} />
                   <If when={ctrl.livePreview().body.trim().length > 0}>
                     <TextView
                       markdown={ctrl.livePreview().body}

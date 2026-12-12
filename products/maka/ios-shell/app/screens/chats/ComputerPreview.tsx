@@ -20,9 +20,9 @@
 import {
   cleanup,
   computed,
-  effect,
   lifecycle,
   nativeComponent,
+  network,
   signal,
   Text,
   token,
@@ -33,7 +33,6 @@ import type { ComputerStageSnapshot } from '../../../../../../packages/plugin-sd
 import { watchHost } from '../../bridge';
 import { tr } from '../../locale';
 import type { RunTarget } from '../../state/chat';
-import { activeHostInfo } from '../../state/hostPool';
 import { spacing, type } from '../../theme/tokens';
 import { Button, Icon } from '../../ui';
 
@@ -50,28 +49,57 @@ const LiveFrame = nativeComponent<{ source: Source }, { ready: {}; unavailable: 
 
 let watchId = 0;
 
-export function ComputerPreview(props: { active: boolean; run: RunTarget | null }) {
-  const runs = computed(() => {
-    const run = props.run;
-    if (!run || !props.active || lifecycle() !== 'active') return [];
-    const host = activeHostInfo(run.rootId);
-    return host?.generation === run.generation && host.endpoints.includes('computer') ? [run] : [];
-  });
+export function ComputerPreview(props: { run: RunTarget }) {
+  const runs = computed(() => (lifecycle() === 'active' && network().online ? [props.run] : []));
   return (
     <Each
       of={runs()}
       key={(run) => JSON.stringify([run.rootId, run.generation, run.sessionId, run.runId])}
     >
-      {(run) => <Stage run={run()} />}
+      {(run) => <PreviewAction run={run()} />}
     </Each>
+  );
+}
+
+function PreviewAction(props: { run: RunTarget }) {
+  const open = signal(false);
+  return (
+    <>
+      <Button
+        accessibilityLabel={
+          open() ? tr('Computer preview') + ' · ' + tr('Close') : tr('Computer preview')
+        }
+        hitSlop={{ top: 6, bottom: 6 }}
+        onPress={() => open.update((value) => !value)}
+        style={{
+          position: 'absolute',
+          right: 0,
+          top: 0,
+          height: 32,
+          width: spacing.rowMinHeight,
+          alignItems: 'center',
+          justifyContent: 'center',
+          borderRadius: spacing.controlRadius,
+        }}
+      >
+        <Icon name={open() ? 'close' : 'laptop'} size={18} color={token('muted-foreground')} />
+      </Button>
+      <If when={open()}>
+        <Stage run={props.run} />
+      </If>
+    </>
   );
 }
 
 function Stage(props: { run: RunTarget }) {
   const { rootId, generation, sessionId } = props.run;
-  const expired = signal(false);
-  const sources = signal<Source[]>([]);
-  const close = watchHost<ComputerStageSnapshot>(
+  const state = signal<'waiting' | 'unavailable' | 'ended' | Source>('waiting');
+  const source = () => {
+    const value = state();
+    return typeof value === 'object' ? value : null;
+  };
+  // A wake must not re-arm a preview. Only a new tap may create another watch.
+  const stop = watchHost<ComputerStageSnapshot>(
     rootId,
     generation,
     'computer:' + ++watchId,
@@ -85,114 +113,97 @@ function Stage(props: { run: RunTarget }) {
         !target?.id ||
         !Number.isSafeInteger(target.revision)
       ) {
-        if (sources().length || stage.sessionId !== sessionId) close();
-        sources.set([]);
+        finish();
         return;
       }
-      sources.set([
-        {
+
+      const current = source();
+      if (!current) {
+        state.set({
           rootId,
           generation,
           sessionId,
           bindingId: stage.bindingId,
           targetId: target.id,
           revision: target.revision,
-        },
-      ]);
+        });
+      } else if (
+        current.bindingId !== stage.bindingId ||
+        current.targetId !== target.id ||
+        current.revision !== target.revision
+      ) {
+        finish();
+      }
     },
-    () => sources.set([]),
+    finish,
     undefined,
     'computer',
   );
-  cleanup(close);
-  const unavailable = () => {
-    close();
-    sources.set([]);
-    expired.set(true);
-  };
+  function finish() {
+    stop();
+    state.set(source() ? 'ended' : 'unavailable');
+  }
+  cleanup(stop);
+
+  const placeholder = signal(false);
+  const timer = setTimeout(() => placeholder.set(true), 150);
+  cleanup(() => clearTimeout(timer));
   return (
-    <>
-      <If when={expired()}>
+    <View style={{ marginTop: 6, alignItems: 'flex-start' }}>
+      <If when={state() === 'waiting' && placeholder()}>
+        <Text style={{ ...type.footnote, color: token('muted-foreground') }}>{tr('Loading…')}</Text>
+      </If>
+      <If when={state() === 'ended' || state() === 'unavailable'}>
         <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
-          {tr('Computer preview')} · {tr('Unavailable')}
+          {state() === 'ended'
+            ? tr('Computer preview ended')
+            : tr('Computer preview') + ' · ' + tr('Unavailable')}
         </Text>
       </If>
-      <Each
-        of={sources()}
-        key={(source) => JSON.stringify([source.bindingId, source.targetId, source.revision])}
-      >
-        {(source) => <Viewer source={source()} onUnavailable={unavailable} />}
-      </Each>
-    </>
+      <If when={source()}>
+        {(frame) => <Viewer source={frame()} placeholder={placeholder()} onUnavailable={finish} />}
+      </If>
+    </View>
   );
 }
 
-function Viewer(props: { source: Source; onUnavailable(): void }) {
-  const state = signal<'closed' | 'loading' | 'small' | 'large'>('closed');
-  const open = () => state() !== 'closed';
+function Viewer(props: { source: Source; placeholder: boolean; onUnavailable(): void }) {
+  const state = signal<'loading' | 'small' | 'large'>('loading');
   const large = () => state() === 'large';
-  const placeholder = signal(false);
-  effect(() => {
-    placeholder.set(false);
-    if (state() !== 'loading') return;
-    const timer = setTimeout(() => placeholder.set(true), 150);
-    cleanup(() => clearTimeout(timer));
-  });
-  const label = () => (open() ? tr('Close') : tr('Computer preview'));
   return (
-    <View style={{ gap: 4, alignItems: 'flex-start' }}>
-      <Button
-        accessibilityLabel={open() ? tr('Computer preview') + ' · ' + label() : label()}
-        onPress={() => state.set(open() ? 'closed' : 'loading')}
+    <Button
+      accessibilityLabel={
+        tr('Computer preview') + ' · ' + (large() ? tr('Show less') : tr('Show more'))
+      }
+      disabled={state() === 'loading'}
+      onPress={() => state.set(large() ? 'small' : 'large')}
+      style={{
+        width: large() ? '100%' : 180,
+        maxWidth: '100%',
+        height: large() ? Math.min(360, windowSize().height * 0.4) : 112,
+        borderRadius: spacing.controlRadius,
+        overflow: 'hidden',
+        backgroundColor: token('inline-card'),
+        alignItems: 'center',
+        justifyContent: 'center',
+      }}
+    >
+      <LiveFrame
+        source={props.source}
         style={{
-          minHeight: spacing.rowMinHeight,
-          flexDirection: 'row',
-          alignItems: 'center',
-          gap: 6,
-          paddingHorizontal: 10,
-          borderRadius: spacing.controlRadius,
-          backgroundColor: token('inline-card'),
+          position: 'absolute',
+          top: 0,
+          left: 0,
+          bottom: 0,
+          right: 0,
+          pointerEvents: 'none',
         }}
-      >
-        <Icon name={open() ? 'close' : 'photo'} size={16} color={token('primary')} />
-        <Text style={{ ...type.footnote, color: token('primary') }}>{label()}</Text>
-      </Button>
-      <If when={open()}>
-        <Button
-          accessibilityLabel={
-            tr('Computer preview') + ' · ' + (large() ? tr('Show less') : tr('Show more'))
-          }
-          disabled={state() === 'loading'}
-          onPress={() => state.set(large() ? 'small' : 'large')}
-          style={{
-            width: large() ? '100%' : 180,
-            maxWidth: '100%',
-            height: large() ? Math.min(360, windowSize().height * 0.4) : 112,
-            borderRadius: spacing.controlRadius,
-            overflow: 'hidden',
-            backgroundColor: token('inline-card'),
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
-        >
-          <LiveFrame
-            source={props.source}
-            style={{
-              position: 'absolute',
-              top: 0,
-              left: 0,
-              bottom: 0,
-              right: 0,
-              pointerEvents: 'none',
-            }}
-            onReady={() => state.set('small')}
-            onUnavailable={props.onUnavailable}
-          />
-          <If when={placeholder()}>
-            <Text style={{ ...type.footnote, color: token('foreground') }}>{tr('Loading…')}</Text>
-          </If>
-        </Button>
+        onReady={() => state.set('small')}
+        onUnavailable={props.onUnavailable}
+      />
+      <If when={state() === 'loading' && props.placeholder}>
+        <Text style={{ ...type.footnote, color: token('foreground') }}>{tr('Loading…')}</Text>
       </If>
-    </View>
+    </Button>
   );
 }

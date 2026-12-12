@@ -701,6 +701,7 @@
   "{window} token window": "Окно контекста: {window} токенов",
   "“{title}” on {computer} will be permanently deleted.": "«{title}» на {computer} будет удалён безвозвратно.",
   "Computer preview": "Предпросмотр компьютера",
+  "Computer preview ended": "Предпросмотр компьютера завершён",
   "Preview {name}": "Просмотреть {name}",
   "Adjust sheet height": "Изменить высоту панели",
   "Add attachments": "Добавить вложения",

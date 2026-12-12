@@ -701,6 +701,7 @@
   "{window} token window": "上下文窗口：{window} tokens",
   "“{title}” on {computer} will be permanently deleted.": "将永久删除 {computer} 上的「{title}」。",
   "Computer preview": "电脑操作预览",
+  "Computer preview ended": "电脑操作预览已结束",
   "Preview {name}": "预览{name}",
   "Adjust sheet height": "调整面板高度",
   "Add attachments": "添加附件",
