@@ -344,9 +344,13 @@ export function createHost(application: UiHost) {
       if (link.kind === 'remote') {
         const safeImage = parseSafeRemoteImageUrl(link.uri);
         if (safeImage) {
+          const uri = nativeHost.assetUri(
+            immutableAsset('remote-image', { sessionId, url: safeImage.url }),
+          );
           return {
             kind: 'remote-image' as const,
-            uri: safeImage.url,
+            uri,
+            externalUrl: safeImage.url,
             title: safeImage.filename,
             hostname: safeImage.hostname,
           };

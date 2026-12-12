@@ -44102,6 +44102,202 @@ export const contracts: {
           },
           resources: {},
         },
+        readRemoteImage: {
+          mode: 'subscription',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentRemoteImageRead',
+            description:
+              'One bounded, SSRF-checked public HTTPS raster image fetch for Stage preview.',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+                minLength: 1,
+              },
+              url: {
+                type: 'string',
+                minLength: 1,
+                maxLength: 2048,
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'url'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'Nullable_AgentFileReadPart',
+            anyOf: [
+              {
+                $ref: '#/$defs/AgentFileReadPart',
+              },
+              {
+                type: 'null',
+              },
+            ],
+            $defs: {
+              AgentFileReadPart: {
+                description:
+                  'All parts are subscription items; only End admits a complete preview.\nOffsets and byte counts refer to original bytes, not Base64 or UTF-16 lengths.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'begin',
+                      },
+                      version: {
+                        type: 'string',
+                      },
+                      digest: {
+                        type: 'string',
+                      },
+                      bytes: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      content: {
+                        $ref: '#/$defs/AgentFileContent',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'version', 'digest', 'bytes', 'content'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'chunk',
+                      },
+                      offset: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      data: {
+                        type: 'string',
+                        maxLength: 43692,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'offset', 'data'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'end',
+                      },
+                      version: {
+                        type: 'string',
+                      },
+                      digest: {
+                        type: 'string',
+                      },
+                      bytes: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'version', 'digest', 'bytes'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'absent',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'changed',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'binary',
+                      },
+                      bytes: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'bytes'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'unsupported',
+                      },
+                      fileKind: {
+                        $ref: '#/$defs/AgentFileKind',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'fileKind'],
+                  },
+                ],
+              },
+              AgentFileContent: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'text',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'image',
+                      },
+                      mimeType: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'mimeType'],
+                  },
+                ],
+              },
+              AgentFileKind: {
+                type: 'string',
+                enum: ['file', 'directory', 'symlink', 'other'],
+              },
+            },
+          },
+          resources: {},
+        },
         readRootResource: {
           mode: 'query',
           input: {

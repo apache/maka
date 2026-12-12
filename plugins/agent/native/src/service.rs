@@ -1349,6 +1349,9 @@ impl Handler for Agent {
             "readFile" => json_rpc(&mut args, |owner, input, context| async move {
                 owner.read_file(decode(input)?, context).await
             }),
+            "readRemoteImage" => json_rpc(&mut args, |owner, input, context| async move {
+                owner.read_remote_image(decode(input)?, context).await
+            }),
             "readFileRange" => json_rpc(&mut args, |owner, input, context| async move {
                 let result = encode(
                     owner

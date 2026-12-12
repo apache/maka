@@ -1953,6 +1953,52 @@ export type AgentReadHistoryCheckpointOutput_AgentCheckpointWorkspaceConsistency
   | 'unverified';
 export type AgentReadHistoryCheckpointOutput_AgentCheckpointWorkspaceWarning =
   'external_writers_not_fenced';
+/**
+ * All parts are subscription items; only End admits a complete preview.
+ * Offsets and byte counts refer to original bytes, not Base64 or UTF-16 lengths.
+ */
+export type AgentReadRemoteImageOutput_AgentFileReadPart =
+  | {
+      kind: 'begin';
+      version: string;
+      digest: string;
+      bytes: number;
+      content: AgentReadRemoteImageOutput_AgentFileContent;
+    }
+  | {
+      kind: 'chunk';
+      offset: number;
+      data: string;
+    }
+  | {
+      kind: 'end';
+      version: string;
+      digest: string;
+      bytes: number;
+    }
+  | {
+      kind: 'absent';
+    }
+  | {
+      kind: 'changed';
+    }
+  | {
+      kind: 'binary';
+      bytes: number;
+    }
+  | {
+      kind: 'unsupported';
+      fileKind: AgentReadRemoteImageOutput_AgentFileKind;
+    };
+export type AgentReadRemoteImageOutput_AgentFileContent =
+  | {
+      kind: 'text';
+    }
+  | {
+      kind: 'image';
+      mimeType: string;
+    };
+export type AgentReadRemoteImageOutput_AgentFileKind = 'file' | 'directory' | 'symlink' | 'other';
 export type AgentReconcileMemoriesInput_MemoryScope =
   | {
       kind: 'personal';
@@ -6158,6 +6204,17 @@ export interface ServiceMethods {
             next: number | null;
             text: string;
           };
+    };
+    readRemoteImage: {
+      mode: 'subscription';
+      /**
+       * One bounded, SSRF-checked public HTTPS raster image fetch for Stage preview.
+       */
+      input: {
+        sessionId: string;
+        url: string;
+      };
+      output: AgentReadRemoteImageOutput_AgentFileReadPart | null;
     };
     readRootResource: {
       mode: 'query';

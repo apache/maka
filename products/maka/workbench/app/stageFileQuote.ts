@@ -46,17 +46,22 @@ function dedentBlock(raw: string): string {
   return common > 0 ? lines.map((line) => line.slice(common)).join('\n') : raw;
 }
 
+const ELLIPSIS_UTF8_BYTES = 3;
+
 function clampUtf8(raw: string, maxBytes: number): string {
-  let bytes = 0;
-  let end = 0;
+  let totalBytes = 0;
+  let cutEnd = 0;
+  const budgetWithEllipsis = Math.max(0, maxBytes - ELLIPSIS_UTF8_BYTES);
   for (const ch of raw) {
     const cp = ch.codePointAt(0) ?? 0;
     const len = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
-    if (bytes + len > maxBytes) {
-      return `${raw.slice(0, end).trimEnd()}…`;
+    if (totalBytes + len > maxBytes) {
+      return `${raw.slice(0, cutEnd).trimEnd()}…`;
     }
-    bytes += len;
-    end += ch.length;
+    totalBytes += len;
+    if (totalBytes <= budgetWithEllipsis) {
+      cutEnd += ch.length;
+    }
   }
   return raw;
 }

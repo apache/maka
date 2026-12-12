@@ -273,7 +273,8 @@ function createImageCanvas(
               const originalUri = item().uri;
               const isHostAsset =
                 originalUri.startsWith('asset:/tool-image/') ||
-                originalUri.startsWith('asset:/attachment-image/');
+                originalUri.startsWith('asset:/attachment-image/') ||
+                originalUri.startsWith('asset:/remote-image/');
               const host = isHostAsset ? useHost() : null;
               const needsResolve = host !== null && typeof host.resolveImageUri === 'function';
               const resolved = signal<string | null>(needsResolve ? null : originalUri);

@@ -2731,6 +2731,10 @@ pub fn contract() -> Contract {
                     method::<FileRead, Option<FileReadPart>>(MethodMode::Subscription),
                 ),
                 (
+                    "readRemoteImage".into(),
+                    method::<RemoteImageRead, Option<FileReadPart>>(MethodMode::Subscription),
+                ),
+                (
                     "readFileRange".into(),
                     method::<FileRangeRead, FileRangeResult>(MethodMode::Query),
                 ),

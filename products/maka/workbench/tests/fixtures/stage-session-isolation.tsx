@@ -93,7 +93,8 @@ const host = {
     if (target.startsWith('https://cdn.example.com/')) {
       return {
         kind: 'remote-image' as const,
-        uri: target,
+        uri: 'asset:/remote-image/mock-chart',
+        externalUrl: target,
         title: 'chart.png',
         hostname: 'cdn.example.com',
       };

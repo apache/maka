@@ -56,7 +56,25 @@ test('extractEditorSelection handles single-line, multi-line, backward, CRLF, an
   });
 });
 
-test('extractEditorSelection bounds UTF-8 byte length cleanly across multi-byte characters', () => {
+test('extractEditorSelection bounds UTF-8 byte length strictly within 4000 bytes', () => {
+  const exactAscii = 'a'.repeat(4000);
+  const exact = extractEditorSelection(exactAscii, {
+    anchor: { line: 0, column: 0 },
+    head: { line: 0, column: exactAscii.length },
+  });
+  assert.ok(exact);
+  assert.equal(exact.text, exactAscii);
+  assert.equal(Buffer.byteLength(exact.text, 'utf8'), 4000);
+
+  const overAscii = 'a'.repeat(4001);
+  const clampedAscii = extractEditorSelection(overAscii, {
+    anchor: { line: 0, column: 0 },
+    head: { line: 0, column: overAscii.length },
+  });
+  assert.ok(clampedAscii);
+  assert.ok(clampedAscii.text.endsWith('…'));
+  assert.ok(Buffer.byteLength(clampedAscii.text, 'utf8') <= 4000);
+
   const longCjk = '测试数据'.repeat(600);
   const extracted = extractEditorSelection(longCjk, {
     anchor: { line: 0, column: 0 },
@@ -64,7 +82,7 @@ test('extractEditorSelection bounds UTF-8 byte length cleanly across multi-byte 
   });
   assert.ok(extracted);
   assert.ok(extracted.text.endsWith('…'));
-  assert.ok(Buffer.byteLength(extracted.text, 'utf8') <= 4004);
+  assert.ok(Buffer.byteLength(extracted.text, 'utf8') <= 4000);
 });
 
 test('buildStageFileQuote formats selection, workspace file, external file, and attachment quotes', () => {

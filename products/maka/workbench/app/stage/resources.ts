@@ -789,7 +789,7 @@ export function createResources(
         if (link.kind === 'remote-image') {
           showImage(sessionId, link.uri, restoreFocus, {
             title: link.title,
-            externalUrl: link.uri,
+            externalUrl: link.externalUrl,
             hostname: link.hostname,
           });
           return;

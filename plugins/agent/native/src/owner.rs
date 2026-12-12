@@ -80,6 +80,7 @@ mod notifications;
 mod patches;
 mod predictions;
 mod preferences;
+mod remote_image;
 mod roles;
 pub use roles::role_model_availability;
 mod projects;

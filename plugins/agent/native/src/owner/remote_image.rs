@@ -1,0 +1,845 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+//! SSRF-hardened Host-side public HTTPS raster image fetcher for Stage previews.
+
+use super::files::{FILE_STREAM_BYTES, require_user_file_client};
+use super::*;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use maka_agent_facts::artifact::content_digest;
+use maka_host_runtime::application::Context;
+use reqwest::Url;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
+
+pub(super) const MAX_REMOTE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REMOTE_IMAGE_URL_LEN: usize = 2048;
+const MAX_REDIRECTS: usize = 5;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+const INTERNAL_SUFFIXES: &[&str] = &[
+    ".localhost",
+    ".local",
+    ".internal",
+    ".localdomain",
+    ".home.arpa",
+    ".lan",
+    ".home",
+    ".corp",
+    ".intranet",
+    ".arpa",
+];
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct FetchPolicy {
+    #[cfg(test)]
+    pub(super) allow_http_for_test: bool,
+    #[cfg(test)]
+    pub(super) allow_loopback_for_test: bool,
+    #[cfg(test)]
+    pub(super) allow_any_port_for_test: bool,
+    #[cfg(test)]
+    pub(super) max_bytes_for_test: Option<usize>,
+}
+
+impl FetchPolicy {
+    fn max_bytes(&self) -> usize {
+        #[cfg(test)]
+        if let Some(limit) = self.max_bytes_for_test {
+            return limit;
+        }
+        MAX_REMOTE_IMAGE_BYTES
+    }
+
+    fn allows_http(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.allow_http_for_test
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    fn allows_loopback(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.allow_loopback_for_test
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    fn allows_any_port(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.allow_any_port_for_test
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+}
+
+pub(super) fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _d] = ip.octets();
+    if a == 0 || a == 10 || a == 127 || a >= 224 {
+        return false;
+    }
+    if a == 100 && (64..=127).contains(&b) {
+        return false;
+    }
+    if a == 169 && b == 254 {
+        return false;
+    }
+    if a == 172 && (16..=31).contains(&b) {
+        return false;
+    }
+    if a == 192 && b == 0 && (c == 0 || c == 2) {
+        return false;
+    }
+    if a == 192 && b == 88 && c == 99 {
+        return false;
+    }
+    if a == 192 && b == 168 {
+        return false;
+    }
+    if a == 198 && (b == 18 || b == 19) {
+        return false;
+    }
+    if a == 198 && b == 51 && c == 100 {
+        return false;
+    }
+    if a == 203 && b == 0 && c == 113 {
+        return false;
+    }
+    true
+}
+
+pub(super) fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.to_ipv4_mapped().is_some()
+    {
+        return false;
+    }
+    let seg = ip.segments();
+    // Only admit globally routable unicast (2000::/3), excluding special/reserved blocks.
+    if (seg[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    // 2001::/32 (Teredo), 2001:2::/48 (benchmarking), 2001:10::/28 (ORCHID), 2001:db8::/32 (docs)
+    if seg[0] == 0x2001
+        && (seg[1] == 0
+            || (seg[1] == 0x0002 && seg[2] == 0)
+            || (seg[1] & 0xfff0) == 0x0010
+            || seg[1] == 0x0db8)
+    {
+        return false;
+    }
+    // 2002::/16 (6to4 embeds arbitrary IPv4)
+    if seg[0] == 0x2002 {
+        return false;
+    }
+    true
+}
+
+pub(super) fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+fn is_allowed_ip(ip: IpAddr, policy: &FetchPolicy) -> bool {
+    is_public_ip(ip) || (policy.allows_loopback() && ip.is_loopback())
+}
+
+fn has_control_or_whitespace(value: &str) -> bool {
+    value
+        .chars()
+        .any(|ch| ch <= ' ' || ('\u{7f}'..='\u{9f}').contains(&ch))
+}
+
+fn has_valid_tld(tld: &str) -> bool {
+    if let Some(rest) = tld.strip_prefix("xn--") {
+        rest.len() >= 2
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    } else {
+        tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_lowercase())
+    }
+}
+
+fn has_safe_raster_extension(path: &str) -> bool {
+    let leaf = path.rsplit('/').next().unwrap_or("");
+    if leaf.is_empty() || leaf.starts_with('.') {
+        return false;
+    }
+    let Some((stem, ext)) = leaf.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp"
+    )
+}
+
+pub(super) fn validate_remote_image_url(
+    raw: &str,
+    require_raster_ext: bool,
+    policy: &FetchPolicy,
+) -> Result<Url, String> {
+    if raw.is_empty()
+        || raw.len() > MAX_REMOTE_IMAGE_URL_LEN
+        || has_control_or_whitespace(raw)
+        || raw.contains('\\')
+    {
+        return Err("agent_remote_image_invalid_url".into());
+    }
+    let lower_prefix = raw.get(..8).map(str::to_ascii_lowercase);
+    let is_https_prefix = lower_prefix.as_deref() == Some("https://");
+    let is_http_prefix = policy.allows_http()
+        && raw.get(..7).map(str::to_ascii_lowercase).as_deref() == Some("http://");
+    if !is_https_prefix && !is_http_prefix {
+        return Err("agent_remote_image_invalid_url".into());
+    }
+    let scheme_len = if is_https_prefix { 8 } else { 7 };
+    let after_scheme = &raw[scheme_len..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let raw_authority = &after_scheme[..authority_end];
+    if raw_authority.is_empty() || raw_authority.contains('@') {
+        return Err("agent_remote_image_invalid_url".into());
+    }
+
+    let parsed = Url::parse(raw).map_err(|_| "agent_remote_image_invalid_url")?;
+    let scheme_ok =
+        parsed.scheme() == "https" || (policy.allows_http() && parsed.scheme() == "http");
+    if !scheme_ok || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("agent_remote_image_invalid_url".into());
+    }
+    if !policy.allows_any_port() && parsed.port().is_some_and(|port| port != 443) {
+        return Err("agent_remote_image_port_denied".into());
+    }
+
+    let raw_host = parsed.host_str().ok_or("agent_remote_image_invalid_url")?;
+    if let Some(bracketed) = raw_host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        let v6 = bracketed
+            .parse::<Ipv6Addr>()
+            .map_err(|_| "agent_remote_image_host_denied")?;
+        if !(policy.allows_loopback() && v6.is_loopback()) {
+            return Err("agent_remote_image_host_denied".into());
+        }
+    } else if let Ok(v4) = raw_host.parse::<Ipv4Addr>() {
+        if !is_allowed_ip(IpAddr::V4(v4), policy) {
+            return Err("agent_remote_image_host_denied".into());
+        }
+    } else {
+        let host = raw_host.to_ascii_lowercase();
+        if host.is_empty() || host.ends_with('.') {
+            return Err("agent_remote_image_host_denied".into());
+        }
+        if !(policy.allows_loopback() && host == "localhost") {
+            if host == "localhost"
+                || INTERNAL_SUFFIXES
+                    .iter()
+                    .any(|suffix| host.ends_with(suffix))
+            {
+                return Err("agent_remote_image_host_denied".into());
+            }
+            let labels: Vec<&str> = host.split('.').collect();
+            if labels.len() < 2
+                || labels.iter().any(|label| label.is_empty())
+                || !has_valid_tld(labels.last().copied().unwrap_or(""))
+            {
+                return Err("agent_remote_image_host_denied".into());
+            }
+        }
+    }
+
+    if require_raster_ext && !has_safe_raster_extension(parsed.path()) {
+        return Err("agent_remote_image_unsupported_type".into());
+    }
+
+    Ok(parsed)
+}
+
+fn is_allowed_content_type(header_value: Option<&str>) -> bool {
+    let Some(raw) = header_value else {
+        return true;
+    };
+    let media_type = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        media_type.as_str(),
+        "image/png"
+            | "image/jpeg"
+            | "image/jpg"
+            | "image/gif"
+            | "image/webp"
+            | "application/octet-stream"
+            | "binary/octet-stream"
+    )
+}
+
+pub(super) struct VerifiedRemoteImage {
+    pub(super) bytes: Vec<u8>,
+    pub(super) mime_type: String,
+    pub(super) digest: String,
+}
+
+pub(super) async fn fetch_verified_remote_image(
+    raw_url: &str,
+    policy: FetchPolicy,
+    cancellation: &CancellationToken,
+    stop: &CancellationToken,
+) -> Result<VerifiedRemoteImage, String> {
+    let mut current = validate_remote_image_url(raw_url, true, &policy)?;
+    let max_bytes = policy.max_bytes();
+
+    for hop in 0..=MAX_REDIRECTS {
+        if cancellation.is_cancelled() || stop.is_cancelled() {
+            return Err("agent_files_cancelled".into());
+        }
+        let host = current
+            .host_str()
+            .ok_or("agent_remote_image_invalid_url")?
+            .to_owned();
+        let port = current
+            .port_or_known_default()
+            .ok_or("agent_remote_image_invalid_url")?;
+
+        // Resolve DNS once per hop and pin only validated public IPs to block DNS rebinding.
+        let resolved: Vec<SocketAddr> = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err("agent_files_cancelled".into()),
+            _ = stop.cancelled() => return Err("agent_files_cancelled".into()),
+            lookup = tokio::net::lookup_host((host.as_str(), port)) => {
+                lookup
+                    .map_err(|_| "agent_remote_image_fetch_failed")?
+                    .collect()
+            }
+        };
+        if resolved.is_empty()
+            || resolved
+                .iter()
+                .any(|addr| !is_allowed_ip(addr.ip(), &policy))
+        {
+            return Err("agent_remote_image_host_denied".into());
+        }
+
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .referer(false)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .user_agent("Maka-Workbench");
+        let is_ip_literal = host.starts_with('[') || host.parse::<Ipv4Addr>().is_ok();
+        if !is_ip_literal {
+            builder = builder.resolve_to_addrs(&host, &resolved);
+        }
+        let client = builder
+            .build()
+            .map_err(|_| "agent_remote_image_fetch_failed")?;
+
+        let mut response = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err("agent_files_cancelled".into()),
+            _ = stop.cancelled() => return Err("agent_files_cancelled".into()),
+            res = client
+                .get(current.clone())
+                .header(reqwest::header::ACCEPT, "image/png, image/jpeg, image/gif, image/webp")
+                .send() => {
+                res.map_err(|_| "agent_remote_image_fetch_failed")?
+            }
+        };
+
+        let status = response.status();
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            if hop >= MAX_REDIRECTS {
+                return Err("agent_remote_image_too_many_redirects".into());
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or("agent_remote_image_invalid_url")?;
+            let next = current
+                .join(location)
+                .map_err(|_| "agent_remote_image_invalid_url")?;
+            current = validate_remote_image_url(next.as_str(), false, &policy)?;
+            continue;
+        }
+
+        if !status.is_success() {
+            return Err("agent_remote_image_fetch_failed".into());
+        }
+
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok());
+        if !is_allowed_content_type(content_type) {
+            return Err("agent_remote_image_unsupported_type".into());
+        }
+
+        if response
+            .content_length()
+            .is_some_and(|len| len > max_bytes as u64)
+        {
+            return Err("agent_remote_image_too_large".into());
+        }
+
+        let mut bytes = Vec::new();
+        let mut sniffed = false;
+        while let Some(chunk) = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err("agent_files_cancelled".into()),
+            _ = stop.cancelled() => return Err("agent_files_cancelled".into()),
+            next = response.chunk() => next.map_err(|_| "agent_remote_image_fetch_failed")?,
+        } {
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                return Err("agent_remote_image_too_large".into());
+            }
+            bytes
+                .try_reserve(chunk.len())
+                .map_err(|_| "agent_remote_image_too_large")?;
+            bytes.extend_from_slice(&chunk);
+            if !sniffed && bytes.len() >= 12 {
+                sniffed = true;
+                if !matches!(
+                    maka_agent_facts::attachment::sniff_binary_mime(&bytes),
+                    Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
+                ) {
+                    return Err("agent_remote_image_unsupported_type".into());
+                }
+            }
+        }
+
+        if bytes.is_empty() {
+            return Err("agent_remote_image_unsupported_type".into());
+        }
+
+        let validated = tokio::task::spawn_blocking(move || {
+            let mime = maka_fs_tools::image::validate(&bytes)
+                .map_err(|_| "agent_remote_image_unsupported_type".to_owned())?;
+            let digest = content_digest(&bytes);
+            Ok::<_, String>(VerifiedRemoteImage {
+                bytes,
+                mime_type: mime.to_owned(),
+                digest,
+            })
+        })
+        .await
+        .map_err(|_| "agent_remote_image_fetch_failed")??;
+
+        return Ok(validated);
+    }
+
+    Err("agent_remote_image_too_many_redirects".into())
+}
+
+impl Owner {
+    pub async fn read_remote_image(
+        self: &Arc<Self>,
+        input: RemoteImageRead,
+        context: Context,
+    ) -> Result<Value, String> {
+        let scope = context.scope().clone();
+        require_user_file_client(&scope.identity)?;
+        self.resource_work(&scope, move |owner, scope| {
+            Box::pin(async move {
+                owner.scoped_session(&scope, &input.session_id).await?;
+                let image = fetch_verified_remote_image(
+                    &input.url,
+                    FetchPolicy::default(),
+                    &scope.cancellation,
+                    &owner.stop,
+                )
+                .await?;
+                owner.scoped_session(&scope, &input.session_id).await?;
+
+                let total = image.bytes.len() as u64;
+                owner
+                    .emit_file_part(
+                        FileReadPart::Begin {
+                            version: image.digest.clone(),
+                            digest: image.digest.clone(),
+                            bytes: total,
+                            content: FileContent::Image {
+                                mime_type: image.mime_type,
+                            },
+                        },
+                        &context,
+                    )
+                    .await?;
+                let mut offset = 0;
+                while offset < image.bytes.len() {
+                    let end = (offset + FILE_STREAM_BYTES).min(image.bytes.len());
+                    owner
+                        .emit_file_part(
+                            FileReadPart::Chunk {
+                                offset: offset as u64,
+                                data: STANDARD.encode(&image.bytes[offset..end]),
+                            },
+                            &context,
+                        )
+                        .await?;
+                    offset = end;
+                }
+                owner.scoped_session(&scope, &input.session_id).await?;
+                owner
+                    .emit_file_part(
+                        FileReadPart::End {
+                            version: image.digest.clone(),
+                            digest: image.digest,
+                            bytes: total,
+                        },
+                        &context,
+                    )
+                    .await?;
+                Ok(Value::Null)
+            })
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        Router,
+        http::{HeaderMap, HeaderValue, StatusCode},
+        routing::get,
+    };
+
+    // Valid minimal 1x1 RGBA PNG.
+    const VALID_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60,
+        0x60, 0x60, 0xF8, 0x0F, 0x00, 0x01, 0x04, 0x01, 0x00, 0x46, 0xF5, 0x7E, 0x19, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    async fn spawn_server(router: Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn url_and_ip_validation_enforces_strict_ssrf_port_and_raster_boundaries() {
+        let prod = FetchPolicy::default();
+
+        for valid in [
+            "https://cdn.example.com/chart.png",
+            "https://cdn.example.com:443/chart.JPG?v=2",
+            "https://93.184.216.34/pic.webp",
+            "https://images.example.org/anim.gif",
+        ] {
+            assert!(
+                validate_remote_image_url(valid, true, &prod).is_ok(),
+                "expected valid: {valid}"
+            );
+        }
+
+        for rejected in [
+            "",
+            "http://cdn.example.com/a.png",
+            "https://cdn.example.com:8443/a.png",
+            "https://cdn.example.com:22/a.png",
+            "https://user:pass@cdn.example.com/a.png",
+            "https://cdn.example.com\\a.png",
+            "https://cdn.example.com/a.svg",
+            "https://cdn.example.com/notapng",
+            "https://cdn.example.com/evil_png",
+            "https://cdn.example.com/file_jpg",
+            "https://cdn.example.com/.png",
+            "https://localhost/a.png",
+            "https://printer.local/a.png",
+            "https://metadata.google.internal/a.png",
+            "https://intranet/a.png",
+            "https://127.0.0.1/a.png",
+            "https://10.0.0.1/a.png",
+            "https://100.64.0.1/a.png",
+            "https://169.254.169.254/latest/a.png",
+            "https://172.16.0.1/a.png",
+            "https://192.168.1.1/a.png",
+            "https://[::1]/a.png",
+            "https://[::ffff:127.0.0.1]/a.png",
+            "https://[fe80::1]/a.png",
+            "https://[fc00::1]/a.png",
+        ] {
+            assert!(
+                validate_remote_image_url(rejected, true, &prod).is_err(),
+                "expected reject: {rejected}"
+            );
+        }
+
+        // Direct DNS IP validation covers both IPv4 and IPv6 special/reserved ranges.
+        assert!(is_public_ip("93.184.216.34".parse().unwrap()));
+        assert!(is_public_ip(
+            "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()
+        ));
+        for private_ip in [
+            "0.0.0.0",
+            "10.1.2.3",
+            "100.64.0.5",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.168.0.1",
+            "224.0.0.1",
+            "::",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:93.184.216.34",
+            "64:ff9b::1",
+            "fc00::1",
+            "fe80::1",
+            "ff02::1",
+            "2001:db8::1",
+            "2002::1",
+        ] {
+            assert!(
+                !is_public_ip(private_ip.parse().unwrap()),
+                "expected non-public IP: {private_ip}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fetcher_blocks_disguised_svg_redirects_to_private_ips_loops_and_oversize() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let router = Router::new()
+                .route(
+                    "/ok.png",
+                    get(|| async {
+                        let mut headers = HeaderMap::new();
+                        headers.insert("content-type", HeaderValue::from_static("image/png"));
+                        (StatusCode::OK, headers, VALID_PNG)
+                    }),
+                )
+                .route(
+                    "/svg-header.png",
+                    get(|| async {
+                        let mut headers = HeaderMap::new();
+                        headers.insert("content-type", HeaderValue::from_static("image/svg+xml"));
+                        (
+                        StatusCode::OK,
+                        headers,
+                        b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"
+                            .as_slice(),
+                    )
+                    }),
+                )
+                .route(
+                    "/svg-disguised.png",
+                    get(|| async {
+                        let mut headers = HeaderMap::new();
+                        headers.insert("content-type", HeaderValue::from_static("image/png"));
+                        (
+                        StatusCode::OK,
+                        headers,
+                        b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"
+                            .as_slice(),
+                    )
+                    }),
+                )
+                .route(
+                    "/html-disguised.png",
+                    get(|| async {
+                        let mut headers = HeaderMap::new();
+                        headers.insert(
+                            "content-type",
+                            HeaderValue::from_static("application/octet-stream"),
+                        );
+                        (
+                            StatusCode::OK,
+                            headers,
+                            b"<!doctype html><html><body>hi</body></html>".as_slice(),
+                        )
+                    }),
+                )
+                .route(
+                    "/redirect-metadata.png",
+                    get(|| async {
+                        let mut headers = HeaderMap::new();
+                        headers.insert(
+                            "location",
+                            HeaderValue::from_static("https://169.254.169.254/latest/meta-data"),
+                        );
+                        (StatusCode::FOUND, headers, "")
+                    }),
+                )
+                .route(
+                    "/redirect-cdn.png",
+                    get(|| async {
+                        let mut headers = HeaderMap::new();
+                        headers
+                            .insert("location", HeaderValue::from_static("/signed-blob?sig=abc"));
+                        (StatusCode::FOUND, headers, "")
+                    }),
+                )
+                .route(
+                    "/signed-blob",
+                    get(|| async {
+                        let mut headers = HeaderMap::new();
+                        headers.insert("content-type", HeaderValue::from_static("image/png"));
+                        (StatusCode::OK, headers, VALID_PNG)
+                    }),
+                )
+                .route(
+                    "/loop.png",
+                    get(|| async {
+                        let mut headers = HeaderMap::new();
+                        headers.insert("location", HeaderValue::from_static("/loop.png"));
+                        (StatusCode::FOUND, headers, "")
+                    }),
+                )
+                .route(
+                    "/oversize.png",
+                    get(|| async {
+                        let mut body = VALID_PNG.to_vec();
+                        body.resize(4096, 0);
+                        let mut headers = HeaderMap::new();
+                        headers.insert("content-type", HeaderValue::from_static("image/png"));
+                        (StatusCode::OK, headers, body)
+                    }),
+                );
+
+            let (addr, server) = spawn_server(router).await;
+            let cancel = CancellationToken::new();
+            let stop = CancellationToken::new();
+            let policy = FetchPolicy {
+                allow_http_for_test: true,
+                allow_loopback_for_test: true,
+                allow_any_port_for_test: true,
+                max_bytes_for_test: Some(1024),
+            };
+
+            // 1. Valid PNG succeeds.
+            let ok = fetch_verified_remote_image(
+                &format!("http://{addr}/ok.png"),
+                policy,
+                &cancel,
+                &stop,
+            )
+            .await
+            .expect("valid png");
+            assert_eq!(ok.mime_type, "image/png");
+            assert_eq!(ok.bytes, VALID_PNG);
+            assert_eq!(ok.digest, content_digest(VALID_PNG));
+
+            // 2. Valid 1-hop redirect to extensionless signed CDN blob returning PNG succeeds.
+            let redirected = fetch_verified_remote_image(
+                &format!("http://{addr}/redirect-cdn.png"),
+                policy,
+                &cancel,
+                &stop,
+            )
+            .await
+            .expect("valid cdn redirect");
+            assert_eq!(redirected.mime_type, "image/png");
+            assert_eq!(redirected.bytes, VALID_PNG);
+
+            // 3. Disguised SVG (both image/svg+xml header AND lying image/png header) rejected.
+            for path in [
+                "/svg-header.png",
+                "/svg-disguised.png",
+                "/html-disguised.png",
+            ] {
+                let err = fetch_verified_remote_image(
+                    &format!("http://{addr}{path}"),
+                    policy,
+                    &cancel,
+                    &stop,
+                )
+                .await
+                .err()
+                .expect("disguised non-raster must fail");
+                assert_eq!(err, "agent_remote_image_unsupported_type", "{path}");
+            }
+
+            // 4. Redirect to link-local metadata IP is rejected on the redirect hop.
+            let ssrf = fetch_verified_remote_image(
+                &format!("http://{addr}/redirect-metadata.png"),
+                policy,
+                &cancel,
+                &stop,
+            )
+            .await
+            .err()
+            .expect("metadata redirect must fail");
+            assert_eq!(ssrf, "agent_remote_image_host_denied");
+
+            // 5. Redirect loop stops at MAX_REDIRECTS.
+            let looped = fetch_verified_remote_image(
+                &format!("http://{addr}/loop.png"),
+                policy,
+                &cancel,
+                &stop,
+            )
+            .await
+            .err()
+            .expect("redirect loop must fail");
+            assert_eq!(looped, "agent_remote_image_too_many_redirects");
+
+            // 6. Oversized image exceeds max_bytes limit and is aborted.
+            let oversize = fetch_verified_remote_image(
+                &format!("http://{addr}/oversize.png"),
+                policy,
+                &cancel,
+                &stop,
+            )
+            .await
+            .err()
+            .expect("oversize must fail");
+            assert_eq!(oversize, "agent_remote_image_too_large");
+
+            server.abort();
+        })
+        .await
+        .expect("offline local remote_image test timed out");
+    }
+}

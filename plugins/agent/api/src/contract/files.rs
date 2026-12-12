@@ -354,6 +354,17 @@ pub enum SpreadsheetPreviewResult {
     },
 }
 
+/// One bounded, SSRF-checked public HTTPS raster image fetch for Stage preview.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentRemoteImageRead")]
+pub struct RemoteImageRead {
+    #[schemars(length(min = 1))]
+    pub session_id: String,
+    #[schemars(length(min = 1, max = 2048))]
+    pub url: String,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSaveFile")]

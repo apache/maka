@@ -23,7 +23,7 @@ export type SafeRemoteImage = {
   readonly hostname: string;
 };
 
-const SAFE_RASTER_EXT_RE = /^.+.(?:png|jpe?g|gif|webp)$/i;
+const SAFE_RASTER_EXT_RE = /^.+\.(?:png|jpe?g|gif|webp)$/i;
 const IPV4_RE = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/;
 const VALID_TLD_RE = /^(?:[a-z]{2,}|xn--[a-z0-9-]{2,})$/;
 const INTERNAL_SUFFIXES = [
@@ -136,6 +136,7 @@ export function parseSafeRemoteImageUrl(raw: string): SafeRemoteImage | null {
     return null;
   }
   if (parsed.protocol !== 'https:') return null;
+  if (parsed.port !== '' && parsed.port !== '443') return null;
   if (parsed.username !== '' || parsed.password !== '') return null;
   if (!isSafePublicHost(parsed.hostname)) return null;
 
