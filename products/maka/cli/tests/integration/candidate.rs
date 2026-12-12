@@ -163,6 +163,22 @@ fn candidate_preserves_root_authority_and_drains_on_owner_loss_or_released_idle(
             assert!(!status.closing);
             assert_eq!(status.epoch.to_string(), registration["hostEpoch"]);
             assert_eq!(status.root_id, fixture.root_id);
+            if matches!(
+                end,
+                End::Retirement | End::Standalone | End::Takeover | End::Successor
+            ) {
+                // Endpoint registration can precede background plugin startup.
+                tokio::time::timeout(STARTUP_WAIT, async {
+                    while !Client::is_idle(endpoint, client.epoch(), false)
+                        .await
+                        .unwrap()
+                    {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("candidate did not become idle after registration");
+            }
             client
         });
 
