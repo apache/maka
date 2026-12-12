@@ -31,13 +31,31 @@ import {
 import { createMessagePrediction, observePredictionPreferences } from '../app/messagePrediction.ts';
 
 const enCatalog = JSON.parse(readFileSync(new URL('../locales/en.json', import.meta.url), 'utf8'));
-const translate = (key) => {
-  const value = enCatalog[key];
-  assert.equal(typeof value, 'string', `Missing en.json key: ${key}`);
+const zhCatalog = JSON.parse(
+  readFileSync(new URL('../locales/zh-CN.json', import.meta.url), 'utf8'),
+);
+const translateFrom = (catalog) => (key) => {
+  const value = catalog[key];
+  assert.equal(typeof value, 'string', `Missing catalog key: ${key}`);
   return value;
 };
+const translateEn = translateFrom(enCatalog);
+const translateZh = translateFrom(zhCatalog);
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+function resolveHint(store, overrides = {}) {
+  return store.resolve({
+    enabled: true,
+    eligible: true,
+    context: 'makabot',
+    roundKey: 'bot-1:empty',
+    realPrediction: null,
+    realPredictionPending: false,
+    translate: translateEn,
+    ...overrides,
+  });
+}
 
 function makePrefs(revision, enabled, ordinarySessionsOnly = false) {
   return {
@@ -60,297 +78,294 @@ function makePrefs(revision, enabled, ordinarySessionsOnly = false) {
   };
 }
 
-test('real LLM prediction always takes priority over capability hints and pending prevents flicker', () => {
+function makeFinishedOperation(value) {
+  let done = false;
+  return {
+    cancel() {},
+    async next() {
+      if (done) return null;
+      done = true;
+      return {
+        kind: 'finished',
+        cleanupError: null,
+        reply: {
+          receipt: {
+            kind: 'recorded',
+            outcome: {
+              kind: 'returned',
+              result: { kind: 'success', value },
+            },
+          },
+        },
+      };
+    },
+  };
+}
+
+test('real LLM prediction takes priority over capability hints and pending prevents flicker', () => {
   const store = createCapabilityHintStore();
   const real = { sourceTurnId: 'turn-1', text: 'Run the test suite now' };
 
-  assert.deepEqual(
-    store.resolve({
-      enabled: true,
-      eligible: true,
-      context: 'makabot',
-      roundKey: 'bot-1:turn-1',
-      realPrediction: real,
-      realPredictionPending: false,
-      translate,
-    }),
-    real,
-  );
+  assert.deepEqual(resolveHint(store, { roundKey: 'bot-1:turn-1', realPrediction: real }), real);
+  assert.equal(resolveHint(store, { roundKey: 'bot-1:turn-1', realPredictionPending: true }), null);
 
-  assert.equal(
-    store.resolve({
-      enabled: true,
-      eligible: true,
-      context: 'makabot',
-      roundKey: 'bot-1:turn-1',
-      realPrediction: null,
-      realPredictionPending: true,
-      translate,
-    }),
-    null,
-  );
-
-  const fallback = store.resolve({
-    enabled: true,
-    eligible: true,
-    context: 'makabot',
-    roundKey: 'bot-1:turn-1',
-    realPrediction: null,
-    realPredictionPending: false,
-    translate,
-  });
+  const fallback = resolveHint(store, { roundKey: 'bot-1:turn-1' });
   assert.ok(fallback);
   assert.equal(isCapabilityHintSource(fallback.sourceTurnId), true);
 });
 
-test('predictions.enabled === false silences both real predictions and capability hints', () => {
+test('predictions.enabled === false and ineligible states silence suggestions', () => {
   const store = createCapabilityHintStore();
 
   assert.equal(
-    store.resolve({
+    resolveHint(store, {
       enabled: false,
-      eligible: true,
-      context: 'makabot',
-      roundKey: 'bot-1:empty',
       realPrediction: { sourceTurnId: 'turn-1', text: 'Continue' },
-      realPredictionPending: false,
-      translate,
     }),
     null,
   );
-
-  assert.equal(
-    store.resolve({
-      enabled: false,
-      eligible: true,
-      context: 'workspace',
-      roundKey: 'ws-1:empty',
-      realPrediction: null,
-      realPredictionPending: false,
-      translate,
-    }),
-    null,
-  );
-});
-
-test('ineligible states (occupied draft, busy run, approval blocked) suppress capability hints', () => {
-  const store = createCapabilityHintStore();
-
-  assert.equal(
-    store.resolve({
-      enabled: true,
-      eligible: false,
-      context: 'makabot',
-      roundKey: 'bot-1:empty',
-      realPrediction: null,
-      realPredictionPending: false,
-      translate,
-    }),
-    null,
-  );
-
-  assert.equal(
-    store.resolve({
-      enabled: true,
-      eligible: true,
-      context: null,
-      roundKey: 'ws-1:turn-3',
-      realPrediction: null,
-      realPredictionPending: false,
-      translate,
-    }),
-    null,
-  );
+  assert.equal(resolveHint(store, { enabled: false, context: 'workspace' }), null);
+  assert.equal(resolveHint(store, { eligible: false }), null);
+  assert.equal(resolveHint(store, { context: null }), null);
 });
 
 test('Esc dismisses current round without reappearing and rotates to a fresh hint next round', () => {
   const store = createCapabilityHintStore();
 
-  const first = store.resolve({
-    enabled: true,
-    eligible: true,
-    context: 'makabot',
-    roundKey: 'bot-1:empty',
-    realPrediction: null,
-    realPredictionPending: false,
-    translate,
-  });
+  const first = resolveHint(store, { roundKey: 'bot-1:empty' });
   assert.ok(first);
+  store.dismiss('bot-1:empty', first.sourceTurnId);
+  assert.equal(resolveHint(store, { roundKey: 'bot-1:empty' }), null);
 
-  store.dismiss('bot-1:empty', first.sourceTurnId, 'bot-1');
-
-  assert.equal(
-    store.resolve({
-      enabled: true,
-      eligible: true,
-      context: 'makabot',
-      roundKey: 'bot-1:empty',
-      realPrediction: null,
-      realPredictionPending: false,
-      translate,
-    }),
-    null,
-  );
-
-  const nextRound = store.resolve({
-    enabled: true,
-    eligible: true,
-    context: 'makabot',
-    roundKey: 'bot-1:turn-2',
-    realPrediction: null,
-    realPredictionPending: false,
-    translate,
-  });
+  const nextRound = resolveHint(store, { roundKey: 'bot-1:turn-2' });
   assert.ok(nextRound);
   assert.notEqual(nextRound.sourceTurnId, first.sourceTurnId);
 
-  // Dismissing a real LLM prediction also silences the same round so a hint does not pop in.
-  store.dismiss('bot-1:turn-3', 'turn-3', 'bot-1');
-  assert.equal(
-    store.resolve({
-      enabled: true,
-      eligible: true,
-      context: 'makabot',
-      roundKey: 'bot-1:turn-3',
-      realPrediction: null,
-      realPredictionPending: false,
-      translate,
-    }),
-    null,
-  );
+  store.dismiss('bot-1:turn-3', 'turn-3');
+  assert.equal(resolveHint(store, { roundKey: 'bot-1:turn-3' }), null);
 });
 
-test('accepted hints are deduplicated only after send, and clearing draft avoids false deduplication', () => {
+test('accepted hints deduplicate across locales only after send and clearing draft avoids false deduplication', () => {
   const store = createCapabilityHintStore();
 
-  const offered = store.resolve({
-    enabled: true,
-    eligible: true,
-    context: 'workspace',
-    roundKey: 'pending/1:empty',
-    realPrediction: null,
-    realPredictionPending: false,
-    translate,
-  });
+  const offered = resolveHint(store, { context: 'workspace', roundKey: 'pending/1:empty' });
   assert.ok(offered);
   const offeredId = capabilityHintIdFromSource(offered.sourceTurnId);
   assert.ok(offeredId);
 
-  // Accept then clear draft without sending -> should NOT be marked permanently used.
-  store.markAccepted('pending/1', offered.sourceTurnId, offered.text);
-  store.dismiss('pending/1:empty', offered.sourceTurnId, 'pending/1');
+  store.accept('pending/1', 'pending/1:empty', offered.sourceTurnId, offered.text);
   store.clearAccepted('pending/1');
-  store.recordSent('pending/1', 'Unrelated question', translate);
+  store.recordSent('pending/1', 'Unrelated question', translateEn);
   assert.equal(store.usedIds().has(offeredId), false);
 
-  // Accept on a fresh round, tweak wording, then send -> marked permanently used.
-  const offered2 = store.resolve({
-    enabled: true,
-    eligible: true,
-    context: 'workspace',
-    roundKey: 'pending/2:empty',
-    realPrediction: null,
-    realPredictionPending: false,
-    translate,
-  });
+  const offered2 = resolveHint(store, { context: 'workspace', roundKey: 'pending/2:empty' });
   assert.ok(offered2);
   const usedId = capabilityHintIdFromSource(offered2.sourceTurnId);
   assert.ok(usedId);
-  store.markAccepted('pending/2', offered2.sourceTurnId, offered2.text);
-  store.dismiss('pending/2:empty', offered2.sourceTurnId, 'pending/2');
-  store.recordSent('pending/2', `${offered2.text} please`, translate);
+  store.accept('pending/2', 'pending/2:empty', offered2.sourceTurnId, offered2.text);
+  store.recordSent('pending/2', `${offered2.text} please`, translateEn);
   assert.equal(store.usedIds().has(usedId), true);
 
-  // Future rounds never recommend the used hint again, and exhausting all hints returns null.
   const workspaceCount = COMPOSER_CAPABILITY_HINTS.filter((h) => h.context === 'workspace').length;
   for (let i = 3; i < 3 + workspaceCount + 2; i++) {
-    const candidate = store.resolve({
-      enabled: true,
-      eligible: true,
+    const candidate = resolveHint(store, {
       context: 'workspace',
       roundKey: `pending/${i}:empty`,
-      realPrediction: null,
-      realPredictionPending: false,
-      translate,
+      translate: translateZh,
     });
     if (!candidate) break;
     assert.notEqual(capabilityHintIdFromSource(candidate.sourceTurnId), usedId);
-    store.recordSent(`pending/${i}`, candidate.text, translate);
+    store.recordSent(`pending/${i}`, candidate.text, translateZh);
   }
   assert.equal(
-    store.resolve({
-      enabled: true,
-      eligible: true,
+    resolveHint(store, {
       context: 'workspace',
       roundKey: 'pending/99:empty',
-      realPrediction: null,
-      realPredictionPending: false,
-      translate,
+      translate: translateZh,
     }),
     null,
   );
 });
 
-test('MakaBot and ordinary workspace contexts stay separated and isolated per root', () => {
+test('MakaBot and workspace contexts stay separated, isolated per root, and memory bounded', () => {
   const rootA = capabilityHintsFor('test-root-a');
   const rootB = capabilityHintsFor('test-root-b');
   rootA.reset();
   rootB.reset();
 
-  const botHint = rootA.resolve({
-    enabled: true,
-    eligible: true,
-    context: 'makabot',
-    roundKey: 'sess:empty',
-    realPrediction: null,
-    realPredictionPending: false,
-    translate,
-  });
-  const wsHint = rootA.resolve({
-    enabled: true,
-    eligible: true,
-    context: 'workspace',
-    roundKey: 'sess:empty',
-    realPrediction: null,
-    realPredictionPending: false,
-    translate,
-  });
+  const botHint = resolveHint(rootA, { context: 'makabot', roundKey: 'sess:empty' });
+  const wsHint = resolveHint(rootA, { context: 'workspace', roundKey: 'sess:empty' });
   assert.ok(botHint && wsHint);
   assert.ok(capabilityHintIdFromSource(botHint.sourceTurnId)?.startsWith('makabot.'));
   assert.ok(capabilityHintIdFromSource(wsHint.sourceTurnId)?.startsWith('workspace.'));
 
-  rootA.recordSent('sess', botHint.text, translate);
+  rootA.recordSent('sess', botHint.text, translateEn);
   assert.equal(rootA.usedIds().size, 1);
   assert.equal(rootB.usedIds().size, 0);
+
+  for (let i = 0; i < 320; i++) {
+    rootA.dismiss(`round-${i}`, 'turn-x');
+  }
+  for (let i = 0; i < 96; i++) {
+    rootA.markAccepted(`target-${i}`, botHint.sourceTurnId, botHint.text);
+  }
+  assert.equal(rootA.dismissedRoundCount(), 256);
+  assert.equal(rootA.pendingAcceptedCount(), 64);
 
   rootA.reset();
   rootB.reset();
 });
 
-test('createMessagePrediction keeps pending true until real LLM prediction settles without flicker', async () => {
+test('createMessagePrediction keeps pending through live settle, tab switches, and retries without flicker', async () => {
   const rootId = 'test-pred-pending-root';
   const prefs = makePrefs(5, true, false);
   observePredictionPreferences(prefs, rootId);
 
   let releaseBegin;
-  const pendingStates = [];
+  let releasePrefs;
+  let holdPrefs = false;
   let currentReal = null;
+  let pending = false;
+  let isEligible = false;
+  const snapshots = [];
   const store = createCapabilityHintStore();
+
+  const recordSnapshot = () => {
+    snapshots.push({
+      pending,
+      resolved: resolveHint(store, {
+        eligible: isEligible,
+        roundKey: 'bot-session:turn-real',
+        realPrediction: currentReal,
+        realPredictionPending: pending,
+      }),
+    });
+  };
 
   const controller = createMessagePrediction({
     rootId,
     sessionId: 'bot-session',
-    preferences: async () => prefs,
+    preferences: async () => {
+      if (holdPrefs) {
+        await new Promise((resolve) => {
+          releasePrefs = resolve;
+        });
+      }
+      return prefs;
+    },
     begin: async (input) => {
       await new Promise((resolve) => {
         releaseBegin = resolve;
       });
-      let done = false;
+      return makeFinishedOperation({
+        sourceTurnId: input.expectedTurnId,
+        policyRevision: 5,
+        suggestion: input.expectedTurnId === 'turn-real' ? 'Inspect the diff' : null,
+      });
+    },
+    changed(value) {
+      currentReal = value;
+      recordSnapshot();
+    },
+    statusChanged(next) {
+      pending = next;
+      recordSnapshot();
+    },
+    report(err) {
+      throw err;
+    },
+  });
+
+  controller.source('turn-real', 'live');
+  isEligible = true;
+  controller.eligible(true, 'empty');
+  assert.equal(pending, true);
+  await flush();
+  assert.equal(pending, true);
+
+  releaseBegin();
+  await flush();
+  assert.equal(pending, false);
+  assert.deepEqual(currentReal, { sourceTurnId: 'turn-real', text: 'Inspect the diff' });
+  assert.equal(
+    snapshots.some((s) => s.resolved !== null && isCapabilityHintSource(s.resolved.sourceTurnId)),
+    false,
+  );
+
+  snapshots.length = 0;
+  holdPrefs = true;
+  isEligible = false;
+  controller.eligible(false, 'empty');
+  assert.equal(currentReal, null);
+  isEligible = true;
+  controller.eligible(true, 'empty');
+  assert.equal(pending, true);
+  await flush();
+  assert.equal(pending, true);
+  assert.equal(
+    resolveHint(store, {
+      roundKey: 'bot-session:turn-real',
+      realPrediction: currentReal,
+      realPredictionPending: pending,
+    }),
+    null,
+  );
+  releasePrefs();
+  await flush();
+  assert.equal(pending, false);
+  assert.deepEqual(currentReal, { sourceTurnId: 'turn-real', text: 'Inspect the diff' });
+  assert.equal(
+    snapshots.some((s) => s.resolved !== null && isCapabilityHintSource(s.resolved.sourceTurnId)),
+    false,
+  );
+
+  holdPrefs = false;
+  controller.source('turn-null', 'live');
+  assert.equal(pending, true);
+  await flush();
+  releaseBegin();
+  await flush();
+  assert.equal(pending, false);
+  assert.equal(currentReal, null);
+  const fallback = resolveHint(store, {
+    roundKey: 'bot-session:turn-null',
+    realPrediction: currentReal,
+    realPredictionPending: pending,
+  });
+  assert.ok(fallback);
+  assert.equal(isCapabilityHintSource(fallback.sourceTurnId), true);
+
+  controller.dispose();
+});
+
+test('createMessagePrediction never deadlocks pending on occupied skip, preference error, or cancelled race', async () => {
+  const rootId = 'test-pred-edge-root';
+  let activePrefs = makePrefs(10, true, false);
+  observePredictionPreferences(activePrefs, rootId);
+
+  let pending = false;
+  let failPrefs = false;
+  const reported = [];
+  const beginGates = [];
+
+  const controller = createMessagePrediction({
+    rootId,
+    sessionId: 'bot-edge',
+    preferences: async () => {
+      if (failPrefs) throw new Error('prefs unavailable');
+      return activePrefs;
+    },
+    begin: async (input) => {
+      const gate = { input, cancelled: false, resolve: null };
+      beginGates.push(gate);
+      await new Promise((resolve) => {
+        gate.resolve = resolve;
+      });
       return {
-        cancel() {},
+        cancel() {
+          gate.cancelled = true;
+        },
         async next() {
-          if (done) return null;
-          done = true;
           return {
             kind: 'finished',
             cleanupError: null,
@@ -363,8 +378,8 @@ test('createMessagePrediction keeps pending true until real LLM prediction settl
                     kind: 'success',
                     value: {
                       sourceTurnId: input.expectedTurnId,
-                      policyRevision: 5,
-                      suggestion: input.expectedTurnId === 'turn-real' ? 'Inspect the diff' : null,
+                      policyRevision: activePrefs.revision,
+                      suggestion: `Suggestion for ${input.expectedTurnId}`,
                     },
                   },
                 },
@@ -374,73 +389,56 @@ test('createMessagePrediction keeps pending true until real LLM prediction settl
         },
       };
     },
-    changed(value) {
-      currentReal = value;
-    },
-    statusChanged(pending) {
-      pendingStates.push(pending);
+    changed() {},
+    statusChanged(next) {
+      pending = next;
     },
     report(err) {
-      throw err;
+      reported.push(err);
     },
   });
 
-  // 1. Turn with a real LLM prediction: stays pending while in-flight, then publishes real prediction.
-  controller.source('turn-real', 'live');
+  controller.eligible(true, 'occupied');
+  controller.source('turn-occupied-source', 'live');
+  await flush();
   controller.eligible(true, 'empty');
-  assert.equal(pendingStates.at(-1), true);
-  assert.equal(
-    store.resolve({
-      enabled: true,
-      eligible: true,
-      context: 'makabot',
-      roundKey: 'bot-session:turn-real',
-      realPrediction: currentReal,
-      realPredictionPending: pendingStates.at(-1) ?? false,
-      translate,
-    }),
-    null,
-  );
+  await flush();
+  assert.equal(pending, false);
+  assert.equal(beginGates.length, 0);
 
+  controller.eligible(true, 'occupied');
+  activePrefs = makePrefs(11, true, false);
+  observePredictionPreferences(activePrefs, rootId);
   await flush();
-  assert.equal(pendingStates.at(-1), true);
-  releaseBegin();
+  controller.eligible(true, 'empty');
   await flush();
-  assert.equal(pendingStates.at(-1), false);
-  assert.deepEqual(currentReal, { sourceTurnId: 'turn-real', text: 'Inspect the diff' });
-  assert.deepEqual(
-    store.resolve({
-      enabled: true,
-      eligible: true,
-      context: 'makabot',
-      roundKey: 'bot-session:turn-real',
-      realPrediction: currentReal,
-      realPredictionPending: pendingStates.at(-1) ?? false,
-      translate,
-    }),
-    currentReal,
-  );
+  assert.equal(pending, false);
 
-  // 2. Next turn where backend returns null: pending clears after settle and D2 gracefully fills in.
-  controller.source('turn-null', 'live');
-  assert.equal(pendingStates.at(-1), true);
+  failPrefs = true;
+  controller.source('turn-pref-fail', 'live');
   await flush();
-  assert.equal(pendingStates.at(-1), true);
-  releaseBegin();
+  assert.equal(pending, false);
+  assert.equal(reported.length, 1);
+
+  failPrefs = false;
+  controller.source('turn-race-1', 'live');
   await flush();
-  assert.equal(pendingStates.at(-1), false);
-  assert.equal(currentReal, null);
-  const fallback = store.resolve({
-    enabled: true,
-    eligible: true,
-    context: 'makabot',
-    roundKey: 'bot-session:turn-null',
-    realPrediction: currentReal,
-    realPredictionPending: pendingStates.at(-1) ?? false,
-    translate,
-  });
-  assert.ok(fallback);
-  assert.equal(isCapabilityHintSource(fallback.sourceTurnId), true);
+  assert.equal(beginGates.length, 1);
+  assert.equal(pending, true);
+
+  controller.source('turn-race-2', 'live');
+  await flush();
+  assert.equal(pending, true);
+
+  beginGates[0].resolve();
+  await flush();
+  assert.equal(beginGates[0].cancelled, true);
+  assert.equal(beginGates.length, 2);
+  assert.equal(pending, true);
+
+  beginGates[1].resolve();
+  await flush();
+  assert.equal(pending, false);
 
   controller.dispose();
 });

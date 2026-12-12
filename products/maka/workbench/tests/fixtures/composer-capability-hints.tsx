@@ -20,11 +20,13 @@
 import { cleanup, computed, mount, signal, Text, View, type JSX } from 'nsh';
 import { Button } from '../../app/ui';
 import type {
-  AgentBackendPreference,
   ComposerSession,
   ComposerViewInput,
 } from '../../../../../packages/plugin-sdk/src/composer-view.js';
-import type { SettingsAssistantPreferences } from '../../../../../packages/plugin-sdk/src/index.js';
+import type {
+  AgentBackendPreference,
+  SettingsAssistantPreferences,
+} from '../../../../../packages/plugin-sdk/src/index.js';
 import { Composer } from '../../../../../plugins/agent/composer/ui/Composer';
 import {
   capabilityHintsFor,
@@ -44,9 +46,6 @@ const FIXTURE_ROOT = 'fixture-composer-hints';
 function makePrefs(revision: number, enabled: boolean): SettingsAssistantPreferences {
   return {
     revision,
-    language: 'auto',
-    defaultSandboxMode: 'workspace_write',
-    defaultWorkspaceDirectory: null,
     predictions: {
       enabled,
       ordinarySessionsOnly: false,
@@ -55,11 +54,15 @@ function makePrefs(revision: number, enabled: boolean): SettingsAssistantPrefere
       prompt: null,
     },
     defaultPredictionPrompt: 'Default',
-    decisions: { enabled: false, backend: null },
-    imageGeneration: { enabled: false, backend: null },
+    resolvedLanguage: 'en',
+    compactionPrompt: '',
+    defaultCompactionPrompt: '',
+    displayName: 'Fixture',
+    workspaceInstructions: true,
+    defaultSandboxMode: 'workspace-write',
     promptTemplates: [],
-    workspaces: [],
-  };
+    imageGenerationChoices: [],
+  } as unknown as SettingsAssistantPreferences;
 }
 
 function Fixture() {
@@ -147,7 +150,9 @@ function Fixture() {
       prediction: {
         current: currentSuggestion,
         dismiss(sourceTurnId) {
-          hintStore.dismiss(roundKey(), sourceTurnId, id);
+          hintStore.dismiss(roundKey(), sourceTurnId, {
+            accepted: hintStore.isPendingAccepted(id, sourceTurnId),
+          });
           if (
             !isCapabilityHintSource(sourceTurnId) &&
             realPrediction()?.sourceTurnId === sourceTurnId
@@ -209,7 +214,7 @@ function Fixture() {
         restoring: () => false,
         error: () => '',
         notice: () => '',
-        recovering: () => false,
+        recovering: () => '',
         imageUri: () => '',
         renderPicker: () => <View />,
         intake: unused,

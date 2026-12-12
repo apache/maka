@@ -277,7 +277,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
     }
     const local = props.pending?.() ?? null;
     if (local && local.id === targetId) {
-      hintStore.dismiss(`${local.id}:empty`, sourceTurnId, local.id);
+      hintStore.dismiss(`${local.id}:empty`, sourceTurnId);
     }
   };
   const acceptSuggestedMessage = (offered: {
@@ -299,9 +299,6 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       suggestion.text !== offered.text
     )
       return;
-    if (isCapabilityHintSource(offered.sourceTurnId)) {
-      hintStore.markAccepted(offered.targetId, offered.sourceTurnId, offered.text);
-    }
     editor.node.focus();
     editor.node.replaceRange({
       start: 0,
@@ -310,7 +307,16 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       expectedText: '',
       expectedSelection: { start: 0, end: 0 },
     });
-    dismissSuggestedMessage(offered.targetId, offered.sourceTurnId);
+    if (owner && owner.sessionId === offered.targetId) {
+      if (isCapabilityHintSource(offered.sourceTurnId)) {
+        hintStore.markAccepted(offered.targetId, offered.sourceTurnId, offered.text);
+      }
+      owner.prediction.dismiss(offered.sourceTurnId);
+      return;
+    }
+    if (local && local.id === offered.targetId) {
+      hintStore.accept(local.id, `${local.id}:empty`, offered.sourceTurnId, offered.text);
+    }
   };
   effect(() => {
     const owner = props.session();

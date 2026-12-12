@@ -18,6 +18,8 @@
  */
 
 const DEFAULT_ROOT_KEY = '__default__';
+const MAX_DISMISSED_ROUNDS = 256;
+const MAX_ACCEPTED_TARGETS = 64;
 
 export const COMPOSER_HINT_SOURCE_PREFIX = 'composer-hint:';
 
@@ -28,13 +30,7 @@ export interface ComposerSuggestion {
   readonly text: string;
 }
 
-export interface ComposerCapabilityHint {
-  readonly id: string;
-  readonly context: ComposerHintContext;
-  readonly messageKey: string;
-}
-
-export const COMPOSER_CAPABILITY_HINTS: readonly ComposerCapabilityHint[] = [
+export const COMPOSER_CAPABILITY_HINTS = [
   {
     id: 'makabot.channels',
     context: 'makabot',
@@ -70,7 +66,11 @@ export const COMPOSER_CAPABILITY_HINTS: readonly ComposerCapabilityHint[] = [
     context: 'workspace',
     messageKey: 'composer.hint.workspace.nextSteps',
   },
-];
+] as const;
+
+export type ComposerCapabilityHint = (typeof COMPOSER_CAPABILITY_HINTS)[number];
+export type ComposerCapabilityHintKey = ComposerCapabilityHint['messageKey'];
+export type ComposerCapabilityHintTranslator = (key: ComposerCapabilityHintKey) => string;
 
 export function capabilityHintSourceId(hintId: string): string {
   return `${COMPOSER_HINT_SOURCE_PREFIX}${hintId}`;
@@ -93,6 +93,27 @@ function stableHash(input: string): number {
     hash = Math.imul(hash, 0x01000193);
   }
   return hash >>> 0;
+}
+
+function addBoundedSet<T>(set: Set<T>, value: T, limit: number): boolean {
+  if (set.has(value)) return false;
+  while (set.size >= limit) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+  set.add(value);
+  return true;
+}
+
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
+  if (map.has(key)) map.delete(key);
+  while (map.size >= limit) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(key, value);
 }
 
 export function selectCapabilityHint(input: {
@@ -120,7 +141,7 @@ export interface ResolveCapabilityHintInput {
   roundKey: string;
   realPrediction: ComposerSuggestion | null;
   realPredictionPending: boolean;
-  translate: (key: string) => string;
+  translate: ComposerCapabilityHintTranslator;
 }
 
 export function createCapabilityHintStore() {
@@ -128,11 +149,25 @@ export function createCapabilityHintStore() {
   const dismissedRounds = new Set<string>();
   const dismissedHintIds = new Set<string>();
   const acceptedByTarget = new Map<string, { hintId: string; text: string }>();
-  const acceptedSources = new Set<string>();
   const listeners = new Set<() => void>();
 
   const notify = () => {
     for (const listener of listeners) listener();
+  };
+
+  const dismissRound = (
+    roundKey: string,
+    sourceTurnId: string,
+    options?: { accepted?: boolean },
+  ): void => {
+    const addedRound = addBoundedSet(dismissedRounds, roundKey, MAX_DISMISSED_ROUNDS);
+    const hintId = capabilityHintIdFromSource(sourceTurnId);
+    let changed = addedRound;
+    if (hintId !== null && !options?.accepted && !dismissedHintIds.has(hintId)) {
+      dismissedHintIds.add(hintId);
+      changed = true;
+    }
+    if (changed) notify();
   };
 
   return {
@@ -155,26 +190,29 @@ export function createCapabilityHintStore() {
     markAccepted(targetId: string, sourceTurnId: string, text: string): void {
       const hintId = capabilityHintIdFromSource(sourceTurnId);
       if (!hintId) return;
-      acceptedByTarget.set(targetId, { hintId, text });
-      acceptedSources.add(`${targetId}\0${sourceTurnId}`);
+      setBoundedMap(acceptedByTarget, targetId, { hintId, text }, MAX_ACCEPTED_TARGETS);
     },
-    dismiss(roundKey: string, sourceTurnId: string, targetId?: string): void {
-      const wasDismissed = dismissedRounds.has(roundKey);
-      dismissedRounds.add(roundKey);
-      const acceptedKey = targetId === undefined ? null : `${targetId}\0${sourceTurnId}`;
-      const wasAccepted = acceptedKey !== null && acceptedSources.delete(acceptedKey);
+    isPendingAccepted(targetId: string, sourceTurnId: string): boolean {
       const hintId = capabilityHintIdFromSource(sourceTurnId);
-      let changed = !wasDismissed;
-      if (hintId !== null && !wasAccepted && !dismissedHintIds.has(hintId)) {
-        dismissedHintIds.add(hintId);
-        changed = true;
-      }
-      if (changed) notify();
+      if (!hintId) return false;
+      return acceptedByTarget.get(targetId)?.hintId === hintId;
     },
+    accept(targetId: string, roundKey: string, sourceTurnId: string, text: string): void {
+      const hintId = capabilityHintIdFromSource(sourceTurnId);
+      if (hintId) {
+        setBoundedMap(acceptedByTarget, targetId, { hintId, text }, MAX_ACCEPTED_TARGETS);
+      }
+      dismissRound(roundKey, sourceTurnId, { accepted: true });
+    },
+    dismiss: dismissRound,
     clearAccepted(targetId: string): void {
       acceptedByTarget.delete(targetId);
     },
-    recordSent(targetId: string, sentText: string, translate: (key: string) => string): void {
+    recordSent(
+      targetId: string,
+      sentText: string,
+      translate: ComposerCapabilityHintTranslator,
+    ): void {
       let changed = false;
       const accepted = acceptedByTarget.get(targetId);
       if (accepted) {
@@ -198,6 +236,12 @@ export function createCapabilityHintStore() {
     usedIds(): ReadonlySet<string> {
       return usedIds;
     },
+    dismissedRoundCount(): number {
+      return dismissedRounds.size;
+    },
+    pendingAcceptedCount(): number {
+      return acceptedByTarget.size;
+    },
     subscribe(listener: () => void): () => void {
       listeners.add(listener);
       return () => {
@@ -209,7 +253,6 @@ export function createCapabilityHintStore() {
       dismissedRounds.clear();
       dismissedHintIds.clear();
       acceptedByTarget.clear();
-      acceptedSources.clear();
       notify();
     },
   };

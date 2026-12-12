@@ -88,17 +88,40 @@ export function createMessagePrediction(
   let settledRevision: number | null = null;
   let dismissedTurnId: string | null = null;
   let skippedTurnId: string | null = null;
-  let inFlight = false;
+  let settingsReady = false;
+  let prefsReadSeq = 0;
+  let activePrefsSeq: number | null = null;
+  let prefsFailedTurnId: string | null = null;
+  let requestSeq = 0;
+  let activeRequestSeq: number | null = null;
   let lastPending = false;
+
+  const markSkippedIfOccupied = () => {
+    if (
+      sourceTurnId !== null &&
+      composerState === 'occupied' &&
+      activeRequestSeq === null &&
+      (settledTurnId !== sourceTurnId ||
+        (owner.revision() !== null && settledRevision !== owner.revision()))
+    ) {
+      skippedTurnId = sourceTurnId;
+    }
+  };
 
   const computePending = () => {
     if (!alive || sourceTurnId === null) return false;
-    if (inFlight) return true;
-    if (!eligibleState || composerState !== 'empty') return false;
-    if (dismissedTurnId === sourceTurnId || skippedTurnId === sourceTurnId) return false;
     const prefs = owner.value();
     if (prefs && !prefs.predictions.enabled) return false;
-    if (prefs && settledTurnId === sourceTurnId && settledRevision === prefs.revision) return false;
+    if (activeRequestSeq !== null || activePrefsSeq !== null) return true;
+    if (!eligibleState || composerState !== 'empty') return false;
+    if (
+      dismissedTurnId === sourceTurnId ||
+      skippedTurnId === sourceTurnId ||
+      prefsFailedTurnId === sourceTurnId
+    )
+      return false;
+    if (!settingsReady || !prefs) return true;
+    if (settledTurnId === sourceTurnId && settledRevision === prefs.revision) return false;
     return true;
   };
 
@@ -109,34 +132,84 @@ export function createMessagePrediction(
     options.statusChanged?.(next);
   };
 
-  const unsubOwner = owner.subscribe(emitPending);
+  const unsubOwner = owner.subscribe(() => {
+    if (sourceTurnId !== null && owner.value() === null) {
+      settingsReady = false;
+    }
+    markSkippedIfOccupied();
+    emitPending();
+  });
 
   const controller = createPredictionController(
     {
       ...options,
+      async preferences() {
+        const mySeq = ++prefsReadSeq;
+        const myTurn = sourceTurnId;
+        activePrefsSeq = mySeq;
+        prefsFailedTurnId = null;
+        emitPending();
+        try {
+          const value = await options.preferences();
+          // Defer releasing activePrefsSeq until after createPredictionController's
+          // .then() handler re-publishes any cached suggestion or starts generate().
+          queueMicrotask(() => {
+            queueMicrotask(() => {
+              if (!alive || activePrefsSeq !== mySeq) return;
+              activePrefsSeq = null;
+              if (sourceTurnId === myTurn) {
+                const revision = owner.revision();
+                settingsReady = revision === null || value.revision >= revision;
+              }
+              emitPending();
+            });
+          });
+          return value;
+        } catch (error) {
+          if (alive && activePrefsSeq === mySeq) {
+            activePrefsSeq = null;
+            if (sourceTurnId === myTurn) prefsFailedTurnId = myTurn;
+            emitPending();
+          }
+          throw error;
+        }
+      },
       changed(value) {
         if (value !== null && value.sourceTurnId === sourceTurnId) {
+          const revision = owner.revision();
           settledTurnId = value.sourceTurnId;
-          settledRevision = owner.value()?.revision ?? null;
+          settledRevision = revision;
+          settingsReady = true;
+          activeRequestSeq = null;
         }
         options.changed(value);
         emitPending();
       },
       async generate(input, onCancel) {
-        inFlight = true;
-        emitPending();
+        const mySeq = ++requestSeq;
+        activeRequestSeq = mySeq;
+        const startedRevision = owner.revision();
         let cancelled = false;
-        let resolvedSuggestion = false;
-        const markSettled = () => {
-          inFlight = false;
+        let freshSuggestion = false;
+        onCancel(() => {
+          cancelled = true;
+        });
+        emitPending();
+        const finish = () => {
+          if (activeRequestSeq !== mySeq) return;
+          activeRequestSeq = null;
           if (!cancelled && sourceTurnId === input.expectedTurnId) {
             settledTurnId = input.expectedTurnId;
-            settledRevision = owner.value()?.revision ?? null;
+            settledRevision = startedRevision ?? owner.revision();
           }
           emitPending();
         };
         try {
           const original = await options.begin(input);
+          if (cancelled) {
+            original.cancel();
+            return null;
+          }
           onCancel(() => {
             cancelled = true;
             original.cancel();
@@ -155,15 +228,24 @@ export function createMessagePrediction(
             const value = receipt.outcome.result.value as Awaited<
               ReturnType<PredictionOptions['generate']>
             >;
-            resolvedSuggestion = value?.suggestion != null;
+            freshSuggestion =
+              !cancelled &&
+              value?.suggestion != null &&
+              value.sourceTurnId === input.expectedTurnId &&
+              startedRevision !== null &&
+              value.policyRevision === startedRevision &&
+              owner.revision() === startedRevision;
             return value;
           }
         } finally {
-          if (resolvedSuggestion) {
-            // Let the controller's await resume and publish the real suggestion before clearing pending.
-            queueMicrotask(markSettled);
+          if (freshSuggestion) {
+            // Let createPredictionController's await resume and publish the real suggestion
+            // before clearing activeRequestSeq.
+            queueMicrotask(() => {
+              queueMicrotask(finish);
+            });
           } else {
-            markSettled();
+            finish();
           }
         }
       },
@@ -188,28 +270,29 @@ export function createMessagePrediction(
         settledRevision = null;
         dismissedTurnId = null;
         skippedTurnId = null;
+        settingsReady = false;
+        prefsFailedTurnId = null;
       }
+      markSkippedIfOccupied();
       controller.source(turnId, trigger, contextKey);
       emitPending();
     },
     eligible(value: boolean, composer: 'restoring' | 'occupied' | 'empty') {
       eligibleState = value;
       composerState = composer;
-      const revision = owner.value()?.revision ?? null;
-      if (
-        sourceTurnId !== null &&
-        composer === 'occupied' &&
-        !inFlight &&
-        (settledTurnId !== sourceTurnId || settledRevision !== revision)
-      ) {
-        skippedTurnId = sourceTurnId;
+      if (!value) {
+        settingsReady = false;
+        prefsFailedTurnId = null;
       }
+      markSkippedIfOccupied();
       controller.eligible(value, composer);
       emitPending();
     },
     dispose() {
       if (!alive) return;
       alive = false;
+      activePrefsSeq = null;
+      activeRequestSeq = null;
       unsubOwner();
       controller.dispose();
       emitPending();

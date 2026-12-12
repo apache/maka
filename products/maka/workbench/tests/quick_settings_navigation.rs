@@ -973,7 +973,6 @@ fn composer_capability_hints_integrate_with_predictions_and_zero_layout_jump() {
             true,
         );
 
-        // 1. MakaBot empty state shows a capability hint in the existing suggestion slot.
         app.wait_for("text:Press Tab to accept").unwrap();
         let composer_with_hint = app
             .screen()
@@ -981,7 +980,6 @@ fn composer_capability_hints_integrate_with_predictions_and_zero_layout_jump() {
             .unwrap()
             .expect("composer layout with hint");
 
-        // 2. Disabling predictions silences capability hints with 0px layout jump.
         app.press("role:button[Toggle Predictions]").unwrap();
         app.run_for(Duration::from_millis(20)).unwrap();
         assert_eq!(app.screen().matches("text:Press Tab to accept"), Ok(false));
@@ -997,14 +995,12 @@ fn composer_capability_hints_integrate_with_predictions_and_zero_layout_jump() {
         app.press("role:button[Toggle Predictions]").unwrap();
         app.wait_for("text:Press Tab to accept").unwrap();
 
-        // 3. Real LLM prediction takes 100% priority over capability hints.
         app.press("role:button[Toggle Real Prediction]").unwrap();
         app.wait_for("label:Suggested message: Real LLM follow-up")
             .unwrap();
         app.press("role:button[Toggle Real Prediction]").unwrap();
         app.wait_for("text:Press Tab to accept").unwrap();
 
-        // 4. Busy and approval-blocked states hide capability hints immediately.
         app.press("role:button[Toggle Busy]").unwrap();
         app.run_for(Duration::from_millis(20)).unwrap();
         assert_eq!(app.screen().matches("text:Press Tab to accept"), Ok(false));
@@ -1017,19 +1013,16 @@ fn composer_capability_hints_integrate_with_predictions_and_zero_layout_jump() {
         app.press("role:button[Toggle Approval]").unwrap();
         app.wait_for("text:Press Tab to accept").unwrap();
 
-        // 5. Typing any character hides the hint immediately; clearing restores it.
         app.type_text("id:message", "x").unwrap();
         app.run_for(Duration::from_millis(20)).unwrap();
         assert_eq!(app.screen().matches("text:Press Tab to accept"), Ok(false));
         app.press_key("backspace").unwrap();
         app.wait_for("text:Press Tab to accept").unwrap();
 
-        // 6. Esc dismisses the current round without reappearing.
         app.press_key("escape").unwrap();
         app.run_for(Duration::from_millis(20)).unwrap();
         assert_eq!(app.screen().matches("text:Press Tab to accept"), Ok(false));
 
-        // 7. Next round in MakaBot: Tab accepts into draft (does not auto-send), Enter sends and deduplicates.
         app.press("role:button[Next Round]").unwrap();
         app.wait_for("text:Press Tab to accept").unwrap();
         app.press("role:button[Focus Editor]").unwrap();
@@ -1041,7 +1034,6 @@ fn composer_capability_hints_integrate_with_predictions_and_zero_layout_jump() {
         app.press_key("enter").unwrap();
         app.wait_for("text:used:1").unwrap();
 
-        // 8. Pending new-chat draft shows workspace hint and supports Tab accept with 0px layout jump.
         app.press("role:button[Mode Pending]").unwrap();
         app.wait_for("text:Press Tab to accept").unwrap();
         let pending_before = app

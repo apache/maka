@@ -698,6 +698,8 @@ export function Conversation(props: ConversationProps) {
   });
   const runTurn = signal<string | null>(null);
   const lastCompletedTurn = signal<string | null>(null);
+  const predictionSourceTurn = signal<string | null>(null);
+  const predictionSourceSynced = signal(false);
   const backend = signal<BackendIdentity>(null);
   const interactions = signal<AgentPendingInteractions>({
     revision: -1,
@@ -3131,11 +3133,10 @@ export function Conversation(props: ConversationProps) {
         run.set(rows().length === 0 && !observed.latestRunId ? 'idle' : 'loading');
       }
       compacting.set(observed.compacting);
-      messagePrediction.source(
-        observed.session.parentSessionId === null ? completedTurn : null,
-        trigger,
-        JSON.stringify(backend()),
-      );
+      const nextPredictionSource = observed.session.parentSessionId === null ? completedTurn : null;
+      predictionSourceTurn.set(nextPredictionSource);
+      predictionSourceSynced.set(true);
+      messagePrediction.source(nextPredictionSource, trigger, JSON.stringify(backend()));
       runThrough = observed.through;
       executionRevision.set(executionRevision() + 1);
     }
@@ -3336,6 +3337,8 @@ export function Conversation(props: ConversationProps) {
           if (event.sequence > runThrough) {
             predictionTriggerTurn = null;
             lastCompletedTurn.set(null);
+            predictionSourceTurn.set(null);
+            predictionSourceSynced.set(false);
             messagePrediction.source(null, 'live');
             run.set('admitted');
             latestRunId.set(event.runId);
@@ -3367,6 +3370,7 @@ export function Conversation(props: ConversationProps) {
             const completedTurn = fact.failed ? null : event.turnId;
             predictionTriggerTurn = completedTurn;
             lastCompletedTurn.set(completedTurn);
+            predictionSourceSynced.set(false);
             run.set('loading');
             latestRunId.set(event.runId);
             runId.set(null);
@@ -4477,6 +4481,7 @@ export function Conversation(props: ConversationProps) {
       run.set(value.state.kind === 'failed' ? 'failed' : 'idle');
       if (runId() === value.runId) {
         lastCompletedTurn.set(value.state.kind === 'completed' ? value.turnId : null);
+        predictionSourceSynced.set(false);
         runId.set(null);
         runBackend.set(null);
         runTurn.set(null);
@@ -5573,7 +5578,7 @@ export function Conversation(props: ConversationProps) {
     !confirmingContinuation();
   const capabilityHintContext = (): ComposerHintContext | null => {
     if (parentSessionId() !== null) return null;
-    const identity = bot.identity();
+    const identity = botView();
     if (identity === 'bot') return 'makabot';
     if (identity === 'ordinary' && isSessionEmpty()) return 'workspace';
     return null;
@@ -5586,8 +5591,13 @@ export function Conversation(props: ConversationProps) {
       const real = predictedMessage();
       const prefs = predictionPreferences(host.rootId);
       const enabled = prefs?.predictions.enabled === true;
+      const awaitingPredictionSource =
+        parentSessionId() === null &&
+        (!predictionSourceSynced() ||
+          (lastCompletedTurn() !== null && predictionSourceTurn() !== lastCompletedTurn()));
       const eligible =
         predictionEligible() &&
+        run() !== 'loading' &&
         interactions().entries.length === 0 &&
         sendBlock() === null &&
         draftReady() &&
@@ -5600,13 +5610,15 @@ export function Conversation(props: ConversationProps) {
         context: capabilityHintContext(),
         roundKey: predictionRoundKey(),
         realPrediction: real,
-        realPredictionPending: predictionPending(),
+        realPredictionPending: predictionPending() || awaitingPredictionSource,
         translate: tr,
       });
     },
     dismiss: (sourceTurnId) => {
       const roundKey = predictionRoundKey();
-      hintStore.dismiss(roundKey, sourceTurnId, sessionId);
+      hintStore.dismiss(roundKey, sourceTurnId, {
+        accepted: hintStore.isPendingAccepted(sessionId, sourceTurnId),
+      });
       if (!isCapabilityHintSource(sourceTurnId)) {
         messagePrediction.presentation.dismiss(sourceTurnId);
       }
