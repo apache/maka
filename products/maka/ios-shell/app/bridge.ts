@@ -83,8 +83,6 @@ export interface HostStateSnapshot {
   hosts: SavedHostItem[];
   connections: Record<string, HostConnectionState>;
   pendingPairUri?: string;
-  disconnectReason?: string;
-  disconnectedRootId?: string;
 }
 
 export interface InvalidName {
