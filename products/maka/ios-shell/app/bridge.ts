@@ -23,7 +23,7 @@ import type {
   HistoryOrder,
   HistoryRowAddress,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { host, signal, untracked } from 'nsh';
+import { effect, host, lifecycle, network, signal, untracked } from 'nsh';
 import { tr } from './locale';
 
 export type HostPlatform = 'macOS' | 'Windows' | 'Linux';
@@ -113,6 +113,8 @@ interface SubscriptionHandle {
   generation: number;
 }
 
+type SubscriptionSetup = SubscriptionHandle | { interrupted: string };
+
 interface SubscriptionItemPayload {
   rootId: string;
   subscriptionId: string;
@@ -124,7 +126,8 @@ interface SubscriptionEndedPayload {
   rootId: string;
   subscriptionId: string;
   generation: number;
-  error?: string;
+  interrupted: boolean;
+  error: string | null;
 }
 
 import type {
@@ -437,7 +440,7 @@ function subscribe(
   input: Record<string, unknown>,
   rootId: string,
   connectionGeneration: number,
-): Promise<SubscriptionHandle> {
+): Promise<SubscriptionSetup> {
   // The native handshake has its own deadline. Keep the reply alive so a
   // stopped watch can still unsubscribe if setup succeeds after it stops.
   return host.call(
@@ -451,7 +454,7 @@ function subscribe(
       input,
     },
     { timeout: 0 },
-  ) as Promise<SubscriptionHandle>;
+  ) as Promise<SubscriptionSetup>;
 }
 
 function unsubscribe(handle: SubscriptionHandle): Promise<{ cancelled: boolean }> {
@@ -501,8 +504,21 @@ const dispatchSubscription = (payload: unknown) => {
 host.on('ios.subscriptionItem', dispatchSubscription);
 host.on('ios.subscriptionEnded', dispatchSubscription);
 
-// IDs are unique per watch attempt. The native reply precedes stream startup,
-// but the event and promise can reach JS in different turns.
+export interface HostWatch {
+  (): void;
+  retry(): void;
+  setAvailable(available: boolean): void;
+}
+
+export function onWatchAvailability(sync: (available: boolean) => void, active?: () => boolean) {
+  effect(() => {
+    const available = lifecycle() === 'active' && network().online && (!active || active());
+    untracked(() => sync(available));
+  });
+}
+
+// One ID per owner. Each open has a distinct native generation; its events
+// and the promise resolving the handle can reach JS in different turns.
 export function watchHost<T>(
   rootId: string,
   connectionGeneration: number,
@@ -512,54 +528,89 @@ export function watchHost<T>(
   onItem: (item: T) => void,
   onError: (cause: unknown) => void,
   onOpen?: () => void,
-): () => void {
-  let handle: SubscriptionHandle | undefined;
-  let stopped = false;
+  endpoint: 'agent' | 'computer' = 'agent',
+): HostWatch {
+  let state: 'opening' | 'interrupted' | 'ended' | 'stopped' | SubscriptionHandle = 'opening';
+  // A wake and the old stream's EOF can arrive in either order. Spend at
+  // most one reopen per wake, even when each new stream immediately ends.
+  let recovery: 'armed' | ReturnType<typeof setTimeout> | undefined;
+  const disarm = () => {
+    if (recovery !== undefined && recovery !== 'armed') clearTimeout(recovery);
+    recovery = undefined;
+  };
   const early: SubscriptionEvent[] = [];
-  const current = () => !stopped && connection(rootId)?.generation === connectionGeneration;
-  const detach = () => {
-    stopped = true;
+  const current = () => connection(rootId)?.generation === connectionGeneration;
+  const detach = (reason: 'interrupted' | 'ended' | 'stopped') => {
+    state = reason;
+    if (reason !== 'interrupted') disarm();
+    else if (recovery === 'armed') {
+      recovery = setTimeout(() => {
+        recovery = undefined;
+        if (current() && state === 'interrupted') open();
+      }, 1000);
+    }
     early.length = 0;
     subscriptionRoutes.delete(subscriptionId);
   };
   const receive = (event: SubscriptionEvent) => {
     if (!current() || event.rootId !== rootId || event.subscriptionId !== subscriptionId) return;
-    if (!handle) {
+    if (state === 'opening') {
       early.push(event);
       return;
     }
-    if (event.generation !== handle.generation) return;
+    if (typeof state === 'string' || event.generation !== state.generation) return;
     if ('item' in event) onItem(event.item as T);
     else {
-      detach();
+      detach(event.interrupted ? 'interrupted' : 'ended');
       onError(event.error ?? 'Host subscription ended');
     }
   };
-  subscriptionRoutes.set(subscriptionId, receive);
   const cancel = (opened: SubscriptionHandle) =>
     void unsubscribe(opened).catch((cause) => console.warn('Could not stop Host watch', cause));
-  void subscribe(subscriptionId, 'agent', method, input, rootId, connectionGeneration).then(
-    (opened) => {
-      if (!current()) {
-        detach();
-        cancel(opened);
-        return;
-      }
-      handle = opened;
-      onOpen?.();
-      for (const event of early.splice(0)) receive(event);
-    },
-    (cause) => {
-      const report = current();
-      detach();
-      if (report) onError(cause);
-    },
-  );
-  return () => {
-    if (stopped) return;
-    detach();
-    if (handle) cancel(handle);
+  const open = () => {
+    disarm();
+    state = 'opening';
+    subscriptionRoutes.set(subscriptionId, receive);
+    void subscribe(subscriptionId, endpoint, method, input, rootId, connectionGeneration).then(
+      (opened) => {
+        if (state === 'stopped' || !current()) {
+          detach('stopped');
+          if ('generation' in opened) cancel(opened);
+          return;
+        }
+        if ('interrupted' in opened) {
+          detach('interrupted');
+          onError(opened.interrupted);
+          return;
+        }
+        state = opened;
+        onOpen?.();
+        for (const event of early.splice(0)) receive(event);
+      },
+      (cause) => {
+        if (state === 'stopped') return;
+        detach('ended');
+        if (current()) onError(cause);
+      },
+    );
   };
+  const stop = () => {
+    const handle = state;
+    detach('stopped');
+    if (typeof handle !== 'string') cancel(handle);
+  };
+  open();
+  return Object.assign(stop, {
+    retry() {
+      if ((state === 'ended' || state === 'interrupted') && current()) open();
+    },
+    setAvailable(available: boolean) {
+      disarm();
+      if (!available || state === 'stopped' || state === 'ended' || !current()) return;
+      if (state === 'interrupted') open();
+      else recovery = 'armed';
+    },
+  });
 }
 
 /* ---- Typed Agent Host RPC helpers ---- */
