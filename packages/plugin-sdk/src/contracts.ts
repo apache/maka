@@ -40074,6 +40074,494 @@ export const contracts: {
           },
           resources: {},
         },
+        previewSpreadsheet: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSpreadsheetPreviewRead',
+            description:
+              'One bounded spreadsheet preview page (.xlsx / .xlsm / .xls / .xlsb / .ods).\nA version is a consistency precondition, never read authority.',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+              },
+              path: {
+                $ref: '#/$defs/AgentFileReadTarget',
+              },
+              sheet: {
+                type: ['string', 'null'],
+              },
+              rowOffset: {
+                type: 'integer',
+                format: 'uint32',
+                minimum: 0,
+                maximum: 20000,
+                default: 0,
+              },
+              rowLimit: {
+                type: 'integer',
+                format: 'uint32',
+                minimum: 1,
+                maximum: 1000,
+                default: 400,
+              },
+              expectedVersion: {
+                type: ['string', 'null'],
+                minLength: 71,
+                maxLength: 71,
+                pattern: '^sha256:[a-f0-9]{64}$',
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'path'],
+            $defs: {
+              AgentFileReadTarget: {
+                description:
+                  'A workspace file, Host-local external file, or session attachment selected for read-only preview.',
+                anyOf: [
+                  {
+                    $ref: '#/$defs/WorkspacePath',
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      absolute: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['absolute'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      attachment: {
+                        $ref: '#/$defs/AgentAttachmentImageSource',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['attachment'],
+                  },
+                ],
+              },
+              WorkspacePath: {
+                type: 'object',
+                properties: {
+                  bytesBase64: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['bytesBase64'],
+              },
+              AgentAttachmentImageSource: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'artifact',
+                      },
+                      id: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room',
+                      },
+                      messageId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      attachmentIndex: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'messageId', 'attachmentIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'uploaded',
+                      },
+                      id: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'history',
+                      },
+                      through: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                        maximum: 9007199254740991,
+                      },
+                      position: {
+                        $ref: '#/$defs/HistoryRowAddress',
+                      },
+                      attachmentIndex: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'through', 'position', 'attachmentIndex'],
+                  },
+                ],
+              },
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSpreadsheetPreviewResult',
+            description: 'Result of a bounded spreadsheet preview query.',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'ready',
+                  },
+                  version: {
+                    type: 'string',
+                    minLength: 71,
+                    maxLength: 71,
+                    pattern: '^sha256:[a-f0-9]{64}$',
+                  },
+                  fileBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  sheets: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  totalSheets: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  sheetsTruncated: {
+                    type: 'boolean',
+                  },
+                  activeSheet: {
+                    type: 'string',
+                  },
+                  activeSheetIndex: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  headers: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  rows: {
+                    type: 'array',
+                    items: {
+                      type: 'array',
+                      items: {
+                        type: 'string',
+                      },
+                    },
+                  },
+                  rowOffset: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  totalRows: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  totalCols: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  rowsTruncated: {
+                    type: 'boolean',
+                  },
+                  colsTruncated: {
+                    type: 'boolean',
+                  },
+                  omittedRows: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  omittedCols: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  cellsTruncated: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'kind',
+                  'version',
+                  'fileBytes',
+                  'sheets',
+                  'totalSheets',
+                  'sheetsTruncated',
+                  'activeSheet',
+                  'activeSheetIndex',
+                  'headers',
+                  'rows',
+                  'rowOffset',
+                  'totalRows',
+                  'totalCols',
+                  'rowsTruncated',
+                  'colsTruncated',
+                  'omittedRows',
+                  'omittedCols',
+                  'cellsTruncated',
+                ],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'version_mismatch',
+                  },
+                  currentVersion: {
+                    type: 'string',
+                    minLength: 71,
+                    maxLength: 71,
+                    pattern: '^sha256:[a-f0-9]{64}$',
+                  },
+                  totalBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'currentVersion', 'totalBytes'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'too_large',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  maxBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'bytes', 'maxBytes'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'invalid',
+                  },
+                  reason: {
+                    $ref: '#/$defs/AgentSpreadsheetInvalidReason',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'reason', 'bytes'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'absent',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'unsupported',
+                  },
+                  fileKind: {
+                    $ref: '#/$defs/AgentFileKind',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'fileKind'],
+              },
+            ],
+            $defs: {
+              AgentSpreadsheetInvalidReason: {
+                type: 'string',
+                enum: ['corrupted', 'password_protected', 'unsafe_archive', 'unsupported_format'],
+              },
+              AgentFileKind: {
+                type: 'string',
+                enum: ['file', 'directory', 'symlink', 'other'],
+              },
+            },
+          },
+          resources: {},
+        },
         project: {
           mode: 'mutation',
           input: {
@@ -42086,6 +42574,395 @@ export const contracts: {
             },
             additionalProperties: false,
             required: ['accepted', 'revision'],
+          },
+          resources: {},
+        },
+        readDocxPreview: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentDocxPreviewRead',
+            description: 'One bounded read-only OOXML (`.docx`) preview extraction request.',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+              },
+              path: {
+                $ref: '#/$defs/AgentFileReadTarget',
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'path'],
+            $defs: {
+              AgentFileReadTarget: {
+                description:
+                  'A workspace file, Host-local external file, or session attachment selected for read-only preview.',
+                anyOf: [
+                  {
+                    $ref: '#/$defs/WorkspacePath',
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      absolute: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['absolute'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      attachment: {
+                        $ref: '#/$defs/AgentAttachmentImageSource',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['attachment'],
+                  },
+                ],
+              },
+              WorkspacePath: {
+                type: 'object',
+                properties: {
+                  bytesBase64: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['bytesBase64'],
+              },
+              AgentAttachmentImageSource: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'artifact',
+                      },
+                      id: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room',
+                      },
+                      messageId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      attachmentIndex: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'messageId', 'attachmentIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'uploaded',
+                      },
+                      id: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'history',
+                      },
+                      through: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                        maximum: 9007199254740991,
+                      },
+                      position: {
+                        $ref: '#/$defs/HistoryRowAddress',
+                      },
+                      attachmentIndex: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'through', 'position', 'attachmentIndex'],
+                  },
+                ],
+              },
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentDocxPreviewResult',
+            description: 'Extracted Markdown and metadata from an authorized `.docx` file.',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'ready',
+                  },
+                  version: {
+                    type: 'string',
+                    minLength: 71,
+                    maxLength: 71,
+                    pattern: '^sha256:[a-f0-9]{64}$',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  markdown: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: ['string', 'null'],
+                  },
+                  author: {
+                    type: ['string', 'null'],
+                  },
+                  paragraphCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  wordCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  truncated: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'kind',
+                  'version',
+                  'bytes',
+                  'markdown',
+                  'paragraphCount',
+                  'wordCount',
+                  'truncated',
+                ],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'absent',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'changed',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'unsupported',
+                  },
+                  fileKind: {
+                    $ref: '#/$defs/AgentFileKind',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'fileKind'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'encrypted',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'bytes'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'invalid',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  reason: {
+                    $ref: '#/$defs/AgentDocxInvalidReason',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'bytes', 'reason'],
+              },
+            ],
+            $defs: {
+              AgentFileKind: {
+                type: 'string',
+                enum: ['file', 'directory', 'symlink', 'other'],
+              },
+              AgentDocxInvalidReason: {
+                description: 'Reason a `.docx` archive could not be extracted for preview.',
+                type: 'string',
+                enum: ['corrupt_archive', 'missing_document', 'malformed_xml', 'xml_too_large'],
+              },
+            },
           },
           resources: {},
         },
@@ -83627,6 +84504,18 @@ export const contracts: {
                     description: 'None or blank selects the localized built-in instructions.',
                     type: ['string', 'null'],
                   },
+                  fallbackModel: {
+                    description:
+                      'Optional native model used for predictions in external executor sessions.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ModelSelection',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -83636,6 +84525,25 @@ export const contracts: {
                   'catchUpSamplePercent',
                   'prompt',
                 ],
+              },
+              ModelSelection: {
+                description:
+                  'Selected model and optional service tier, resolved from the connection at admission.',
+                type: 'object',
+                properties: {
+                  serviceTier: {
+                    type: ['string', 'null'],
+                  },
+                  connectionId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  modelId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                },
+                required: ['connectionId', 'modelId'],
               },
               LanguagePreference: {
                 description: 'Language preference: "auto" or a canonical BCP 47 locale tag.',
@@ -90438,6 +91346,18 @@ export const contracts: {
                     description: 'None or blank selects the localized built-in instructions.',
                     type: ['string', 'null'],
                   },
+                  fallbackModel: {
+                    description:
+                      'Optional native model used for predictions in external executor sessions.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ModelSelection',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -90446,6 +91366,25 @@ export const contracts: {
                   'liveSamplePercent',
                   'catchUpSamplePercent',
                 ],
+              },
+              ModelSelection: {
+                description:
+                  'Selected model and optional service tier, resolved from the connection at admission.',
+                type: 'object',
+                properties: {
+                  serviceTier: {
+                    type: ['string', 'null'],
+                  },
+                  connectionId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  modelId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                },
+                required: ['connectionId', 'modelId'],
               },
               LanguagePreference: {
                 description: 'Language preference: "auto" or a canonical BCP 47 locale tag.',
@@ -93285,6 +94224,18 @@ export const contracts: {
                     description: 'None or blank selects the localized built-in instructions.',
                     type: ['string', 'null'],
                   },
+                  fallbackModel: {
+                    description:
+                      'Optional native model used for predictions in external executor sessions.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ModelSelection',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -93294,6 +94245,25 @@ export const contracts: {
                   'catchUpSamplePercent',
                   'prompt',
                 ],
+              },
+              ModelSelection: {
+                description:
+                  'Selected model and optional service tier, resolved from the connection at admission.',
+                type: 'object',
+                properties: {
+                  serviceTier: {
+                    type: ['string', 'null'],
+                  },
+                  connectionId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  modelId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                },
+                required: ['connectionId', 'modelId'],
               },
               LanguagePreference: {
                 description: 'Language preference: "auto" or a canonical BCP 47 locale tag.',

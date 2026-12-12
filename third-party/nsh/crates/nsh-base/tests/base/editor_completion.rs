@@ -256,23 +256,7 @@ fn typed_at_end(app: &mut Headless, text: &str) {
     typed(app, text);
 }
 
-/// An input method's composition in the editor's sink: started or changed
-/// (`composing`) with `text`, or ended. The headless driver has no
-/// composition step and does not expose an input's node id, so the event
-/// goes to every node; only the sink listens to it.
-fn compose(app: &mut Headless, composing: bool, text: &str) {
-    for id in 1..4096 {
-        app.engine().control().dispatch_event(
-            id,
-            EventKind::CompositionChange,
-            EventPayload::Map(vec![
-                ("composing", PayloadValue::Bool(composing)),
-                ("text", PayloadValue::Str(text.to_owned())),
-            ]),
-        );
-    }
-    app.wait(Duration::from_millis(50)).unwrap();
-}
+use crate::{compose, composition_event};
 
 /// The sink's text changed to `text`, as platforms report it while an input
 /// method composes (the uncommitted text in it). Sent to every node, as
@@ -289,6 +273,36 @@ fn sink_text(app: &mut Headless, text: &str) {
         );
     }
     app.wait(Duration::from_millis(50)).unwrap();
+}
+
+#[test]
+fn composing_at_the_start_of_a_line_keeps_the_whole_candidate() {
+    let mut app = start(props(""));
+    typed(&mut app, "");
+    sink_text(&mut app, "阿");
+    app.press_key("left").unwrap();
+    see(&mut app, "Selected 0:0");
+    assert_eq!(app.screen().input_field_text("id:editor"), Ok(Some("")));
+    composition_event(&mut app, true, "a's'd", Some(0));
+    sink_text(&mut app, "阿斯顿");
+    compose(&mut app, false, "");
+    see(&mut app, &value("阿斯顿阿"));
+}
+
+#[test]
+fn a_partial_commit_after_moving_the_caret_does_not_duplicate_the_prefix() {
+    let mut app = start(props(""));
+    typed(&mut app, "");
+    sink_text(&mut app, "阿");
+    app.press_key("left").unwrap();
+    see(&mut app, "Selected 0:0");
+
+    composition_event(&mut app, true, "ni'hao'shi'jie", Some(1));
+    composition_event(&mut app, true, "shi'jie", Some(3));
+    sink_text(&mut app, "阿你好shi'jie");
+    sink_text(&mut app, "阿你好世界");
+    compose(&mut app, false, "");
+    see(&mut app, &value("你好世界阿"));
 }
 
 #[test]

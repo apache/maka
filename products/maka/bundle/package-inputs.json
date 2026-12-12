@@ -11,6 +11,7 @@
   "channel-wechat": "plugins/application/channel-wechat",
   "channel-telegram": "plugins/application/channel-telegram",
   "channel-feishu": "plugins/application/channel-feishu",
+  "channel-slack": "plugins/application/channel-slack",
   "screenshot": "plugins/application/screenshot",
   "symbols": "plugins/application/symbols",
   "dictation": "plugins/application/dictation",

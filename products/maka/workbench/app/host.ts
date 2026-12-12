@@ -97,6 +97,14 @@ export type FileView =
       digest: string;
       bytes: number;
     }
+  | {
+      kind: 'pdf';
+      totalBytes: number;
+      version: string;
+      mimeType: string;
+      initialChunkBase64: string;
+      initialChunkBytes: number;
+    }
   | { kind: 'absent' }
   | { kind: 'changed' }
   | { kind: 'binary'; bytes: number }
@@ -213,6 +221,10 @@ export function createHost(application: UiHost) {
   const hasExportMessageImage =
     typeof (nativeHost as unknown as { exportMessageImage?: unknown }).exportMessageImage ===
     'function';
+  const hasPdfViewerUrl =
+    typeof (nativeHost as unknown as { pdfViewerUrl?: unknown }).pdfViewerUrl === 'function';
+  const hasPdfViewerOrigin =
+    typeof (nativeHost as unknown as { pdfViewerOrigin?: unknown }).pdfViewerOrigin === 'function';
 
   // Local journal methods serialize these actual Rust DTOs. Their receipt business
   // values remain unknown and continue through the application's existing guards.
@@ -299,6 +311,12 @@ export function createHost(application: UiHost) {
             nativeHost.openWorkspaceFile(sessionId, path)
         : undefined,
     openBrowser: (target: string) => nativeHost.openBrowser(target),
+    pdfViewerUrl: hasPdfViewerUrl
+      ? () => (nativeHost as unknown as { pdfViewerUrl(): Promise<string> }).pdfViewerUrl()
+      : undefined,
+    pdfViewerOrigin: hasPdfViewerOrigin
+      ? () => (nativeHost as unknown as { pdfViewerOrigin(): Promise<string> }).pdfViewerOrigin()
+      : undefined,
     async openLink(target: string, sessionId: string) {
       const link = nativeHost.markdownLink(target);
       if (link.kind === 'attachment') {

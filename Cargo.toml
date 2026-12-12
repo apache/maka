@@ -54,6 +54,7 @@ members = [
     "platform/computer-use",
     "platform/event-log",
     "plugins/agent/acp-executor/engine",
+    "plugins/workspace/docx-preview",
     "plugins/workspace/workspace-files/engine",
     "plugins/agent/goal",
     "plugins/agent/insights",
@@ -176,6 +177,7 @@ maka-config = { path = "plugins/settings/store" }
 maka-computer-use = { path = "platform/computer-use", default-features = false }
 maka-event-log = { path = "platform/event-log" }
 maka-external-agent = { path = "plugins/agent/acp-executor/engine" }
+maka-docx-preview = { path = "plugins/workspace/docx-preview" }
 maka-fs-tools = { path = "plugins/workspace/workspace-files/engine" }
 maka-goal = { path = "plugins/agent/goal" }
 maka-decisions-api = { path = "plugins/workspace/workspace-decisions-api/engine" }

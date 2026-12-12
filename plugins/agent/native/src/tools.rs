@@ -21,7 +21,7 @@
 
 mod computer;
 pub(crate) mod image;
-mod shell;
+pub(crate) mod shell;
 pub(crate) mod title;
 mod web;
 use crate::contract::{ServiceTool, ToolConfirmation, ToolInput, ToolResult};
@@ -110,6 +110,7 @@ impl SelectedTool {
         self.selection.name == expected_name
             && self.automation_operation == Some(operation)
             && self.selection.confirmation == ToolConfirmation::Preapproved
+            && self.selection.nestable
     }
     pub(crate) fn target(&self) -> &ServiceTarget {
         &self.selection.target
@@ -273,6 +274,10 @@ impl Declarations {
 
     pub fn contains(&self, name: &str) -> bool {
         self.0.contains(name)
+    }
+
+    pub fn definition(&self, name: &str) -> Option<&ToolDefinition> {
+        self.0.definition(name)
     }
 
     pub fn definitions(&self) -> impl Iterator<Item = &ToolDefinition> {

@@ -3137,3 +3137,374 @@ pub(super) fn runs_replay_batch(
     }
     Ok(RunReplayBatch { entries, consumed })
 }
+
+pub(super) fn recent_runs_before(
+    c: &Connection,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+    before_sequence: Option<u64>,
+    limit: u32,
+) -> Result<Vec<(u64, RunId, Option<maka_agent_facts::durable::Terminal>)>, StoreError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
+        return Ok(Vec::new());
+    };
+    let through = bind_u64(cut.through_sequence)?;
+    let before = before_sequence.map(bind_u64).transpose()?;
+    let mut stmt = c.prepare_cached(
+        "SELECT h.sequence, h.run, r.terminal
+         FROM agent_session_history h INDEXED BY agent_session_history_kind
+         LEFT JOIN agent_runs r ON r.run = h.run
+         WHERE h.namespace_id = ?1
+           AND h.kind = 'run_admitted'
+           AND h.kind NOT IN ('cell', 'external_task_observed', 'external_effect')
+           AND h.sequence <= ?2
+           AND (?3 IS NULL OR h.sequence < ?3)
+         ORDER BY h.sequence DESC
+         LIMIT ?4",
+    )?;
+    let mut rows = stmt.query(params![ns_id, through, before, i64::from(limit)])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let seq = read_u64(row, 0)?;
+        let run: RunId = identity(row.get::<_, String>(1)?)?;
+        let terminal: Option<maka_agent_facts::durable::Terminal> = row
+            .get::<_, Option<String>>(2)?
+            .map(|raw| serde_json::from_str(&raw))
+            .transpose()?;
+        out.push((seq, run, terminal));
+    }
+    Ok(out)
+}
+
+fn ensure_run_in_namespace(
+    c: &Connection,
+    ns_id: crate::namespace::NamespaceId,
+    run: RunId,
+    through: i64,
+) -> Result<bool, StoreError> {
+    c.prepare_cached(
+        "SELECT 1
+         FROM agent_session_history h INDEXED BY agent_session_history_run
+         WHERE h.run = ?1
+           AND h.namespace_id = ?2
+           AND h.kind = 'run_admitted'
+           AND h.kind NOT IN ('cell', 'external_task_observed', 'external_effect')
+           AND h.sequence <= ?3
+         LIMIT 1",
+    )?
+    .query_row(params![run.to_string(), ns_id, through], |_| Ok(()))
+    .optional()
+    .map(|found| found.is_some())
+    .map_err(StoreError::from)
+}
+
+pub(super) fn run_prepared_sequences(
+    c: &Connection,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+    run: RunId,
+) -> Result<Vec<u64>, StoreError> {
+    let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
+        return Ok(Vec::new());
+    };
+    let through = bind_u64(cut.through_sequence)?;
+    let mut stmt = c.prepare_cached(
+        "SELECT h.sequence
+         FROM agent_session_history h INDEXED BY agent_session_history_run
+         WHERE h.run = ?1
+           AND h.namespace_id = ?2
+           AND h.kind IN ('step_prepared', 'external_task_prepared')
+           AND h.kind NOT IN ('cell', 'external_task_observed', 'external_effect')
+           AND h.sequence <= ?3
+         ORDER BY h.sequence ASC",
+    )?;
+    let mut rows = stmt.query(params![run.to_string(), ns_id, through])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(read_u64(row, 0)?);
+    }
+    Ok(out)
+}
+
+pub(super) fn run_last_main_model_reply(
+    c: &Connection,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+    run: RunId,
+) -> Result<Option<String>, StoreError> {
+    use maka_agent_facts::{
+        accounting::Outcome,
+        durable::{Fact, ModelAttemptId, StepId},
+        model::{ModelPart, TextKind},
+    };
+    use std::collections::{HashMap, HashSet};
+
+    let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
+        return Ok(None);
+    };
+    let through = bind_u64(cut.through_sequence)?;
+    if !ensure_run_in_namespace(c, ns_id, run, through)? {
+        return Ok(None);
+    }
+    let run_str = run.to_string();
+
+    // Resolve Main-purpose step IDs in one query so multi-step runs never incur N+1 request loads.
+    let main_steps: HashSet<StepId> = {
+        let mut stmt = c.prepare_cached(
+            "SELECT r.step
+             FROM agent_request_specs r
+             JOIN contents c ON c.id = r.content_id
+             WHERE r.run = ?1
+               AND json_extract(maka_content_text(c.payload, c.encoding), '$.accounting.purpose') = 'main'",
+        )?;
+        let mut rows = stmt.query([&run_str])?;
+        let mut steps = HashSet::new();
+        while let Some(row) = rows.next()? {
+            steps.insert(identity(row.get::<_, String>(0)?)?);
+        }
+        steps
+    };
+    if main_steps.is_empty() {
+        return Ok(None);
+    }
+
+    let mut proactive_attempts = HashSet::<ModelAttemptId>::new();
+    let mut attempt_steps = HashMap::<ModelAttemptId, StepId>::new();
+    let mut succeeded_attempts = HashSet::<ModelAttemptId>::new();
+    let mut failed_attempts = HashSet::<ModelAttemptId>::new();
+    let mut text_by_attempt: Vec<(ModelAttemptId, Vec<String>)> = Vec::new();
+    let mut index_by_attempt = HashMap::<ModelAttemptId, usize>::new();
+
+    let mut stmt = c.prepare_cached(
+        "SELECT f.schema_version, maka_content_bytes(b.payload, b.encoding), b.content_sha256
+         FROM agent_session_history h INDEXED BY agent_session_history_run
+         JOIN agent_facts f ON f.sequence = h.sequence
+         JOIN contents b ON b.id = f.body_content_id
+         WHERE h.run = ?1
+           AND h.namespace_id = ?2
+           AND h.kind IN ('model_attempt_prepared', 'proactive_summary_prepared', 'model_observed', 'model_closed', 'model_interrupted')
+           AND h.kind NOT IN ('cell', 'external_task_observed', 'external_effect')
+           AND h.sequence <= ?3
+         ORDER BY h.sequence ASC",
+    )?;
+    let mut rows = stmt.query(params![&run_str, ns_id, through])?;
+    while let Some(row) = rows.next()? {
+        let version: u32 = row.get(0)?;
+        let bytes: Vec<u8> = row.get(1)?;
+        let digest: String = row.get(2)?;
+        check_bytes(&bytes, &digest)?;
+        let recorded = decode_record(version, &bytes)?;
+        match recorded.fact {
+            Fact::ProactiveSummaryPrepared { attempt, .. } => {
+                proactive_attempts.insert(attempt);
+            }
+            Fact::ModelAttemptPrepared { attempt, step } => {
+                attempt_steps.insert(attempt, step);
+            }
+            Fact::ModelClosed {
+                attempt, outcome, ..
+            } => {
+                if outcome == Outcome::Success {
+                    succeeded_attempts.insert(attempt);
+                } else {
+                    failed_attempts.insert(attempt);
+                }
+            }
+            Fact::ModelInterrupted { attempt, .. } => {
+                failed_attempts.insert(attempt);
+            }
+            Fact::ModelObserved {
+                attempt,
+                part:
+                    ModelPart::Text {
+                        text_kind: TextKind::Text,
+                        text,
+                        ..
+                    },
+                ..
+            } => {
+                let rendered = text.chunks().collect::<String>();
+                let rendered = rendered.trim();
+                if !rendered.is_empty() {
+                    if let Some(&idx) = index_by_attempt.get(&attempt) {
+                        text_by_attempt[idx].1.push(rendered.to_owned());
+                    } else {
+                        let idx = text_by_attempt.len();
+                        index_by_attempt.insert(attempt, idx);
+                        text_by_attempt.push((attempt, vec![rendered.to_owned()]));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Keep only the final qualifying Main attempt so multi-step runs preserve their closing answer.
+    for (attempt, parts) in text_by_attempt.into_iter().rev() {
+        if proactive_attempts.contains(&attempt)
+            || (!succeeded_attempts.contains(&attempt) && failed_attempts.contains(&attempt))
+        {
+            continue;
+        }
+        if attempt_steps
+            .get(&attempt)
+            .is_some_and(|step| main_steps.contains(step))
+        {
+            return Ok(Some(parts.join("\n\n")));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn run_last_external_reply(
+    c: &Connection,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+    run: RunId,
+    max_tail_bytes: usize,
+) -> Result<Option<String>, StoreError> {
+    use maka_agent_facts::{
+        durable::{ExternalTaskId, Fact, Terminal},
+        executor,
+    };
+    use std::collections::HashSet;
+
+    const PAGE_LIMIT: i64 = 256;
+
+    let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
+        return Ok(None);
+    };
+    let through = bind_u64(cut.through_sequence)?;
+    if !ensure_run_in_namespace(c, ns_id, run, through)? {
+        return Ok(None);
+    }
+    let run_str = run.to_string();
+
+    let mut completed_tasks = HashSet::<ExternalTaskId>::new();
+    let mut failed_tasks = HashSet::<ExternalTaskId>::new();
+    let mut target_key: Option<(ExternalTaskId, String)> = None;
+    let mut reversed_chunks: Vec<String> = Vec::new();
+    let mut seen_non_ws = false;
+    let mut effective_bytes = 0usize;
+    let mut leading_ws_bytes = 0usize;
+    let mut before_revision: Option<i64> = None;
+
+    let mut stmt = c.prepare_cached(
+        "SELECT f.revision, f.schema_version, maka_content_bytes(b.payload, b.encoding), b.content_sha256
+         FROM agent_facts f
+         JOIN contents b ON b.id = f.body_content_id
+         WHERE f.run = ?1
+           AND f.sequence <= ?2
+           AND (?3 IS NULL OR f.revision < ?3)
+         ORDER BY f.revision DESC
+         LIMIT ?4",
+    )?;
+
+    'pages: loop {
+        let mut rows = stmt.query(params![&run_str, through, before_revision, PAGE_LIMIT])?;
+        let mut count = 0i64;
+        let mut last_rev = None;
+        while let Some(row) = rows.next()? {
+            count += 1;
+            let rev: i64 = row.get(0)?;
+            last_rev = Some(rev);
+            let version: u32 = row.get(1)?;
+            let bytes: Vec<u8> = row.get(2)?;
+            let digest: String = row.get(3)?;
+            check_bytes(&bytes, &digest)?;
+            let recorded = decode_record(version, &bytes)?;
+            match recorded.fact {
+                Fact::ExternalTaskClosed {
+                    task,
+                    outcome,
+                    final_message,
+                    ..
+                } => {
+                    if outcome == Terminal::Completed {
+                        completed_tasks.insert(task);
+                        if target_key.is_none()
+                            && let Some(final_msg) = final_message
+                        {
+                            target_key = Some((task, final_msg.message_id));
+                        }
+                    } else {
+                        failed_tasks.insert(task);
+                    }
+                }
+                Fact::ExternalTaskObserved {
+                    task,
+                    output: executor::Output::OutputDelta { message_id, text },
+                    ..
+                } => {
+                    if failed_tasks.contains(&task)
+                        || (!completed_tasks.is_empty() && !completed_tasks.contains(&task))
+                    {
+                        continue;
+                    }
+                    let matches_target = match &target_key {
+                        Some((target_task, target_msg)) => {
+                            *target_task == task && *target_msg == message_id
+                        }
+                        None => {
+                            if text.trim().is_empty() {
+                                false
+                            } else {
+                                target_key = Some((task, message_id));
+                                true
+                            }
+                        }
+                    };
+                    if !matches_target {
+                        continue;
+                    }
+                    if seen_non_ws {
+                        let trimmed_start = text.trim_start();
+                        if trimmed_start.is_empty() {
+                            leading_ws_bytes = leading_ws_bytes.saturating_add(text.len());
+                        } else {
+                            let lead = text.len() - trimmed_start.len();
+                            effective_bytes = effective_bytes
+                                .saturating_add(leading_ws_bytes)
+                                .saturating_add(trimmed_start.len());
+                            leading_ws_bytes = lead;
+                        }
+                    } else {
+                        let trimmed_end = text.trim_end();
+                        if !trimmed_end.is_empty() {
+                            seen_non_ws = true;
+                            let trimmed_both = trimmed_end.trim_start();
+                            effective_bytes = trimmed_both.len();
+                            leading_ws_bytes = trimmed_end.len() - trimmed_both.len();
+                        }
+                    }
+                    reversed_chunks.push(text);
+                    if max_tail_bytes > 0 && effective_bytes > max_tail_bytes {
+                        break 'pages;
+                    }
+                }
+                Fact::ExternalTaskAdmitted { task } | Fact::ExternalTaskPrepared { task, .. }
+                    if target_key.as_ref().is_some_and(|(t, _)| *t == task)
+                        && !reversed_chunks.is_empty() =>
+                {
+                    break 'pages;
+                }
+                _ => {}
+            }
+        }
+        if count < PAGE_LIMIT {
+            break;
+        }
+        before_revision = last_rev;
+    }
+
+    if reversed_chunks.is_empty() {
+        return Ok(None);
+    }
+    reversed_chunks.reverse();
+    let joined = reversed_chunks.concat();
+    let trimmed = joined.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+}

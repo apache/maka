@@ -254,7 +254,8 @@ fn service_tool(name: &str, method: &str) -> Value {
 pub(crate) struct Boundary {
     services: NativeServices,
     host: Arc<Host>,
-    root: Arc<RootOwner>,
+    store: Option<Arc<RootStore>>,
+    pub(crate) root: Arc<RootOwner>,
     revision: u64,
     access: String,
     bot: bool,
@@ -282,6 +283,13 @@ impl Boundary {
 
     pub(crate) async fn open_with_external(mock: MockAiServer, external: Option<Value>) -> Self {
         Self::open_full(mock, false, "danger_full_access", None, external).await
+    }
+
+    pub(crate) async fn open_bot_with_external(
+        mock: MockAiServer,
+        external: Option<Value>,
+    ) -> Self {
+        Self::open_full(mock, true, "danger_full_access", None, external).await
     }
 
     async fn open_full(
@@ -413,11 +421,12 @@ impl Boundary {
         ));
 
         let deployment = Uuid::new_v4();
-        let (host, services) =
+        let (host, services, store) =
             Self::activate(root.clone(), deployment, 0, access, bot, external).await;
         Self {
             services,
             host,
+            store: Some(store),
             root,
             revision: 1,
             access: access.into(),
@@ -438,7 +447,7 @@ impl Boundary {
         access: &str,
         bot: bool,
         external: Option<Value>,
-    ) -> (Arc<Host>, NativeServices) {
+    ) -> (Arc<Host>, NativeServices, Arc<RootStore>) {
         let mut migrations = ROOT_MIGRATIONS.to_vec();
         migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
         let store = Arc::new(
@@ -571,6 +580,7 @@ impl Boundary {
                             "create", "sessionCreate", "openBot", "send", "work", "observe",
                             "queue", "editQueue", "pendingInteractions",
                             "interaction", "respond", "execution", "continueRun",
+                            "predictNextMessage", "changeMemory", "compact",
                             "quickToolsConnect", "quickToolsSync", "quickToolsApplyResult"
                         ],
                         "recovery": false
@@ -590,7 +600,7 @@ impl Boundary {
                 .expect("select launch");
         }
         let host = Host::open_with_options(
-            store,
+            store.clone(),
             deployment,
             native,
             None,
@@ -602,12 +612,17 @@ impl Boundary {
         )
         .await
         .expect("open host");
-        (host, rx.await.expect("gateway services"))
+        (host, rx.await.expect("gateway services"), store)
+    }
+
+    pub(crate) fn root_store(&self) -> Arc<RootStore> {
+        self.store.as_ref().expect("active root store").clone()
     }
 
     pub(crate) async fn reactivate_external(&mut self, external: Option<Value>) {
+        self.store = None;
         self.host.shutdown().await.expect("shutdown prior host");
-        let (host, services) = Self::activate(
+        let (host, services, store) = Self::activate(
             self.root.clone(),
             self.deployment,
             self.revision,
@@ -619,6 +634,7 @@ impl Boundary {
         self.revision += 1;
         self.host = host;
         self.services = services;
+        self.store = Some(store);
     }
 
     pub(crate) fn request(&self) -> NativeRequest {

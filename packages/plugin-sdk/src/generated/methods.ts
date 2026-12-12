@@ -1512,6 +1512,75 @@ export type AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceConsistency =
   | 'unverified';
 export type AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceWarning =
   'external_writers_not_fenced';
+/**
+ * A workspace file, Host-local external file, or session attachment selected for read-only preview.
+ */
+export type AgentPreviewSpreadsheetInput_AgentFileReadTarget =
+  | AgentPreviewSpreadsheetInput_WorkspacePath
+  | {
+      absolute: string;
+    }
+  | {
+      attachment: AgentPreviewSpreadsheetInput_AgentAttachmentImageSource;
+    };
+export type AgentPreviewSpreadsheetInput_AgentAttachmentImageSource =
+  | {
+      kind: 'artifact';
+      id: string;
+    }
+  | {
+      kind: 'room';
+      messageId: string;
+      attachmentIndex: number;
+    }
+  | {
+      kind: 'uploaded';
+      id: string;
+    }
+  | {
+      kind: 'history';
+      through: number;
+      position: AgentPreviewSpreadsheetInput_HistoryRowAddress;
+      attachmentIndex: number;
+    };
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type AgentPreviewSpreadsheetInput_HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: AgentPreviewSpreadsheetInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: AgentPreviewSpreadsheetInput_RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: AgentPreviewSpreadsheetInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: AgentPreviewSpreadsheetInput_RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type AgentPreviewSpreadsheetInput_FactId = string;
+export type AgentPreviewSpreadsheetInput_RunId = string;
+export type AgentPreviewSpreadsheetOutput_AgentSpreadsheetInvalidReason =
+  | 'corrupted'
+  | 'password_protected'
+  | 'unsafe_archive'
+  | 'unsupported_format';
+export type AgentPreviewSpreadsheetOutput_AgentFileKind =
+  | 'file'
+  | 'directory'
+  | 'symlink'
+  | 'other';
 export type AgentPublishCheckpointInput_AgentCheckpointWorkspaceConsistency =
   | 'caller_confirmed_quiescent'
   | 'unverified';
@@ -1630,6 +1699,74 @@ export type AgentQuickToolsSyncInput_ScreenshotInkColor =
   | '#FFFFFF'
   | '#1C1C1E';
 export type AgentQuickToolsSyncInput_ScreenshotInkSize = 'small' | 'medium' | 'large';
+/**
+ * A workspace file, Host-local external file, or session attachment selected for read-only preview.
+ */
+export type AgentReadDocxPreviewInput_AgentFileReadTarget =
+  | AgentReadDocxPreviewInput_WorkspacePath
+  | {
+      absolute: string;
+    }
+  | {
+      attachment: AgentReadDocxPreviewInput_AgentAttachmentImageSource;
+    };
+export type AgentReadDocxPreviewInput_AgentAttachmentImageSource =
+  | {
+      kind: 'artifact';
+      id: string;
+    }
+  | {
+      kind: 'room';
+      messageId: string;
+      attachmentIndex: number;
+    }
+  | {
+      kind: 'uploaded';
+      id: string;
+    }
+  | {
+      kind: 'history';
+      through: number;
+      position: AgentReadDocxPreviewInput_HistoryRowAddress;
+      attachmentIndex: number;
+    };
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type AgentReadDocxPreviewInput_HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: AgentReadDocxPreviewInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: AgentReadDocxPreviewInput_RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: AgentReadDocxPreviewInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: AgentReadDocxPreviewInput_RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type AgentReadDocxPreviewInput_FactId = string;
+export type AgentReadDocxPreviewInput_RunId = string;
+export type AgentReadDocxPreviewOutput_AgentFileKind = 'file' | 'directory' | 'symlink' | 'other';
+/**
+ * Reason a `.docx` archive could not be extracted for preview.
+ */
+export type AgentReadDocxPreviewOutput_AgentDocxInvalidReason =
+  | 'corrupt_archive'
+  | 'missing_document'
+  | 'malformed_xml'
+  | 'xml_too_large';
 /**
  * A workspace file, Host-local external file, or session attachment selected for read-only preview.
  */
@@ -5705,6 +5842,67 @@ export interface ServiceMethods {
         sessions: AgentPreviewHistoryCheckpointOutput_AgentHistoryCheckpointSession[];
       };
     };
+    previewSpreadsheet: {
+      mode: 'query';
+      /**
+       * One bounded spreadsheet preview page (.xlsx / .xlsm / .xls / .xlsb / .ods).
+       * A version is a consistency precondition, never read authority.
+       */
+      input: {
+        sessionId: string;
+        path: AgentPreviewSpreadsheetInput_AgentFileReadTarget;
+        sheet?: string | null;
+        rowOffset?: number;
+        rowLimit?: number;
+        expectedVersion?: string | null;
+      };
+      /**
+       * Result of a bounded spreadsheet preview query.
+       */
+      output:
+        | {
+            kind: 'ready';
+            version: string;
+            fileBytes: number;
+            sheets: string[];
+            totalSheets: number;
+            sheetsTruncated: boolean;
+            activeSheet: string;
+            activeSheetIndex: number;
+            headers: string[];
+            rows: string[][];
+            rowOffset: number;
+            totalRows: number;
+            totalCols: number;
+            rowsTruncated: boolean;
+            colsTruncated: boolean;
+            omittedRows: number;
+            omittedCols: number;
+            cellsTruncated: boolean;
+          }
+        | {
+            kind: 'version_mismatch';
+            currentVersion: string;
+            totalBytes: number;
+          }
+        | {
+            kind: 'too_large';
+            bytes: number;
+            maxBytes: number;
+          }
+        | {
+            kind: 'invalid';
+            reason: AgentPreviewSpreadsheetOutput_AgentSpreadsheetInvalidReason;
+            bytes: number;
+          }
+        | {
+            kind: 'absent';
+          }
+        | {
+            kind: 'unsupported';
+            fileKind: AgentPreviewSpreadsheetOutput_AgentFileKind;
+          };
+    };
     project: {
       mode: 'mutation';
       input: Runtime.AgentProjectChange;
@@ -5829,6 +6027,50 @@ export interface ServiceMethods {
         accepted: boolean;
         revision: number;
       };
+    };
+    readDocxPreview: {
+      mode: 'query';
+      /**
+       * One bounded read-only OOXML (`.docx`) preview extraction request.
+       */
+      input: {
+        sessionId: string;
+        path: AgentReadDocxPreviewInput_AgentFileReadTarget;
+      };
+      /**
+       * Extracted Markdown and metadata from an authorized `.docx` file.
+       */
+      output:
+        | {
+            kind: 'ready';
+            version: string;
+            bytes: number;
+            markdown: string;
+            title?: string | null;
+            author?: string | null;
+            paragraphCount: number;
+            wordCount: number;
+            truncated: boolean;
+          }
+        | {
+            kind: 'absent';
+          }
+        | {
+            kind: 'changed';
+          }
+        | {
+            kind: 'unsupported';
+            fileKind: AgentReadDocxPreviewOutput_AgentFileKind;
+          }
+        | {
+            kind: 'encrypted';
+            bytes: number;
+          }
+        | {
+            kind: 'invalid';
+            bytes: number;
+            reason: AgentReadDocxPreviewOutput_AgentDocxInvalidReason;
+          };
     };
     readFile: {
       mode: 'subscription';
@@ -9658,6 +9900,9 @@ export interface AgentPreviewHistoryCheckpointOutput_AgentHistoryCheckpointSessi
   id: string;
   revision: number;
 }
+export interface AgentPreviewSpreadsheetInput_WorkspacePath {
+  bytesBase64: string;
+}
 /**
  * Displayed only to the user. Credentials are omitted, but their values remain
  * part of the revision that is explicitly confirmed.
@@ -9783,6 +10028,9 @@ export interface AgentQuickToolsSyncInput_QuickToolCommandInfo {
   key: string;
   title: string;
   keywords?: string[];
+}
+export interface AgentReadDocxPreviewInput_WorkspacePath {
+  bytesBase64: string;
 }
 export interface AgentReadFileInput_WorkspacePath {
   bytesBase64: string;
@@ -10830,6 +11078,19 @@ export interface SettingsAssistantPreferencesOutput_MessagePredictionSettings {
    * None or blank selects the localized built-in instructions.
    */
   prompt: string | null;
+  /**
+   * Optional native model used for predictions in external executor sessions.
+   */
+  fallbackModel?: SettingsAssistantPreferencesOutput_ModelSelection | null;
+}
+/**
+ * Selected model and optional service tier, resolved from the connection at admission.
+ */
+export interface SettingsAssistantPreferencesOutput_ModelSelection {
+  serviceTier?: string | null;
+  connectionId: string;
+  modelId: string;
+  [k: string]: unknown | undefined;
 }
 export interface SettingsAssistantPreferencesOutput_MemoryPolicy {
   enabled: boolean;
@@ -11313,6 +11574,19 @@ export interface SettingsWatchAssistantPreferencesOutput_MessagePredictionSettin
    * None or blank selects the localized built-in instructions.
    */
   prompt: string | null;
+  /**
+   * Optional native model used for predictions in external executor sessions.
+   */
+  fallbackModel?: SettingsWatchAssistantPreferencesOutput_ModelSelection | null;
+}
+/**
+ * Selected model and optional service tier, resolved from the connection at admission.
+ */
+export interface SettingsWatchAssistantPreferencesOutput_ModelSelection {
+  serviceTier?: string | null;
+  connectionId: string;
+  modelId: string;
+  [k: string]: unknown | undefined;
 }
 export interface SettingsWatchAssistantPreferencesOutput_MemoryPolicy {
   enabled: boolean;

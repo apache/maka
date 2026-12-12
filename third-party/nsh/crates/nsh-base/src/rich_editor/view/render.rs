@@ -2795,8 +2795,10 @@ fn sink(rv: Rv) -> impl IntoElement {
         .on_selection_change(move |selection: &nsh_core::element::Selection| {
             moved.sink_selection(selection)
         })
-        .on_composition_change(move |c: &Composition| {
-            composition.composition_changed(c.composing, &c.text)
+        .on(EventKind::CompositionChange, move |p: &EventPayload| {
+            if let Some((composing, text, start)) = crate::sink_text::sink_composition(p) {
+                composition.composition_changed(composing, text, start);
+            }
         })
         // With where the edit goes, when the platform says (iOS).
         .on(EventKind::KeyPress, move |p: &EventPayload| {
