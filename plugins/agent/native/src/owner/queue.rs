@@ -1182,11 +1182,11 @@ impl Owner {
                 false
             };
             if admitted {
-                let (cleanup, retry_ready) = owner
+                let (cleanup, probe_authority) = owner
                     .clone()
                     .drive_local(claim, activity, target, revision, token)
                     .await;
-                owner.physical_availability_changed_after(retry_ready);
+                owner.physical_availability_changed_after(probe_authority);
                 return cleanup;
             }
             let mut state = owner.runs.state().await;
@@ -1233,36 +1233,58 @@ impl Owner {
     ) -> (OperationCleanup, bool) {
         let mut activity = Some(activity);
         let run = claim.run();
-        let initial = async {
-            let root = self
-                .store
-                .owned_root()
-                .map_err(|error| ("root_source_read_failed", RunError::from(error)))?;
-            let view = self
-                .durable
-                .frontier(run)
-                .await
-                .map_err(|error| ("run_frontier_read_failed", RunError::from(error)))?;
-            Ok::<_, (&'static str, RunError)>((root, view))
-        }
-        .await;
-        let (root, view) = match initial {
-            Ok(current) => current,
-            Err((stage, error)) => {
-                tracing::error!(%run, %error, stage, "Agent Run capability probe could not start");
-                drop(activity.take());
-                let mut runs = self.runs.state().await;
-                if runs
-                    .preparing
-                    .get(&session)
-                    .is_some_and(|preparing| preparing.run == run)
-                {
-                    runs.preparing.remove(&session);
+        let mut probe_retries = 0;
+        let root = match self.store.owned_root() {
+            Ok(root) => root,
+            Err(error) => {
+                return self
+                    .abandon_local_probe(
+                        &claim,
+                        activity,
+                        &session,
+                        scheduled_revision,
+                        "root_source_read_failed",
+                        RunError::from(error),
+                    )
+                    .await;
+            }
+        };
+        let view = loop {
+            match self.durable.frontier(run).await {
+                Ok(view) => break view,
+                Err(error) => {
+                    let error = RunError::from(error);
+                    let transient = transient_driver_error(&error);
+                    if transient && probe_retries < DRIVER_RETRY_DELAYS.len() {
+                        tracing::debug!(
+                            %run,
+                            %error,
+                            stage = "run_frontier_read_failed",
+                            retry = probe_retries + 1,
+                            "Agent Run capability probe will retry"
+                        );
+                        let retirement = claim.retirement();
+                        let cancelled = tokio::select! {
+                            biased;
+                            _ = retirement.cancelled() => true,
+                            _ = tokio::time::sleep(DRIVER_RETRY_DELAYS[probe_retries]) => false,
+                        };
+                        probe_retries += 1;
+                        if !cancelled {
+                            continue;
+                        }
+                    }
+                    return self
+                        .abandon_local_probe(
+                            &claim,
+                            activity,
+                            &session,
+                            scheduled_revision,
+                            "run_frontier_read_failed",
+                            error,
+                        )
+                        .await;
                 }
-                runs.failed_frontiers
-                    .insert(session, (run, scheduled_revision));
-                drop(runs);
-                return (OperationCleanup::Confirmed, false);
             }
         };
         let mut sources = root.capability_changes();
@@ -1437,6 +1459,113 @@ impl Owner {
         drop(root);
         (cleanup, retry)
     }
+
+    async fn abandon_local_probe(
+        &self,
+        claim: &maka_agent_state::DriverClaim,
+        activity: Option<super::cleanup_driver::DriverActivity>,
+        session: &str,
+        scheduled_revision: u64,
+        stage: &'static str,
+        error: RunError,
+    ) -> (OperationCleanup, bool) {
+        let run = claim.run();
+        let cancelled = self.stop.is_cancelled() || claim.retirement().is_cancelled();
+        let mut probe_authority = false;
+        let mut pin = false;
+        if cancelled {
+            tracing::info!(%run, %error, stage, "Agent Run capability probe was cancelled");
+            pin = true;
+        } else if !fails_run(&error) {
+            tracing::error!(
+                %run,
+                %error,
+                stage,
+                "Agent Run capability probe failure could not be terminalized"
+            );
+            pin = true;
+        } else {
+            let diagnostic = format!("Maka could not continue this turn: {error}");
+            let mut recorded = false;
+            let mut failure = None;
+            let mut attempts = 0;
+            loop {
+                match Engine::new(self.durable.clone())
+                    .fail_after_driver_error(claim, diagnostic.clone(), UnixMillis(now() as i64))
+                    .await
+                {
+                    Ok(_) => {
+                        recorded = true;
+                        break;
+                    }
+                    Err(current)
+                        if transient_driver_error(&current)
+                            && attempts < DRIVER_RETRY_DELAYS.len() =>
+                    {
+                        let retirement = claim.retirement();
+                        let interrupted = tokio::select! {
+                            biased;
+                            _ = retirement.cancelled() => true,
+                            _ = tokio::time::sleep(DRIVER_RETRY_DELAYS[attempts]) => false,
+                        };
+                        if interrupted {
+                            break;
+                        }
+                        attempts += 1;
+                    }
+                    Err(current) => {
+                        let transient = transient_driver_error(&current);
+                        failure = Some((current, transient));
+                        break;
+                    }
+                }
+            }
+            if recorded {
+                tracing::error!(%run, %error, stage, "Agent Run reached a terminal state after a capability probe error");
+            } else if let Some((failure, transient)) = failure {
+                if transient && transient_driver_error(&error) {
+                    tracing::warn!(
+                        %run,
+                        %error,
+                        %failure,
+                        stage,
+                        "Agent Run failure could not be recorded; the scheduler will retry"
+                    );
+                    probe_authority = true;
+                } else if transient {
+                    tracing::error!(
+                        %run,
+                        %error,
+                        %failure,
+                        stage,
+                        "Agent Run failure could not be recorded after a non-transient probe error"
+                    );
+                    pin = true;
+                } else {
+                    tracing::error!(%run, %error, %failure, stage, "Agent Run failure could not be recorded");
+                    pin = true;
+                }
+            } else {
+                pin = true;
+            }
+        }
+        drop(activity);
+        let mut runs = self.runs.state().await;
+        if runs
+            .preparing
+            .get(session)
+            .is_some_and(|preparing| preparing.run == run)
+        {
+            runs.preparing.remove(session);
+        }
+        if pin {
+            runs.failed_frontiers
+                .insert(session.to_owned(), (run, scheduled_revision));
+        }
+        drop(runs);
+        (OperationCleanup::Confirmed, probe_authority)
+    }
+
     pub(super) async fn finish_local_probe(
         &self,
         run: RunId,
