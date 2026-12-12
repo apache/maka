@@ -87,6 +87,8 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   text, and restores the prior audio session configuration after recording.
   Session-scoped AVFAudio observers end capture on interruptions, hardware route
   changes or engine reconfiguration; teardown runs off the notification queue.
+  The iOS multiline Input accepts an `appendParagraph` native command to insert
+  at UIKit’s live document end without relying on a selection from a JS snapshot.
 - **iOS accessibility:** Input labels and identifiers belong to the UIKit editor, not its decoration container, and survive an editor swap. A Sheet grabber can style its visible decoration independently of its touch and accessibility frame.
 
 - **Picker uploads:** `JsHost::blob_bytes` shares bytes from a live object URL

@@ -2343,6 +2343,14 @@ impl Mounter {
                 && let Some(component) = host.component.as_mut()
             {
                 component.command(name, args);
+            } else if name.as_ref() == "appendParagraph"
+                && let Some(Slot {
+                    native: Native::Input(input),
+                    ..
+                }) = self.slot(id)
+                && let Some(text) = args.as_str()
+            {
+                input.append_paragraph(text);
             }
             return;
         }

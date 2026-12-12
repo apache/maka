@@ -449,7 +449,9 @@ fn speech_error(domain: &str, code: isize, stopping: bool) -> Option<SpeechError
     match (domain, code) {
         // Nothing was said (1110), or not enough to recognize (203).
         ("kAFAssistantErrorDomain", 1110 | 203) => Some(SpeechError::NoSpeech),
-        // The request was cancelled: by a stop or an abort.
+        // On iOS our own abort already detached the session. A cancellation
+        // that reaches us is a failure, never a final transcript.
+        #[cfg(not(target_os = "ios"))]
         ("kAFAssistantErrorDomain", 216 | 209 | 301) | ("kLSRErrorDomain", 301) => None,
         // Siri and Dictation are off, or the user turned them off.
         ("kAFAssistantErrorDomain", 1700) | ("kLSRErrorDomain", 201) => {
@@ -661,7 +663,22 @@ mod tests {
             error("kAFAssistantErrorDomain", 1110),
             Some(SpeechError::NoSpeech)
         );
+        #[cfg(not(target_os = "ios"))]
         assert_eq!(error("kAFAssistantErrorDomain", 216), None);
+        #[cfg(target_os = "ios")]
+        for (domain, code) in [
+            ("kAFAssistantErrorDomain", 216),
+            ("kAFAssistantErrorDomain", 209),
+            ("kAFAssistantErrorDomain", 301),
+            ("kLSRErrorDomain", 301),
+        ] {
+            for stopping in [false, true] {
+                assert_eq!(
+                    speech_error(domain, code, stopping),
+                    Some(SpeechError::Failed)
+                );
+            }
+        }
         assert_eq!(error("kLSRErrorDomain", 201), Some(SpeechError::NotAllowed));
         assert_eq!(error("NSURLErrorDomain", -1009), Some(SpeechError::Network));
         assert_eq!(error("SomeDomain", 1), Some(SpeechError::Failed));

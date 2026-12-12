@@ -20,6 +20,13 @@
 /// <reference path="./speech.d.ts" />
 
 import 'maka/host';
+import 'nsh';
+
+declare module 'nsh' {
+  interface InputRef {
+    command(name: 'appendParagraph', text: string): void;
+  }
+}
 
 declare module 'maka/host' {
   export const iosAttachments: {

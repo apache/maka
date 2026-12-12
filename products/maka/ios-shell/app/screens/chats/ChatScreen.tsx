@@ -812,12 +812,10 @@ export function ChatScreen(
   const generation = computed(() => activeHostInfo(rootId)?.generation);
   const dictation = createDictation(
     () =>
-      props.active() && !sideDraft && !ctrl.isRoom() && !composing() && !ctrl.sending()
-        ? generation()
-        : undefined,
+      props.active() && !sideDraft && !ctrl.isRoom() && !ctrl.sending() ? generation() : undefined,
     (text) => {
-      const draft = composerText();
-      editComposer(draft + (draft && !/\s$/.test(draft) ? '\n' : '') + text);
+      inputRef?.commitComposition();
+      inputRef?.command('appendParagraph', text);
     },
     showToast,
   );

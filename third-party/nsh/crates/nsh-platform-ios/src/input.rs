@@ -1911,6 +1911,36 @@ impl Input {
         &self.container
     }
 
+    /// A single UIKit edit against the live document, independent of the
+    /// selection and any value still in flight between UIKit and JS.
+    pub(crate) fn append_paragraph(&self, text: &str) {
+        let Editor::Area { view, .. } = &self.editor else {
+            return;
+        };
+        if !self.config.as_ref().is_some_and(|c| c.editable) {
+            return;
+        }
+        let current = view.text();
+        let length = current.length();
+        // SAFETY: the final UTF-16 unit is in bounds. A trailing surrogate
+        // cannot be whitespace. UITextView implements UITextInput.
+        unsafe {
+            let separate = length > 0
+                && !char::from_u32(current.characterAtIndex(length - 1).into())
+                    .is_some_and(char::is_whitespace);
+            let addition = if separate {
+                NSString::from_str(&format!("\n{text}"))
+            } else {
+                NSString::from_str(text)
+            };
+            let addition = clipped_paste(view, NSRange::new(length, 0), addition);
+            let end: Retained<AnyObject> = msg_send![&**view, endOfDocument];
+            let range: Retained<AnyObject> =
+                msg_send![&**view, textRangeFromPosition: &*end, toPosition: &*end];
+            let _: () = msg_send![&**view, replaceRange: &*range, withText: &*addition];
+        }
+    }
+
     /// Applies an app-accepted paste through UITextInput's selected range.
     pub(crate) fn insert_text(&self, text: &str) {
         let view = self.editor_view();
