@@ -66,7 +66,6 @@ import {
   type HistoryRowAddress,
 } from '../../bridge';
 import { approvalFeedback } from '../../ui/ApprovalCard';
-import { ConnectionProgress } from '../../ui/ConnectionProgress';
 import { TranscriptSkeleton } from '../../ui/Skeleton';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
 import { QuestionForm } from '../../ui/QuestionForm';
@@ -103,6 +102,7 @@ import {
   hostById,
   hostConnectionProgress,
   hostStatusKind,
+  hostStatusText,
   isHostConnected,
   openChatLink,
   savedHosts,
@@ -136,7 +136,6 @@ import {
 } from '../../state/attachments';
 import { AttachmentPreviewModal } from './AttachmentPreviewModal';
 import {
-  AttachmentMenuGlyph,
   AttachmentStrip,
   HistoryAttachments,
   type OnAttachmentPreview,
@@ -162,7 +161,7 @@ import { CommandSheet } from './CommandSheet';
 import { DraftQuoteStrip, HistoryQuotes, MessageBody, ReplyActions } from './ChatQuotes';
 import { ChatSheet } from './ChatSheet';
 import { ChatContextLabel, GoalContinuation, GoalSheet } from './GoalSheet';
-import { createDictation, DictationButton, DictationRow } from './Dictation';
+import { createDictation, DictationStatus } from './Dictation';
 import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
@@ -805,7 +804,7 @@ export function ChatScreen(
   );
   const isRunning = () => ctrl.runTarget() !== null;
   const hostOnline = () => isHostConnected(rootId);
-  const connectionProgress = () => hostConnectionProgress(rootId);
+  const canReconnect = () => !hostOnline() && !hostConnectionProgress(rootId);
   const draft = () => getDraft(rootId, sessionId);
   const quotes = () => (sideDraft ? sideDraft.quotes() : draft().quotes);
   const links = () => (sideDraft ? [] : draft().links);
@@ -905,6 +904,7 @@ export function ChatScreen(
   ) => {
     if (
       !props.active() ||
+      !hostOnline() ||
       composing() ||
       dictation.active() ||
       (sideDraft ? !sideDraft.canSend() : !ctrl.canDeliver())
@@ -952,7 +952,7 @@ export function ChatScreen(
         id: 'queue:' + id,
         label: tr('Add to queue'),
         icon: 'text.append',
-        disabled: !ctrl.canDeliver() || composing(),
+        disabled: !ctrl.canDeliver() || composing() || dictation.active(),
       },
       stop: {
         id: 'stop:' + id,
@@ -1220,7 +1220,6 @@ export function ChatScreen(
     () =>
       availableHeight() <
       228 +
-        (dictation.active() ? 50 : 0) +
         (attachmentCount() ? attachmentStripReserve() : 0) +
         (hasReferences() ? (canAskFromTray() ? 148 : 104) : 0) +
         // Reserve the expanded dock too, so opening it cannot change the mode.
@@ -1955,7 +1954,7 @@ export function ChatScreen(
     });
     const bottomGap = () => (compact() ? 6 : 8);
     const composerInputHeight = () => Math.max(30, type.body.lineHeight * fontScale() + 8);
-    const composerMinHeight = () => Math.max(48, composerInputHeight() + 10);
+    const composerMinHeight = () => Math.max(48, composerInputHeight() + 12);
     const composerHeight = () => {
       const measured = composerLayout();
       if (measured?.compact === compact()) return measured.height;
@@ -1964,36 +1963,69 @@ export function ChatScreen(
     // List keeps a gap even before its empty footer slot. Reuse that space on short pages.
     const tailGap = () =>
       compact() && !hasLivePreview() && !inlineInteractions().length ? 4 - transcriptGap : 8;
-    const composerItems = (): MenuButtonItem[] => {
-      const items = attachments ? attachmentPickerItems(!attachments.canPick()) : [];
-      if (hasChatSettings())
-        items.push({
-          id: 'templates',
-          label: tr('Prompt templates'),
-          icon: 'text.badge.plus',
-          disabled: pickerBlocked('templates'),
-        });
-      if (!compact()) return items;
-      return [
-        ...items,
-        ...(attachmentCount()
-          ? [
-              {
-                id: 'attachments',
-                label: attachmentLabel(),
-                icon: attachmentFailed() ? 'exclamationmark.triangle' : 'paperclip',
-              },
-            ]
-          : []),
-        ...(hasReferences() ? [{ id: 'quotes', label: tr('Quote'), icon: 'quote.bubble' }] : []),
-        ...(hasPendingDock() && !inlineDock()
-          ? [{ id: 'pending', label: pendingDockLabel(), icon: 'tray' }]
-          : []),
-        ...(showLatest()
-          ? [{ id: 'latest', label: tr('Scroll to latest'), icon: 'arrow.down' }]
-          : []),
-      ];
-    };
+    const leadingButton = () =>
+      ({
+        ...glassSurfaceStyle(22, { interactive: true }),
+        width: 44,
+        height: 44,
+        marginBottom: 2,
+        alignItems: 'center',
+        justifyContent: 'center',
+      }) as const;
+    const composerItems = (): MenuButtonItem[] => [
+      ...(canReconnect()
+        ? [{ id: 'reconnect', label: tr('Reconnect'), icon: 'arrow.clockwise' }]
+        : []),
+      ...(attachments ? attachmentPickerItems(!attachments.canPick()) : []),
+      ...(hasChatSettings()
+        ? [
+            {
+              id: 'templates',
+              label: tr('Prompt templates'),
+              icon: 'text.badge.plus',
+              disabled: pickerBlocked('templates'),
+            },
+          ]
+        : []),
+      ...(!sideDraft && !ctrl.isRoom()
+        ? [
+            ...(primaryAction().kind !== 'dictate'
+              ? [
+                  {
+                    id: 'dictate',
+                    label: tr('Dictate message'),
+                    icon: 'mic',
+                    disabled: !hostOnline() || composing() || ctrl.sending(),
+                  },
+                ]
+              : []),
+            {
+              id: 'commands',
+              label: tr('Commands'),
+              icon: 'command',
+              disabled: !hostOnline() || pickerBlocked('commands'),
+            },
+          ]
+        : []),
+      ...(compact() && attachmentCount()
+        ? [
+            {
+              id: 'attachments',
+              label: attachmentLabel(),
+              icon: attachmentFailed() ? 'exclamationmark.triangle' : 'paperclip',
+            },
+          ]
+        : []),
+      ...(compact() && hasReferences()
+        ? [{ id: 'quotes', label: tr('Quote'), icon: 'quote.bubble' }]
+        : []),
+      ...(hasPendingDock() && !inlineDock()
+        ? [{ id: 'pending', label: pendingDockLabel(), icon: 'tray' }]
+        : []),
+      ...(compact() && showLatest()
+        ? [{ id: 'latest', label: tr('Scroll to latest'), icon: 'arrow.down' }]
+        : []),
+    ];
     const quoteStrip = () => (
       <DraftQuoteStrip
         quotes={quotes()}
@@ -2019,8 +2051,10 @@ export function ChatScreen(
       />
     );
 
-    const primaryAction = () => {
+    const primaryAction = computed(() => {
       const run = ctrl.runTarget();
+      if (dictation.active())
+        return { kind: 'finish', enabled: dictation.recording()?.phase === 'listening' } as const;
       const stopping = ctrl.stoppingTarget();
       if (stopping) return { kind: 'stopping', run } as const;
       if (ctrl.continueRequestBusy()) return { kind: 'continuing' } as const;
@@ -2029,13 +2063,14 @@ export function ChatScreen(
         if (run) return { kind: 'stop', run } as const;
         const resume = ctrl.continuationReady();
         if (resume) return { kind: 'resume', resume } as const;
+        if (!ctrl.isRoom()) return { kind: 'dictate' } as const;
       }
       return {
         kind: 'send',
         run,
-        enabled: ctrl.canDeliver() && !composing() && !dictation.active(),
+        enabled: ctrl.canDeliver() && !composing(),
       } as const;
-    };
+    });
     const actionKey = computed(() => {
       const action = primaryAction();
       const identity =
@@ -2049,7 +2084,7 @@ export function ChatScreen(
         props.active(),
         action.kind,
         identity,
-        action.kind === 'send' && action.enabled,
+        'enabled' in action && action.enabled,
       ]);
     });
     let revision = 0;
@@ -2065,6 +2100,12 @@ export function ChatScreen(
         return;
       const action = primaryAction();
       switch (action.kind) {
+        case 'dictate':
+          dictation.start();
+          break;
+        case 'finish':
+          if (action.enabled) dictation.finish();
+          break;
         case 'send':
           if (action.enabled) send('steer', action.run ?? undefined);
           break;
@@ -2078,6 +2119,10 @@ export function ChatScreen(
     };
     const glyph = () => {
       switch (primaryAction().kind) {
+        case 'dictate':
+          return 'mic';
+        case 'finish':
+          return 'check';
         case 'stop':
         case 'stopping':
           return 'stop';
@@ -2091,6 +2136,10 @@ export function ChatScreen(
     };
     const actionLabel = () => {
       switch (primaryAction().kind) {
+        case 'dictate':
+          return tr('Dictate message');
+        case 'finish':
+          return tr('Finish dictation');
         case 'stop':
           return tr('Stop current reply');
         case 'stopping':
@@ -2110,7 +2159,8 @@ export function ChatScreen(
       return (
         action.kind === 'stopping' ||
         action.kind === 'continuing' ||
-        (action.kind === 'send' && !action.enabled)
+        !hostOnline() ||
+        ('enabled' in action && !action.enabled)
       );
     };
     const canAskInMenu = () => !sideDraft && canAskFromTray() && primaryAction().kind === 'send';
@@ -2128,14 +2178,16 @@ export function ChatScreen(
       ];
     };
     const primaryButton = () => (
-      <View
-        role="button"
+      <Button
         testID="chat-primary-action"
         hitSlop={4}
         accessibilityLabel={actionLabel()}
         disabled={disabled()}
         accessibilityState={{
-          busy: primaryAction().kind === 'stopping' || primaryAction().kind === 'continuing',
+          busy:
+            primaryAction().kind === 'stopping' ||
+            primaryAction().kind === 'continuing' ||
+            (primaryAction().kind === 'finish' && disabled()),
         }}
         onPressDown={() => {
           pressedAt = revision;
@@ -2143,7 +2195,11 @@ export function ChatScreen(
         onPress={pressPrimary}
         activeStyle={{
           backgroundColor: token(
-            glyph() === 'stop' ? 'glass-action-bg' : 'glass-primary-pressed-bg',
+            glyph() === 'mic'
+              ? 'glass-pressed-bg'
+              : glyph() === 'stop'
+                ? 'glass-destructive-pressed-bg'
+                : 'glass-primary-pressed-bg',
           ),
         }}
         style={{
@@ -2153,20 +2209,33 @@ export function ChatScreen(
           alignItems: 'center',
           justifyContent: 'center',
           flexShrink: 0,
-          backgroundColor: token(
-            disabled() ? 'surface-muted' : glyph() === 'stop' ? 'surface-elevated' : 'glass-accent',
-          ),
+          backgroundColor:
+            glyph() === 'mic'
+              ? 'transparent'
+              : token(
+                  disabled()
+                    ? 'surface-muted'
+                    : glyph() === 'stop'
+                      ? 'surface-elevated'
+                      : 'glass-accent',
+                ),
         }}
       >
         <Icon
           name={glyph()}
           color={token(
-            disabled() ? 'glass-muted' : glyph() === 'stop' ? 'glass-destructive' : 'surface',
+            disabled()
+              ? 'glass-muted'
+              : glyph() === 'mic'
+                ? 'glass-foreground'
+                : glyph() === 'stop'
+                  ? 'glass-destructive'
+                  : 'glass-primary-fg',
           )}
-          size={18}
+          size={glyph() === 'mic' ? 20 : 18}
           strokeWidth={2.3}
         />
-      </View>
+      </Button>
     );
 
     const pendingDock = (inSheet: boolean) => (
@@ -2497,7 +2566,9 @@ export function ChatScreen(
                 pointerEvents: 'none',
               }}
             >
-              <StatusDot kind={hostStatusKind(rootId)} size={7} />
+              <View accessible accessibilityLabel={hostStatusText(rootId)}>
+                <StatusDot kind={hostStatusKind(rootId)} size={7} />
+              </View>
               <ChatContextLabel subtitle={subtitleLine()} goal={ctrl.goal.current()} />
             </View>
           </View>
@@ -2561,7 +2632,6 @@ export function ChatScreen(
           <If when={attachments && !compact() && attachmentCount()}>
             <AttachmentStrip composer={attachments!} onPreview={openDraftPreview} />
           </If>
-          <DictationRow dictation={dictation} />
           <View
             style={{
               flexDirection: 'row',
@@ -2570,16 +2640,30 @@ export function ChatScreen(
               pointerEvents: 'box-none',
             }}
           >
-            <If when={composerItems().length}>
+            <If when={dictation.active()}>
+              <Button
+                accessibilityLabel={tr('Cancel dictation')}
+                onPress={dictation.cancel}
+                activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+                style={leadingButton()}
+              >
+                <Icon name="close" size={20} color={token('glass-foreground')} />
+              </Button>
+            </If>
+            <If when={!dictation.active() && composerItems().length}>
               <MenuButton
-                testID={compact() ? 'chat-composer-actions' : 'chat-add-attachments'}
-                accessibilityLabel={tr(
-                  compact() || hasChatSettings() ? 'Composer actions' : 'Add attachments',
-                )}
+                testID="chat-composer-actions"
+                accessibilityLabel={
+                  ctrl.isRoom() && !compact() && hostOnline()
+                    ? tr('Add attachments')
+                    : tr('Composer actions')
+                }
                 items={composerItems()}
                 onSelect={({ id }) => {
                   if (!props.active()) return;
-                  if (id === 'templates') openPicker('templates');
+                  if (id === 'reconnect' && canReconnect()) void connectSavedHost(rootId);
+                  else if (id === 'dictate') dictation.start();
+                  else if (id === 'commands' || id === 'templates') openPicker(id);
                   else if (id === 'latest') jumpToLatest();
                   else if (id === 'quotes') composerSheet.set('quotes');
                   else if (id === 'attachments') composerSheet.set('attachments');
@@ -2588,172 +2672,93 @@ export function ChatScreen(
                   else if (id === 'pending') openQueue();
                 }}
                 activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
-                style={{
-                  ...glassSurfaceStyle(22, { interactive: !compact() }),
-                  width: 44,
-                  height: 44,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
+                style={leadingButton()}
               >
-                <AttachmentMenuGlyph compact={compact()} failed={attachmentFailed()} />
+                <Icon
+                  name={compact() && attachmentFailed() ? 'warning' : 'plus'}
+                  size={20}
+                  color={token(attachmentFailed() ? 'glass-destructive' : 'glass-foreground')}
+                />
               </MenuButton>
             </If>
-            <If
-              when={hostOnline()}
-              else={
-                <If
-                  when={connectionProgress()}
-                  else={
-                    <View
-                      style={{
-                        ...glassSurfaceStyle(22),
-                        flex: 1,
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 10,
-                        minHeight: 44,
-                        paddingHorizontal: 12,
-                      }}
-                    >
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
-                        <StatusDot kind="offline" size={8} />
-                        <Text
-                          style={{
-                            ...type.subheadline,
-                            color: token('glass-muted'),
-                            flex: 1,
-                            numberOfLines: 1,
-                            textOverflow: 'ellipsis',
-                          }}
-                        >
-                          {tr('{name} is offline', { name: hostName() })}
-                        </Text>
-                      </View>
-                      <ActionButton
-                        title={tr('Reconnect')}
-                        variant="glassSecondary"
-                        compact
-                        minHeight={spacing.rowMinHeight}
-                        onPress={() => void connectSavedHost(rootId)}
-                      />
-                    </View>
-                  }
-                >
-                  {(progress) => (
-                    <View
-                      style={{
-                        ...glassSurfaceStyle(22),
-                        flex: 1,
-                        minHeight: 44,
-                        paddingHorizontal: 12,
-                        justifyContent: 'center',
-                      }}
-                    >
-                      <ConnectionProgress kind={progress()} surface="glass" />
-                    </View>
-                  )}
-                </If>
-              }
+            <View
+              testID="chat-composer-input"
+              accessible={false}
+              onPress={!sideDraft?.busy() ? () => inputRef?.focus() : undefined}
+              style={{
+                ...glassSurfaceStyle(24),
+                ...(sideDraft && { borderColor: token('primary'), borderWidth: 1 }),
+                flex: 1,
+                minWidth: 0,
+                minHeight: composerMinHeight(),
+                paddingLeft: 16,
+                paddingRight: 6,
+                paddingVertical: 6,
+              }}
             >
-              <View
-                style={{
-                  flex: 1,
-                  minWidth: 0,
-                  flexDirection: 'row',
-                  alignItems: 'flex-end',
-                  gap: 8,
-                  pointerEvents: 'box-none',
-                }}
-              >
-                <If when={!sideDraft && !ctrl.isRoom()}>
-                  <ActionButton
-                    title="/"
-                    accessibilityLabel={tr('Commands')}
-                    compact
-                    minHeight={44}
-                    variant="glassSecondary"
-                    onPress={() => openPicker('commands')}
-                    disabled={composing()}
-                  />
+              <If when={dictation.recording()}>
+                {(current) => <DictationStatus recording={current()} />}
+              </If>
+              <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 6 }}>
+                <If when={compact()}>
+                  <View
+                    accessible
+                    accessibilityLabel={hostStatusText(rootId)}
+                    style={{ position: 'absolute', left: -12, alignSelf: 'center' }}
+                  >
+                    <StatusDot kind={hostStatusKind(rootId)} size={7} />
+                  </View>
                 </If>
-                <View
-                  testID="chat-composer-input"
-                  accessible={false}
-                  onPress={!sideDraft?.busy() ? () => inputRef?.focus() : undefined}
+                <Input
+                  ref={(r) => (inputRef = r)}
+                  multiline
+                  accessibilityLabel={tr('Message composer')}
+                  value={composerText()}
+                  onSelectionChange={({ start, end }) => {
+                    caret = { start, end };
+                  }}
+                  placeholder={
+                    sideDraft
+                      ? tr('Your question')
+                      : isRunning() && !compact()
+                        ? tr('Steer or message…')
+                        : tr('Message…')
+                  }
+                  disabled={sideDraft?.busy()}
+                  ios={sideDraft ? undefined : { inputAccessoryViewID: accessoryId }}
+                  onFocus={bindComposerSend}
+                  onBlur={() => {
+                    unbindComposerSend();
+                    closeThinking();
+                  }}
+                  onChange={({ value }) => editComposer(value)}
+                  onCompositionChange={({ composing: active }) => composing.set(active)}
                   style={{
-                    ...glassSurfaceStyle(24),
-                    ...(sideDraft && { borderColor: token('primary'), borderWidth: 1 }),
+                    ...type.body,
+                    color: token('glass-foreground'),
+                    placeholderColor: token('glass-muted'),
+                    backgroundColor: 'transparent',
                     flex: 1,
                     minWidth: 0,
-                    minHeight: composerMinHeight(),
-                    maxHeight: compact() ? composerMinHeight() : Math.max(132, composerMinHeight()),
-                    paddingLeft: 16,
-                    paddingRight: 6,
-                    paddingVertical: 5,
-                    flexDirection: 'row',
-                    alignItems: 'flex-end',
-                    gap: 5,
+                    alignSelf: 'center',
+                    maxHeight: compact()
+                      ? composerInputHeight()
+                      : Math.max(116, composerInputHeight()),
                   }}
-                >
-                  <Input
-                    ref={(r) => (inputRef = r)}
-                    multiline
-                    accessibilityLabel={tr('Message composer')}
-                    value={composerText()}
-                    onSelectionChange={({ start, end }) => {
-                      caret = { start, end };
-                    }}
-                    placeholder={
-                      sideDraft
-                        ? tr('Your question')
-                        : isRunning() && !compact()
-                          ? tr('Steer or message…')
-                          : tr('Message…')
-                    }
-                    disabled={sideDraft?.busy()}
-                    ios={sideDraft ? undefined : { inputAccessoryViewID: accessoryId }}
-                    onFocus={bindComposerSend}
-                    onBlur={() => {
-                      unbindComposerSend();
-                      closeThinking();
-                    }}
-                    onChange={({ value }) => editComposer(value)}
-                    onCompositionChange={({ composing: active }) => composing.set(active)}
-                    style={{
-                      ...type.body,
-                      color: token('glass-foreground'),
-                      placeholderColor: token('glass-muted'),
-                      backgroundColor: 'transparent',
-                      flex: 1,
-                      minWidth: 0,
-                      alignSelf: 'center',
-                      maxHeight: compact()
-                        ? composerInputHeight()
-                        : Math.max(116, composerInputHeight()),
+                />
+                <If when={composerMenu().length > 0} else={primaryButton()}>
+                  <ContextMenu
+                    trigger={primaryButton()}
+                    items={composerMenu()}
+                    onSelect={({ id }) => {
+                      if (id === 'ask-side' && props.active() && canAskInMenu())
+                        askSide(traySource);
+                      else selectRunAction(id);
                     }}
                   />
-                  <If when={!sideDraft && !ctrl.isRoom()}>
-                    <DictationButton
-                      dictation={dictation}
-                      disabled={composing() || ctrl.sending()}
-                    />
-                  </If>
-                  <If when={composerMenu().length > 0} else={primaryButton()}>
-                    <ContextMenu
-                      trigger={primaryButton()}
-                      items={composerMenu()}
-                      onSelect={({ id }) => {
-                        if (id === 'ask-side' && props.active() && canAskInMenu())
-                          askSide(traySource);
-                        else selectRunAction(id);
-                      }}
-                    />
-                  </If>
-                </View>
+                </If>
               </View>
-            </If>
+            </View>
           </View>
         </View>
 

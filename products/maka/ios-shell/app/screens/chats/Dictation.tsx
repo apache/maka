@@ -17,11 +17,22 @@
  * under the License.
  */
 
-import { computed, effect, lifecycle, signal, Text, token, untracked, View } from 'nsh';
+import {
+  computed,
+  createMotion,
+  effect,
+  reduceMotion,
+  lifecycle,
+  signal,
+  Text,
+  token,
+  untracked,
+  View,
+} from 'nsh';
 import { Speech, type SpeechSession } from 'nsh-extra';
 import { tr } from '../../locale';
-import { type } from '../../theme/tokens';
-import { Button, glassSurfaceStyle, Icon } from '../../ui';
+import { motion, type } from '../../theme/tokens';
+import { Icon } from '../../ui';
 
 type Recording = {
   session: SpeechSession;
@@ -94,85 +105,53 @@ export function createDictation(
   return { recording, active, start, cancel, finish };
 }
 
-type Dictation = ReturnType<typeof createDictation>;
-
-export function DictationButton(props: { dictation: Dictation; disabled: boolean }) {
-  const { active } = props.dictation;
-  let pressed: boolean | undefined;
+export function DictationStatus(props: { recording: Recording }) {
+  const fade = reduceMotion()
+    ? undefined
+    : createMotion({ enter: 'fadeIn', duration: motion.fast });
+  const status = () =>
+    props.recording.phase === 'starting'
+      ? tr('Starting dictation…')
+      : props.recording.phase === 'finishing'
+        ? tr('Finishing dictation…')
+        : tr('Listening…');
   return (
-    <Button
-      accessibilityLabel={active() ? tr('Cancel dictation') : tr('Dictate message')}
-      disabled={props.disabled && !active()}
-      onPressDown={() => {
-        pressed = active();
-      }}
-      onPress={() => {
-        const down = pressed;
-        pressed = undefined;
-        if (down !== undefined && down !== active()) return;
-        if (active()) props.dictation.cancel();
-        else props.dictation.start();
-      }}
-      hitSlop={4}
-      activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+    <View
       style={{
-        width: 36,
-        height: 36,
-        borderRadius: 18,
+        ...fade?.style,
+        flexDirection: 'row',
         alignItems: 'center',
-        justifyContent: 'center',
+        gap: 6,
+        marginTop: 4,
+        marginRight: 10,
       }}
     >
-      <Icon name={active() ? 'close' : 'mic'} color={token('glass-foreground')} size={20} />
-    </Button>
-  );
-}
-
-export function DictationRow(props: { dictation: Dictation }) {
-  return (
-    <If when={props.dictation.recording()}>
-      {(current) => (
-        <View
+      <Icon name="mic" color={token('glass-destructive')} size={16} />
+      <Text
+        style={{
+          ...type.subheadlineMedium,
+          color: token('glass-foreground'),
+          flexShrink: 1,
+          numberOfLines: 1,
+          textOverflow: 'ellipsis',
+        }}
+      >
+        {status()}
+      </Text>
+      <If when={props.recording.phase === 'listening' && props.recording.text}>
+        <Text
           style={{
-            ...glassSurfaceStyle(22),
-            flexDirection: 'row',
-            alignItems: 'center',
-            marginBottom: 6,
-            paddingLeft: 16,
+            ...type.subheadline,
+            flex: 1,
+            minWidth: 0,
+            color: token('glass-muted'),
+            numberOfLines: 1,
+            textOverflow: 'ellipsis',
           }}
         >
-          <Text
-            style={{
-              ...type.subheadline,
-              flex: 1,
-              color: token('glass-foreground'),
-              numberOfLines: 1,
-              textOverflow: 'ellipsis',
-            }}
-          >
-            {current().phase === 'starting'
-              ? tr('Starting dictation…')
-              : current().phase === 'finishing'
-                ? tr('Finishing dictation…')
-                : current().text || tr('Listening…')}
-          </Text>
-          <Button
-            accessibilityLabel={tr('Finish dictation')}
-            disabled={current().phase !== 'listening'}
-            onPress={props.dictation.finish}
-            activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
-            style={{
-              width: 44,
-              height: 44,
-              borderRadius: 22,
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-          >
-            <Icon name="check" size={20} color={token('glass-accent')} />
-          </Button>
-        </View>
-      )}
-    </If>
+          {props.recording.text}
+        </Text>
+      </If>
+    </View>
   );
 }
