@@ -24,6 +24,7 @@ use crate::{
 use maka_agent_facts::tools::ToolError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +46,97 @@ fn trimmed_len(s: &str) -> usize {
     s.trim_matches(js_space).encode_utf16().count()
 }
 
+struct NormalizedSource {
+    text: String,
+    /// Maps each byte offset in `text` (`0..=text.len()`) back to its exact
+    /// byte offset in the original `source`.
+    map: Vec<usize>,
+}
+
+fn normalize_crlf(source: &str) -> NormalizedSource {
+    let bytes = source.as_bytes();
+    let mut text = String::with_capacity(source.len());
+    let mut map = Vec::with_capacity(source.len() + 1);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            map.push(i);
+            text.push('\n');
+            i += 2;
+        } else {
+            let ch = source[i..].chars().next().expect("valid UTF-8 boundary");
+            let len = ch.len_utf8();
+            for offset in 0..len {
+                map.push(i + offset);
+            }
+            text.push(ch);
+            i += len;
+        }
+    }
+    map.push(bytes.len());
+    NormalizedSource { text, map }
+}
+
+fn use_crlf_for_replacement(source: &str, span: &Range<usize>) -> bool {
+    let matched = &source[span.clone()];
+    if matched.contains("\r\n") {
+        return true;
+    }
+    if matched.contains('\n') {
+        return false;
+    }
+    if let Some(rel) = source[span.end..].find('\n') {
+        let nl = span.end + rel;
+        return nl > 0 && source.as_bytes()[nl - 1] == b'\r';
+    }
+    if let Some(first_nl) = source.find('\n') {
+        return first_nl > 0 && source.as_bytes()[first_nl - 1] == b'\r';
+    }
+    false
+}
+
+fn to_crlf(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.bytes().filter(|b| *b == b'\n').count());
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            if i > 0 && bytes[i - 1] == b'\r' {
+                i += 1;
+                continue;
+            }
+            out.push_str(&text[start..i]);
+            out.push_str("\r\n");
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&text[start..]);
+    out
+}
+
+fn find_span(source: &str, old: &str) -> Result<(Range<usize>, EditMatchStrategy), ToolError> {
+    let found = source.find(old);
+    // Comparing first and last starts also detects overlapping occurrences.
+    if found.is_some() && source.rfind(old) != found {
+        return Err(failed("Edit exact match is not unique"));
+    }
+    if let Some(offset) = found {
+        Ok((offset..offset + old.len(), EditMatchStrategy::Exact))
+    } else {
+        if trimmed_len(old) < 5 {
+            return Err(failed("Edit old_string is too short for a non-exact match"));
+        }
+        if source.contains('\0') {
+            return Err(failed("Edit refuses non-exact match in binary text"));
+        }
+        fuzzy(source, old)
+    }
+}
+
 pub(crate) fn replace(
     source: &str,
     old: &str,
@@ -54,26 +146,27 @@ pub(crate) fn replace(
     if old.is_empty() || old == new {
         return Err(failed("Edit requires nonempty, different old_string"));
     }
-    let found = source.find(old);
-    // Comparing first and last starts also detects overlapping occurrences.
-    if found.is_some() && source.rfind(old) != found {
-        return Err(failed("Edit exact match is not unique"));
-    }
-    let (span, strategy) = if let Some(offset) = found {
-        (offset..offset + old.len(), EditMatchStrategy::Exact)
+    let normalize = source.contains("\r\n") && !old.contains('\r') && !new.contains('\r');
+    let (span, strategy) = if normalize {
+        let normalized = normalize_crlf(source);
+        let (norm_span, strategy) = find_span(&normalized.text, old)?;
+        (
+            normalized.map[norm_span.start]..normalized.map[norm_span.end],
+            strategy,
+        )
     } else {
-        if trimmed_len(old) < 5 {
-            return Err(failed("Edit old_string is too short for a non-exact match"));
-        }
-        if source.contains('\0') {
-            return Err(failed("Edit refuses non-exact match in binary text"));
-        }
-        fuzzy(source, old)?
+        find_span(source, old)?
     };
-    let length = source.len() - span.len() + new.len();
+    let replacement: Cow<'_, str> =
+        if normalize && new.contains('\n') && use_crlf_for_replacement(source, &span) {
+            Cow::Owned(to_crlf(new))
+        } else {
+            Cow::Borrowed(new)
+        };
+    let length = source.len() - span.len() + replacement.len();
     let mut content = String::with_capacity(length);
     content.push_str(&source[..span.start]);
-    content.push_str(new);
+    content.push_str(&replacement);
     content.push_str(&source[span.end..]);
     let start = lines(&source[..span.start]);
     let matched = &source[span];

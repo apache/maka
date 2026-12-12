@@ -235,3 +235,112 @@ async fn fuzzy_edits_report_the_original_span_and_write_replacements_literally()
         assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
     }
 }
+
+#[tokio::test]
+async fn edit_preserves_crlf_line_endings_across_exact_fuzzy_short_and_multiline_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    let executor = executor(&root);
+    let path = root.join("script.ps1");
+
+    // 1. Short multi-line LF edit (< 5 trimmed UTF-16 units) matches exactly on CRLF file.
+    fs::write(&path, "a\r\nb\r\nc\r\n").unwrap();
+    assert_eq!(
+        edit(
+            &executor,
+            json!({"path":"script.ps1","old_string":"a\nb","new_string":"a\nB"})
+        )
+        .await
+        .unwrap(),
+        json!({"ok":true,"path":path,"replacements":1,"matchedVia":"exact","startLine":1,"endLine":2})
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"a\r\nB\r\nc\r\n");
+
+    // 2. Single-line exact edit expanding into multiple lines adopts CRLF (including on last line without trailing newline).
+    fs::write(&path, "first\r\n你好").unwrap();
+    assert_eq!(
+        edit(
+            &executor,
+            json!({"path":"script.ps1","old_string":"你好","new_string":"你好\n世界"})
+        )
+        .await
+        .unwrap(),
+        json!({"ok":true,"path":path,"replacements":1,"matchedVia":"exact","startLine":2,"endLine":2})
+    );
+    assert_eq!(fs::read(&path).unwrap(), "first\r\n你好\r\n世界".as_bytes());
+
+    // 3. Fuzzy single-line and multi-line edits preserve trailing \r\n and convert interior \n to \r\n.
+    for (source, old, new, strategy, expected, start_line, end_line) in [
+        (
+            "prefix\r\n  target value  \r\ntrailer\r\n",
+            "target value\n",
+            "replaced\n",
+            "line-trimmed",
+            "prefix\r\nreplaced\r\ntrailer\r\n",
+            2,
+            2,
+        ),
+        (
+            "prefix\r\n  let x = 1;\r\n  let y = 2;\r\ntrailer\r\n",
+            "let x = 1;\nlet y = 2;",
+            "  let x = 10;\n  let y = 20;",
+            "line-trimmed",
+            "prefix\r\n  let x = 10;\r\n  let y = 20;\r\ntrailer\r\n",
+            2,
+            3,
+        ),
+        (
+            "prefix\r\nlet  value =\t旧;\r\ntrailer\r\n",
+            "let value = 旧;",
+            "let value = 新;",
+            "whitespace",
+            "prefix\r\nlet value = 新;\r\ntrailer\r\n",
+            2,
+            2,
+        ),
+        (
+            "prefix\r\nliteral\\tvalue\r\ntrailer\r\n",
+            "literal\tvalue",
+            "new\nvalue",
+            "escape",
+            "prefix\r\nnew\r\nvalue\r\ntrailer\r\n",
+            2,
+            2,
+        ),
+    ] {
+        fs::write(&path, source).unwrap();
+        assert_eq!(
+            edit(
+                &executor,
+                json!({"path":"script.ps1","old_string":old,"new_string":new})
+            )
+            .await
+            .unwrap(),
+            json!({"ok":true,"path":path,"replacements":1,"matchedVia":strategy,"startLine":start_line,"endLine":end_line})
+        );
+        assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+    }
+
+    // 4. Mixed line-ending files leave untouched regions byte-for-byte intact.
+    fs::write(&path, "crlf_top\r\nlf_a\nlf_b\ncrlf_bot\r\n").unwrap();
+    edit(
+        &executor,
+        json!({"path":"script.ps1","old_string":"lf_a\nlf_b","new_string":"LF_A\nLF_B"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        b"crlf_top\r\nLF_A\nLF_B\ncrlf_bot\r\n"
+    );
+
+    // 5. Explicit \r\n -> \n conversion requested by caller is honored verbatim.
+    fs::write(&path, "a\r\nb\r\n").unwrap();
+    edit(
+        &executor,
+        json!({"path":"script.ps1","old_string":"a\r\nb","new_string":"a\nb"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"a\nb\r\n");
+}
