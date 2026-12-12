@@ -178,6 +178,7 @@
     "read_note": "读取笔记",
     "patch_note": "修改笔记",
     "move_note": "移动笔记",
-    "write_note": "写入笔记"
+    "write_note": "写入笔记",
+    "inspect_video": "查看视频"
   }
 }

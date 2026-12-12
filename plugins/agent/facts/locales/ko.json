@@ -178,6 +178,7 @@
     "read_note": "노트 읽기",
     "patch_note": "노트 수정",
     "move_note": "노트 이동",
-    "write_note": "노트 작성"
+    "write_note": "노트 작성",
+    "inspect_video": "동영상 확인"
   }
 }
