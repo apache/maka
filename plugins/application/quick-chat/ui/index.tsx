@@ -395,9 +395,9 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
           {
             id: trimmed ? 'ask-bot' : 'open-bot',
             title: trimmed || 'Maka Bot',
-            detail: trimmed ? tr('Send to Maka Bot') : (unread()?.preview ?? tr('Open Maka Bot')),
+            detail: trimmed ? undefined : unread()?.preview,
             icon: 'maka',
-            source: 'Maka Bot',
+            source: '',
             action: trimmed ? tr('Ask Maka') : tr('Open'),
             match: 0,
             run: () => void askBot(trimmed),

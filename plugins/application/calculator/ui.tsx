@@ -58,11 +58,13 @@ function Calculator(props: { input: QuickToolInput }) {
         title: tr('Calculator'),
         icon: 'calculator',
         keywords: calcKeywords(),
-        placeholder: tr('Type an expression, e.g. 24 * 7 or 10 km to mi'),
+        placeholder: '24 * 7, 10 km to mi',
       },
     ],
     emptyMessage: () =>
-      input.activeEntry() === 'calc' ? tr('Type an expression, e.g. 24 * 7 or 10 km to mi') : '',
+      input.activeEntry() === 'calc' && expression() === ''
+        ? tr('Type an expression, e.g. 24 * 7 or 10 km to mi')
+        : '',
   });
   return null;
 }

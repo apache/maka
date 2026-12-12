@@ -20,10 +20,10 @@
 use std::{path::Path, time::Duration};
 
 use nsh_core::{
-    Size,
     element::Instance,
     platform::{Environment, Idiom, Os},
     prelude::{point, px},
+    Size,
 };
 
 #[nsh_core::element::class]
@@ -553,6 +553,82 @@ fn sidebar_hover_peek_windows_top_chrome_mode_switch_releases_hover() {
 
 fn quick_fallbacks_app() -> nsh_testing::Headless {
     fixture_app("tests/fixtures/quick-fallbacks.tsx")
+}
+
+#[test]
+fn launcher_scopes_wire_library_calculator_alias_only_scopes_and_ime_guard() {
+    let mut app = fixture_app("tests/fixtures/quick-scopes.tsx");
+    app.wait_for("text:ready:yes").unwrap();
+    app.wait_for("text:Quick Links").unwrap();
+    app.wait_for("text:Calculator").unwrap();
+
+    let clear_input = |app: &mut nsh_testing::Headless| {
+        app.press_key("mod+a").unwrap();
+        app.press_key("backspace").unwrap();
+    };
+
+    // 1. IME composition containing a space must NOT enter a Quicklink scope pill.
+    app.compose("text:Search tools or ask Maka", "g ong")
+        .unwrap();
+    app.wait_for("text:scoped:none").unwrap();
+    assert!(!app.shows("Google: ong"));
+    clear_input(&mut app);
+
+    // 2. Explicit alias ("gopkg") on "Go" prevents "go to settings" from hijacking home results.
+    app.type_text("text:Search tools or ask Maka", "go to settings")
+        .unwrap();
+    app.wait_for("text:Use \"go to settings\" with…").unwrap();
+    assert!(app.shows("scoped:none"));
+    assert!(!app.shows("Go: to settings"));
+    assert!(app.shows("Go"));
+
+    // 3. Typing the explicit alias enters [Go x] and expands via LibraryTool.
+    clear_input(&mut app);
+    app.type_text("text:Search tools or ask Maka", "gopkg ")
+        .unwrap();
+    app.wait_for("text:scoped:link-search:tpl-go").unwrap();
+    app.type_text("text:Search Go", "fmt").unwrap();
+    app.wait_for("text:Go: fmt").unwrap();
+    assert!(app.shows("pkg.go.dev/search?q=fmt"));
+    app.press_key("escape").unwrap();
+    app.wait_for("text:scoped:none").unwrap();
+
+    // 4. Alias-only QuickInlineScope ({ alias: "j" }, no triggers) enters scope and passes "j ..." to input.query().
+    clear_input(&mut app);
+    app.type_text("text:Search tools or ask Maka", "j ")
+        .unwrap();
+    app.wait_for("text:scoped:jira-search").unwrap();
+    app.type_text("text:Search Jira", "MAKA-42").unwrap();
+    app.wait_for("text:Jira: MAKA-42").unwrap();
+    app.wait_for("text:jira_query:j MAKA-42").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for("text:scoped:none").unwrap();
+
+    // 5. Clicking a search engine row enters its inline scope pill via enterToolEntry.
+    clear_input(&mut app);
+    app.type_text("text:Search tools or ask Maka", "Google")
+        .unwrap();
+    app.wait_for("text:Google").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:scoped:link-search:tpl-google").unwrap();
+    app.wait_for("text:Type a query to search Google").unwrap();
+    app.press_key("backspace").unwrap();
+    app.wait_for("text:scoped:none").unwrap();
+
+    // 6. Calculator scope shows empty hint on blank input, "No matches." on invalid input, and evaluates valid input.
+    clear_input(&mut app);
+    app.type_text("text:Search tools or ask Maka", "calc ")
+        .unwrap();
+    app.wait_for("text:scoped:calc").unwrap();
+    app.wait_for("text:Type an expression, e.g. 24 * 7 or 10 km to mi")
+        .unwrap();
+    app.type_text("text:24 * 7, 10 km to mi", "10 km to kg")
+        .unwrap();
+    app.wait_for("text:No matches.").unwrap();
+    assert!(!app.shows("Type an expression, e.g. 24 * 7 or 10 km to mi"));
+    clear_input(&mut app);
+    app.type_text("text:24 * 7, 10 km to mi", "24 * 7").unwrap();
+    app.wait_for("text:168").unwrap();
 }
 
 #[test]

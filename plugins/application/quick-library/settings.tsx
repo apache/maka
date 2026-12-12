@@ -36,7 +36,7 @@ import { C, fontSizes } from '../../../products/maka/workbench/app/ui';
 import { errorText, renderText } from '../../../products/maka/workbench/app/text';
 import {
   availableSearchPresets,
-  defaultLinkAlias,
+  draftDefaultTrigger,
   draftProblem,
   isTemplate,
   linkScopeTriggers,
@@ -184,7 +184,7 @@ function Section(props: {
         <If when={showAliasField()}>
           <SettingsField
             label={tr('Alias')}
-            placeholder={defaultLinkAlias(draft()!.value) ?? 'g'}
+            placeholder={draftDefaultTrigger(draft()!)}
             value={draft()!.alias ?? ''}
             change={(alias) => edit({ alias })}
           />
@@ -232,7 +232,7 @@ export function LibrarySettings(props: {
     );
   const problem = computed(() => {
     const current = draft();
-    return current === null ? null : draftProblem(current);
+    return current === null ? null : draftProblem(current, library.items() ?? []);
   });
   const presets = computed(() => {
     if (props.kind !== 'link') return [];
@@ -255,6 +255,8 @@ export function LibrarySettings(props: {
   };
   const save = () => {
     const current = draft()!;
+    const existing = library.items() ?? [];
+    if (draftProblem(current, existing) !== null) return;
     const value = current.kind === 'link' ? websiteUrl(current.value) : current.value;
     if (value === null) return;
     const alias =
@@ -268,7 +270,6 @@ export function LibrarySettings(props: {
       value,
       ...(alias ? { alias } : {}),
     };
-    const existing = library.items() ?? [];
     library.save(
       current.id === null
         ? [...existing, item]
@@ -293,7 +294,12 @@ export function LibrarySettings(props: {
                   userSelect: 'text',
                 }}
               >
-                {tr(problem()!)}
+                {(() => {
+                  const issue = problem()!;
+                  return issue.key === 'Used by {title}'
+                    ? tr(issue.key, issue.values)
+                    : tr(issue.key);
+                })()}
               </Text>
             </If>
             <If when={draft() !== null}>

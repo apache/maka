@@ -4522,7 +4522,8 @@
   "This Word document appears to be corrupted or unreadable.": "이 Word 문서가 손상되었거나 읽을 수 없는 것 같습니다.",
   "launcher.keywords.calculator": "계산기,계산",
   "Ask Maka Bot": "Maka Bot에게 질문",
-  "Send to Maka Bot": "Maka Bot에 보내기",
   "Type an expression, e.g. 24 * 7 or 10 km to mi": "수식을 입력하세요(예: 24 * 7 또는 10 km to mi)",
-  "Type a query to search {name}": "{name}에서 검색할 내용을 입력하세요"
+  "Type a query to search {name}": "{name}에서 검색할 내용을 입력하세요",
+  "Alias cannot contain spaces": "별칭에는 공백을 포함할 수 없습니다",
+  "The alias is too long": "별칭이 너무 깁니다"
 }

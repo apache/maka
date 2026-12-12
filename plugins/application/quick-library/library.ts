@@ -107,12 +107,15 @@ export function parseLibrary(stored: string | null): LibraryItem[] {
 }
 
 export type DraftProblem =
-  | 'Include {query} in the search URL'
-  | 'Enter a name'
-  | 'The name is too long'
-  | 'Enter some content'
-  | 'The content is too long'
-  | 'Enter a valid website address';
+  | { readonly key: 'Include {query} in the search URL' }
+  | { readonly key: 'Enter a name' }
+  | { readonly key: 'The name is too long' }
+  | { readonly key: 'Enter some content' }
+  | { readonly key: 'The content is too long' }
+  | { readonly key: 'Enter a valid website address' }
+  | { readonly key: 'Alias cannot contain spaces' }
+  | { readonly key: 'The alias is too long' }
+  | { readonly key: 'Used by {title}'; readonly values: { readonly title: string } };
 
 function hasUnsafeUrlChar(text: string): boolean {
   if (/\s|\\/.test(text)) return true;
@@ -146,18 +149,37 @@ export function websiteUrl(value: string): string | null {
   }
 }
 
-export function draftProblem(draft: LibraryDraft): DraftProblem | null {
+export function draftProblem(
+  draft: LibraryDraft,
+  existing: readonly LibraryItem[] = [],
+): DraftProblem | null {
   const name = draft.name.trim();
-  if (name === '') return 'Enter a name';
-  if (name.length > MAX_NAME) return 'The name is too long';
+  if (name === '') return { key: 'Enter a name' };
+  if (name.length > MAX_NAME) return { key: 'The name is too long' };
   if (draft.kind === 'link') {
     const url = draft.value.trim();
     if (draft.searchEngine && !url.includes(PLACEHOLDER))
-      return 'Include {query} in the search URL';
-    return websiteUrl(url) ? null : 'Enter a valid website address';
+      return { key: 'Include {query} in the search URL' };
+    if (!websiteUrl(url)) return { key: 'Enter a valid website address' };
+    if (url.includes(PLACEHOLDER)) {
+      const rawAlias = (draft.alias ?? '').trim();
+      if (rawAlias !== '') {
+        if (/\s/.test(rawAlias)) return { key: 'Alias cannot contain spaces' };
+        if (rawAlias.length > MAX_ALIAS) return { key: 'The alias is too long' };
+        const normalized = rawAlias.toLowerCase();
+        const duplicate = existing.find(
+          (other) =>
+            other.id !== draft.id &&
+            isTemplate(other) &&
+            normalizeLinkAlias(other.alias) === normalized,
+        );
+        if (duplicate) return { key: 'Used by {title}', values: { title: duplicate.name } };
+      }
+    }
+    return null;
   }
-  if (draft.value.trim() === '') return 'Enter some content';
-  return draft.value.length > MAX_CONTENT ? 'The content is too long' : null;
+  if (draft.value.trim() === '') return { key: 'Enter some content' };
+  return draft.value.length > MAX_CONTENT ? { key: 'The content is too long' } : null;
 }
 
 export const compactLinkPreview = (url: string) =>
@@ -197,10 +219,6 @@ function presetForLink(url: string): SearchEnginePreset | undefined {
   const normalized = normalizeTemplateUrl(url);
   if (normalized === null) return undefined;
   return SEARCH_ENGINE_PRESETS.find((preset) => normalizeTemplateUrl(preset.url) === normalized);
-}
-
-export function defaultLinkAlias(url: string): string | undefined {
-  return presetForLink(url)?.alias;
 }
 
 export const linkScopeId = (itemId: string) => `${LINK_SCOPE_PREFIX}${itemId}`;
@@ -247,6 +265,33 @@ export function linkScopeTriggers(item: LibraryItem): {
   return { alias: undefined, triggers };
 }
 
+/** Effective default trigger shown as the Alias placeholder when left blank, or undefined if none. */
+export function draftDefaultTrigger(draft: LibraryDraft): string | undefined {
+  if (draft.kind !== 'link') return undefined;
+  return linkScopeTriggers({
+    id: draft.id ?? '',
+    kind: 'link',
+    name: draft.name,
+    value: draft.value,
+  }).triggers[0];
+}
+
+/**
+ * Direct `<keyword> <query>` triggers shared by home-screen template matching and fallbacks.
+ * Explicit aliases replace the item's name; un-aliased links keep `item.name` so multi-word
+ * search links still match by full name.
+ */
+export function linkDirectKeywords(item: LibraryItem): string[] {
+  const { alias, triggers } = linkScopeTriggers(item);
+  if (alias) return triggers;
+  const name = item.name.trim();
+  if (!name) return triggers;
+  const lowerName = name.toLowerCase();
+  return triggers.some((trigger) => trigger.toLowerCase() === lowerName)
+    ? triggers
+    : [name, ...triggers];
+}
+
 export function linkInlineScopes(items: readonly LibraryItem[]): QuickInlineScope[] {
   const scopes: QuickInlineScope[] = [];
   for (const item of items) {
@@ -256,8 +301,7 @@ export function linkInlineScopes(items: readonly LibraryItem[]): QuickInlineScop
       id: linkScopeId(item.id),
       title: item.name,
       icon: 'link',
-      ...(alias ? { alias } : {}),
-      triggers,
+      ...(alias ? { alias } : { triggers }),
     });
   }
   return scopes;
@@ -303,8 +347,7 @@ export function linkFallbacks(
   const fallbacks: QuickFallback[] = [];
   for (const item of items) {
     if (!isTemplate(item)) continue;
-    const { triggers } = linkScopeTriggers(item);
-    if (afterKeyword(directQuery, [item.name, ...triggers])) continue;
+    if (afterKeyword(directQuery, linkDirectKeywords(item))) continue;
     const expanded = expandSafeLink(item.value, trimmed);
     if (expanded === null) continue;
     fallbacks.push({

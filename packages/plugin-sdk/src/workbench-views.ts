@@ -219,10 +219,16 @@ export interface QuickInlineScope {
   readonly id: string;
   readonly title: string;
   readonly icon: QuickIcon | 'maka';
-  /** Explicit alias configured on the item itself; outranks built-in keywords and default triggers. */
+  /**
+   * Explicit user-configured alias for this item. When set, it replaces `triggers` as
+   * the sole scope trigger and outranks built-in plugin keywords.
+   */
   readonly alias?: string | undefined;
-  /** Trigger words that enter this scope when followed by a space. */
-  readonly triggers: readonly string[];
+  /**
+   * Default trigger words used when `alias` is unset (such as preset aliases or un-aliased
+   * single-word names). Ignored when `alias` is set.
+   */
+  readonly triggers?: readonly string[] | undefined;
 }
 
 /** A free-text fallback offered while a query is typed on the home screen. */

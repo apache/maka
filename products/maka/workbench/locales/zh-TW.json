@@ -4522,7 +4522,8 @@
   "This Word document appears to be corrupted or unreadable.": "此 Word 文件可能已損毀或無法讀取。",
   "launcher.keywords.calculator": "計算機,計算",
   "Ask Maka Bot": "詢問 Maka Bot",
-  "Send to Maka Bot": "傳送給 Maka Bot",
   "Type an expression, e.g. 24 * 7 or 10 km to mi": "輸入算式或換算，例如 24 * 7 或 10 km to mi",
-  "Type a query to search {name}": "輸入關鍵字以搜尋 {name}"
+  "Type a query to search {name}": "輸入關鍵字以搜尋 {name}",
+  "Alias cannot contain spaces": "別名不能包含空格",
+  "The alias is too long": "別名過長"
 }

@@ -94,7 +94,7 @@ import { tr } from './locale';
 import { SettingsButton } from './SettingsPage';
 import { toolStoragePath, type ToolEntry } from './QuickCommands';
 import { entryMatch } from './quick-commands';
-import { isEntryScopeable, matchScopePrefix } from './quick-scope';
+import { inlineScopeKeywords, isEntryScopeable, matchScopePrefix } from './quick-scope';
 import {
   applyFallbackPrefs,
   buildSearchSections,
@@ -503,12 +503,13 @@ type VoiceRequest = 'automatic' | 'manual' | null;
 type InlineToolScope = {
   readonly key: string;
   readonly alias?: string | undefined;
-  readonly triggers: readonly string[];
+  readonly triggers?: readonly string[] | undefined;
   readonly item: ToolEntry;
 };
 
 function toInlineToolScope(tool: UiContributionRef, scope: QuickInlineScope): InlineToolScope {
   const key = `${toolStoragePath(tool)}/${scope.id}`;
+  const keywords = inlineScopeKeywords(scope);
   return {
     key,
     alias: scope.alias,
@@ -520,7 +521,7 @@ function toInlineToolScope(tool: UiContributionRef, scope: QuickInlineScope): In
         id: scope.id,
         title: scope.title,
         icon: scope.icon,
-        keywords: scope.triggers,
+        keywords,
       },
     },
   };
@@ -590,7 +591,7 @@ export function Launcher(props: {
             pluginName,
             detail: item.detail,
             badge: item.badge,
-            trailing: item.source === pluginName ? undefined : item.source,
+            trailing: !item.source || item.source === pluginName ? undefined : item.source,
             action: item.action,
             tool: quick.configurable(tool) ? tool : undefined,
             match: item.match,

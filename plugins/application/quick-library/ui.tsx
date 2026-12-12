@@ -37,6 +37,7 @@ import {
   expandSafeLink,
   isTemplate,
   librarySearchTerms,
+  linkDirectKeywords,
   linkFallbacks,
   linkIdFromScopeId,
   linkInlineScopes,
@@ -182,8 +183,7 @@ function LibraryTool(props: { input: QuickToolInput; library: Library; kind: Lib
     });
     if (kind === 'link') {
       for (const item of own.filter(isTemplate)) {
-        const keywords = [item.name, ...linkScopeTriggers(item).triggers];
-        const text = afterKeyword(scoped ?? query, keywords);
+        const text = afterKeyword(scoped ?? query, linkDirectKeywords(item));
         if (!text) continue;
         const expanded = expandSafeLink(item.value, text);
         if (expanded === null) continue;

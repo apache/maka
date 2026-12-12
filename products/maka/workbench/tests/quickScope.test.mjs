@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isEntryScopeable, matchScopePrefix } from '../app/quick-scope.ts';
+import { inlineScopeKeywords, isEntryScopeable, matchScopePrefix } from '../app/quick-scope.ts';
 import {
   linkInlineScopes,
   SEARCH_ENGINE_PRESETS,
@@ -81,6 +81,35 @@ function makeInlineScopes(items) {
   }));
 }
 
+test('inlineScopeKeywords and matchScopePrefix enforce that explicit alias replaces triggers', () => {
+  // Plugin supplying { alias: 'j' } with omitted or empty triggers works directly.
+  assert.deepEqual(inlineScopeKeywords({ alias: 'j' }), ['j']);
+  assert.deepEqual(inlineScopeKeywords({ alias: 'j', triggers: [] }), ['j']);
+  // Plugin supplying both alias and default triggers uses alias as sole active keyword.
+  assert.deepEqual(inlineScopeKeywords({ alias: 'gg', triggers: ['g', 'google'] }), ['gg']);
+  assert.deepEqual(inlineScopeKeywords({ triggers: ['g', 'google'] }), ['g', 'google']);
+  assert.deepEqual(inlineScopeKeywords({}), []);
+
+  const entries = makeEntries();
+  const inline = [
+    { key: 'jira/search', alias: 'j', item: { id: 'jira' } },
+    { key: 'google/search', alias: 'gg', triggers: ['g', 'google'], item: { id: 'google' } },
+  ];
+
+  const byAliasOnly = matchScopePrefix('j PROJ-42', entries, inline);
+  assert.equal(byAliasOnly?.kind, 'inline');
+  assert.equal(byAliasOnly?.candidate.item.id, 'jira');
+  assert.equal(byAliasOnly?.rest, 'PROJ-42');
+
+  const byOverridingAlias = matchScopePrefix('gg rust', entries, inline);
+  assert.equal(byOverridingAlias?.kind, 'inline');
+  assert.equal(byOverridingAlias?.candidate.item.id, 'google');
+
+  // Replaced default triggers must NOT fall through to byInlineTrigger when alias is set.
+  assert.equal(matchScopePrefix('g rust', entries, inline), null);
+  assert.equal(matchScopePrefix('google rust', entries, inline), null);
+});
+
 test('bot and calc enter scope pills while pure action commands do not', () => {
   const entries = makeEntries({ screenshotAlias: 'ss', dictationAlias: 'mic' });
 
@@ -118,7 +147,6 @@ test('bot and calc enter scope pills while pure action commands do not', () => {
 
 test('Quicklink {query} scopes match added presets, explicit aliases, and localized triggers', () => {
   const entries = makeEntries();
-  // Simulate presets saved via addPreset (without persisting preset.alias as explicit item.alias).
   const presetItems = SEARCH_ENGINE_PRESETS.map((preset, index) => ({
     id: `preset-${index}`,
     kind: 'link',

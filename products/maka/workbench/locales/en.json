@@ -4522,7 +4522,8 @@
   "This Word document appears to be corrupted or unreadable.": "This Word document appears to be corrupted or unreadable.",
   "launcher.keywords.calculator": "calc,calculator",
   "Ask Maka Bot": "Ask Maka Bot",
-  "Send to Maka Bot": "Send to Maka Bot",
   "Type an expression, e.g. 24 * 7 or 10 km to mi": "Type an expression, e.g. 24 * 7 or 10 km to mi",
-  "Type a query to search {name}": "Type a query to search {name}"
+  "Type a query to search {name}": "Type a query to search {name}",
+  "Alias cannot contain spaces": "Alias cannot contain spaces",
+  "The alias is too long": "The alias is too long"
 }

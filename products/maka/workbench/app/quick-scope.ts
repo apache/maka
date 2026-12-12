@@ -30,7 +30,7 @@ type EntryScopeCandidate<T = unknown> = {
 type InlineScopeCandidate<T = unknown> = {
   readonly key: string;
   readonly alias?: string | undefined;
-  readonly triggers: readonly string[];
+  readonly triggers?: readonly string[] | undefined;
   readonly item: T;
 };
 
@@ -46,11 +46,24 @@ export function isEntryScopeable(entry: {
 }
 
 /**
+ * Effective keywords for an inline scope: an explicit `alias` replaces `triggers`
+ * so `input.query()` always receives the active trigger prefix.
+ */
+export function inlineScopeKeywords(scope: {
+  readonly alias?: string | undefined;
+  readonly triggers?: readonly string[] | undefined;
+}): readonly string[] {
+  const alias = scope.alias?.trim();
+  if (alias) return [alias];
+  return scope.triggers ?? [];
+}
+
+/**
  * Resolves `<word> <rest>` into a scope transition with deterministic precedence:
  * 1. User-configured plugin entry alias
- * 2. Explicit inline scope alias (e.g. user-configured Quicklink alias)
+ * 2. Explicit inline scope alias (replaces that scope's default triggers)
  * 3. Built-in plugin entry keyword
- * 4. Inline scope default trigger (e.g. preset alias or un-aliased single-word Quicklink name)
+ * 4. Inline scope default trigger (only for inline scopes without an explicit alias)
  */
 export function matchScopePrefix<E, I>(
   value: string,
@@ -69,9 +82,10 @@ export function matchScopePrefix<E, I>(
   );
   if (byEntryAlias) return { kind: 'entry', candidate: byEntryAlias, rest };
 
-  const byInlineAlias = inlineScopes.find(
-    (candidate) => candidate.alias !== undefined && candidate.alias.toLowerCase() === word,
-  );
+  const byInlineAlias = inlineScopes.find((candidate) => {
+    const alias = candidate.alias?.trim();
+    return alias !== undefined && alias !== '' && alias.toLowerCase() === word;
+  });
   if (byInlineAlias) return { kind: 'inline', candidate: byInlineAlias, rest };
 
   const byEntryKeyword = scopeableEntries.find(
@@ -79,8 +93,10 @@ export function matchScopePrefix<E, I>(
   );
   if (byEntryKeyword) return { kind: 'entry', candidate: byEntryKeyword, rest };
 
-  const byInlineTrigger = inlineScopes.find((candidate) =>
-    candidate.triggers.some((trigger) => trigger.toLowerCase() === word),
+  const byInlineTrigger = inlineScopes.find(
+    (candidate) =>
+      !candidate.alias?.trim() &&
+      (candidate.triggers ?? []).some((trigger) => trigger.toLowerCase() === word),
   );
   if (byInlineTrigger) return { kind: 'inline', candidate: byInlineTrigger, rest };
 

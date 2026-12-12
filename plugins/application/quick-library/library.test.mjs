@@ -22,9 +22,11 @@ import test from 'node:test';
 import {
   availableSearchPresets,
   compactLinkPreview,
-  defaultLinkAlias,
+  draftDefaultTrigger,
+  draftProblem,
   expandSafeLink,
   librarySearchTerms,
+  linkDirectKeywords,
   linkFallbacks,
   linkIdFromScopeId,
   linkInlineScopes,
@@ -171,9 +173,6 @@ test('search engine presets deduplicate by normalized URL and immediately become
     SEARCH_ENGINE_PRESETS.map((preset) => preset.name),
     ['Google', 'Bing', 'Baidu', 'GitHub', 'YouTube', 'Wikipedia', 'DuckDuckGo'],
   );
-  assert.equal(defaultLinkAlias('https://www.google.com/search?q={query}'), 'g');
-  assert.equal(defaultLinkAlias('https://www.baidu.com/s?wd={query}'), 'bd');
-  assert.equal(defaultLinkAlias('https://example.com/?q={query}'), undefined);
 
   assert.equal(
     normalizeTemplateUrl('http://WWW.GOOGLE.COM/search/?q={query}'),
@@ -244,7 +243,7 @@ test('search engine presets deduplicate by normalized URL and immediately become
   );
 });
 
-test('linkFallbacks skips templates already matched by direct keyword or alias search', () => {
+test('linkDirectKeywords and linkFallbacks respect explicit aliases without hijacking item names', () => {
   const items = [
     {
       id: 'tpl-google',
@@ -253,32 +252,148 @@ test('linkFallbacks skips templates already matched by direct keyword or alias s
       value: 'https://www.google.com/search?q={query}',
     },
     {
-      id: 'tpl-github',
+      id: 'tpl-go',
       kind: 'link',
-      name: 'GitHub',
-      value: 'https://github.com/search?q={query}',
+      name: 'Go',
+      value: 'https://pkg.go.dev/search?q={query}',
+      alias: 'gopkg',
+    },
+    {
+      id: 'tpl-so',
+      kind: 'link',
+      name: 'Stack Overflow',
+      value: 'https://stackoverflow.com/search?q={query}',
     },
   ];
 
+  // Explicit alias replaces item.name in direct keyword matching; un-aliased links keep name/triggers.
+  assert.deepEqual(linkDirectKeywords(items[0]), ['g', 'google']);
+  assert.deepEqual(linkDirectKeywords(items[1]), ['gopkg']);
+  assert.deepEqual(linkDirectKeywords(items[2]), ['Stack Overflow']);
+
+  // Typing "go to settings" does NOT suppress Go in fallbacks or hijack via item.name.
   assert.deepEqual(
-    linkFallbacks(items, 'Google rust', () => {}).map((fb) => fb.id),
-    ['tpl-github'],
+    linkFallbacks(items, 'go to settings', () => {}).map((fb) => fb.id),
+    ['tpl-google', 'tpl-go', 'tpl-so'],
+  );
+  // Typing the explicit alias "gopkg fmt" DOES match Go directly (and suppresses Go fallback).
+  assert.deepEqual(
+    linkFallbacks(items, 'gopkg fmt', () => {}).map((fb) => fb.id),
+    ['tpl-google', 'tpl-so'],
+  );
+  // Multi-word un-aliased link still matches by full name.
+  assert.deepEqual(
+    linkFallbacks(items, 'Stack Overflow signals', () => {}).map((fb) => fb.id),
+    ['tpl-google', 'tpl-go'],
   );
   assert.deepEqual(
     linkFallbacks(items, 'g rust', () => {}).map((fb) => fb.id),
-    ['tpl-github'],
-  );
-  assert.deepEqual(
-    linkFallbacks(items, '  google   rust async  ', () => {}).map((fb) => fb.id),
-    ['tpl-github'],
+    ['tpl-go', 'tpl-so'],
   );
   assert.deepEqual(
     linkFallbacks(items, 'link Google rust', () => {}, ['link', 'links']).map((fb) => fb.id),
-    ['tpl-github'],
+    ['tpl-go', 'tpl-so'],
+  );
+});
+
+test('draftDefaultTrigger reflects actual effective triggers and draftProblem validates aliases', () => {
+  assert.equal(
+    draftDefaultTrigger({
+      id: null,
+      kind: 'link',
+      name: 'Google',
+      value: 'https://www.google.com/search?q={query}',
+    }),
+    'g',
+  );
+  assert.equal(
+    draftDefaultTrigger({
+      id: null,
+      kind: 'link',
+      name: 'MDN',
+      value: 'https://developer.mozilla.org/en-US/search?q={query}',
+    }),
+    'mdn',
+  );
+  // Multi-word custom search engine and empty draft have no default trigger (blank placeholder).
+  assert.equal(
+    draftDefaultTrigger({
+      id: null,
+      kind: 'link',
+      name: 'Stack Overflow',
+      value: 'https://stackoverflow.com/search?q={query}',
+    }),
+    undefined,
+  );
+  assert.equal(
+    draftDefaultTrigger({ id: null, kind: 'link', name: '', value: '', searchEngine: true }),
+    undefined,
+  );
+
+  const existing = [
+    {
+      id: 'go-1',
+      kind: 'link',
+      name: 'Go',
+      value: 'https://pkg.go.dev/search?q={query}',
+      alias: 'gopkg',
+    },
+  ];
+
+  // Duplicate explicit alias on a different link is rejected.
+  assert.deepEqual(
+    draftProblem(
+      {
+        id: 'other-2',
+        kind: 'link',
+        name: 'Go Docs',
+        value: 'https://go.dev/search?q={query}',
+        alias: 'GOPKG',
+      },
+      existing,
+    ),
+    { key: 'Used by {title}', values: { title: 'Go' } },
+  );
+  // Editing the same link with its own alias is allowed.
+  assert.equal(
+    draftProblem(
+      {
+        id: 'go-1',
+        kind: 'link',
+        name: 'Go',
+        value: 'https://pkg.go.dev/search?q={query}',
+        alias: 'gopkg',
+      },
+      existing,
+    ),
+    null,
+  );
+  // Spaces and overlong aliases are rejected.
+  assert.deepEqual(
+    draftProblem(
+      {
+        id: null,
+        kind: 'link',
+        name: 'Docs',
+        value: 'https://docs.example.com/?q={query}',
+        alias: 'my alias',
+      },
+      existing,
+    ),
+    { key: 'Alias cannot contain spaces' },
   );
   assert.deepEqual(
-    linkFallbacks(items, 'Google', () => {}).map((fb) => fb.id),
-    ['tpl-google', 'tpl-github'],
+    draftProblem(
+      {
+        id: null,
+        kind: 'link',
+        name: 'Docs',
+        value: 'https://docs.example.com/?q={query}',
+        alias: 'a'.repeat(33),
+      },
+      existing,
+    ),
+    { key: 'The alias is too long' },
   );
 });
 
@@ -331,6 +446,14 @@ test('linkInlineScopes resolves preset defaults, explicit alias overrides, local
   assert.equal(linkIdFromScopeId(scopes[0].id), 'preset-google');
   assert.equal(linkIdFromScopeId('links'), null);
 
+  // Explicit alias emits { alias } cleanly without duplicating triggers.
+  assert.deepEqual(scopes[2], {
+    id: linkScopeId('custom-google'),
+    title: 'Google',
+    icon: 'link',
+    alias: 'gg',
+  });
+
   assert.deepEqual(linkScopeTriggers(items[1]), {
     alias: undefined,
     triggers: ['g', 'google'],
@@ -339,7 +462,6 @@ test('linkInlineScopes resolves preset defaults, explicit alias overrides, local
     alias: undefined,
     triggers: ['bd', 'baidu', '百度'],
   });
-  // Explicit alias cleanly replaces both preset defaults and single-word names.
   assert.deepEqual(linkScopeTriggers(items[3]), {
     alias: 'gg',
     triggers: ['gg'],
