@@ -626,6 +626,42 @@ fn decode_archive(payload: &[u8]) -> Result<DecodedArchive, StoreError> {
     Ok(DecodedArchive { meta, blobs })
 }
 
+pub(crate) fn migrate_archive_blobs(
+    c: &Connection,
+    rewrite: &mut impl FnMut(&[u8]) -> Option<Vec<u8>>,
+) -> Result<(), StoreError> {
+    let rows: Vec<(i64, Vec<u8>)> = {
+        let mut stmt = c.prepare("SELECT namespace_id, payload FROM agent_session_archives")?;
+        let iter = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        iter.collect::<Result<_, _>>()?
+    };
+    let mut update = c.prepare(
+        "UPDATE agent_session_archives
+         SET payload = ?1, uncompressed_bytes = ?2, compressed_bytes = ?3
+         WHERE namespace_id = ?4",
+    )?;
+    for (ns_id, payload) in rows {
+        let mut decoded = decode_archive(&payload)?;
+        let mut changed = false;
+        for blob in &mut decoded.blobs {
+            if let Some(rewritten) = rewrite(&blob.bytes) {
+                blob.sha256 = maka_agent_facts::artifact::content_digest(&rewritten);
+                blob.bytes = rewritten;
+                changed = true;
+            }
+        }
+        if changed && let Some(encoded) = encode_archive(&decoded)? {
+            update.execute(params![
+                encoded.payload,
+                encoded.uncompressed_bytes,
+                encoded.compressed_bytes,
+                ns_id,
+            ])?;
+        }
+    }
+    Ok(())
+}
+
 pub fn is_archived_sync(
     c: &Connection,
     owner_json: &str,

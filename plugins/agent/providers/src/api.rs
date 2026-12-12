@@ -311,6 +311,23 @@ impl ApiProvider {
                 .and_then(|capabilities| capabilities.web_search)
                 .or(Some(web_search));
         }
+        let media_transport = match route.kind {
+            maka_agent_ports::model::ProviderKind::OpenaiResponses if self.id == "openai" => {
+                maka_agent_facts::configuration::MediaTransportCapabilities {
+                    files_api: true,
+                    server_video_read: true,
+                    inline_video_file: false,
+                }
+            }
+            maka_agent_ports::model::ProviderKind::OpenaiResponses if self.id == "magpie" => {
+                maka_agent_facts::configuration::MediaTransportCapabilities {
+                    files_api: false,
+                    server_video_read: false,
+                    inline_video_file: true,
+                }
+            }
+            _ => maka_agent_facts::configuration::MediaTransportCapabilities::default(),
+        };
         let model = Model {
             adapter,
             protocol: route.kind,
@@ -320,6 +337,7 @@ impl ApiProvider {
             provider_options: options,
             main_output_limit: output,
             request_compression: configuration.request_compression,
+            media_transport,
         };
         model.validate().map_err(|_| Error::InvalidPreparedModel)?;
         Ok(model)

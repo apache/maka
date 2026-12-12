@@ -243,11 +243,14 @@ impl Tools {
                     let is_error = returned.is_error
                         || matches!(&returned.projection, DurableToolProjection::Failure);
                     if let DurableToolProjection::Text { text } = &returned.projection {
-                        return (mcp_content(vec![ContentPart::text(text)], is_error), None);
+                        return (
+                            mcp_content(vec![ContentPart::text(text)], is_error).await,
+                            None,
+                        );
                     }
                     if matches!(&returned.projection, DurableToolProjection::Content { .. }) {
                         return match effects.content(&returned, &cancellation).await {
-                            Ok(parts) => (mcp_content(parts, is_error), None),
+                            Ok(parts) => (mcp_content(parts, is_error).await, None),
                             Err(message) => (
                                 mcp_error(serde_json::json!({
                                     "message": message,
@@ -285,25 +288,63 @@ fn mcp(value: Value, error: bool) -> Value {
     )
 }
 
-fn mcp_content(parts: Vec<ContentPart>, error: bool) -> Value {
-    let content = parts
-        .into_iter()
-        .map(|part| match part {
-            ContentPart::Text { text, .. } => serde_json::json!({"type": "text", "text": text}),
-            ContentPart::File {
-                data: FileData::Data(data),
-                media_type,
-                ..
-            } => {
-                let kind = if media_type.starts_with("audio/") {
-                    "audio"
-                } else {
-                    "image"
-                };
-                serde_json::json!({"type": kind, "data": data, "mimeType": media_type})
+const MAX_MCP_INLINE_MEDIA_BYTES: u64 = 16 * 1024 * 1024;
+
+async fn mcp_content(parts: Vec<ContentPart>, error: bool) -> Value {
+    let mut content = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            ContentPart::Text { text, .. } => {
+                content.push(serde_json::json!({"type": "text", "text": text}));
             }
-        })
-        .collect();
+            ContentPart::File {
+                data, media_type, ..
+            } => {
+                let (b64, bytes_len) = match data {
+                    FileData::Data(data) => {
+                        let est = (data.len() as u64 / 4).saturating_mul(3);
+                        (Some(data), est)
+                    }
+                    FileData::Source(source) => {
+                        let len = source.bytes();
+                        if len > MAX_MCP_INLINE_MEDIA_BYTES {
+                            (None, len)
+                        } else {
+                            match source.read_base64().await {
+                                Ok(encoded) => (Some(encoded), len),
+                                Err(_) => (None, len),
+                            }
+                        }
+                    }
+                };
+                let Some(b64) = b64 else {
+                    content.push(serde_json::json!({
+                        "type": "text",
+                        "text": format!("Media ({media_type}, {bytes_len} bytes) exceeds inline MCP limit; read directly from local file if available.")
+                    }));
+                    continue;
+                };
+                if media_type.starts_with("image/") {
+                    content.push(
+                        serde_json::json!({"type": "image", "data": b64, "mimeType": media_type}),
+                    );
+                } else if media_type.starts_with("audio/") {
+                    content.push(
+                        serde_json::json!({"type": "audio", "data": b64, "mimeType": media_type}),
+                    );
+                } else {
+                    content.push(serde_json::json!({
+                        "type": "resource",
+                        "resource": {
+                            "uri": "maka://media/tool-result",
+                            "mimeType": media_type,
+                            "blob": b64
+                        }
+                    }));
+                }
+            }
+        }
+    }
     tool_result(content, error)
 }
 

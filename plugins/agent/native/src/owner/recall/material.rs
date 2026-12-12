@@ -178,6 +178,12 @@ impl Recall {
                             return Err(failed("Read supports PNG, JPEG, GIF and WebP images"));
                         }
                         ToolSuccess::image(bytes, mime.clone(), None).map_err(failed)
+                    } else if record.kind == ArtifactKind::Audio {
+                        let mime = record.mime_type.as_ref().ok_or_else(|| failed("Attachment media type unavailable"))?;
+                        ToolSuccess::audio(bytes, mime.clone()).map_err(failed)
+                    } else if record.kind == ArtifactKind::Video {
+                        let mime = record.mime_type.as_ref().ok_or_else(|| failed("Attachment media type unavailable"))?;
+                        ToolSuccess::video(bytes, mime.clone()).map_err(failed)
                     } else {
                         let text = String::from_utf8(bytes).map_err(|error| failed(format!("Read cannot decode this binary attachment as UTF-8 text: {error}")))?;
                         if text.contains('\0') { return Err(failed("Read cannot decode this binary attachment as text")); }

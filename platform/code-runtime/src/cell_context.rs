@@ -103,45 +103,67 @@ impl AuthorizedImages {
     }
 
     pub fn authorize(&self, image: &ImageOutput) {
+        self.authorize_media(&image.reference, &image.mime_type);
+    }
+
+    pub fn authorize_media(&self, reference: &StorageRef, mime_type: &str) {
         if let StorageRef::SessionFile {
             session_id,
             relative_path,
-        } = &image.reference
+        } = reference
         {
             self.cache.lock().unwrap().insert(AuthorizedImageKey {
                 session_id: session_id.clone(),
                 relative_path: relative_path.clone(),
-                mime_type: image.mime_type.clone(),
+                mime_type: mime_type.to_owned(),
             });
         }
     }
 
     pub fn contains(&self, image: &ImageOutput) -> bool {
+        self.contains_media(&image.reference, &image.mime_type)
+    }
+
+    pub fn contains_media(&self, reference: &StorageRef, mime_type: &str) -> bool {
         let StorageRef::SessionFile {
             session_id,
             relative_path,
-        } = &image.reference
+        } = reference
         else {
             return false;
         };
         self.cache.lock().unwrap().contains(&AuthorizedImageKey {
             session_id: session_id.clone(),
             relative_path: relative_path.clone(),
-            mime_type: image.mime_type.clone(),
+            mime_type: mime_type.to_owned(),
         })
     }
 
     pub fn verify(&self, image: &ImageOutput) -> Result<(), ImageAuthorizationError> {
-        if self.contains(image) {
+        self.verify_media(&image.reference, &image.mime_type, "image")
+    }
+
+    pub fn verify_media(
+        &self,
+        reference: &StorageRef,
+        mime_type: &str,
+        kind_label: &str,
+    ) -> Result<(), ImageAuthorizationError> {
+        if self.contains_media(reference, mime_type) {
             return Ok(());
         }
         let Some(verifier) = &self.verifier else {
-            return Err(ImageAuthorizationError::Rejected(
-                "image() ref must be a Host image returned by a tool in this session".into(),
-            ));
+            return Err(ImageAuthorizationError::Rejected(format!(
+                "{kind_label}() ref must be a Host {kind_label} returned by a tool in this session"
+            )));
         };
-        verifier.verify(image)?;
-        self.authorize(image);
+        let probe = ImageOutput {
+            mime_type: mime_type.to_owned(),
+            reference: reference.clone(),
+            detail: None,
+        };
+        verifier.verify(&probe)?;
+        self.authorize_media(reference, mime_type);
         Ok(())
     }
 }
@@ -247,6 +269,12 @@ impl CellContext {
         self.0.authorized_images.authorize(image);
     }
 
+    pub fn authorize_media(&self, reference: &StorageRef, mime_type: &str) {
+        self.0
+            .authorized_images
+            .authorize_media(reference, mime_type);
+    }
+
     pub fn metadata(&self) -> &[ToolMetadata] {
         &self.0.metadata
     }
@@ -347,9 +375,21 @@ impl CellContext {
     }
 
     pub fn emit(&self, output: CellOutput) -> Result<(), CellDiagnostic> {
-        if let CellOutput::Image { image } = &output
-            && let Err(error) = self.0.authorized_images.verify(image)
-        {
+        let verification = match &output {
+            CellOutput::Image { image } => Some(self.0.authorized_images.verify(image)),
+            CellOutput::Audio { audio } => Some(self.0.authorized_images.verify_media(
+                &audio.reference,
+                &audio.mime_type,
+                "audio",
+            )),
+            CellOutput::Video { video } => Some(self.0.authorized_images.verify_media(
+                &video.reference,
+                &video.mime_type,
+                "video",
+            )),
+            CellOutput::Text { .. } | CellOutput::Media { .. } => None,
+        };
+        if let Some(Err(error)) = verification {
             return Err(match error {
                 ImageAuthorizationError::Rejected(message) => {
                     CellDiagnostic::new(crate::CellDiagnosticKind::ExecutionError, message)
@@ -360,17 +400,23 @@ impl CellContext {
                 }
             });
         }
-        if let CellOutput::Media { content, .. } = &output
-            && !matches!(
-                content,
+        if let CellOutput::Media { content, .. } = &output {
+            let allowed = match content {
                 maka_agent_facts::capability::ContentBlock::Image { .. }
-                    | maka_agent_facts::capability::ContentBlock::Audio { .. }
-            )
-        {
-            return Err(CellDiagnostic::new(
-                crate::CellDiagnosticKind::ExecutionError,
-                "expected image or audio content",
-            ));
+                | maka_agent_facts::capability::ContentBlock::Audio { .. } => true,
+                maka_agent_facts::capability::ContentBlock::Resource {
+                    mime_type: Some(mime),
+                    blob: Some(_),
+                    ..
+                } if mime.starts_with("video/") => true,
+                _ => false,
+            };
+            if !allowed {
+                return Err(CellDiagnostic::new(
+                    crate::CellDiagnosticKind::ExecutionError,
+                    "expected image, audio, or video content",
+                ));
+            }
         }
         let mut state = self.0.state.lock().unwrap();
         if state.deduplicate_images
@@ -486,6 +532,8 @@ fn cell_output_bytes(output: &CellOutput) -> usize {
     let payload = match output {
         CellOutput::Text { text } => text.len(),
         CellOutput::Image { image } => image.mime_type.len().saturating_add(256),
+        CellOutput::Audio { audio } => audio.mime_type.len().saturating_add(256),
+        CellOutput::Video { video } => video.mime_type.len().saturating_add(256),
         CellOutput::Media { content, .. } => match content {
             maka_agent_facts::capability::ContentBlock::Text { text } => text.len(),
             maka_agent_facts::capability::ContentBlock::Image { data, mime_type }

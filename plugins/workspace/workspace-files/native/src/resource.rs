@@ -85,7 +85,7 @@ pub async fn read_attachment(
             })
             .map_err(failed)?;
     }
-    attachments::read(&artifacts, scope, attachment_id, request, stop).await
+    attachments::read(&artifacts, scope, attachment_id, request, false, stop).await
 }
 
 /// Read a tool result after the calling endpoint has authorized the Session.

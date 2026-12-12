@@ -21,8 +21,10 @@
 
 use super::source::{self, SourceFragment as F, SourceItem};
 use crate::ModelError;
+use crate::adapters::responses::files::{self, StagedFiles};
 use bytes::Bytes;
 use maka_agent_facts::{
+    configuration::MediaTransportCapabilities,
     language::Language,
     model::{
         PlaintextReasoningReplay, PlaintextResponses,
@@ -128,6 +130,8 @@ async fn object(
 }
 async fn output(
     output: ToolOutputRecipe,
+    media_transport: MediaTransportCapabilities,
+    staged: Option<Arc<std::collections::BTreeMap<usize, String>>>,
     budget: &Arc<dyn SourceBudget>,
 ) -> Result<Vec<F>, ModelError> {
     match output {
@@ -135,13 +139,100 @@ async fn output(
         ToolOutputRecipe::Json(value) | ToolOutputRecipe::ErrorJson(value) => {
             Ok(vec![literal(b"\""), F::JsonString(value), literal(b"\"")])
         }
-        ToolOutputRecipe::Content(parts) => content(parts, budget).await,
+        ToolOutputRecipe::Content(parts) => content(parts, media_transport, staged, budget).await,
     }
 }
-async fn media(media: MediaSource, budget: &Arc<dyn SourceBudget>) -> Result<Vec<F>, ModelError> {
+fn owned_text(value: String) -> TextSource {
+    TextSource::new(SourceBytes::Inline(Bytes::from(value)), TextEncoding::Utf8)
+}
+async fn media(
+    media: MediaSource,
+    media_transport: MediaTransportCapabilities,
+    staged_file_id: Option<&str>,
+    budget: &Arc<dyn SourceBudget>,
+) -> Result<Vec<F>, ModelError> {
     let kind = source::media_kind(&media.media_type, budget.clone())
         .await
         .map_err(failure)?;
+    match kind {
+        source::MediaKind::AudioWav
+        | source::MediaKind::AudioMp3
+        | source::MediaKind::AudioOther => {
+            if let Some(file_id) = staged_file_id {
+                return object(
+                    vec![
+                        ("type", text(generated("input_audio"))),
+                        ("file_id", text(owned_text(file_id.to_owned()))),
+                    ],
+                    budget,
+                )
+                .await;
+            }
+            if media_transport.files_api
+                && media
+                    .bytes
+                    .len()
+                    .is_some_and(|len| len > files::INLINE_AUDIO_LIMIT)
+            {
+                // Offline wire preparation emits a tiny placeholder; send time stages via /files.
+                return object(
+                    vec![
+                        ("type", text(generated("input_audio"))),
+                        ("file_id", text(generated(""))),
+                    ],
+                    budget,
+                )
+                .await;
+            }
+        }
+        source::MediaKind::Video => {
+            if let Some(file_id) = staged_file_id {
+                return object(
+                    vec![
+                        ("type", text(generated("input_video_reference"))),
+                        ("execution", text(generated("server"))),
+                        ("file_id", text(owned_text(file_id.to_owned()))),
+                    ],
+                    budget,
+                )
+                .await;
+            }
+            if media_transport.files_api && media_transport.server_video_read {
+                // Offline wire preparation emits a tiny placeholder; send time stages via /files.
+                return object(
+                    vec![
+                        ("type", text(generated("input_video_reference"))),
+                        ("execution", text(generated("server"))),
+                        ("file_id", text(generated(""))),
+                    ],
+                    budget,
+                )
+                .await;
+            }
+            if media_transport.inline_video_file {
+                let data = vec![
+                    literal(b"\"data:"),
+                    F::Text(media.media_type),
+                    literal(b";base64,"),
+                    F::Base64(media.bytes),
+                    literal(b"\""),
+                ];
+                return object(
+                    vec![
+                        ("type", text(generated("input_file"))),
+                        ("file_data", data),
+                        ("filename", text(generated("video.mp4"))),
+                    ],
+                    budget,
+                )
+                .await;
+            }
+            return Err(ModelError::Adapter(
+                "Responses route does not support video input".into(),
+            ));
+        }
+        _ => {}
+    }
     let (kind, key) = if kind == source::MediaKind::Image {
         ("input_image", "image_url")
     } else if matches!(
@@ -177,6 +268,8 @@ async fn media(media: MediaSource, budget: &Arc<dyn SourceBudget>) -> Result<Vec
 }
 pub(in crate::adapters::wire) async fn render_content_part(
     part: ContentRecipe,
+    media_transport: MediaTransportCapabilities,
+    staged_file_id: Option<&str>,
     budget: Arc<dyn SourceBudget>,
 ) -> Result<Vec<F>, ModelError> {
     match part {
@@ -190,14 +283,18 @@ pub(in crate::adapters::wire) async fn render_content_part(
             )
             .await
         }
-        ContentRecipe::Media { media: value, .. } => media(value, &budget).await,
+        ContentRecipe::Media { media: value, .. } => {
+            media(value, media_transport, staged_file_id, &budget).await
+        }
     }
 }
 async fn content(
     parts: Arc<dyn RecipeSource<ContentRecipe>>,
+    media_transport: MediaTransportCapabilities,
+    staged: Option<Arc<std::collections::BTreeMap<usize, String>>>,
     _budget: &Arc<dyn SourceBudget>,
 ) -> Result<Vec<F>, ModelError> {
-    source::responses_content_array(parts).map_err(failure)
+    source::responses_content_array(parts, media_transport, staged).map_err(failure)
 }
 async fn message(
     role: &'static str,
@@ -229,11 +326,16 @@ async fn assistant_text(
     message("assistant", parts, budget).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn encode_message(
     message_recipe: MessageRecipe,
+    message_index: usize,
+    sub_index_offset: usize,
     language: Language,
     plaintext: Option<PlaintextResponses>,
     options: &serde_json::Value,
+    media_transport: MediaTransportCapabilities,
+    staged: Option<&StagedFiles>,
     budget: Arc<dyn SourceBudget>,
 ) -> Result<Vec<SourceItem>, ModelError> {
     let namespace = if plaintext.is_some() {
@@ -252,9 +354,17 @@ async fn encode_message(
             };
             items.push(item(message(role, text(content), &budget).await?))
         }
-        MessageRecipe::User { content: parts, .. } => items.push(item(
-            message("user", content(parts, &budget).await?, &budget).await?,
-        )),
+        MessageRecipe::User { content: parts, .. } => {
+            let part_staged = staged.and_then(|s| s.for_content_array(message_index, 0));
+            items.push(item(
+                message(
+                    "user",
+                    content(parts, media_transport, part_staged, &budget).await?,
+                    &budget,
+                )
+                .await?,
+            ))
+        }
         MessageRecipe::Assistant { content: parts, .. } => {
             let mut cursor = parts.open(0);
             while let Some(part) = cursor.next().await.map_err(failure)? {
@@ -604,8 +714,11 @@ async fn encode_message(
             content: results, ..
         } => {
             let mut cursor = results.open(0);
+            let mut sub_idx = sub_index_offset;
             while let Some(result) = cursor.next().await.map_err(failure)? {
                 tokio::task::coop::consume_budget().await;
+                let part_staged = staged.and_then(|s| s.for_content_array(message_index, sub_idx));
+                sub_idx += 1;
                 let custom = result.call_kind == ToolCallKind::Custom && plaintext.is_none();
                 if result.kind == ToolResultKind::Notification {
                     let mut owned = 0;
@@ -615,8 +728,14 @@ async fn encode_message(
                         budget.clone(),
                         &mut owned,
                     )?;
-                    let mut notification =
-                        item(message("user", content(parts, &budget).await?, &budget).await?);
+                    let mut notification = item(
+                        message(
+                            "user",
+                            content(parts, media_transport, part_staged, &budget).await?,
+                            &budget,
+                        )
+                        .await?,
+                    );
                     notification.owned_bytes = owned;
                     items.push(notification);
                     continue;
@@ -633,7 +752,11 @@ async fn encode_message(
                                 })),
                             ),
                             ("call_id", text(result.tool_call_id)),
-                            ("output", output(result.output, &budget).await?),
+                            (
+                                "output",
+                                output(result.output, media_transport, part_staged, &budget)
+                                    .await?,
+                            ),
                         ],
                         &budget,
                     )
@@ -673,9 +796,13 @@ enum MessageState {
 }
 pub(super) struct MessageCursor<'cfg> {
     state: MessageState,
+    message_index: usize,
+    tool_sub_index: usize,
     language: Language,
     plaintext: Option<PlaintextResponses>,
     options: &'cfg serde_json::Value,
+    media_transport: MediaTransportCapabilities,
+    staged: Option<Arc<StagedFiles>>,
     budget: Arc<dyn SourceBudget>,
     pending: std::collections::VecDeque<SourceItem>,
 }
@@ -684,6 +811,29 @@ pub(super) fn open(
     language: Language,
     plaintext: Option<PlaintextResponses>,
     options: &serde_json::Value,
+    media_transport: MediaTransportCapabilities,
+    budget: Arc<dyn SourceBudget>,
+) -> MessageCursor<'_> {
+    open_with_staged(
+        message,
+        0,
+        language,
+        plaintext,
+        options,
+        media_transport,
+        None,
+        budget,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn open_with_staged(
+    message: MessageRecipe,
+    message_index: usize,
+    language: Language,
+    plaintext: Option<PlaintextResponses>,
+    options: &serde_json::Value,
+    media_transport: MediaTransportCapabilities,
+    staged: Option<Arc<StagedFiles>>,
     budget: Arc<dyn SourceBudget>,
 ) -> MessageCursor<'_> {
     let state = match message {
@@ -705,9 +855,13 @@ pub(super) fn open(
     };
     MessageCursor {
         state,
+        message_index,
+        tool_sub_index: 0,
         language,
         plaintext,
         options,
+        media_transport,
+        staged,
         budget,
         pending: std::collections::VecDeque::new(),
     }
@@ -718,10 +872,10 @@ impl MessageCursor<'_> {
             if let Some(item) = self.pending.pop_front() {
                 return Ok(Some(item));
             }
-            let message =
-                match &mut self.state {
-                    MessageState::One(message) => message.take(),
-                    MessageState::Assistant { parts, options } => parts
+            let (message, sub_offset) = match &mut self.state {
+                MessageState::One(message) => (message.take(), 0),
+                MessageState::Assistant { parts, options } => (
+                    parts
                         .next()
                         .await
                         .map_err(failure)?
@@ -729,30 +883,140 @@ impl MessageCursor<'_> {
                             content: Arc::new(Single(part)),
                             provider_options: options.clone(),
                         }),
-                    MessageState::Tool { parts, options } => parts
-                        .next()
-                        .await
-                        .map_err(failure)?
-                        .map(|part| MessageRecipe::Tool {
-                            content: Arc::new(Single(part)),
-                            provider_options: options.clone(),
-                        }),
-                };
+                    0,
+                ),
+                MessageState::Tool { parts, options } => {
+                    let sub = self.tool_sub_index;
+                    let next =
+                        parts
+                            .next()
+                            .await
+                            .map_err(failure)?
+                            .map(|part| MessageRecipe::Tool {
+                                content: Arc::new(Single(part)),
+                                provider_options: options.clone(),
+                            });
+                    if next.is_some() {
+                        self.tool_sub_index += 1;
+                    }
+                    (next, sub)
+                }
+            };
             let Some(message) = message else {
                 return Ok(None);
             };
             self.pending.extend(
                 encode_message(
                     message,
+                    self.message_index,
+                    sub_offset,
                     self.language,
                     self.plaintext,
                     self.options,
+                    self.media_transport,
+                    self.staged.as_deref(),
                     self.budget.clone(),
                 )
                 .await?,
             );
         }
     }
+}
+
+/// Send-time streaming WireCursor over canonical recipes with staged OpenAI file_ids.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::adapters) fn open_staged_cursor(
+    recipes: Arc<dyn MessageSource>,
+    skip: usize,
+    language: Language,
+    plaintext: Option<PlaintextResponses>,
+    options: serde_json::Value,
+    media_transport: MediaTransportCapabilities,
+    staged: Arc<StagedFiles>,
+) -> Box<dyn maka_agent_facts::model::prompt_source::WireCursor> {
+    struct StagedWireCursor {
+        messages: Box<dyn RecipeCursor<MessageRecipe>>,
+        next_message_index: usize,
+        active_message_index: usize,
+        language: Language,
+        plaintext: Option<PlaintextResponses>,
+        options: serde_json::Value,
+        media_transport: MediaTransportCapabilities,
+        staged: Arc<StagedFiles>,
+        budget: Arc<dyn SourceBudget>,
+        pending_items: std::collections::VecDeque<SourceItem>,
+        active_seq: Option<source::FragmentSequence>,
+        item_start: bool,
+    }
+    impl maka_agent_facts::model::prompt_source::WireCursor for StagedWireCursor {
+        fn next(&mut self) -> maka_agent_facts::model::prompt_source::NextWire<'_> {
+            Box::pin(async move {
+                loop {
+                    if let Some(seq) = &mut self.active_seq {
+                        let mut buf = vec![0u8; 64 * 1024];
+                        let (written, done) = seq
+                            .copy(&mut buf, self.budget.clone())
+                            .await
+                            .map_err(failure)?;
+                        buf.truncate(written);
+                        let item_start = self.item_start;
+                        self.item_start = false;
+                        if done {
+                            self.active_seq = None;
+                        }
+                        if written == 0 && !done {
+                            continue;
+                        }
+                        return Ok(Some(maka_agent_facts::model::prompt_source::WireChunk {
+                            bytes: Bytes::from(buf),
+                            item_start,
+                            item_end: done,
+                            message_index: self.active_message_index,
+                            metadata: None,
+                        }));
+                    }
+                    if let Some(item) = self.pending_items.pop_front() {
+                        self.active_seq = Some(source::FragmentSequence::new(item.fragments));
+                        self.item_start = true;
+                        continue;
+                    }
+                    let Some(recipe) = self.messages.next().await.map_err(failure)? else {
+                        return Ok(None);
+                    };
+                    let idx = self.next_message_index;
+                    self.next_message_index += 1;
+                    self.active_message_index = idx;
+                    let mut cursor = open_with_staged(
+                        recipe,
+                        idx,
+                        self.language,
+                        self.plaintext,
+                        &self.options,
+                        self.media_transport,
+                        Some(self.staged.clone()),
+                        self.budget.clone(),
+                    );
+                    while let Some(item) = cursor.next().await? {
+                        self.pending_items.push_back(item);
+                    }
+                }
+            })
+        }
+    }
+    Box::new(StagedWireCursor {
+        messages: recipes.open(skip),
+        next_message_index: skip,
+        active_message_index: skip,
+        language,
+        plaintext,
+        options,
+        media_transport,
+        staged,
+        budget: Arc::new(files::FixedBudget),
+        pending_items: std::collections::VecDeque::new(),
+        active_seq: None,
+        item_start: false,
+    })
 }
 async fn replay_text(
     template: JsonSource,

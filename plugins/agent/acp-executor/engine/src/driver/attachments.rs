@@ -49,6 +49,7 @@ impl Driver<'_> {
         let capabilities = match connection.peer.as_ref() {
             Some(Peer::V1(_, peer)) => Ok((
                 peer.agent_capabilities.prompt_capabilities.image,
+                peer.agent_capabilities.prompt_capabilities.audio,
                 peer.agent_capabilities.prompt_capabilities.embedded_context,
             )),
             Some(Peer::V2(_, peer)) => Ok(peer
@@ -56,8 +57,12 @@ impl Driver<'_> {
                 .session
                 .as_ref()
                 .and_then(|session| session.prompt.as_ref())
-                .map_or((false, false), |caps| {
-                    (caps.image.is_some(), caps.embedded_context.is_some())
+                .map_or((false, false, false), |caps| {
+                    (
+                        caps.image.is_some(),
+                        caps.audio.is_some(),
+                        caps.embedded_context.is_some(),
+                    )
                 })),
             None => Err(Error::Invalid("ACP peer has not initialized")),
         };
@@ -66,7 +71,7 @@ impl Driver<'_> {
                 if self.context.cancellation.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
-                let (image, embedded) = capabilities?;
+                let (image, audio, embedded) = capabilities?;
                 let (attachments, inputs_directory) = if let Some(scope) = &self.context.call {
                     let attachments = self
                         .host
@@ -128,6 +133,7 @@ impl Driver<'_> {
                             attachments,
                             inputs_directory.as_deref(),
                             image,
+                            audio,
                             embedded,
                             language,
                             &worker_cancel,
@@ -199,11 +205,16 @@ struct MaterializedFile {
     path: String,
 }
 
+/// Raw byte cap for inline base64 ACP media blocks (~16 MiB base64 JSON-RPC frame).
+const MAX_ACP_INLINE_MEDIA_BYTES: usize = 12 * 1024 * 1024;
+
+#[allow(clippy::too_many_arguments)]
 fn blocks(
     text: Vec<String>,
     attachments: Vec<crate::ports::PromptAttachment>,
     inputs_directory: Option<&Path>,
     image: bool,
+    audio: bool,
     embedded: bool,
     language: maka_agent_facts::language::Language,
     cancellation: &tokio_util::sync::CancellationToken,
@@ -226,11 +237,15 @@ fn blocks(
             let resource = attachment.resource;
             let total_bytes = resource.bytes();
             let is_native_image = native_image_extension(&attachment.mime_type).is_some();
+            let is_audio = attachment.mime_type.starts_with("audio/");
+            let is_embedded_media = attachment.mime_type.starts_with("video/")
+                || attachment.mime_type == "application/pdf";
+            let within_inline_budget = total_bytes <= MAX_ACP_INLINE_MEDIA_BYTES;
             let is_small_text = (attachment.mime_type.starts_with("text/")
                 || attachment.mime_type == "application/json")
                 && total_bytes <= MAX_INLINE_EXTERNAL_TEXT_BYTES;
 
-            if is_native_image && image {
+            if is_native_image && image && within_inline_budget {
                 let bytes = read_all(resource.as_ref(), cancellation)?;
                 let uri = format!("maka-attachment:{index}");
                 let label = maka_agent_facts::i18n::history::acp_attachment_prefix(language);
@@ -240,6 +255,33 @@ fn blocks(
                     "data":STANDARD.encode(&bytes),
                     "mimeType":attachment.mime_type,
                     "uri":uri
+                }));
+            } else if is_audio && within_inline_budget && (audio || embedded) {
+                let bytes = read_all(resource.as_ref(), cancellation)?;
+                let uri = format!("maka-attachment:{index}");
+                let label = maka_agent_facts::i18n::history::acp_attachment_prefix(language);
+                blocks.push(json!({"type":"text","text":format!("{label}{}", attachment.name)}));
+                let encoded = STANDARD.encode(&bytes);
+                if audio {
+                    blocks.push(json!({
+                        "type":"audio",
+                        "data":encoded,
+                        "mimeType":attachment.mime_type
+                    }));
+                } else {
+                    blocks.push(json!({
+                        "type":"resource",
+                        "resource":{"uri":uri,"mimeType":attachment.mime_type,"blob":encoded}
+                    }));
+                }
+            } else if is_embedded_media && within_inline_budget && embedded {
+                let bytes = read_all(resource.as_ref(), cancellation)?;
+                let uri = format!("maka-attachment:{index}");
+                let label = maka_agent_facts::i18n::history::acp_attachment_prefix(language);
+                blocks.push(json!({"type":"text","text":format!("{label}{}", attachment.name)}));
+                blocks.push(json!({
+                    "type":"resource",
+                    "resource":{"uri":uri,"mimeType":attachment.mime_type,"blob":STANDARD.encode(&bytes)}
                 }));
             } else if is_small_text {
                 let bytes = read_all(resource.as_ref(), cancellation)?;

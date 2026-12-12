@@ -106,6 +106,7 @@ import {
 } from './ui';
 import { CsvTableView } from './viewers/CsvTableView';
 import { isCsvFileName } from './viewers/csvParser';
+import { isMediaFileName, MediaViewer, workspaceMediaRequest } from './viewers/MediaViewer';
 import { PdfViewer, type PdfFileView } from './viewers/PdfViewer';
 import {
   isPdfFileName,
@@ -242,6 +243,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
   const isExternal = externalPath !== undefined;
   const isSpreadsheet = isSpreadsheetFileName(target.title);
   const isPdf = isPdfFileName(target.title);
+  const isMedia = isMediaFileName(target.title);
   const state = signal<FileState>({ kind: 'idle' });
   const buffer = signal<FileBuffer | null>(null);
   const saving = signal(false);
@@ -309,6 +311,44 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
         ) {
           revision.set(revision() + 1);
         }
+        buffer.set(null);
+        stale.set((watch !== null && watch.changes !== changes) || result.kind === 'changed');
+        state.set(result);
+        return;
+      }
+      if (isMedia) {
+        const range = await host.query('agent', 'readFileRange', {
+          sessionId: target.sessionId,
+          path: target.path,
+          offset: 0,
+          limit: 64 * 1024,
+        });
+        if (!ownsRead(request, watch)) return;
+        let result: FileView;
+        switch (range.kind) {
+          case 'ready':
+            if (range.mimeType.startsWith('audio/') || range.mimeType.startsWith('video/')) {
+              result = {
+                kind: 'media',
+                totalBytes: range.totalBytes,
+                version: range.version,
+                mimeType: range.mimeType,
+              };
+            } else {
+              result = { kind: 'binary', bytes: range.totalBytes };
+            }
+            break;
+          case 'version_mismatch':
+            result = { kind: 'changed' };
+            break;
+          case 'absent':
+            result = { kind: 'absent' };
+            break;
+          case 'unsupported':
+            result = { kind: 'unsupported', fileKind: range.fileKind };
+            break;
+        }
+        revision.set(revision() + 1);
         buffer.set(null);
         stale.set((watch !== null && watch.changes !== changes) || result.kind === 'changed');
         state.set(result);
@@ -658,7 +698,8 @@ export function CurrentFile(props: {
       value?.kind === 'image' ||
       value?.kind === 'text' ||
       value?.kind === 'spreadsheet' ||
-      value?.kind === 'pdf'
+      value?.kind === 'pdf' ||
+      value?.kind === 'media'
     );
   };
   const emptyHeight = signal(0);
@@ -744,7 +785,9 @@ export function CurrentFile(props: {
       <If
         when={
           (model.externalPath || model.reveal || model.openInDefaultApp) &&
-          (model.state().kind === 'image' || model.state().kind === 'changed')
+          (model.state().kind === 'image' ||
+            model.state().kind === 'media' ||
+            model.state().kind === 'changed')
         }
       >
         <View
@@ -856,7 +899,9 @@ export function CurrentFile(props: {
               ? 'spreadsheet'
               : value.kind === 'pdf'
                 ? 'pdf'
-                : value
+                : value.kind === 'media'
+                  ? 'media'
+                  : value
         }
       >
         {(value) => {
@@ -923,6 +968,16 @@ export function CurrentFile(props: {
             );
           if (snapshot.kind === 'pdf')
             return <PdfViewer model={model} pdf={() => value() as PdfFileView} />;
+          if (snapshot.kind === 'media')
+            return (
+              <MediaViewer
+                request={workspaceMediaRequest(model.target)}
+                name={model.target.title}
+                mimeType={snapshot.mimeType}
+                bytes={snapshot.totalBytes}
+                revision={model.revision}
+              />
+            );
           if (snapshot.kind === 'image')
             return (
               <FileImage model={model} view={snapshot} openImageViewer={props.openImageViewer} />

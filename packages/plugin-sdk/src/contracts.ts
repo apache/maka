@@ -2274,7 +2274,8 @@ export const contracts: {
                   },
                   mimeType: {
                     type: 'string',
-                    pattern: '^image/(png|jpeg|gif|webp|avif)$',
+                    pattern:
+                      '^(image/(png|jpeg|gif|webp|avif)|audio/[a-z0-9.+-]+|video/[a-z0-9.+-]+)$',
                   },
                   digest: {
                     type: 'string',
@@ -20598,7 +20599,7 @@ export const contracts: {
               },
               AttachmentKind: {
                 type: 'string',
-                enum: ['image', 'pdf', 'doc', 'code', 'other'],
+                enum: ['image', 'audio', 'video', 'pdf', 'doc', 'code', 'other'],
               },
               RoomDelivery: {
                 oneOf: [
@@ -31491,7 +31492,7 @@ export const contracts: {
               },
               AttachmentKind: {
                 type: 'string',
-                enum: ['image', 'pdf', 'doc', 'code', 'other'],
+                enum: ['image', 'audio', 'video', 'pdf', 'doc', 'code', 'other'],
               },
               RoomDelivery: {
                 oneOf: [
@@ -48934,7 +48935,7 @@ export const contracts: {
               },
               AttachmentKind: {
                 type: 'string',
-                enum: ['image', 'pdf', 'doc', 'code', 'other'],
+                enum: ['image', 'audio', 'video', 'pdf', 'doc', 'code', 'other'],
               },
               RoomDelivery: {
                 oneOf: [
@@ -49475,7 +49476,7 @@ export const contracts: {
               },
               AttachmentKind: {
                 type: 'string',
-                enum: ['image', 'pdf', 'doc', 'code', 'other'],
+                enum: ['image', 'audio', 'video', 'pdf', 'doc', 'code', 'other'],
               },
               RoomDelivery: {
                 oneOf: [
@@ -50058,7 +50059,7 @@ export const contracts: {
               },
               AttachmentKind: {
                 type: 'string',
-                enum: ['image', 'pdf', 'doc', 'code', 'other'],
+                enum: ['image', 'audio', 'video', 'pdf', 'doc', 'code', 'other'],
               },
               RoomDelivery: {
                 oneOf: [
@@ -59930,7 +59931,7 @@ export const contracts: {
               },
               AttachmentKind: {
                 type: 'string',
-                enum: ['image', 'pdf', 'doc', 'code', 'other'],
+                enum: ['image', 'audio', 'video', 'pdf', 'doc', 'code', 'other'],
               },
               RoomDelivery: {
                 oneOf: [
@@ -62673,7 +62674,7 @@ export const contracts: {
               },
               AttachmentKind: {
                 type: 'string',
-                enum: ['image', 'pdf', 'doc', 'code', 'other'],
+                enum: ['image', 'audio', 'video', 'pdf', 'doc', 'code', 'other'],
               },
               RoomDelivery: {
                 oneOf: [
@@ -77962,6 +77963,9 @@ export const contracts: {
           output: {
             anyOf: [
               {
+                $ref: '#/$defs/WorkspaceMediaRefFrame',
+              },
+              {
                 $ref: '#/$defs/AgentToolImageFrame',
               },
               {
@@ -77971,6 +77975,109 @@ export const contracts: {
             title: 'WorkspaceReadFrame',
             $schema: 'https://json-schema.org/draft/2020-12/schema',
             $defs: {
+              WorkspaceMediaRefFrame: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'media_ref',
+                      },
+                      mimeType: {
+                        type: 'string',
+                      },
+                      ref: {
+                        $ref: '#/$defs/StorageRef',
+                      },
+                      detail: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ImageDetail',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    required: ['kind', 'mimeType', 'ref'],
+                  },
+                ],
+              },
+              StorageRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'session_context',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      refId: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'sessionId', 'refId'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'session_file',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      relativePath: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'sessionId', 'relativePath'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'workspace_file',
+                      },
+                      relativePath: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'relativePath'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'external_file',
+                      },
+                      absolutePath: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'absolutePath'],
+                  },
+                ],
+                description:
+                  'Canonical references; client admission must reject host-owned Session context.',
+              },
+              ImageDetail: {
+                type: 'string',
+                enum: ['auto', 'low', 'high', 'original'],
+              },
               AgentToolImageFrame: {
                 oneOf: [
                   {
@@ -78029,10 +78136,6 @@ export const contracts: {
                 ],
                 description:
                   'Bounded image bytes from a selected subscription. Complete is a producer\nreturn value, never an emitted item or an executor-cleanup acknowledgement.',
-              },
-              ImageDetail: {
-                type: 'string',
-                enum: ['auto', 'low', 'high', 'original'],
               },
               WorkspaceFileResult: {
                 oneOf: [

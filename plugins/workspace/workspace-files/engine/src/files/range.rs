@@ -198,7 +198,7 @@ fn read_range_and_mime<F: Read + Seek>(
         let Some(data) = read_exact_bounded(file, to_read, cancel)? else {
             return Ok(None);
         };
-        let mime_type = sniff_range_mime(&data[..sniff_len]).to_owned();
+        let mime_type = probe_head_mime(file, total_bytes, &data, cancel)?.to_owned();
         return Ok(Some((data, mime_type)));
     }
     let Some(header) = read_exact_bounded(file, sniff_len, cancel)? else {
@@ -219,6 +219,25 @@ fn read_range_and_mime<F: Read + Seek>(
 
 fn sniff_range_mime(header: &[u8]) -> &'static str {
     maka_agent_facts::attachment::sniff_mime(header).unwrap_or(DEFAULT_BINARY_MIME)
+}
+
+fn probe_head_mime<F: Read + Seek>(
+    file: &mut F,
+    total_bytes: u64,
+    head: &[u8],
+    cancel: &AtomicBool,
+) -> io::Result<&'static str> {
+    let probed = maka_agent_facts::attachment::probe_media_mime(total_bytes, |off, len| {
+        if off == 0 && len <= head.len() {
+            return Ok(head[..len].to_vec());
+        }
+        let max_len = usize::try_from(total_bytes.saturating_sub(off))
+            .unwrap_or(len)
+            .min(len);
+        file.seek(SeekFrom::Start(off))?;
+        Ok(read_exact_bounded(file, max_len, cancel)?.unwrap_or_default())
+    })?;
+    Ok(probed.unwrap_or(DEFAULT_BINARY_MIME))
 }
 #[cfg(test)]
 mod tests {

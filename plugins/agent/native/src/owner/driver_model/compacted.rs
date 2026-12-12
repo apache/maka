@@ -480,7 +480,7 @@ impl DriverModel {
                     .then(|| ContentBlob::json(&tool_contracts))
                     .transpose()?;
                 let fields=provenance.as_object_mut().ok_or_else(||unsupported("frozen-main-provenance"))?;
-                fields.insert("modelInputPolicy".into(), json!({"vision": model.allows_image_input(), "imageInput": model.provider.image_input}));
+                fields.insert("modelInputPolicy".into(), json!({"modalities": model.input_modalities(), "imageInput": model.provider.image_input}));
                 fields.remove("toolContracts");
                 fields.remove("notifications");
                 fields.remove("recoveredCells");
@@ -778,7 +778,7 @@ impl DriverModel {
                     &capture_reader,
                     &capture_view,
                     None,
-                    model.allows_image_input(),
+                    model.input_modalities(),
                     &mut ignored_system,
                     &mut seed_builder,
                     covered_through,
@@ -857,7 +857,7 @@ impl DriverModel {
                 baseline: Some(baseline.clone()),
                 covered_through,
                 target_digest,
-                allows_image_input: model.allows_image_input(),
+                input_modalities: model.input_modalities(),
                 language: view.spec.language,
                 system,
                 previous_checkpoint_id: Some(checkpoint.to_owned()),

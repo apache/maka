@@ -19,8 +19,9 @@
 
 //! A wire envelope over one immutable prompt. Full and delta requests share the
 //! same source; neither transport retains a JSON copy of conversation history.
-use super::{Error, Result};
+use super::{Error, Result, files::StagedFiles};
 use futures_util::{Stream, StreamExt};
+use maka_agent_facts::configuration::MediaTransportCapabilities;
 use maka_agent_facts::model::{
     PlaintextResponses,
     prompt_source::{Prompt, PromptCursor, WireCursor, WireFormat},
@@ -43,6 +44,8 @@ struct Config {
     language: maka_agent_facts::language::Language,
     options: Value,
     plaintext: Option<PlaintextResponses>,
+    media_transport: MediaTransportCapabilities,
+    staged: StagedFiles,
 }
 fn closing(native_compaction: bool, comma: bool) -> http::Bytes {
     http::Bytes::from_static(match (native_compaction, comma) {
@@ -56,6 +59,7 @@ impl RequestBody {
         request: &ModelRequest,
         plaintext: Option<PlaintextResponses>,
         skip: usize,
+        staged: StagedFiles,
     ) -> Result<Self> {
         if request.operation == maka_agent_facts::context::ModelOperation::CodexCompaction
             && plaintext.is_some()
@@ -64,8 +68,12 @@ impl RequestBody {
                 "native compaction requires ChatGPT Responses".into(),
             ));
         }
-        let codec =
-            super::request::wire_codec(request.language, plaintext, &request.provider_options);
+        let codec = super::request::wire_codec(
+            request.language,
+            plaintext,
+            &request.provider_options,
+            request.provider.media_transport,
+        );
         match request.prompt.wire(WireFormat::Responses) {
             Some(wire) if wire.codec.as_ref() != codec => {
                 return Err(Error::Invalid(
@@ -100,6 +108,21 @@ impl RequestBody {
                 properties[key] = value.clone();
             }
         }
+        if staged.has_video_ref && request.provider.media_transport.server_video_read {
+            let tools = properties
+                .as_object_mut()
+                .unwrap()
+                .entry("tools")
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(array) = tools.as_array_mut() {
+                let already_present = array
+                    .iter()
+                    .any(|tool| tool.get("type").and_then(Value::as_str) == Some("video_read"));
+                if !already_present {
+                    array.push(json!({"type": "video_read", "execution": "server"}));
+                }
+            }
+        }
         properties.as_object_mut().unwrap().remove("input");
         Ok(Self {
             properties,
@@ -111,6 +134,8 @@ impl RequestBody {
                 language: request.language,
                 options: request.provider_options.clone(),
                 plaintext,
+                media_transport: request.provider.media_transport,
+                staged,
             }),
         })
     }
@@ -140,10 +165,23 @@ impl RequestBody {
             comma: bool,
             done: bool,
         }
-        let wire = self
-            .prompt
-            .wire(WireFormat::Responses)
-            .map(|wire| wire.open(self.skip));
+        let wire = if !self.config.staged.is_empty()
+            && let Some(recipes) = self.prompt.recipes().cloned()
+        {
+            Some(crate::adapters::wire::responses::open_staged_cursor(
+                recipes,
+                self.skip,
+                self.config.language,
+                self.config.plaintext,
+                self.config.options.clone(),
+                self.config.media_transport,
+                Arc::new(self.config.staged.clone()),
+            ))
+        } else {
+            self.prompt
+                .wire(WireFormat::Responses)
+                .map(|wire| wire.open(self.skip))
+        };
         let cursor = wire.is_none().then(|| self.prompt.open());
         let state = State {
             header: Some(JsonChunks::new(self.properties).peekable()),
@@ -267,8 +305,9 @@ impl RequestBody {
                         state,
                     )));
                 };
-                if state.skip > 0 {
-                    state.skip -= 1;
+                let message_index = state.last_message.map_or(0, |last| last + 1);
+                state.last_message = Some(message_index);
+                if message_index < state.skip {
                     continue;
                 }
                 // Explicit small inputs use the same static codec that storage
@@ -276,9 +315,12 @@ impl RequestBody {
                 // materializes a Message on this transport path.
                 state.items = super::request::encode_message(
                     &message,
+                    message_index,
                     state.config.language,
                     state.config.plaintext,
                     &state.config.options,
+                    state.config.media_transport,
+                    (!state.config.staged.is_empty()).then_some(&state.config.staged),
                 )
                 .map_err(|error| http::Error::Invalid(error.to_string()))?
                 .into_iter();

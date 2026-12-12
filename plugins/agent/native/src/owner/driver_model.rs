@@ -1002,7 +1002,7 @@ impl DriverModel {
                                 },
                                 content,
                                 view.spec.language,
-                                model.allows_image_input(),
+                                model.input_modalities(),
                                 true,
                                 source.message.origin.as_ref(),
                                 &self.resources,
@@ -1045,7 +1045,7 @@ impl DriverModel {
                             notification_through,
                             notice,
                             knowledge.as_ref(),
-                            model.allows_image_input(),
+                            model.input_modalities(),
                             &mut messages,
                         )
                         .await?;
@@ -1460,7 +1460,7 @@ impl DriverModel {
                 "resumeModel": summary_options.resume_model,
                 "routeIdentity": request.route_identity,
                 "requestCompression": model.provider.request_compression,
-                "modelInputPolicy": {"vision": model.allows_image_input(), "imageInput": model.provider.image_input},
+                "modelInputPolicy": {"modalities": model.input_modalities(), "imageInput": model.provider.image_input},
                 "breakdown": request.context_breakdown,
                 "estimatedInputTokens":request.estimated_input_tokens,
                 "modelContext": request_context,
@@ -1849,7 +1849,7 @@ impl DriverModel {
                                 reader,
                                 claim.source.execution.run_id,
                                 view.spec.language,
-                                model.allows_image_input(),
+                                model.input_modalities(),
                                 &mut system,
                                 &mut messages,
                             )
@@ -1860,7 +1860,7 @@ impl DriverModel {
                             self.canonical_messages(
                                 target,
                                 &before,
-                                model.allows_image_input(),
+                                model.input_modalities(),
                                 view.spec.language,
                                 &mut messages,
                             )
@@ -1922,7 +1922,7 @@ impl DriverModel {
                             reader,
                             view,
                             prefix_attempt,
-                            model.allows_image_input(),
+                            model.input_modalities(),
                             &mut ignored_system,
                             &mut messages,
                             prev.covered_through,
@@ -1969,7 +1969,7 @@ impl DriverModel {
                             target,
                             reader,
                             prefix_attempt,
-                            model.allows_image_input(),
+                            model.input_modalities(),
                             view.spec.language,
                             &mut messages,
                         )
@@ -2036,7 +2036,7 @@ impl DriverModel {
                         reader,
                         view,
                         prefix_attempt,
-                        model.allows_image_input(),
+                        model.input_modalities(),
                         &mut system,
                         &mut messages,
                         after,
@@ -2094,7 +2094,7 @@ impl DriverModel {
                                 reader,
                                 view,
                                 prefix_attempt,
-                                model.allows_image_input(),
+                                model.input_modalities(),
                                 &mut system,
                                 &mut messages,
                                 0,
@@ -2151,7 +2151,7 @@ impl DriverModel {
                                         reader,
                                         claim.source.execution.run_id,
                                         view.spec.language,
-                                        model.allows_image_input(),
+                                        model.input_modalities(),
                                         &mut system,
                                         &mut messages,
                                     )
@@ -2161,7 +2161,7 @@ impl DriverModel {
                                     self.canonical_messages(
                                         target,
                                         &source_evidence.cut,
-                                        model.allows_image_input(),
+                                        model.input_modalities(),
                                         view.spec.language,
                                         &mut messages,
                                     )
@@ -2174,7 +2174,7 @@ impl DriverModel {
                             reader,
                             view,
                             input,
-                            model.allows_image_input(),
+                            model.input_modalities(),
                             false,
                             Some(&mut last_mcp_tools),
                             &mut messages,
@@ -2186,7 +2186,7 @@ impl DriverModel {
                                 reader,
                                 view,
                                 prefix_attempt,
-                                model.allows_image_input(),
+                                model.input_modalities(),
                                 &mut system,
                                 &mut messages,
                                 0,
@@ -2338,7 +2338,7 @@ impl DriverModel {
                     && prev.source.current_revision <= source_evidence.current_revision
                     && prev.source.current.through_sequence
                         <= source_evidence.current.through_sequence
-                    && prev.allows_image_input == model.allows_image_input()
+                    && prev.input_modalities == model.input_modalities()
                     && prev.language == view.spec.language
                     && target_digest == Some(prev.target_digest.as_str())
                     && (if verified_from_snapshot {
@@ -2461,7 +2461,7 @@ impl DriverModel {
         if prev.run == view.run
             || !prev.stable_when_sealed
             || prev.target_digest != target_digest
-            || prev.allows_image_input != model.allows_image_input()
+            || prev.input_modalities != model.input_modalities()
             || prev.language != view.spec.language
             || prev.pinned != self.pinned_digest()?
             || prev.source.current.through_sequence > cut.through_sequence
@@ -2524,7 +2524,7 @@ impl DriverModel {
             &reader,
             &prev_view,
             None,
-            model.allows_image_input(),
+            model.input_modalities(),
             &mut None,
             &mut builder,
             covered_through,
@@ -2625,7 +2625,7 @@ impl DriverModel {
                 baseline: view.baseline.clone(),
                 covered_through,
                 target_digest,
-                allows_image_input: model.allows_image_input(),
+                input_modalities: model.input_modalities(),
                 language: view.spec.language,
                 system: system.cloned(),
                 previous_checkpoint_id: previous_checkpoint_id.map(str::to_owned),
@@ -2721,7 +2721,7 @@ impl DriverModel {
         through: u64,
         notification: &maka_agent_state::cells::PendingNotification,
         knowledge: Option<&FrozenCellKnowledge>,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         messages: &mut preparation::PromptBuilder,
     ) -> Result<Vec<ContentRef>, RunError> {
         let (message, mut dependencies) = preparation::project_cell_notification_from(
@@ -2734,7 +2734,7 @@ impl DriverModel {
             },
             notification,
             view.spec.language,
-            vision,
+            modalities,
             &self.resources,
             &self.cancellation,
         )
@@ -2753,7 +2753,7 @@ impl DriverModel {
                 knowledge.cell,
                 &knowledge.children,
                 view.spec.language,
-                vision,
+                modalities,
                 &self.resources,
                 &self.cancellation,
             )
@@ -2840,7 +2840,7 @@ impl DriverModel {
         reader: &'a HistorySource<'_>,
         view: &'a RunView,
         input: &'a RunInput,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         steering: bool,
         last_mcp_tools: Option<&'a mut LastMcpTools>,
         messages: &'a mut preparation::PromptBuilder,
@@ -2906,7 +2906,7 @@ impl DriverModel {
                                 reader.media_source(scope.clone().into()),
                                 projected_content.as_ref(),
                                 view.spec.language,
-                                vision,
+                                modalities,
                                 steering,
                                 None,
                                 &self.resources,
@@ -2936,7 +2936,7 @@ impl DriverModel {
                                     reader.media_source(scope.clone().into()),
                                     projected_content.as_ref(),
                                     view.spec.language,
-                                    vision,
+                                    modalities,
                                     steering,
                                     source.message.origin.as_ref(),
                                     &self.resources,
@@ -3226,7 +3226,7 @@ impl DriverModel {
                 reader,
                 source_run,
                 original.spec.language,
-                model.allows_image_input(),
+                model.input_modalities(),
                 &mut system,
                 &mut messages,
             )
@@ -3315,13 +3315,13 @@ impl DriverModel {
         &'a self,
         target: ReplayTarget<'a>,
         cut: &'a maka_agent_state::session_history::HistoryCut,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         language: maka_agent_facts::language::Language,
         messages: &'a mut preparation::PromptBuilder,
     ) -> BoxFuture<'a, Result<(Option<String>, LastMcpTools), RunError>> {
         Box::pin(async move {
             let reader = HistorySource::live(&self.state, cut);
-            self.project_history(target, &reader, None, vision, language, messages)
+            self.project_history(target, &reader, None, modalities, language, messages)
                 .await
                 .map(|(previous, _, last_mcp, _)| (previous, last_mcp))
         })
@@ -3332,7 +3332,7 @@ impl DriverModel {
         target: ReplayTarget<'a>,
         reader: &'a HistorySource<'_>,
         prefix_attempt: Option<ModelAttemptId>,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         language: maka_agent_facts::language::Language,
         messages: &'a mut preparation::PromptBuilder,
     ) -> BoxFuture<'a, Result<ProjectedHistory, RunError>> {
@@ -3368,7 +3368,7 @@ impl DriverModel {
                                 target,
                                 snapshot,
                                 reader.source_path(),
-                                vision,
+                                modalities,
                                 language,
                                 messages,
                             )
@@ -3570,7 +3570,7 @@ impl DriverModel {
                                     reader,
                                     &view,
                                     &input,
-                                    vision,
+                                    modalities,
                                     false,
                                     Some(&mut last_mcp_tools),
                                     messages,
@@ -3591,7 +3591,7 @@ impl DriverModel {
                                     reader,
                                     &view,
                                     attempt,
-                                    vision,
+                                    modalities,
                                     &mut None,
                                     messages,
                                     after,
@@ -3645,7 +3645,7 @@ impl DriverModel {
                                 reader,
                                 &view,
                                 &input,
-                                vision,
+                                modalities,
                                 false,
                                 Some(&mut last_mcp_tools),
                                 messages,
@@ -3662,7 +3662,7 @@ impl DriverModel {
                                     reader,
                                     &view,
                                     attempt,
-                                    vision,
+                                    modalities,
                                     &mut None,
                                     messages,
                                     after,
@@ -3693,7 +3693,7 @@ impl DriverModel {
                                     reader,
                                     &view,
                                     attempt,
-                                    vision,
+                                    modalities,
                                     &mut None,
                                     messages,
                                     after,
@@ -3737,7 +3737,7 @@ impl DriverModel {
         reader: &'a HistorySource<'_>,
         mut source_run: RunId,
         language: maka_agent_facts::language::Language,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         system: &'a mut Option<SystemPrompt>,
         messages: &'a mut preparation::PromptBuilder,
     ) -> BoxFuture<'a, Result<(Option<String>, LastMcpTools), RunError>> {
@@ -3876,7 +3876,7 @@ impl DriverModel {
                             reader,
                             &prior,
                             &input,
-                            vision,
+                            modalities,
                             false,
                             Some(&mut last_mcp_tools),
                             messages,
@@ -3889,7 +3889,7 @@ impl DriverModel {
                             reader,
                             &prior,
                             None,
-                            vision,
+                            modalities,
                             system,
                             messages,
                             after,
@@ -3912,7 +3912,7 @@ impl DriverModel {
                     inherit_prior_skills(&self.state, &history, cut.clone(), system).await?;
                 }
                 let (previous, mut last_mcp_tools) = self
-                    .canonical_messages(target, &cut, vision, language, messages)
+                    .canonical_messages(target, &cut, modalities, language, messages)
                     .await?;
                 for (prior, input) in ancestry.into_iter().rev() {
                     merge_input_skills(system, &input)?;
@@ -3920,7 +3920,7 @@ impl DriverModel {
                         reader,
                         &prior,
                         &input,
-                        vision,
+                        modalities,
                         false,
                         Some(&mut last_mcp_tools),
                         messages,
@@ -3932,7 +3932,7 @@ impl DriverModel {
                             reader,
                             &prior,
                             None,
-                            vision,
+                            modalities,
                             system,
                             messages,
                             0,
@@ -3955,7 +3955,7 @@ impl DriverModel {
         reader: &'a HistorySource<'_>,
         view: &'a RunView,
         prefix_attempt: Option<ModelAttemptId>,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         system: &'a mut Option<SystemPrompt>,
         messages: &'a mut preparation::PromptBuilder,
         after_revision: u64,
@@ -3968,7 +3968,7 @@ impl DriverModel {
                     reader,
                     view,
                     prefix_attempt,
-                    vision,
+                    modalities,
                     system,
                     messages,
                     after_revision,
@@ -3995,7 +3995,7 @@ impl DriverModel {
         reader: &'a HistorySource<'_>,
         view: &'a RunView,
         prefix_attempt: Option<ModelAttemptId>,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         system: &'a mut Option<SystemPrompt>,
         messages: &'a mut preparation::PromptBuilder,
         covered_through: u64,
@@ -4053,7 +4053,7 @@ impl DriverModel {
                 reader,
                 view,
                 prefix_attempt,
-                vision,
+                modalities,
                 system,
                 messages,
                 covered_through,
@@ -4082,7 +4082,7 @@ impl DriverModel {
         reader: &'a HistorySource<'_>,
         view: &'a RunView,
         prefix_attempt: Option<ModelAttemptId>,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         system: &'a mut Option<SystemPrompt>,
         messages: &'a mut preparation::PromptBuilder,
         covered_through: u64,
@@ -4116,7 +4116,7 @@ impl DriverModel {
                 reader,
                 view,
                 prefix_attempt,
-                vision,
+                modalities,
                 system,
                 messages,
                 recorded,
@@ -4156,7 +4156,7 @@ impl DriverModel {
         through: u64,
         original_cells: &BTreeMap<maka_agent_facts::cells::CellId, FrozenCellKnowledge>,
         evidence: maka_agent_facts::tool_output::AcceptedToolResult,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         inline_return: Option<&[u8]>,
     ) -> Result<maka_model::prompt::ToolOutput, RunError> {
         use maka_agent_facts::tool_output::AcceptedToolResult;
@@ -4177,7 +4177,7 @@ impl DriverModel {
                 result: Some(result),
                 ..
             } => {
-                self.returned_projection(reader, view, through, &result, inline_return, vision)
+                self.returned_projection(reader, view, through, &result, inline_return, modalities)
                     .await?
             }
             AcceptedToolResult::Operation {
@@ -4223,7 +4223,7 @@ impl DriverModel {
                     cell,
                     &evidence,
                     language,
-                    vision,
+                    modalities,
                     &self.resources,
                     &self.cancellation,
                 )
@@ -4250,7 +4250,7 @@ impl DriverModel {
                     cell,
                     &knowledge.children,
                     language,
-                    vision,
+                    modalities,
                     &self.resources,
                     &self.cancellation,
                 )
@@ -5576,7 +5576,7 @@ fn validate_model_input_policy(
         .get("modelInputPolicy")
         .ok_or_else(|| unsupported("original-model-input-policy"))?;
     if original
-        != &json!({"vision": model.allows_image_input(), "imageInput": model.provider.image_input})
+        != &json!({"modalities": model.input_modalities(), "imageInput": model.provider.image_input})
     {
         return Err(super::driver::source_authority_changed(
             "original model input policy changed",

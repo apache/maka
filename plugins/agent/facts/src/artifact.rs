@@ -66,7 +66,26 @@ pub enum ArtifactKind {
     Diff,
     Html,
     Image,
+    Audio,
+    Video,
     Pdf,
+}
+
+impl ArtifactKind {
+    pub fn from_mime(mime: &str) -> Self {
+        let mime = crate::attachment::normalize_media_mime(mime);
+        if mime.starts_with("image/") {
+            Self::Image
+        } else if mime.starts_with("audio/") {
+            Self::Audio
+        } else if mime.starts_with("video/") {
+            Self::Video
+        } else if mime == "application/pdf" {
+            Self::Pdf
+        } else {
+            Self::File
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,10 +144,17 @@ impl Artifact {
             return Err("Attachment metadata does not match its canonical Artifact");
         }
         let kind = AttachmentKind::from_metadata(&attachment.mime_type, &self.name);
-        if attachment.kind != kind
-            || (kind == AttachmentKind::Image) != (self.kind == ArtifactKind::Image)
-            || (kind == AttachmentKind::Pdf) != (self.kind == ArtifactKind::Pdf)
-        {
+        let matches_kind = match kind {
+            AttachmentKind::Image => self.kind == ArtifactKind::Image,
+            AttachmentKind::Audio => self.kind == ArtifactKind::Audio,
+            AttachmentKind::Video => self.kind == ArtifactKind::Video,
+            AttachmentKind::Pdf => self.kind == ArtifactKind::Pdf,
+            AttachmentKind::Doc | AttachmentKind::Code | AttachmentKind::Other => !matches!(
+                self.kind,
+                ArtifactKind::Image | ArtifactKind::Audio | ArtifactKind::Video | ArtifactKind::Pdf
+            ),
+        };
+        if attachment.kind != kind || !matches_kind {
             return Err("Attachment kind does not match its canonical Artifact");
         }
         Ok(())

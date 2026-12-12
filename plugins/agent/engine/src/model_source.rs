@@ -40,7 +40,11 @@ pub struct PreparedModel {
 }
 
 impl PreparedModel {
+    pub fn input_modalities(&self) -> maka_agent_facts::configuration::InputModalities {
+        self.provider.input_modalities
+    }
+
     pub fn allows_image_input(&self) -> bool {
-        self.provider.capabilities.vision != Some(false)
+        self.provider.input_modalities.image
     }
 }

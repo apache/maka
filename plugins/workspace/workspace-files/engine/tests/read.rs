@@ -297,3 +297,93 @@ async fn captured_directory_survives_replacement_and_denies_escape_and_special_f
         json!({"content":"secret","offset":0,"returnedLines":1,"totalLines":1,"next":null})
     );
 }
+
+#[tokio::test]
+async fn read_with_media_streams_audio_and_video_and_rejects_line_ranges() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let wav = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00";
+    let mut mp4 = Vec::new();
+    mp4.extend_from_slice(&16u32.to_be_bytes());
+    mp4.extend_from_slice(b"ftypmp42\x00\x00\x00\x00");
+    fs::write(root.join("tone.wav"), wav).unwrap();
+    fs::write(root.join("clip.mp4"), &mp4).unwrap();
+
+    let executor = ReadExecutor::new(&root, ReadScope::Unrestricted).unwrap();
+    let cancel = CancellationToken::new();
+
+    // Streaming audio read
+    let audio_req =
+        serde_json::from_value::<maka_agent_facts::read::ReadInput>(json!({"path": "tone.wav"}))
+            .unwrap()
+            .resolve()
+            .unwrap();
+    let audio_out = executor
+        .read_with_media(
+            audio_req,
+            64 * 1024,
+            |meta, reader| {
+                let mut captured = Vec::new();
+                std::io::Read::read_to_end(reader, &mut captured)
+                    .map_err(|e| ToolError::Failed(e.to_string()))?;
+                Ok((meta, captured))
+            },
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    match audio_out {
+        maka_fs_tools::MediaReadOutput::Media((meta, bytes)) => {
+            assert_eq!(meta.mime_type, "audio/wav");
+            assert_eq!(meta.name, "tone.wav");
+            assert_eq!(meta.bytes, wav.len() as u64);
+            assert_eq!(bytes, wav);
+        }
+        _ => panic!("expected streamed audio"),
+    }
+
+    // Streaming video read
+    let video_req =
+        serde_json::from_value::<maka_agent_facts::read::ReadInput>(json!({"path": "clip.mp4"}))
+            .unwrap()
+            .resolve()
+            .unwrap();
+    let video_out = executor
+        .read_with_media(
+            video_req,
+            64 * 1024,
+            |meta, reader| {
+                let mut captured = Vec::new();
+                std::io::Read::read_to_end(reader, &mut captured)
+                    .map_err(|e| ToolError::Failed(e.to_string()))?;
+                Ok((meta, captured))
+            },
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    match video_out {
+        maka_fs_tools::MediaReadOutput::Media((meta, bytes)) => {
+            assert_eq!(meta.mime_type, "video/mp4");
+            assert_eq!(meta.bytes, mp4.len() as u64);
+            assert_eq!(bytes, mp4);
+        }
+        _ => panic!("expected streamed video"),
+    }
+
+    // Reject explicit offset/limit on audio/video
+    let ranged_req = serde_json::from_value::<maka_agent_facts::read::ReadInput>(
+        json!({"path": "tone.wav", "offset": 0, "limit": 10}),
+    )
+    .unwrap()
+    .resolve()
+    .unwrap();
+    let err = match executor
+        .read_with_media(ranged_req, 64 * 1024, |_, _| Ok(()), cancel)
+        .await
+    {
+        Err(err) => err,
+        Ok(_) => panic!("expected offset/limit error on audio read"),
+    };
+    assert!(matches!(err, ToolError::Failed(msg) if msg.contains("offset or limit")));
+}

@@ -155,7 +155,8 @@ Call tools.<name>(input). Names are normalized JavaScript identifiers. Await eve
 Helpers:
 - text(value): emit a string or JSON value.
 - image(value, detail?): emit a Host image, MCP image block or base64 data URL; image_url objects are accepted. detail is auto/low/high/original; an explicit argument overrides embedded detail.
-- audio(value): emit an MCP audio block, audio_url object or base64 data URL. Audio bytes are delivered as native model input when supported; unsupported adapters receive an explicit notice. PCM WAV clips shorter than 25 ms are omitted with a text notice.
+- audio(value): emit a Host audio ref (e.g. Read result with {mimeType, ref}), MCP audio block, audio_url object or base64 data URL. Audio is delivered as native model input when supported; unsupported models receive an explicit notice.
+- video(value): emit a Host video ref (e.g. Read result with {mimeType, ref}), MCP video resource block, video_url object or base64 data URL. Video is delivered as native model input when supported; unsupported models receive an explicit notice.
 - generatedImage(value): emit a Host image (e.g. GenerateImage result with {mimeType, ref}) or {image_url, output_hint?}.
 - store(key, value), load(key): retain JSON between exec calls in this session, including across turns, compaction and Host restart. No JS globals survive. Writes publish only with successful canonical Cell final-result acceptance; failed/interrupted drafts are discarded.
 - notify(value): inject output into model history without wait, yielding or finishing the cell. Notifications during a model request arrive on the next step.

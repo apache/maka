@@ -38,7 +38,7 @@ use std::num::NonZeroUsize;
 
 pub const MAX_PAGE_CHARS: usize = 7_500;
 pub const CELL_READ_PAGE_CHARS: usize = 65_536;
-pub const DESCRIPTION: &str = "Read UTF-8 text, a PNG/JPEG/GIF/WebP image, or a Maka resource by path. Supported Maka resources: maka://session/<id> or session:<id> (reads a Room or Conversation transcript), maka://session/<id>/tool-results/<event-id>, attachment:<id>, and archive:<event-id> (short unique ID prefixes are accepted for attachment/archive). Background shell tasks use ProcessRead, not Read. offset is a 0-based line index and limit is a positive line count; symlinks and parent (..) path components are rejected for workspace files. If next is non-null, pass page.next unchanged to Read to continue; restart with the original path if content changed.";
+pub const DESCRIPTION: &str = "Read UTF-8 text, an image (PNG/JPEG/GIF/WebP), an audio or video file (WAV/MP3/M4A/OGG/FLAC/AAC/MP4/MOV/WebM/MKV/AVI/FLV), or a Maka resource by path. Supported Maka resources: maka://session/<id> or session:<id> (reads a Room or Conversation transcript), maka://session/<id>/tool-results/<event-id>, attachment:<id>, and archive:<event-id> (short unique ID prefixes are accepted for attachment/archive). Background shell tasks use ProcessRead, not Read. offset is a 0-based line index and limit is a positive line count (not supported on audio/video); symlinks and parent (..) path components are rejected for workspace files. If next is non-null, pass page.next unchanged to Read to continue; restart with the original path if content changed.";
 const PREFIX: &str = "maka://read/";
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
@@ -83,6 +83,15 @@ pub struct ReadRequest {
     path: String,
     start: Start,
     limit: Option<NonZeroUsize>,
+    explicit_offset: bool,
+}
+
+impl ReadRequest {
+    pub fn has_explicit_line_range(&self) -> bool {
+        self.explicit_offset
+            || self.limit.is_some()
+            || matches!(self.start, Start::Continuation { .. })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +116,7 @@ impl ReadInput {
                 path: self.path.clone(),
                 start: Start::Line(self.offset.unwrap_or(0)),
                 limit: self.limit,
+                explicit_offset: self.offset.is_some(),
             });
         }
         let invalid = || ReadError::InvalidContinuation;
@@ -157,6 +167,7 @@ impl ReadInput {
                 digest: digest.ok_or_else(invalid)?,
             },
             limit: self.limit,
+            explicit_offset: false,
         })
     }
 }

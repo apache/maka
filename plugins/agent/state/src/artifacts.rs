@@ -125,12 +125,47 @@ enum SourceProof {
 /// Retain this exact command across uncertain acknowledgements. Bytes share the
 /// immutable input allocation; preparation hashes them off the async executor.
 #[derive(Clone)]
+pub(crate) enum UploadPayload {
+    Memory(Arc<Vec<u8>>),
+    Stream(Arc<std::sync::Mutex<maka_event_log::content::PreparedStreamContent>>),
+}
+
+impl UploadPayload {
+    fn digest_and_len(&self) -> (String, u64) {
+        match self {
+            Self::Memory(bytes) => (
+                maka_agent_facts::artifact::content_digest(bytes),
+                bytes.len() as u64,
+            ),
+            Self::Stream(prepared) => {
+                let guard = prepared.lock().expect("prepared stream mutex poisoned");
+                (guard.digest().to_owned(), guard.logical_bytes())
+            }
+        }
+    }
+
+    fn store(&self, c: &rusqlite::Connection, digest: &str) -> Result<(), StoreError> {
+        match self {
+            Self::Memory(bytes) => {
+                maka_event_log::content::put(c, digest, bytes)?;
+                Ok(())
+            }
+            Self::Stream(prepared) => {
+                let mut guard = prepared.lock().expect("prepared stream mutex poisoned");
+                maka_event_log::content::put_prepared_stream(c, &mut guard)?;
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct Upload {
     scope: SessionScope,
     operation: String,
     logical_id: String,
     artifact: Artifact,
-    bytes: Arc<Vec<u8>>,
+    payload: UploadPayload,
 }
 impl Upload {
     pub fn new(
@@ -145,7 +180,22 @@ impl Upload {
             operation,
             logical_id,
             artifact,
-            bytes: Arc::new(bytes),
+            payload: UploadPayload::Memory(Arc::new(bytes)),
+        }
+    }
+    pub fn from_prepared_stream(
+        scope: SessionScope,
+        operation: String,
+        logical_id: String,
+        artifact: Artifact,
+        prepared: maka_event_log::content::PreparedStreamContent,
+    ) -> Self {
+        Self {
+            scope,
+            operation,
+            logical_id,
+            artifact,
+            payload: UploadPayload::Stream(Arc::new(std::sync::Mutex::new(prepared))),
         }
     }
     pub fn artifact(&self) -> &Artifact {

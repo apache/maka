@@ -703,6 +703,32 @@ impl Query for ArtifactMetadata {
         artifact(c, &self.0, &self.1, &self.2, self.3, &self.4)
     }
 }
+pub(super) struct ArtifactChunkQuery(
+    pub Snapshot,
+    pub RunOwner,
+    pub String,
+    pub Option<RunId>,
+    pub String,
+    pub u64,
+    pub u32,
+);
+impl Query for ArtifactChunkQuery {
+    type Output = Option<crate::artifacts::ArtifactChunk>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let Some(record) = artifact(c, &self.0, &self.1, &self.2, self.3, &self.4)? else {
+            return Ok(None);
+        };
+        let row = pinned(c, &self.0, &record.payload, None)?;
+        let bytes = maka_event_log::content::read_range_by_id(c, row, self.5, u64::from(self.6))?;
+        let total_bytes = record.payload.bytes;
+        Ok(Some(crate::artifacts::ArtifactChunk {
+            record,
+            bytes,
+            total_bytes,
+        }))
+    }
+}
+
 pub(super) struct ArtifactContent<F>(
     pub Snapshot,
     pub RunOwner,

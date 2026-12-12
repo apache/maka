@@ -33,6 +33,7 @@ pub mod fold;
 pub mod interactions;
 pub mod memory;
 mod migrate_v90;
+mod migrate_v96;
 mod namespace;
 pub mod operation;
 pub mod queue;
@@ -606,6 +607,13 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         sql: include_str!("../migrations/0095_narrow_catalog_revision_triggers.sql"),
         configure: None,
         data: None,
+    },
+    maka_event_log::migration::Migration {
+        version: 96,
+        description: "promote audio and video artifact and attachment kinds",
+        sql: include_str!("../migrations/0096_media_kinds.sql"),
+        configure: Some(maka_event_log::content::register_sql_functions),
+        data: Some(migrate_v96::migrate_media_kinds),
     },
 ];
 

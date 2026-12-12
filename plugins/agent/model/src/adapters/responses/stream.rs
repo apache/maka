@@ -158,7 +158,15 @@ async fn run(
         ProviderKind::OpenResponses(p) => Some(p),
         _ => None,
     };
-    let mut body = super::body::RequestBody::new(&request, plaintext, skip)
+    let mut staged = super::files::stage_request(
+        &request,
+        &transport.files,
+        network.as_ref(),
+        idle_timeout,
+        &cancellation,
+    )
+    .await?;
+    let mut body = super::body::RequestBody::new(&request, plaintext, skip, staged.clone())
         .map_err(|error| failure(error, quota_scope))?;
     let mut url = reqwest::Url::parse(&request.provider.base_url)
         .map_err(|_| ModelError::Adapter("invalid Responses endpoint".into()))?;
@@ -181,9 +189,14 @@ async fn run(
         return Err(ModelError::Adapter("Responses primary conversation cannot silently use HTTP for custom headers or request overlays".into()));
     }
     let request_compression = request.provider.request_compression;
-    drop(request);
+    let retry_request = staged.any_reused_from_cache.then_some(request);
     if let Some(lane) = lane {
-        let exchange = Exchange::new(lane, cancellation.clone(), network.clone(), transport);
+        let exchange = Exchange::new(
+            lane,
+            cancellation.clone(),
+            network.clone(),
+            transport.clone(),
+        );
         match wait(
             idle_timeout,
             &decoder,
@@ -226,43 +239,85 @@ async fn run(
     }
     let mut headers = headers;
     super::super::compress::apply_header(&mut headers, request_compression)?;
-    let response = request_http(
-        network.as_ref(),
-        http::Request {
-            method: maka_plugin_core::http::Method::Post,
-            url: url.to_string(),
-            headers: headers.into_iter().collect(),
-            body: super::super::compress::encode_body(body.http(source), request_compression),
-        },
-        &cancellation,
-        idle_timeout,
-        &decoder,
-    )
-    .await?;
-    let retry_at = super::super::retry::at(&response.head);
-    let result = read_response(
-        &response,
-        &mut decoder,
-        &sender,
-        idle_timeout,
-        &cancellation,
-        retry_at,
-        quota_scope,
-        request_compression,
-    )
-    .await
-    .map_err(|error| match error {
-        ModelError::Provider(failure) => ModelError::Provider(failure.with_retry_at(retry_at)),
-        error => error,
-    });
-    // A provider may finish before it consumes the complete upload. All exits,
-    // including terminal SSE, rejection, timeout and cancellation, settle the
-    // response's upload lease before this adapter returns.
-    response.body.close().await.map_err(|error| match error {
-        http::Error::CleanupUnconfirmed => ModelError::CleanupUnconfirmed,
-        other => ModelError::Adapter(other.to_string()),
-    })?;
-    result
+    let frozen_for_retry = retry_request
+        .as_ref()
+        .and_then(|_| source.as_ref().map(|s| s.frozen.clone()));
+    let mut source = source;
+    let mut retried_missing_file = false;
+    loop {
+        let response = request_http(
+            network.as_ref(),
+            http::Request {
+                method: maka_plugin_core::http::Method::Post,
+                url: url.to_string(),
+                headers: headers.clone().into_iter().collect(),
+                body: super::super::compress::encode_body(
+                    body.clone().http(source.take()),
+                    request_compression,
+                ),
+            },
+            &cancellation,
+            idle_timeout,
+            &decoder,
+        )
+        .await?;
+        let retry_at = super::super::retry::at(&response.head);
+        let result = read_response(
+            &response,
+            &mut decoder,
+            &sender,
+            idle_timeout,
+            &cancellation,
+            retry_at,
+            quota_scope,
+            request_compression,
+        )
+        .await
+        .map_err(|error| match error {
+            ModelError::Provider(failure) => ModelError::Provider(failure.with_retry_at(retry_at)),
+            error => error,
+        });
+        // A provider may finish before it consumes the complete upload. All exits,
+        // including terminal SSE, rejection, timeout and cancellation, settle the
+        // response's upload lease before this adapter returns.
+        response.body.close().await.map_err(|error| match error {
+            http::Error::CleanupUnconfirmed => ModelError::CleanupUnconfirmed,
+            other => ModelError::Adapter(other.to_string()),
+        })?;
+        match result {
+            Err(err)
+                if !retried_missing_file
+                    && !decoder.observed_output
+                    && staged.any_reused_from_cache
+                    && super::files::is_missing_file_error(&err) =>
+            {
+                let Some(retry_req) = retry_request.as_ref() else {
+                    return Err(err);
+                };
+                retried_missing_file = true;
+                transport.files.evict(&staged.used_cache_keys);
+                staged = super::files::stage_request(
+                    retry_req,
+                    &transport.files,
+                    network.as_ref(),
+                    idle_timeout,
+                    &cancellation,
+                )
+                .await?;
+                body = super::body::RequestBody::new(retry_req, plaintext, skip, staged.clone())
+                    .map_err(|error| failure(error, quota_scope))?;
+                decoder = Decoder::new(plaintext, &retry_req.tools).operation(retry_req.operation);
+                if let Some(frozen) = frozen_for_retry.as_ref() {
+                    let reopened = frozen.open(cancellation.clone()).await?;
+                    source = Some(maka_agent_ports::model::RequestSource {
+                        frozen: frozen.clone(),
+                        cleanup: reopened.cleanup,
+                    });
+                }
+            }
+            other => return other,
+        }
+    }
 }
 #[allow(clippy::too_many_arguments)]
 async fn read_response(

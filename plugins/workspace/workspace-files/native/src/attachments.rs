@@ -30,8 +30,53 @@ pub async fn read(
     scope: SessionScope,
     id: String,
     request: ReadRequest,
+    allow_direct_ref: bool,
     cancellation: &CancellationToken,
 ) -> Result<Output, ToolError> {
+    if allow_direct_ref
+        && let Some(chunk) = store
+            .reference_chunk(scope.clone(), id.clone(), 0, 64 * 1024)
+            .await
+            .map_err(failed)?
+    {
+        let record = &chunk.record.artifact;
+        if record.kind == ArtifactKind::Pdf {
+            return Err(failed("PDF attachments cannot be decoded by Read"));
+        }
+        if matches!(
+            record.kind,
+            ArtifactKind::Image | ArtifactKind::Audio | ArtifactKind::Video
+        ) {
+            let mime_type = record
+                .mime_type
+                .as_deref()
+                .ok_or_else(|| failed("Attachment has no media type"))?;
+            let normalized = maka_agent_facts::attachment::normalize_media_mime(mime_type);
+            if record.kind == ArtifactKind::Image
+                && !matches!(
+                    normalized.as_str(),
+                    "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+                )
+            {
+                return Err(failed("Read supports PNG, JPEG, GIF and WebP images"));
+            }
+            if matches!(record.kind, ArtifactKind::Audio | ArtifactKind::Video)
+                && request.has_explicit_line_range()
+            {
+                return Err(failed(
+                    "Read does not support line offset or limit on audio or video files",
+                ));
+            }
+            return Ok(Output::MediaRef {
+                mime_type: normalized,
+                reference: maka_agent_facts::attachment::StorageRef::SessionFile {
+                    session_id: scope.session,
+                    relative_path: record.id.clone(),
+                },
+                detail: None,
+            });
+        }
+    }
     let stop = cancellation.clone();
     let result = store
         .with_reference_content(scope, id, move |record, reader| {
@@ -67,6 +112,10 @@ pub async fn read(
                     bytes,
                     mime_type: mime_type.to_owned(),
                 })
+            } else if matches!(record.kind, ArtifactKind::Audio | ArtifactKind::Video) {
+                Err(failed(
+                    "Cross-session audio/video attachment read requires same-session reference",
+                ))
             } else {
                 let page = text_page(reader, &request, &stop)?;
                 serde_json::to_value(page).map(Output::Json).map_err(failed)

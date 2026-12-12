@@ -65,6 +65,10 @@ pub struct ProviderConfig {
     pub connection_id: Option<String>,
     #[serde(skip)]
     pub capabilities: maka_agent_facts::configuration::ModelCapabilities,
+    #[serde(skip)]
+    pub input_modalities: maka_agent_facts::configuration::InputModalities,
+    #[serde(skip)]
+    pub media_transport: maka_agent_facts::configuration::MediaTransportCapabilities,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_input: Option<maka_agent_facts::configuration::ImageInput>,
     #[serde(skip)]
@@ -170,6 +174,7 @@ impl ModelRequest {
                 headers: self.provider.headers,
                 body_overlay: self.provider.body_overlay,
                 request_compression: self.provider.request_compression,
+                media_transport: self.provider.media_transport,
             },
             prompt: self.prompt,
             tools: self.tools,

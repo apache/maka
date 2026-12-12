@@ -47,7 +47,7 @@ pub async fn project_cell_notification(
     scope: &ArtifactScope,
     notification: &PendingNotification,
     language: Language,
-    vision: bool,
+    modalities: maka_agent_facts::configuration::InputModalities,
     resources: &ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<(Message, Vec<ContentRef>), RunError> {
@@ -56,7 +56,7 @@ pub async fn project_cell_notification(
         scope,
         notification,
         language,
-        vision,
+        modalities,
         resources,
         cancellation,
     )
@@ -73,13 +73,12 @@ pub async fn project_cell_notification_from(
     scope: &ArtifactScope,
     notification: &PendingNotification,
     language: Language,
-    vision: bool,
+    modalities: maka_agent_facts::configuration::InputModalities,
     resources: &ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<(Message, Vec<ContentRef>), RunError> {
     check(cancellation)?;
     check_source(&source, scope, notification.cell).await?;
-    let mut remaining = resources.policy().staging_bytes;
     let notice: CellNotification = read_scoped(
         &source,
         scope,
@@ -131,8 +130,7 @@ pub async fn project_cell_notification_from(
         scope,
         observation,
         language,
-        vision,
-        &mut remaining,
+        modalities,
         cancellation,
     )
     .await
@@ -148,21 +146,19 @@ pub async fn project_cell_final(
     cell: CellId,
     evidence: &CellFinalEvidence,
     language: Language,
-    vision: bool,
+    modalities: maka_agent_facts::configuration::InputModalities,
     resources: &ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<(Message, Vec<ContentRef>), RunError> {
     check(cancellation)?;
     check_source(&source, scope, cell).await?;
-    let mut remaining = resources.policy().staging_bytes;
     let observation = read_final(&source, scope, cell, evidence, resources, cancellation).await?;
     render(
         &source,
         scope,
         observation,
         language,
-        vision,
-        &mut remaining,
+        modalities,
         cancellation,
     )
     .await
@@ -283,8 +279,7 @@ async fn render(
     scope: &ArtifactScope,
     observation: CellReport,
     language: Language,
-    vision: bool,
-    remaining: &mut usize,
+    modalities: maka_agent_facts::configuration::InputModalities,
     cancellation: &CancellationToken,
 ) -> Result<(Message, Vec<ContentRef>), RunError> {
     let label = maka_agent_facts::i18n::history::cell_async_notification_label(language);
@@ -370,7 +365,7 @@ async fn render(
             }
             CellOutput::Image { image } => {
                 content.push(super::image_reference(&image.reference)?);
-                if !vision {
+                if !modalities.image {
                     content.push(ContentPart::text(crate::history::images::no_vision(
                         language,
                     )));
@@ -380,18 +375,62 @@ async fn render(
                     &media,
                     &image.reference,
                     &image.mime_type,
-                    false,
-                    remaining,
                     cancellation,
                 )
                 .await?;
-                content.push(file(data, image.mime_type, image.detail));
+                content.push(file_data(data, image.mime_type, image.detail));
+            }
+            CellOutput::Audio { audio } => {
+                content.push(super::image_reference(&audio.reference)?);
+                if !modalities.audio {
+                    content.push(ContentPart::text(
+                        crate::history::images::unsupported_media_notice(
+                            language,
+                            &audio.mime_type,
+                            None,
+                            None,
+                            None,
+                        ),
+                    ));
+                    continue;
+                }
+                let data = super::projection_media_from(
+                    &media,
+                    &audio.reference,
+                    &audio.mime_type,
+                    cancellation,
+                )
+                .await?;
+                content.push(file_data(data, audio.mime_type, None));
+            }
+            CellOutput::Video { video } => {
+                content.push(super::image_reference(&video.reference)?);
+                if !modalities.video {
+                    content.push(ContentPart::text(
+                        crate::history::images::unsupported_media_notice(
+                            language,
+                            &video.mime_type,
+                            None,
+                            None,
+                            None,
+                        ),
+                    ));
+                    continue;
+                }
+                let data = super::projection_media_from(
+                    &media,
+                    &video.reference,
+                    &video.mime_type,
+                    cancellation,
+                )
+                .await?;
+                content.push(file_data(data, video.mime_type, None));
             }
             CellOutput::Media {
                 content: media,
                 detail,
             } => {
-                project_media(media, detail, language, vision, &mut content)?;
+                project_media(media, detail, language, modalities, &mut content)?;
             }
         }
     }
@@ -457,8 +496,11 @@ pub(super) async fn read_scoped<T: DeserializeOwned + Send + 'static>(
     Ok(decoded)
 }
 fn file(data: String, media_type: String, detail: Option<ImageDetail>) -> ContentPart {
+    file_data(FileData::Data(data), media_type, detail)
+}
+fn file_data(data: FileData, media_type: String, detail: Option<ImageDetail>) -> ContentPart {
     ContentPart::File {
-        data: FileData::Data(data),
+        data,
         media_type,
         provider_options: detail.map(|detail| json!({"openai":{"imageDetail":detail}})),
     }
@@ -467,7 +509,7 @@ fn project_media(
     media: ContentBlock,
     detail: Option<ImageDetail>,
     language: Language,
-    vision: bool,
+    modalities: maka_agent_facts::configuration::InputModalities,
     content: &mut Vec<ContentPart>,
 ) -> Result<(), RunError> {
     match media {
@@ -477,7 +519,7 @@ fn project_media(
                 return Err(invalid("Cell image has a non-image MIME"));
             }
             validate_base64(&data)?;
-            content.push(if vision {
+            content.push(if modalities.image {
                 file(data, mime_type, detail)
             } else {
                 ContentPart::text(crate::history::images::no_vision(language))
@@ -488,7 +530,13 @@ fn project_media(
                 return Err(invalid("Cell audio has an invalid MIME"));
             }
             validate_base64(&data)?;
-            content.push(file(data, mime_type, None));
+            content.push(if modalities.audio {
+                file(data, mime_type, None)
+            } else {
+                ContentPart::text(crate::history::images::unsupported_media_notice(
+                    language, &mime_type, None, None, None,
+                ))
+            });
         }
         ContentBlock::Resource {
             uri,
@@ -505,8 +553,14 @@ fn project_media(
             if let Some(blob) = blob {
                 validate_base64(&blob)?;
                 match mime_type {
-                    Some(mime) if mime.starts_with("image/") && !vision => content.push(
-                        ContentPart::text(crate::history::images::no_vision(language)),
+                    Some(mime) if !modalities.allows_mime(&mime) => content.push(
+                        ContentPart::text(crate::history::images::unsupported_media_notice(
+                            language,
+                            &mime,
+                            None,
+                            None,
+                            Some(&uri),
+                        )),
                     ),
                     Some(mime) => content.push(file(blob, mime, detail)),
                     None => content.push(ContentPart::text(json!({"blob":blob}).to_string())),

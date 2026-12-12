@@ -1,0 +1,463 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use maka_agent_facts::{
+    configuration::MediaTransportCapabilities,
+    model::{
+        prompt::{ContentPart, FileData, MediaByteSource, Message},
+        prompt_source::source::{
+            ByteCursor, ByteSource, ChargedBuffer, ReadSource, SourceBudget, SourceRead,
+        },
+    },
+};
+use maka_model::{ModelExecutor, ModelRequest, ProviderConfig, ProviderKind};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::CancellationToken;
+
+struct SyntheticStream {
+    total: u64,
+    digest: [u8; 32],
+}
+
+impl SyntheticStream {
+    fn new(total: u64, seed: u8) -> Self {
+        let mut digest = [0u8; 32];
+        digest[0] = seed;
+        digest[1..9].copy_from_slice(&total.to_le_bytes());
+        Self { total, digest }
+    }
+}
+
+struct SyntheticCursor {
+    total: u64,
+    pos: u64,
+    seed: u8,
+}
+
+impl ByteSource for SyntheticStream {
+    fn len(&self) -> Option<u64> {
+        Some(self.total)
+    }
+
+    fn sha256(&self) -> Option<[u8; 32]> {
+        Some(self.digest)
+    }
+
+    fn open(&self, _budget: Arc<dyn SourceBudget>) -> Box<dyn ByteCursor> {
+        Box::new(SyntheticCursor {
+            total: self.total,
+            pos: 0,
+            seed: self.digest[0],
+        })
+    }
+}
+
+impl ByteCursor for SyntheticCursor {
+    fn read_chunk(&mut self, mut buffer: ChargedBuffer) -> ReadSource<'_> {
+        Box::pin(async move {
+            if self.pos >= self.total {
+                return Ok(SourceRead {
+                    buffer,
+                    bytes_read: 0,
+                    eof: true,
+                });
+            }
+            let remaining = self.total - self.pos;
+            let n = usize::try_from(remaining.min(buffer.as_mut().len() as u64)).unwrap();
+            let dst = &mut buffer.as_mut()[..n];
+            for (i, byte) in dst.iter_mut().enumerate() {
+                *byte = self.seed.wrapping_add(((self.pos + i as u64) & 0xFF) as u8);
+            }
+            self.pos += n as u64;
+            let eof = self.pos >= self.total;
+            Ok(SourceRead {
+                buffer,
+                bytes_read: n,
+                eof,
+            })
+        })
+    }
+}
+
+fn sse_ok_response() -> String {
+    let body = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}\n\n",
+        "event: response.content_part.added\n",
+        "data: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"ok\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\",\"annotations\":[]}]}]}}\n\n",
+    );
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+async fn read_request_head_and_count_body(
+    socket: &mut TcpStream,
+    capture_limit: usize,
+) -> (String, u64, Vec<u8>) {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(socket.read_u8().await.unwrap());
+        assert!(head.len() < 64 * 1024);
+    }
+    let head_str: String = head.into_iter().map(char::from).collect();
+    let content_len = head_str.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.eq_ignore_ascii_case("content-length")
+            .then(|| v.trim().parse::<u64>().unwrap())
+    });
+    let mut reader = tokio::io::BufReader::new(socket);
+    let mut total = 0u64;
+    let mut captured = Vec::new();
+    let mut scratch = vec![0u8; 64 * 1024];
+    if let Some(len) = content_len {
+        while total < len {
+            let want = usize::try_from((len - total).min(scratch.len() as u64)).unwrap();
+            let n = reader.read(&mut scratch[..want]).await.unwrap();
+            assert!(n > 0);
+            total += n as u64;
+            if captured.len() < capture_limit {
+                let take = (capture_limit - captured.len()).min(n);
+                captured.extend_from_slice(&scratch[..take]);
+            }
+        }
+    } else if head_str
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let chunk_len =
+                usize::from_str_radix(line.trim().split(';').next().unwrap(), 16).unwrap();
+            if chunk_len == 0 {
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                break;
+            }
+            let mut rem = chunk_len;
+            while rem > 0 {
+                let want = rem.min(scratch.len());
+                let n = reader.read(&mut scratch[..want]).await.unwrap();
+                assert!(n > 0);
+                rem -= n;
+                total += n as u64;
+                if captured.len() < capture_limit {
+                    let take = (capture_limit - captured.len()).min(n);
+                    captured.extend_from_slice(&scratch[..take]);
+                }
+            }
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf).await.unwrap();
+            assert_eq!(&crlf, b"\r\n");
+        }
+    }
+    (head_str, total, captured)
+}
+
+fn responses_request(
+    base_url: &str,
+    media_transport: MediaTransportCapabilities,
+    messages: Vec<Message>,
+) -> ModelRequest {
+    ModelRequest {
+        operation: maka_agent_facts::context::ModelOperation::Inference,
+        language: maka_agent_facts::language::Language::EN,
+        provider: ProviderConfig {
+            image_input: None,
+            adapter: None,
+            connection_id: Some("conn-1".into()),
+            capabilities: Default::default(),
+            kind: ProviderKind::OpenaiResponses,
+            model: "gpt-6.3-astra".into(),
+            base_url: base_url.into(),
+            auth: maka_model::ProviderAuth::ApiKey("sk-test".into()),
+            headers: Default::default(),
+            network: Default::default(),
+            body_overlay: None,
+            request_compression: Default::default(),
+            input_modalities: Default::default(),
+            media_transport,
+        },
+        prompt: messages.into(),
+        tools: vec![],
+        tool_choice: Default::default(),
+        provider_options: json!({}),
+        max_output_tokens: Some(64),
+    }
+}
+
+async fn drain_ok(executor: &ModelExecutor, request: ModelRequest) {
+    let mut stream = executor
+        .stream(request, CancellationToken::new())
+        .await
+        .expect("stream opened");
+    while let Some(item) = stream.next().await {
+        item.expect("stream event ok");
+    }
+}
+
+#[tokio::test]
+async fn openai_files_api_streams_100mib_video_caches_file_id_and_recovers_on_404() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}/v1");
+
+    let file_uploads = Arc::new(AtomicUsize::new(0));
+    let uploaded_bytes = Arc::new(AtomicUsize::new(0));
+    let response_bodies = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let fail_second_response_once = Arc::new(AtomicUsize::new(0));
+
+    let srv_uploads = file_uploads.clone();
+    let srv_bytes = uploaded_bytes.clone();
+    let srv_bodies = response_bodies.clone();
+    let srv_fail = fail_second_response_once.clone();
+
+    let server = tokio::spawn(async move {
+        // Expect:
+        // 1. POST /v1/files (100 MiB video) -> file-1
+        // 2. POST /v1/responses (uses file-1 + video_read) -> 200 SSE
+        // 3. POST /v1/responses (reuses cached file-1) -> 404 No such File
+        // 4. POST /v1/files (re-upload after eviction) -> file-2
+        // 5. POST /v1/responses (retries with file-2) -> 200 SSE
+        for _ in 0..5 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (head, total_bytes, captured) =
+                read_request_head_and_count_body(&mut socket, 256 * 1024).await;
+            let first_line = head.lines().next().unwrap_or("");
+            if first_line.starts_with("POST /v1/files ") {
+                let n = srv_uploads.fetch_add(1, Ordering::SeqCst) + 1;
+                srv_bytes.store(total_bytes as usize, Ordering::SeqCst);
+                let head_str = String::from_utf8_lossy(&captured[..captured.len().min(512)]);
+                assert!(
+                    head_str.contains("name=\"purpose\"") && head_str.contains("user_data"),
+                    "multipart missing purpose=user_data: {head_str}"
+                );
+                let body = format!("{{\"id\":\"file-{n}\",\"object\":\"file\"}}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(resp.as_bytes()).await.unwrap();
+            } else if first_line.starts_with("POST /v1/responses ") {
+                let parsed: Value = serde_json::from_slice(&captured).unwrap();
+                srv_bodies.lock().await.push(parsed);
+                let req_no = srv_fail.fetch_add(1, Ordering::SeqCst);
+                if req_no == 1 {
+                    let body = r#"{"error":{"message":"No such File object: file-1","type":"invalid_request_error"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    socket.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    socket
+                        .write_all(sse_ok_response().as_bytes())
+                        .await
+                        .unwrap();
+                }
+            } else {
+                panic!("unexpected request: {first_line}");
+            }
+        }
+    });
+
+    let executor = ModelExecutor::new(Duration::from_secs(30)).expect("executor");
+    let transport = MediaTransportCapabilities {
+        files_api: true,
+        server_video_read: true,
+        inline_video_file: false,
+    };
+
+    // >85 MiB (100 MiB) synthetic incompressible video stream, zero full-file Vec allocation
+    const HUNDRED_MIB: u64 = 100 * 1024 * 1024;
+    let video_source = Arc::new(SyntheticStream::new(HUNDRED_MIB, 0x37));
+    let media_source = MediaByteSource::new(
+        video_source,
+        "sha256:3700000000000000000000000000000000000000000000000000000000000000".into(),
+        HUNDRED_MIB,
+    );
+    let make_msg = || {
+        vec![Message::User {
+            content: vec![
+                ContentPart::text("describe this clip"),
+                ContentPart::File {
+                    data: FileData::Source(media_source.clone()),
+                    media_type: "video/mp4".into(),
+                    provider_options: None,
+                },
+            ],
+            provider_options: None,
+        }]
+    };
+
+    // Turn 1: uploads 100 MiB video once -> file-1 + injects video_read tool
+    drain_ok(
+        &executor,
+        responses_request(&base_url, transport, make_msg()),
+    )
+    .await;
+    assert_eq!(file_uploads.load(Ordering::SeqCst), 1);
+    assert!(
+        uploaded_bytes.load(Ordering::SeqCst) > HUNDRED_MIB as usize,
+        "server must receive full 100 MiB video + multipart framing"
+    );
+
+    // Turn 2: hits cached file-1, gets 404, evicts cache, re-uploads -> file-2, retries & succeeds!
+    drain_ok(
+        &executor,
+        responses_request(&base_url, transport, make_msg()),
+    )
+    .await;
+    server.await.unwrap();
+
+    assert_eq!(file_uploads.load(Ordering::SeqCst), 2);
+    let bodies = response_bodies.lock().await;
+    assert_eq!(bodies.len(), 3);
+    // Verify Turn 1 used file-1 and injected video_read
+    assert_eq!(
+        bodies[0]["input"][0]["content"][1]["type"],
+        "input_video_reference"
+    );
+    assert_eq!(bodies[0]["input"][0]["content"][1]["execution"], "server");
+    assert_eq!(bodies[0]["input"][0]["content"][1]["file_id"], "file-1");
+    assert!(
+        bodies[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["type"] == "video_read" && t["execution"] == "server")
+    );
+    // Verify Turn 2 first tried cached file-1, then retried with re-uploaded file-2
+    assert_eq!(bodies[1]["input"][0]["content"][1]["file_id"], "file-1");
+    assert_eq!(bodies[2]["input"][0]["content"][1]["file_id"], "file-2");
+}
+
+#[tokio::test]
+async fn codex_and_magpie_routes_never_call_files_api_or_inject_video_read() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}/v1");
+
+    let captured_bodies = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let srv_bodies = captured_bodies.clone();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (head, _, captured) =
+                read_request_head_and_count_body(&mut socket, 256 * 1024).await;
+            let first_line = head.lines().next().unwrap_or("");
+            assert!(
+                first_line.starts_with("POST /v1/responses "),
+                "must NOT hit /v1/files on codex/magpie routes; got {first_line}"
+            );
+            srv_bodies
+                .lock()
+                .await
+                .push(serde_json::from_slice(&captured).unwrap());
+            socket
+                .write_all(sse_ok_response().as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+
+    let executor = ModelExecutor::new(Duration::from_secs(30)).expect("executor");
+
+    // 1. Codex OAuth route: inline audio_url, no files_api, no video_read
+    drain_ok(
+        &executor,
+        responses_request(
+            &base_url,
+            MediaTransportCapabilities::default(),
+            vec![Message::User {
+                content: vec![ContentPart::File {
+                    data: FileData::Data("UklGRg==".into()),
+                    media_type: "audio/wav".into(),
+                    provider_options: None,
+                }],
+                provider_options: None,
+            }],
+        ),
+    )
+    .await;
+
+    // 2. Magpie route: inline_video_file -> input_file with data:video/mp4;base64,...
+    drain_ok(
+        &executor,
+        responses_request(
+            &base_url,
+            MediaTransportCapabilities {
+                files_api: false,
+                server_video_read: false,
+                inline_video_file: true,
+            },
+            vec![Message::User {
+                content: vec![ContentPart::File {
+                    data: FileData::Data("AAAAIGZ0eXA=".into()),
+                    media_type: "video/mp4".into(),
+                    provider_options: None,
+                }],
+                provider_options: None,
+            }],
+        ),
+    )
+    .await;
+
+    server.await.unwrap();
+    let bodies = captured_bodies.lock().await;
+    assert_eq!(bodies[0]["input"][0]["content"][0]["type"], "input_audio");
+    assert_eq!(
+        bodies[0]["input"][0]["content"][0]["audio_url"],
+        "data:audio/wav;base64,UklGRg=="
+    );
+    assert!(bodies[0].get("tools").is_none());
+
+    assert_eq!(bodies[1]["input"][0]["content"][0]["type"], "input_file");
+    assert_eq!(
+        bodies[1]["input"][0]["content"][0]["file_data"],
+        "data:video/mp4;base64,AAAAIGZ0eXA="
+    );
+    assert!(bodies[1].get("tools").is_none());
+}

@@ -28,6 +28,10 @@ use maka_agent_facts::{
 use maka_agent_state::artifacts::{ArtifactStore, SessionScope};
 use std::{collections::BTreeSet, io::Write};
 
+/// Raw byte cap for inline base64 ACP media blocks (~16 MiB base64 JSON-RPC frame).
+/// Larger media stays on disk and is delivered as a read-only local path reference.
+pub(super) const MAX_ACP_INLINE_MEDIA_BYTES: u64 = 12 * 1024 * 1024;
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Image {
@@ -35,22 +39,49 @@ pub(super) struct Image {
     media_type: String,
 }
 
-struct MaterializedFile {
-    name: String,
-    mime_type: String,
-    bytes: u64,
-    path: String,
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct MaterializedFile {
+    pub name: String,
+    pub mime_type: String,
+    pub bytes: u64,
+    pub path: String,
 }
 
 pub(super) struct Materials {
     pub message: String,
     pub images: Vec<Image>,
+    pub files: Vec<MaterializedFile>,
     directory: Option<PathBuf>,
 }
 impl Materials {
     pub fn handoff(&mut self) -> Option<PathBuf> {
         self.directory.take()
     }
+
+    pub fn append_files_to_message(&mut self) {
+        append_file_summary(&mut self.message, &self.files);
+    }
+}
+
+pub(super) fn append_file_summary(message: &mut String, files: &[MaterializedFile]) {
+    if files.is_empty() {
+        return;
+    }
+    if !message.is_empty() {
+        message.push_str("\n\n");
+    }
+    message.push_str("--- Attached files (read-only local copies for this turn) ---");
+    for file in files {
+        message.push_str(&format!(
+            "\n- name: {}, mimeType: {}, bytes: {}, path: {}",
+            serde_json::to_string(&file.name).expect("attachment name"),
+            serde_json::to_string(&file.mime_type).expect("attachment mime type"),
+            file.bytes,
+            serde_json::to_string(&file.path).expect("attachment path"),
+        ));
+    }
+    message.push_str("\n--- End attached files ---");
 }
 impl Drop for Materials {
     fn drop(&mut self) {
@@ -135,6 +166,7 @@ pub(super) async fn prepare(
     let mut materials = Materials {
         message: render_message_text(content, language)?,
         images: Vec::new(),
+        files: Vec::new(),
         directory: None,
     };
     let mut materialized_files = Vec::new();
@@ -282,24 +314,7 @@ pub(super) async fn prepare(
             materialized_files.push(local_file);
         }
     }
-    if !materialized_files.is_empty() {
-        if !materials.message.is_empty() {
-            materials.message.push_str("\n\n");
-        }
-        materials
-            .message
-            .push_str("--- Attached files (read-only local copies for this turn) ---");
-        for file in materialized_files {
-            materials.message.push_str(&format!(
-                "\n- name: {}, mimeType: {}, bytes: {}, path: {}",
-                serde_json::to_string(&file.name).expect("attachment name"),
-                serde_json::to_string(&file.mime_type).expect("attachment mime type"),
-                file.bytes,
-                serde_json::to_string(&file.path).expect("attachment path"),
-            ));
-        }
-        materials.message.push_str("\n--- End attached files ---");
-    }
+    materials.files = materialized_files;
     if cancellation.is_cancelled() {
         return Err(Error::Cancelled);
     }

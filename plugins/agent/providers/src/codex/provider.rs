@@ -200,6 +200,8 @@ impl Provider for Codex {
                 thinking_levels,
                 provider_options: options,
                 request_compression: configuration.request_compression,
+                media_transport:
+                    maka_agent_facts::configuration::MediaTransportCapabilities::default(),
             };
             model.validate()?;
             Ok(model)

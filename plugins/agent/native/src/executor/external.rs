@@ -1242,6 +1242,13 @@ impl Call {
             if cancellation.is_cancelled() || binding.observation_retired().is_cancelled() {
                 return Err(PrelaunchError::Other(Error::ObservationRetired));
             }
+            let is_acp = matches!(
+                runtime,
+                ExternalRuntime::Acp(_) | ExternalRuntime::Native(NativeRuntime::Antigravity)
+            );
+            if !is_acp {
+                materials.append_files_to_message();
+            }
             let steering = steering::Steering::new(
                 artifacts,
                 scope,
@@ -1251,6 +1258,7 @@ impl Call {
                 request.task_id,
                 material_root.clone(),
                 root_resources.clone(),
+                is_acp,
             );
             let bridge = owner
                 .bridge(&request, host_tools, material_root.join("mcp"))
@@ -1289,6 +1297,7 @@ impl Call {
             "kind":"execute", "runtime":request.settings.runtime, "cwd":cwd,
             "message":materials.message,
             "images":materials.images,
+            "files":materials.files,
             "tools":bridge.definitions(),
         });
         let mut native_request = native_request.as_object().expect("worker request").clone();

@@ -18,10 +18,11 @@
  */
 use super::*;
 use maka_agent_facts::{
-    attachment::StorageRef,
+    artifact::ArtifactKind,
+    attachment::{StorageRef, is_native_media_mime},
     cells::{CellEvent, CellId},
     durable::RunSpec,
-    tool_output::ImageOutput,
+    tool_output::{AudioOutput, ImageOutput, VideoOutput},
 };
 use maka_event_log::connection::Query;
 use rusqlite::Connection;
@@ -65,6 +66,8 @@ struct PriorOutput {
 enum OutputKind {
     Text,
     Image,
+    Audio,
+    Video,
     Media,
 }
 #[derive(Deserialize)]
@@ -72,6 +75,8 @@ enum OutputKind {
 struct Output {
     kind: OutputKind,
     image: Option<ImageOutput>,
+    audio: Option<AudioOutput>,
+    video: Option<VideoOutput>,
     #[serde(rename = "text")]
     _text: Option<IgnoredAny>,
     #[serde(rename = "content")]
@@ -97,6 +102,10 @@ struct ProjectionPartView {
     kind: Option<String>,
     #[serde(default)]
     image: Option<ImageOutput>,
+    #[serde(default)]
+    audio: Option<AudioOutput>,
+    #[serde(default)]
+    video: Option<VideoOutput>,
 }
 
 impl ProjectionView {
@@ -106,10 +115,19 @@ impl ProjectionView {
         }
         self.parts
             .into_iter()
-            .filter_map(|part| {
-                (part.kind.as_deref() == Some("artifact"))
-                    .then_some(part.image)
-                    .flatten()
+            .filter_map(|part| match part.kind.as_deref() {
+                Some("artifact") => part.image,
+                Some("audio") => part.audio.map(|audio| ImageOutput {
+                    mime_type: audio.mime_type,
+                    reference: audio.reference,
+                    detail: None,
+                }),
+                Some("video") => part.video.map(|video| ImageOutput {
+                    mime_type: video.mime_type,
+                    reference: video.reference,
+                    detail: None,
+                }),
+                _ => None,
             })
             .collect()
     }
@@ -122,19 +140,29 @@ enum InvalidImagePolicy {
 }
 
 fn extract_cell_outputs(content: Vec<Output>) -> Result<Vec<ImageOutput>, StoreError> {
-    let mut images = Vec::new();
+    let mut media = Vec::new();
     for output in content {
-        match (output.kind, output.image) {
-            (OutputKind::Image, Some(image)) => images.push(image),
-            (OutputKind::Text | OutputKind::Media, None) => {}
+        match (output.kind, output.image, output.audio, output.video) {
+            (OutputKind::Image, Some(image), None, None) => media.push(image),
+            (OutputKind::Audio, None, Some(audio), None) => media.push(ImageOutput {
+                mime_type: audio.mime_type,
+                reference: audio.reference,
+                detail: None,
+            }),
+            (OutputKind::Video, None, None, Some(video)) => media.push(ImageOutput {
+                mime_type: video.mime_type,
+                reference: video.reference,
+                detail: None,
+            }),
+            (OutputKind::Text | OutputKind::Media, None, None, None) => {}
             _ => {
                 return Err(invalid(
-                    "Cell image descriptor differs from its output kind",
+                    "Cell media descriptor differs from its output kind",
                 ));
             }
         }
     }
-    Ok(images)
+    Ok(media)
 }
 
 pub(super) fn bind_projected(
@@ -340,12 +368,21 @@ fn verify_image(
         },
     };
     if material.record.artifact.mime_type.as_deref() != Some(image.mime_type.as_str()) {
-        return Err(invalid("Cell image MIME differs from original artifact"));
+        return Err(invalid("Cell media MIME differs from original artifact"));
     }
-    if material.record.artifact.kind != maka_agent_facts::artifact::ArtifactKind::Image
-        || maka_agent_facts::tool_output::normalize_image_mime(&image.mime_type).is_none()
-    {
-        return Err(invalid("Cell image requires a supported image artifact"));
+    let expected_kind = ArtifactKind::from_mime(&image.mime_type);
+    let supported = match expected_kind {
+        ArtifactKind::Image => {
+            maka_agent_facts::tool_output::normalize_image_mime(&image.mime_type).is_some()
+        }
+        ArtifactKind::Audio => maka_agent_facts::tool_output::audio::valid_mime(&image.mime_type),
+        ArtifactKind::Video => is_native_media_mime(&image.mime_type),
+        ArtifactKind::File | ArtifactKind::Diff | ArtifactKind::Html | ArtifactKind::Pdf => false,
+    };
+    if material.record.artifact.kind != expected_kind || !supported {
+        return Err(invalid(
+            "Cell media requires a supported image, audio, or video artifact",
+        ));
     }
     Ok((material, relative_path.clone(), already_in_run))
 }

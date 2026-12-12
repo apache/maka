@@ -28,9 +28,7 @@ use maka_agent_facts::{
     tools::{ToolError, ToolExecutor},
 };
 use maka_event_log::RootStore;
-use maka_fs_tools::{
-    MutationExecutor, ReadExecutor, ReadOutput, ReadScope, WriteCoordinator, WriteScope,
-};
+use maka_fs_tools::{MutationExecutor, ReadExecutor, ReadScope, WriteCoordinator, WriteScope};
 use maka_host_runtime::application::{
     Context, Handler, HandlerError, HandlerResult, HandlerValue, NativeActivation, NativeOwner,
     NativeRegistry,
@@ -155,6 +153,20 @@ impl Handler for Files {
             };
             ticket.complete(cleanup);
             let result = match result {
+                Ok(Output::MediaRef {
+                    mime_type,
+                    reference,
+                    detail,
+                }) => {
+                    return serde_json::to_value(
+                        maka_workspace_api::files::MediaRefFrame::MediaRef {
+                            mime_type,
+                            reference,
+                            detail,
+                        },
+                    )
+                    .map_err(|e| HandlerError::from(e.to_string()));
+                }
                 Ok(Output::Image { bytes, mime_type }) => {
                     for (index, chunk) in
                         bytes.chunks(maka_agent_api::IMAGE_CHUNK_BYTES).enumerate()
@@ -253,7 +265,15 @@ fn capture(
 }
 pub enum Output {
     Json(Value),
-    Image { bytes: Vec<u8>, mime_type: String },
+    Image {
+        bytes: Vec<u8>,
+        mime_type: String,
+    },
+    MediaRef {
+        mime_type: String,
+        reference: maka_agent_facts::attachment::StorageRef,
+        detail: Option<maka_agent_facts::tool_output::ImageDetail>,
+    },
 }
 #[expect(
     clippy::too_many_arguments,
@@ -404,7 +424,8 @@ async fn execute(
                             .bind_resource(&ResourceAddress::Attachment(id.clone()))
                             .map_err(failed)?;
                     }
-                    return attachments::read(&artifacts, scope, id, request, cancellation).await;
+                    return attachments::read(&artifacts, scope, id, request, true, cancellation)
+                        .await;
                 }
                 ResourceAddress::SessionAttachment {
                     session_id,
@@ -641,15 +662,71 @@ async fn execute(
         let input: maka_agent_facts::read::ReadInput =
             serde_json::from_value(input).map_err(failed)?;
         match executor
-            .read(
+            .read_with_media(
                 input.resolve().map_err(failed)?,
                 workspace_file_read_page_budget(&tool_context.call.origin),
+                |meta, reader| {
+                    let prepared =
+                        maka_event_log::content::prepare_stream_raw(None, meta.bytes, reader)
+                            .map_err(failed)?;
+                    Ok((meta, prepared))
+                },
                 cancellation.clone(),
             )
             .await?
         {
-            ReadOutput::Text(page) => serde_json::to_value(page).map(Output::Json).map_err(failed),
-            ReadOutput::Image { bytes, mime_type } => Ok(Output::Image { bytes, mime_type }),
+            maka_fs_tools::MediaReadOutput::Text(page) => {
+                serde_json::to_value(page).map(Output::Json).map_err(failed)
+            }
+            maka_fs_tools::MediaReadOutput::Image { bytes, mime_type } => {
+                Ok(Output::Image { bytes, mime_type })
+            }
+            maka_fs_tools::MediaReadOutput::Media((meta, prepared)) => {
+                let session_id = tool_context.execution.session_id.clone();
+                let logical_id = format!("read-media-{}", tool_context.operation_id);
+                let id = maka_agent_facts::artifact::upload_artifact_id(&session_id, &logical_id);
+                let created_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let artifact = maka_agent_facts::artifact::Artifact {
+                    id: id.clone(),
+                    session_id: session_id.clone(),
+                    turn_id: tool_context.execution.turn_id.clone(),
+                    created_at,
+                    name: maka_agent_facts::artifact::normalize_name(&meta.name),
+                    kind: maka_agent_facts::artifact::ArtifactKind::from_mime(&meta.mime_type),
+                    size_bytes: prepared.logical_bytes(),
+                    mime_type: Some(meta.mime_type.clone()),
+                    source: maka_agent_facts::artifact::ArtifactSource::ToolResult,
+                    summary: None,
+                };
+                artifact.validate().map_err(failed)?;
+                let scope = maka_agent_state::artifacts::SessionScope {
+                    owner: access.run_owner().clone(),
+                    session: session_id.clone(),
+                };
+                let artifacts = maka_agent_state::artifacts::ArtifactStore::new(
+                    root.data_writer_for_work(custody.as_ref(), &session_id)
+                        .map_err(failed)?,
+                );
+                let upload = maka_agent_state::artifacts::Upload::from_prepared_stream(
+                    scope,
+                    logical_id.clone(),
+                    logical_id,
+                    artifact,
+                    prepared,
+                );
+                let published = artifacts.upload(upload).await.map_err(failed)?;
+                Ok(Output::MediaRef {
+                    mime_type: meta.mime_type,
+                    reference: maka_agent_facts::attachment::StorageRef::SessionFile {
+                        session_id,
+                        relative_path: published.artifact.id,
+                    },
+                    detail: None,
+                })
+            }
         }
     }
 }
