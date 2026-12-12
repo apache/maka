@@ -334,7 +334,7 @@ async fn edit_preserves_crlf_line_endings_across_exact_fuzzy_short_and_multiline
         b"crlf_top\r\nLF_A\nLF_B\ncrlf_bot\r\n"
     );
 
-    // 5. Explicit \r\n -> \n conversion requested by caller is honored verbatim.
+    // 5. Explicit \r\n -> \n and \n -> \r\n conversions requested by caller are honored verbatim.
     fs::write(&path, "a\r\nb\r\n").unwrap();
     edit(
         &executor,
@@ -343,4 +343,100 @@ async fn edit_preserves_crlf_line_endings_across_exact_fuzzy_short_and_multiline
     .await
     .unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"a\nb\r\n");
+
+    fs::write(&path, "top\r\na\nb\ntail\r\n").unwrap();
+    edit(
+        &executor,
+        json!({"path":"script.ps1","old_string":"a\nb","new_string":"a\r\nb"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"top\r\na\r\nb\ntail\r\n");
+
+    // 6. Explicit CRLF old_string + CRLF new_string on fuzzy paths must not swallow trailing \r.
+    for (source, old, new, strategy, expected, start_line, end_line) in [
+        (
+            "prefix\r\n  let x = 1;\r\n  let y = 2;\r\ntrailer\r\n",
+            "let x = 1;\r\nlet y = 2;",
+            "  let x = 10;\r\n  let y = 20;",
+            "line-trimmed",
+            "prefix\r\n  let x = 10;\r\n  let y = 20;\r\ntrailer\r\n",
+            2,
+            3,
+        ),
+        (
+            "prefix\r\nlet  x = 1;\r\nlet  y = 2;\r\ntrailer\r\n",
+            "let x = 1;\r\nlet y = 2;",
+            "let x = 10;\r\nlet y = 20;",
+            "whitespace",
+            "prefix\r\nlet x = 10;\r\nlet y = 20;\r\ntrailer\r\n",
+            2,
+            3,
+        ),
+    ] {
+        fs::write(&path, source).unwrap();
+        assert_eq!(
+            edit(
+                &executor,
+                json!({"path":"script.ps1","old_string":old,"new_string":new})
+            )
+            .await
+            .unwrap(),
+            json!({"ok":true,"path":path,"replacements":1,"matchedVia":strategy,"startLine":start_line,"endLine":end_line})
+        );
+        assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+    }
+
+    // 7. LF old_string + explicit CRLF new_string across exact, whitespace, and escape paths.
+    for (source, old, new, strategy, expected, start_line, end_line) in [
+        (
+            "a\r\nb\r\nc\r\n",
+            "a\nb",
+            "a\r\nB",
+            "exact",
+            "a\r\nB\r\nc\r\n",
+            1,
+            2,
+        ),
+        (
+            "prefix\r\nlet  value =\t旧;\r\ntrailer\r\n",
+            "let value = 旧;",
+            "let value = 新;\r\nlet extra = 1;",
+            "whitespace",
+            "prefix\r\nlet value = 新;\r\nlet extra = 1;\r\ntrailer\r\n",
+            2,
+            2,
+        ),
+        (
+            "prefix\r\nliteral\\tvalue\r\ntrailer\r\n",
+            "literal\tvalue",
+            "new\r\nvalue",
+            "escape",
+            "prefix\r\nnew\r\nvalue\r\ntrailer\r\n",
+            2,
+            2,
+        ),
+    ] {
+        fs::write(&path, source).unwrap();
+        assert_eq!(
+            edit(
+                &executor,
+                json!({"path":"script.ps1","old_string":old,"new_string":new})
+            )
+            .await
+            .unwrap(),
+            json!({"ok":true,"path":path,"replacements":1,"matchedVia":strategy,"startLine":start_line,"endLine":end_line})
+        );
+        assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+    }
+
+    // 8. Unterminated last line in a mixed-ending file follows its nearest preceding newline.
+    fs::write(&path, "top\r\nmid\nlast").unwrap();
+    edit(
+        &executor,
+        json!({"path":"script.ps1","old_string":"last","new_string":"last\nextra"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"top\r\nmid\nlast\nextra");
 }

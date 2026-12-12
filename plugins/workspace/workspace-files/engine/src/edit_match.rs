@@ -89,6 +89,9 @@ fn use_crlf_for_replacement(source: &str, span: &Range<usize>) -> bool {
         let nl = span.end + rel;
         return nl > 0 && source.as_bytes()[nl - 1] == b'\r';
     }
+    if let Some(prev_nl) = source[..span.start].rfind('\n') {
+        return prev_nl > 0 && source.as_bytes()[prev_nl - 1] == b'\r';
+    }
     if let Some(first_nl) = source.find('\n') {
         return first_nl > 0 && source.as_bytes()[first_nl - 1] == b'\r';
     }
@@ -146,8 +149,10 @@ pub(crate) fn replace(
     if old.is_empty() || old == new {
         return Err(failed("Edit requires nonempty, different old_string"));
     }
-    let normalize = source.contains("\r\n") && !old.contains('\r') && !new.contains('\r');
-    let (span, strategy) = if normalize {
+    let normalize_match = source.contains("\r\n")
+        && !old.contains('\r')
+        && (!new.contains('\r') || normalize_crlf(new).text != old);
+    let (span, strategy) = if normalize_match {
         let normalized = normalize_crlf(source);
         let (norm_span, strategy) = find_span(&normalized.text, old)?;
         (
@@ -157,12 +162,15 @@ pub(crate) fn replace(
     } else {
         find_span(source, old)?
     };
-    let replacement: Cow<'_, str> =
-        if normalize && new.contains('\n') && use_crlf_for_replacement(source, &span) {
-            Cow::Owned(to_crlf(new))
-        } else {
-            Cow::Borrowed(new)
-        };
+    let replacement: Cow<'_, str> = if normalize_match
+        && !new.contains('\r')
+        && new.contains('\n')
+        && use_crlf_for_replacement(source, &span)
+    {
+        Cow::Owned(to_crlf(new))
+    } else {
+        Cow::Borrowed(new)
+    };
     let length = source.len() - span.len() + replacement.len();
     let mut content = String::with_capacity(length);
     content.push_str(&source[..span.start]);
@@ -188,6 +196,14 @@ fn fuzzy(source: &str, old: &str) -> Result<(Range<usize>, EditMatchStrategy), T
         offsets.push(offset);
         offset += line.len() + 1;
     }
+    let line_content_len = |idx: usize| -> usize {
+        let line = text_lines[idx];
+        if idx + 1 < text_lines.len() && line.ends_with('\r') && !old.ends_with('\r') {
+            line.len() - 1
+        } else {
+            line.len()
+        }
+    };
     let mut old_lines: Vec<_> = old.split('\n').collect();
     if old.ends_with('\n') {
         old_lines.pop();
@@ -207,7 +223,11 @@ fn fuzzy(source: &str, old: &str) -> Result<(Range<usize>, EditMatchStrategy), T
         if old.ends_with('\n') && last + 1 == text_lines.len() {
             continue;
         }
-        let end = offsets[last] + text_lines[last].len() + usize::from(old.ends_with('\n'));
+        let end = if old.ends_with('\n') {
+            offsets[last] + text_lines[last].len() + 1
+        } else {
+            offsets[last] + line_content_len(last)
+        };
         consider(source, &mut candidate, offsets[i]..end)?;
     }
     if let Some(span) = candidate {
@@ -240,7 +260,7 @@ fn fuzzy(source: &str, old: &str) -> Result<(Range<usize>, EditMatchStrategy), T
         if count <= text_lines.len() && !pattern.is_empty() {
             for i in 0..=text_lines.len() - count {
                 let last = i + count - 1;
-                let end = offsets[last] + text_lines[last].len();
+                let end = offsets[last] + line_content_len(last);
                 let (a, b, dangling) = index.window(offsets[i], end, escape);
                 let matches = if dangling {
                     short_hits
