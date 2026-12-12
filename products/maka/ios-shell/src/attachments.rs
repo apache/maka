@@ -38,7 +38,8 @@ use std::{
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_SIZE: nsh_core::ByteSize = nsh_core::ByteSize::mib(16);
+pub(crate) const MAX_BYTES: usize = MAX_SIZE.bytes() as usize;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct PickedBlob(ImageData);

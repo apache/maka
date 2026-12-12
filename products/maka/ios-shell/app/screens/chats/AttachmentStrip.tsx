@@ -104,7 +104,7 @@ export function AttachmentMenuGlyph(props: { compact?: boolean; failed?: boolean
   );
 }
 
-function AttachmentGlyph(props: { mimeType: string; failed?: boolean }) {
+export function AttachmentGlyph(props: { mimeType: string; failed?: boolean }) {
   return (
     <Icon
       name={

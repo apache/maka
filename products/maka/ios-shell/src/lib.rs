@@ -114,6 +114,14 @@ pub fn run() {
     nsh_platform_ios::set_ui_sets(ui_sets(Some(&bridge)));
     nsh_platform_ios::set_components(|components| {
         scanner::register(components);
+        // Match the composer’s remaining slots, including a full draft.
+        for slots in 0..=4 {
+            components.register_file_drop_contents(
+                &format!("maka-chat-drop:{slots}"),
+                slots,
+                attachments::MAX_SIZE,
+            );
+        }
         nsh_system_controls::__nsh_native_components_ios(components);
     });
     run_app(

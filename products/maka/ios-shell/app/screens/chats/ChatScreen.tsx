@@ -144,6 +144,7 @@ import {
   attachmentPickerItems,
   attachmentStripReserve,
 } from './AttachmentStrip';
+import { DropHighlight, DropSheet } from './ChatDrop';
 import { ChatDetails } from './ChatDetails';
 import { UserMessageBody } from './UserMessageBody';
 import { PredictionRow } from './PredictionRow';
@@ -905,6 +906,7 @@ export function ChatScreen(
   ) => {
     if (
       !props.active() ||
+      drop?.review() ||
       composing() ||
       dictation.active() ||
       (sideDraft ? !sideDraft.canSend() : !ctrl.canDeliver())
@@ -1366,6 +1368,24 @@ export function ChatScreen(
   };
 
   const detailsOpen = signal(false);
+  const drop = attachments?.dropTarget(
+    () =>
+      ctrl.observation()?.session.archived === false &&
+      !ctrl.sending() &&
+      !dictation.active() &&
+      !queueEditor() &&
+      !composerSheet() &&
+      !attachmentPreview.state() &&
+      !picker() &&
+      !goalOpen() &&
+      !familyOpen() &&
+      !sideList() &&
+      !thinkingOpen() &&
+      !detailsOpen(),
+  );
+  effect(() => {
+    if (drop?.review()) inputRef?.blur();
+  });
   const openDetails = () => {
     if (!props.active() || ctrl.isRoom()) return;
     closeThinking();
@@ -2269,6 +2289,10 @@ export function ChatScreen(
 
     return (
       <View
+        nativeID={drop ? 'maka-chat-drop:' + drop.slots() : undefined}
+        onFileDragEnter={drop?.listening() ? drop.enter : undefined}
+        onFileDragLeave={drop?.listening() ? drop.leave : undefined}
+        onFileDrop={drop?.listening() ? drop.receive : undefined}
         onLayout={({ bounds }) => pageHeight.set(bounds.size.height)}
         style={{ flex: 1, backgroundColor: token('canvas') }}
       >
@@ -2914,6 +2938,13 @@ export function ChatScreen(
             </View>
           </InputAccessoryView>
         </If>
+
+        <If when={drop?.listening() && drop.hovering()}>
+          <DropHighlight top={insets().top} bottom={bottomInset()} />
+        </If>
+        <Each of={drop?.review() ? [drop.review()!] : []} key={(review) => review.entries[0].key}>
+          {(review) => <DropSheet review={review()} computer={hostName()} title={sessionTitle()} />}
+        </Each>
 
         <If when={familyOpen() && familyEnabled()}>
           <ChatFamily
