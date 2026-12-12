@@ -285,6 +285,7 @@ function AttachmentRow(props: {
               action() === 'retry' ? 'Retry upload of {name}' : 'Choose a replacement for {name}',
               { name: label() },
             )}
+            disabled={action() === 'pick' && !props.composer.canReplace()}
             onPress={() => props.composer.recover(item().key)}
             style={{ ...buttonStyle, maxWidth: 104 }}
             activeStyle={{ backgroundColor: token('glass-pressed-bg') }}

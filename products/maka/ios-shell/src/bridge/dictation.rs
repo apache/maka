@@ -107,7 +107,7 @@ impl DictationSession {
                 tokio::select! {
                     biased;
                     _ = abort.cancelled() => Err("cancelled"),
-                    result = target.transcribe(send, stop) => result,
+                    result = target.transcribe(send, stop, &abort) => result,
                 }
             });
             if listening.await.is_ok() {
@@ -123,6 +123,7 @@ impl Target {
         self,
         started: tokio::sync::oneshot::Sender<()>,
         stop: CancellationToken,
+        abort: &CancellationToken,
     ) -> Result<String, &'static str> {
         use base64::{Engine, engine::general_purpose::STANDARD};
         use serde_json::json;
@@ -145,7 +146,7 @@ impl Target {
             )
         };
         let request = async {
-            let wav = microphone::record(started, stop).await?;
+            let wav = microphone::record(started, stop, abort.clone(), retired.clone()).await?;
             let audio = tokio::task::spawn_blocking(move || STANDARD.encode(wav))
                 .await
                 .map_err(|_| "failed")?;
@@ -153,6 +154,10 @@ impl Target {
                 "connection": { "connectionId": self.connection, "revision": self.revision }
             });
             input["audio"] = serde_json::Value::String(audio);
+            // Cancellation during encoding must win before the billable call opens.
+            if abort.is_cancelled() || retired.is_cancelled() {
+                return Err("cancelled");
+            }
             let query = calls.query("settings", "transcribeDictation", input);
             match tokio::time::timeout(Duration::from_secs(120), query).await {
                 Ok(Ok(serde_json::Value::String(text))) => Ok(text),

@@ -39,7 +39,13 @@ import { Icon } from '../../ui';
 type Session = Pick<SpeechSession, 'stop' | 'abort'>;
 type Recording =
   | { phase: 'starting'; session?: Session }
-  | { phase: 'listening' | 'finishing'; session: Session; text: string; cloud: boolean };
+  | {
+      phase: 'listening' | 'finishing';
+      session: Session;
+      generation: number;
+      text: string;
+      cloud: boolean;
+    };
 
 export function createDictation(
   rootId: string,
@@ -85,11 +91,12 @@ export function createDictation(
     if (recording() !== pending) return;
     if (owner() !== id || lifecycle() !== 'active') return cancel();
 
-    function listen(session: Session, cloud: boolean) {
+    const listen = (session: Session, cloud: boolean) => {
       const current = recording();
-      if (current?.phase === 'starting' && current.session === session)
-        recording.set({ session, phase: 'listening', text: '', cloud });
-    }
+      if (current?.phase !== 'starting' || current.session !== session) return;
+      if (owner() !== id) return cancel();
+      recording.set({ session, phase: 'listening', generation: id, text: '', cloud });
+    };
     if (source) {
       let session: ReturnType<typeof iosDictation.open> | undefined;
       let text: string;
@@ -102,6 +109,7 @@ export function createDictation(
         const current = recording();
         if (!current || (session ? current.session !== session : current !== pending)) return;
         recording.set(null);
+        if (owner() !== id) return;
         const error = cause instanceof Error ? cause.message : String(cause);
         if (error === 'not-allowed')
           report(tr('Allow microphone access in iOS Settings to dictate.'));
@@ -137,6 +145,7 @@ export function createDictation(
     session.on('end', ({ text, error }) => {
       if (recording()?.session !== session) return;
       recording.set(null);
+      if (owner() !== id) return;
       if (error === 'not-allowed') {
         report(tr('Allow microphone and speech recognition access in iOS Settings to dictate.'));
       } else if (error === 'no-speech' || (!error && !text.trim())) {
@@ -154,6 +163,7 @@ export function createDictation(
   function finish() {
     const current = recording();
     if (current?.phase !== 'listening') return;
+    if (current.generation !== owner() || lifecycle() !== 'active') return cancel();
     recording.set({ ...current, phase: 'finishing' });
     current.session.stop();
   }

@@ -26,7 +26,7 @@ use objc2::{
     rc::Retained,
     runtime::{AnyClass, AnyObject, Bool},
 };
-use objc2_foundation::NSString;
+use objc2_av_foundation::{AVCaptureDevice, AVMediaTypeAudio};
 use std::{
     cell::RefCell,
     ptr,
@@ -163,6 +163,8 @@ fn open(
 pub(super) async fn record(
     started: oneshot::Sender<()>,
     stop: CancellationToken,
+    abort: CancellationToken,
+    retired: CancellationToken,
 ) -> Result<Vec<u8>, &'static str> {
     let (send, ready) = oneshot::channel();
     let interrupted = CancellationToken::new();
@@ -170,25 +172,27 @@ pub(super) async fn record(
     let failure = interrupted.clone();
     let limit = full.clone();
     DispatchQueue::main().exec_async(move || {
-        if send.is_closed() {
+        if send.is_closed() || abort.is_cancelled() || retired.is_cancelled() {
             return;
         }
-        let Some(device) = AnyClass::get(c"AVCaptureDevice") else {
+        // SAFETY: immutable AVFoundation media type.
+        let Some(media) = (unsafe { AVMediaTypeAudio }) else {
             let _ = send.send(Err(CAPTURE));
             return;
         };
-        let send = Mutex::new(Some(send));
+        let pending = Mutex::new(Some((send, abort, retired, failure, limit)));
         let handler = RcBlock::new(move |allowed: Bool| {
-            let Some(send) = send.lock().expect("microphone permission").take() else {
+            let Some((send, abort, retired, failure, limit)) =
+                pending.lock().expect("microphone permission").take()
+            else {
                 return;
             };
-            let failure = failure.clone();
-            let limit = limit.clone();
+            let allowed = allowed.as_bool();
             DispatchQueue::main().exec_async(move || {
-                if send.is_closed() {
+                if send.is_closed() || abort.is_cancelled() || retired.is_cancelled() {
                     return;
                 }
-                let result = if allowed.as_bool() {
+                let result = if allowed {
                     open(failure, limit)
                 } else {
                     Err("not-allowed")
@@ -196,9 +200,10 @@ pub(super) async fn record(
                 let _ = send.send(result);
             });
         });
-        // SAFETY: AVMediaTypeAudio, with a copied completion block.
+        // SAFETY: the shell declares microphone usage and the copied block
+        // transfers only Send values to the main queue.
         unsafe {
-            let _: () = msg_send![device, requestAccessForMediaType: &*NSString::from_str("soun"), completionHandler: &*handler];
+            AVCaptureDevice::requestAccessForMediaType_completionHandler(media, &handler);
         }
     });
     let recording = ready.await.map_err(|_| CAPTURE)??;
