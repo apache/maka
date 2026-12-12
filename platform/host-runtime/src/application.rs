@@ -37,8 +37,8 @@ pub use caller::Caller;
 pub use completion::{HandlerError, HandlerResult, HandlerValue};
 pub use context::Context;
 pub use native_context::{
-    NativeContext, NativePersistence, NativeRequest, NativeServices, PeerRootSummary,
-    RootCallError, RootIngressGrant, RootRouter, SelectedNativeMethod,
+    DynamicImportsSnapshot, NativeContext, NativePersistence, NativeRequest, NativeServices,
+    PeerRootSummary, RootCallError, RootIngressGrant, RootRouter, SelectedNativeMethod,
 };
 pub use resource_ingress::{
     CallResources, RESOURCE_CHUNK_LIMIT, ResourceCapture, ResourceCapturer, ResourceDescriptor,
@@ -531,6 +531,7 @@ pub struct Snapshot {
     pub shutdown_complete: bool,
     pub cleanup_error: Option<String>,
     pub instances: Vec<Status>,
+    pub slowest_init: Option<(String, std::time::Duration)>,
 }
 
 /// The deployment root owns its stop signal. Ordinary clients cannot keep that
@@ -885,6 +886,7 @@ impl Application {
             None,
             None,
             owner::DEFAULT_SHUTDOWN_RECOVERY_GRACE,
+            BTreeSet::new(),
         )
     }
 
@@ -929,11 +931,34 @@ impl Application {
     pub(crate) fn start_loaded_with_grace(
         store: Arc<maka_event_log::root_store::RootStore>,
         loaded: maka_event_log::applications::LoadedDeployment,
+        native: NativeRegistry,
+        issuer: Issuer,
+        policy: Arc<dyn Policy>,
+        scripts: Option<Arc<dyn backend::Factory>>,
+        shutdown_recovery_grace: std::time::Duration,
+    ) -> Result<Self> {
+        Self::start_loaded_with_options(
+            store,
+            loaded,
+            native,
+            issuer,
+            policy,
+            scripts,
+            shutdown_recovery_grace,
+            BTreeSet::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_loaded_with_options(
+        store: Arc<maka_event_log::root_store::RootStore>,
+        loaded: maka_event_log::applications::LoadedDeployment,
         mut native: NativeRegistry,
         issuer: Issuer,
         policy: Arc<dyn Policy>,
         scripts: Option<Arc<dyn backend::Factory>>,
         shutdown_recovery_grace: std::time::Duration,
+        priority_consumers: BTreeSet<InstanceId>,
     ) -> Result<Self> {
         store
             .check_application(&loaded)
@@ -957,6 +982,7 @@ impl Application {
             Some((snapshot, store)),
             Some(plan),
             shutdown_recovery_grace,
+            priority_consumers,
         )
     }
 
@@ -991,6 +1017,7 @@ impl Application {
         )>,
         plan: Option<Plan>,
         shutdown_recovery_grace: std::time::Duration,
+        priority_consumers: BTreeSet<InstanceId>,
     ) -> Result<Self> {
         let (plan, sources) = match plan {
             Some(plan) => prepare_plan(packages, &native, persisted.is_some(), plan)?,
@@ -1037,6 +1064,7 @@ impl Application {
                 Arc::downgrade(&dispatch),
                 persisted,
                 shutdown_recovery_grace,
+                priority_consumers,
             )
             .run(receiver, controls, adoption_requests, stop.clone()),
         );

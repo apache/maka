@@ -366,7 +366,7 @@ impl Owner {
         let read_only_discovery =
             self.scheduler.investigation_profile(id) == Some(DiscoveryWorkerTools::ReadOnly);
         let selected_catalog = if read_only_discovery || is_bot || (external && !host_bridge) {
-            self.mcp_projects.base()
+            self.mcp_projects.base_ready().await
         } else {
             match self
                 .mcp_projects
