@@ -111,7 +111,9 @@ pub fn run() {
         bridge.queue_onboarding_uri(uri);
     }
     nsh_platform_ios::set_ui_sets(ui_sets(Some(&bridge)));
+    bridge::preview::install(&bridge);
     nsh_platform_ios::set_components(|components| {
+        bridge::preview::register(components);
         scanner::register(components);
         nsh_system_controls::__nsh_native_components_ios(components);
     });

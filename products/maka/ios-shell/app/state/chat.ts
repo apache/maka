@@ -72,7 +72,7 @@ import { settingsRpc } from './settings/rpc';
 import { tr, type MessageKey } from '../locale';
 
 type AgentOutput<M extends keyof ServiceMethods['agent']> = ServiceMethods['agent'][M]['output'];
-type RunTarget = {
+export type RunTarget = {
   rootId: string;
   generation: number;
   sessionId: string;

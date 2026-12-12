@@ -674,6 +674,7 @@
   "“{title}” on {computer} will be permanently deleted.": "„{title}“ auf {computer} wird dauerhaft gelöscht.",
   "Close image preview": "Bildvorschau schließen",
   "Could not load image": "Bild konnte nicht geladen werden",
+  "Computer preview": "Computervorschau",
   "Image preview": "Bildvorschau",
   "Loading image…": "Bild wird geladen…",
   "Preview {name}": "{name} in der Vorschau öffnen",

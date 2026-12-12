@@ -674,6 +674,7 @@
   "“{title}” on {computer} will be permanently deleted.": "将永久删除 {computer} 上的「{title}」。",
   "Close image preview": "关闭图片预览",
   "Could not load image": "无法加载图片",
+  "Computer preview": "电脑操作预览",
   "Image preview": "图片预览",
   "Loading image…": "正在加载图片…",
   "Preview {name}": "预览{name}",

@@ -674,6 +674,7 @@
   "“{title}” on {computer} will be permanently deleted.": "“{title}” su {computer} verrà eliminata definitivamente.",
   "Close image preview": "Chiudi anteprima immagine",
   "Could not load image": "Impossibile caricare l’immagine",
+  "Computer preview": "Anteprima del computer",
   "Image preview": "Anteprima immagine",
   "Loading image…": "Caricamento immagine…",
   "Preview {name}": "Mostra anteprima di {name}",

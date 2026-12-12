@@ -674,6 +674,7 @@
   "“{title}” on {computer} will be permanently deleted.": "«{title}» на {computer} будет удалён безвозвратно.",
   "Close image preview": "Закрыть просмотр изображения",
   "Could not load image": "Не удалось загрузить изображение",
+  "Computer preview": "Предпросмотр компьютера",
   "Image preview": "Просмотр изображения",
   "Loading image…": "Загрузка изображения…",
   "Preview {name}": "Просмотреть {name}",
