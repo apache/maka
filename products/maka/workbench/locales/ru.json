@@ -4527,5 +4527,11 @@
   "Type an expression, e.g. 24 * 7 or 10 km to mi": "Введите выражение, например 24 * 7 или 10 km to mi",
   "Type a query to search {name}": "Введите запрос для поиска в {name}",
   "Alias cannot contain spaces": "Псевдоним не может содержать пробелы",
-  "The alias is too long": "Псевдоним слишком длинный"
+  "The alias is too long": "Псевдоним слишком длинный",
+  "Inspect video": "Просмотреть видео",
+  "Frames": "Кадры",
+  "Audio": "Аудио",
+  "{count} frames": "{count, plural, one {# кадр} few {# кадра} many {# кадров} other {# кадров}}",
+  "Video inspection failed": "Не удалось просмотреть видео",
+  "Local decoder": "Локальный декодер"
 }

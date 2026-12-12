@@ -178,6 +178,7 @@
     "read_note": "Notiz lesen",
     "patch_note": "Notiz ändern",
     "move_note": "Notiz verschieben",
-    "write_note": "Notiz schreiben"
+    "write_note": "Notiz schreiben",
+    "inspect_video": "Video ansehen"
   }
 }

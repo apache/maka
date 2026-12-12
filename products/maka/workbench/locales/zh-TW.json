@@ -4527,5 +4527,11 @@
   "Type an expression, e.g. 24 * 7 or 10 km to mi": "輸入算式或換算，例如 24 * 7 或 10 km to mi",
   "Type a query to search {name}": "輸入關鍵字以搜尋 {name}",
   "Alias cannot contain spaces": "別名不能包含空格",
-  "The alias is too long": "別名過長"
+  "The alias is too long": "別名過長",
+  "Inspect video": "檢視影片",
+  "Frames": "影格",
+  "Audio": "音訊",
+  "{count} frames": "{count, plural, other {# 影格}}",
+  "Video inspection failed": "影片檢視失敗",
+  "Local decoder": "本機解碼"
 }

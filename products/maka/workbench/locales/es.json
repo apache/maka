@@ -4527,5 +4527,11 @@
   "Type an expression, e.g. 24 * 7 or 10 km to mi": "Escribe una expresión, p. ej. 24 * 7 o 10 km to mi",
   "Type a query to search {name}": "Escribe una consulta para buscar en {name}",
   "Alias cannot contain spaces": "El alias no puede contener espacios",
-  "The alias is too long": "El alias es demasiado largo"
+  "The alias is too long": "El alias es demasiado largo",
+  "Inspect video": "Ver vídeo",
+  "Frames": "Fotogramas",
+  "Audio": "Audio",
+  "{count} frames": "{count, plural, one {# fotograma} other {# fotogramas}}",
+  "Video inspection failed": "Error al inspeccionar el vídeo",
+  "Local decoder": "Decodificador local"
 }
