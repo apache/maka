@@ -106,6 +106,12 @@ import {
 } from './ui';
 import { CsvTableView } from './viewers/CsvTableView';
 import { isCsvFileName } from './viewers/csvParser';
+import { PdfViewer, type PdfFileView } from './viewers/PdfViewer';
+import {
+  isPdfFileName,
+  PDF_INITIAL_PROBE_BYTES,
+  type PdfRangeReader,
+} from './viewers/pdfTransport';
 import {
   isWorkspacePath,
   type WorkspaceFileAnchor,
@@ -145,6 +151,9 @@ export type CurrentFileModel = {
   suspend(): void;
   reveal?: () => Promise<void>;
   openInDefaultApp?: () => Promise<void>;
+  readRange?: PdfRangeReader;
+  pdfViewerUrl?: () => Promise<string>;
+  pdfViewerOrigin?: () => Promise<string>;
   refresh(): void;
   dispose(): void;
 };
@@ -190,6 +199,7 @@ const close = async (resource: { stream: { close(): Promise<void> } | null } | n
 export function createCurrentFile(host: Host, target: WorkspaceFileTarget): CurrentFileModel {
   const externalPath = isWorkspacePath(target.path) ? undefined : target.path.absolute;
   const isExternal = externalPath !== undefined;
+  const isPdf = isPdfFileName(target.title);
   const state = signal<FileState>({ kind: 'idle' });
   const buffer = signal<FileBuffer | null>(null);
   const saving = signal(false);
@@ -240,6 +250,42 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     void (async () => {
       await close(previous);
       if (!ownsRead(request, watch)) return;
+      if (isPdf) {
+        const range = await host.query('agent', 'readFileRange', {
+          sessionId: target.sessionId,
+          path: target.path,
+          offset: 0,
+          limit: PDF_INITIAL_PROBE_BYTES,
+        });
+        if (!ownsRead(request, watch)) return;
+        let result: FileView;
+        switch (range.kind) {
+          case 'ready':
+            result = {
+              kind: 'pdf',
+              totalBytes: range.totalBytes,
+              version: range.version,
+              mimeType: range.mimeType,
+              initialChunkBase64: range.dataBase64,
+              initialChunkBytes: range.bytesRead,
+            };
+            break;
+          case 'version_mismatch':
+            result = { kind: 'changed' };
+            break;
+          case 'absent':
+            result = { kind: 'absent' };
+            break;
+          case 'unsupported':
+            result = { kind: 'unsupported', fileKind: range.fileKind };
+            break;
+        }
+        revision.set(revision() + 1);
+        buffer.set(null);
+        stale.set((watch !== null && watch.changes !== changes) || result.kind === 'changed');
+        state.set(result);
+        return;
+      }
       const opened: FileSubscription = await host.readFile({
         sessionId: target.sessionId,
         path: target.path,
@@ -389,6 +435,18 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
       localDesktop && host.openWorkspaceFile
         ? () => host.openWorkspaceFile!(target.sessionId, target.path)
         : undefined,
+    readRange: isPdf
+      ? (offset, limit, expectedVersion) =>
+          host.query('agent', 'readFileRange', {
+            sessionId: target.sessionId,
+            path: target.path,
+            offset,
+            limit,
+            expectedVersion,
+          })
+      : undefined,
+    pdfViewerUrl: host.pdfViewerUrl,
+    pdfViewerOrigin: host.pdfViewerOrigin,
     setAnchor(next) {
       anchor.set(next);
     },
@@ -521,7 +579,7 @@ export function CurrentFile(props: {
   };
   const readable = () => {
     const value = view();
-    return value?.kind === 'image' || value?.kind === 'text';
+    return value?.kind === 'image' || value?.kind === 'text' || value?.kind === 'pdf';
   };
   const emptyHeight = signal(0);
   const error = () => {
@@ -685,7 +743,7 @@ export function CurrentFile(props: {
       </If>
       <Each
         of={readable() && view() ? [view()!] : []}
-        key={(value) => (value.kind === 'text' ? 'editor' : value)}
+        key={(value) => (value.kind === 'text' ? 'editor' : value.kind === 'pdf' ? 'pdf' : value)}
       >
         {(value) => {
           const snapshot = value();
@@ -699,6 +757,8 @@ export function CurrentFile(props: {
                 navigation={props.navigation}
               />
             );
+          if (snapshot.kind === 'pdf')
+            return <PdfViewer model={model} pdf={() => value() as PdfFileView} />;
           if (snapshot.kind === 'image')
             return (
               <FileImage model={model} view={snapshot} openImageViewer={props.openImageViewer} />
