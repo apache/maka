@@ -1,4 +1,4 @@
-import { If, mount, signal, Text, View } from "nsh";
+import { mount, signal, Text, View } from "nsh";
 import { createNavStack, NavPage, NavStack } from "nsh/base";
 import { TabBar } from "nsh/mobile";
 
@@ -7,7 +7,6 @@ type Route = { name: "root" } | { name: "detail" };
 function App() {
   const selected = signal(0);
   const hits = signal(0);
-  const overlay = signal(false);
   const nav = createNavStack<Route>([{ name: "root" }]);
 
   return (
@@ -25,14 +24,6 @@ function App() {
                   style={{ padding: 14, backgroundColor: "#e8f0fe", borderRadius: 10 }}
                 >
                   <Text>Push Hiding</Text>
-                </View>
-                <View
-                  testID="mount-hiding-stack"
-                  role="button"
-                  onPress={() => overlay.set(true)}
-                  style={{ padding: 14, backgroundColor: "#fef3c7", borderRadius: 10 }}
-                >
-                  <Text>Mount Hiding Stack</Text>
                 </View>
               </View>
             </NavPage>
@@ -111,27 +102,6 @@ function App() {
           />
         </View>
       </View>
-      <If when={overlay()}>
-        <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0 }}>
-          <NavStack state={createNavStack([{ name: "hiding" }])} style={{ flex: 1 }}>
-            {() => (
-              <NavPage title="Overlay" hidesBottomBarWhenPushed>
-                <View style={{ flex: 1, padding: 20, gap: 16 }}>
-                  <Text>overlay=1</Text>
-                  <View
-                    testID="unmount-hiding-stack"
-                    role="button"
-                    onPress={() => overlay.set(false)}
-                    style={{ padding: 14, backgroundColor: "#fee2e2", borderRadius: 10 }}
-                  >
-                    <Text>Unmount Hiding Stack</Text>
-                  </View>
-                </View>
-              </NavPage>
-            )}
-          </NavStack>
-        </View>
-      </If>
       <View
         style={{
           position: "absolute",
