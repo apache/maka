@@ -1335,14 +1335,10 @@ pub(super) fn bot_prompt(language: Language, held: &[String]) -> String {
     let sessions = has(&["SessionCreate"]) && has(&["SessionSend"]);
     let schedules = has(&["ScheduledTask"]);
     let skills = has(&["Skill", "SkillSearch"]);
-    let settings_read: Vec<&str> = [settings_tools::GET, super::quick_tools_tools::GET]
-        .into_iter()
-        .filter(|name| held.iter().any(|h| h == name))
-        .collect();
-    let settings_update: Vec<&str> = [settings_tools::UPDATE, super::quick_tools_tools::UPDATE]
-        .into_iter()
-        .filter(|name| held.iter().any(|h| h == name))
-        .collect();
+    let has_settings_get = has(&[settings_tools::GET]);
+    let has_settings_update = has(&[settings_tools::UPDATE]);
+    let has_quick_tools_get = has(&[super::quick_tools_tools::GET]);
+    let has_quick_tools_update = has(&[super::quick_tools_tools::UPDATE]);
 
     let tools_list = tools.join(maka_agent_facts::i18n::bot::list_separator(language));
     let mut text = maka_agent_facts::i18n::bot::prompt_intro(language, &tools_list);
@@ -1357,18 +1353,44 @@ pub(super) fn bot_prompt(language: Language, held: &[String]) -> String {
     if schedules {
         text.push_str(maka_agent_facts::i18n::bot::prompt_schedules(language));
     }
-    if has(&[settings_tools::GET]) {
-        let read_tools = settings_read.join(" / ");
-        if !settings_update.is_empty() {
-            let update_tools = settings_update.join(" / ");
+    if has_settings_get {
+        let read_tools = if has_quick_tools_get {
+            format!(
+                "{} / {}",
+                settings_tools::GET,
+                super::quick_tools_tools::GET
+            )
+        } else {
+            settings_tools::GET.to_owned()
+        };
+        let features = if has_quick_tools_get {
+            maka_agent_facts::i18n::bot::prompt_settings_features_with_quick_tools(language)
+        } else {
+            maka_agent_facts::i18n::bot::prompt_settings_features(language)
+        };
+        if has_settings_update {
+            let update_tools = if has_quick_tools_get && has_quick_tools_update {
+                format!(
+                    "{} / {}",
+                    settings_tools::UPDATE,
+                    super::quick_tools_tools::UPDATE
+                )
+            } else {
+                settings_tools::UPDATE.to_owned()
+            };
             text.push_str(&maka_agent_facts::i18n::bot::prompt_settings_guide(
                 language,
+                features,
                 &read_tools,
                 &update_tools,
             ));
         } else {
             text.push_str(
-                &maka_agent_facts::i18n::bot::prompt_settings_guide_readonly(language, &read_tools),
+                &maka_agent_facts::i18n::bot::prompt_settings_guide_readonly(
+                    language,
+                    features,
+                    &read_tools,
+                ),
             );
         }
     }
@@ -1410,39 +1432,71 @@ mod prompt_tests {
             super::super::quick_tools_tools::UPDATE,
         ]);
         let en = bot_prompt(Language::EN, &full);
+        assert!(en.contains("Quick Tools"), "{en}");
         assert!(en.contains("SettingsGet / QuickToolsSettingsGet"), "{en}");
         assert!(
             en.contains("SettingsUpdate / QuickToolsSettingsUpdate"),
             "{en}"
         );
         assert!(en.contains("Settings → Channels"), "{en}");
-        assert!(!en.contains("scheduled tasks"), "{en}");
-        assert!(!en.contains("themes"), "{en}");
 
         let zh = bot_prompt(Language::ZH_CN, &full);
-        let zh_guide = zh
-            .split("\n\n")
-            .find(|section| section.contains("设置 → 通道"))
-            .expect("zh settings guide section");
+        assert!(zh.contains("快捷工具"), "{zh}");
+        assert!(zh.contains("SettingsGet / QuickToolsSettingsGet"), "{zh}");
         assert!(
-            zh_guide.contains("SettingsGet / QuickToolsSettingsGet"),
-            "{zh_guide}"
+            zh.contains("SettingsUpdate / QuickToolsSettingsUpdate"),
+            "{zh}"
         );
+        assert!(zh.contains("设置 → 通道"), "{zh}");
+
+        let de = bot_prompt(Language::DE, &full);
+        assert!(de.contains("Schnelltools"), "{de}");
+        let zh_tw = bot_prompt(Language::ZH_TW, &full);
+        assert!(zh_tw.contains("快速工具"), "{zh_tw}");
+
+        let settings_only = bot_prompt(
+            Language::EN,
+            &held(&[settings_tools::GET, settings_tools::UPDATE]),
+        );
+        assert!(settings_only.contains("SettingsGet"), "{settings_only}");
+        assert!(settings_only.contains("SettingsUpdate"), "{settings_only}");
         assert!(
-            zh_guide.contains("SettingsUpdate / QuickToolsSettingsUpdate"),
-            "{zh_guide}"
+            settings_only.contains("Settings → Channels"),
+            "{settings_only}"
         );
-        assert!(zh_guide.contains("IM 通道"), "{zh_guide}");
-        assert!(!zh_guide.contains("IM 渠道"), "{zh_guide}");
-        assert!(!zh_guide.contains("定时任务"), "{zh_guide}");
-        assert!(!zh_guide.contains("主题"), "{zh_guide}");
+        assert!(!settings_only.contains("Quick Tools"), "{settings_only}");
+        assert!(
+            !settings_only.contains("QuickToolsSettings"),
+            "{settings_only}"
+        );
 
         let readonly = bot_prompt(Language::EN, &held(&[settings_tools::GET]));
         assert!(readonly.contains("SettingsGet"), "{readonly}");
         assert!(readonly.contains("Settings → Channels"), "{readonly}");
+        assert!(!readonly.contains("Quick Tools"), "{readonly}");
         assert!(!readonly.contains("SettingsUpdate"), "{readonly}");
-        assert!(!readonly.contains("QuickToolsSettingsGet"), "{readonly}");
-        assert!(!readonly.contains("QuickToolsSettingsUpdate"), "{readonly}");
+        assert!(!readonly.contains("QuickToolsSettings"), "{readonly}");
+
+        let mismatched_update = bot_prompt(
+            Language::EN,
+            &held(&[settings_tools::GET, super::super::quick_tools_tools::UPDATE]),
+        );
+        assert!(
+            mismatched_update.contains("SettingsGet"),
+            "{mismatched_update}"
+        );
+        assert!(
+            mismatched_update.contains("Settings → Channels"),
+            "{mismatched_update}"
+        );
+        assert!(
+            !mismatched_update.contains("Quick Tools"),
+            "{mismatched_update}"
+        );
+        assert!(
+            !mismatched_update.contains("via QuickToolsSettingsUpdate"),
+            "{mismatched_update}"
+        );
 
         let quick_tools_only =
             bot_prompt(Language::EN, &held(&[super::super::quick_tools_tools::GET]));
@@ -1456,10 +1510,6 @@ mod prompt_tests {
         );
         assert!(
             !quick_tools_only.contains("live state"),
-            "{quick_tools_only}"
-        );
-        assert!(
-            !quick_tools_only.contains("SettingsUpdate"),
             "{quick_tools_only}"
         );
 
