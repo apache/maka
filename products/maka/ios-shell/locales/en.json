@@ -353,6 +353,7 @@
   "Saving…": "Saving…",
   "Could not confirm the result of “{action}”.": "Could not confirm the result of “{action}”.",
   "Only the group changes. Moving chats to another project or computer isn’t supported.": "Only the group changes. Moving chats to another project or computer isn’t supported.",
+  "The group changed. Choose again.": "The group changed. Choose again.",
   "Could not load groups.": "Could not load groups.",
   "Moved to {group}": "Moved to {group}",
   "New Chat": "New Chat",

@@ -353,6 +353,7 @@
   "Saving…": "Wird gespeichert…",
   "Could not confirm the result of “{action}”.": "Ergebnis von „{action}“ konnte nicht bestätigt werden.",
   "Only the group changes. Moving chats to another project or computer isn’t supported.": "Nur die Gruppe ändert sich. Chats lassen sich nicht in ein anderes Projekt oder auf einen anderen Computer verschieben.",
+  "The group changed. Choose again.": "Die Gruppe hat sich geändert. Bitte erneut auswählen.",
   "Could not load groups.": "Gruppen konnten nicht geladen werden.",
   "Moved to {group}": "Nach „{group}“ verschoben",
   "New Chat": "Neuer Chat",

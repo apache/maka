@@ -353,6 +353,7 @@
   "Saving…": "Сохранение…",
   "Could not confirm the result of “{action}”.": "Не удалось подтвердить результат «{action}».",
   "Only the group changes. Moving chats to another project or computer isn’t supported.": "Меняется только группа. Перенос чатов в другой проект или на другой компьютер не поддерживается.",
+  "The group changed. Choose again.": "Группа изменилась. Выберите ещё раз.",
   "Could not load groups.": "Не удалось загрузить группы.",
   "Moved to {group}": "Перемещено в «{group}»",
   "New Chat": "Новый чат",

@@ -353,6 +353,7 @@
   "Saving…": "正在保存…",
   "Could not confirm the result of “{action}”.": "无法确认「{action}」的结果。",
   "Only the group changes. Moving chats to another project or computer isn’t supported.": "只能更改分组，不支持将会话移至其他项目或电脑。",
+  "The group changed. Choose again.": "分组已更改，请重新选择。",
   "Could not load groups.": "无法加载分组。",
   "Moved to {group}": "已移至{group}",
   "New Chat": "新建对话",

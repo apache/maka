@@ -353,6 +353,7 @@
   "Saving…": "保存中…",
   "Could not confirm the result of “{action}”.": "「{action}」の結果を確認できませんでした。",
   "Only the group changes. Moving chats to another project or computer isn’t supported.": "変更できるのはグループのみです。チャットを別のプロジェクトやコンピュータに移動することはできません。",
+  "The group changed. Choose again.": "グループが変更されました。もう一度選択してください。",
   "Could not load groups.": "グループを読み込めませんでした。",
   "Moved to {group}": "{group}に移動しました",
   "New Chat": "新規チャット",
