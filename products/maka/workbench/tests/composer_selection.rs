@@ -56,6 +56,7 @@ fn captured_keys_do_not_repeat_composer_selection_events() {
     })
     .unwrap();
 
+    app.wait_for("role:button[Focus editor]").unwrap();
     app.press("role:button[Focus editor]").unwrap();
     app.wait_for("text:Editor focused").unwrap();
 

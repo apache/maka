@@ -168,12 +168,16 @@ pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
     desktop.control(candidates[0].0).await;
     desktop.press_at(point(button.center().x, button.top() - px(32.)));
     desktop
-        .until("clicking back did not focus the room editor", || {
-            desktop
-                .platform
-                .text_input_target()
-                .filter(|target| target.node() == editor_node)
-        })
+        .until(
+            "clicking back did not focus the room editor and close mention search",
+            || {
+                desktop
+                    .platform
+                    .text_input_target()
+                    .filter(|target| target.node() == editor_node)
+                    .filter(|_| desktop.controls(candidates[0].0).is_empty())
+            },
+        )
         .await;
     desktop.key("enter", false);
     let post = room_messages(&desktop, room_id, 1).await.remove(0);
