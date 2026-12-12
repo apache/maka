@@ -1182,11 +1182,11 @@ impl Owner {
                 false
             };
             if admitted {
-                let (cleanup, retry_ready) = owner
+                let (cleanup, probe_authority) = owner
                     .clone()
                     .drive_local(claim, activity, target, revision, token)
                     .await;
-                owner.physical_availability_changed_after(retry_ready);
+                owner.physical_availability_changed_after(probe_authority);
                 return cleanup;
             }
             let mut state = owner.runs.state().await;
@@ -1234,35 +1234,39 @@ impl Owner {
         let mut activity = Some(activity);
         let run = claim.run();
         let mut probe_retries = 0;
-        let (root, view) = loop {
-            let probe = async {
-                let root = self
-                    .store
-                    .owned_root()
-                    .map_err(|error| ("root_source_read_failed", RunError::from(error)))?;
-                let view = self
-                    .durable
-                    .frontier(run)
-                    .await
-                    .map_err(|error| ("run_frontier_read_failed", RunError::from(error)))?;
-                Ok::<_, (&'static str, RunError)>((root, view))
+        let root = match self.store.owned_root() {
+            Ok(root) => root,
+            Err(error) => {
+                return self
+                    .abandon_local_probe(
+                        &claim,
+                        activity,
+                        &session,
+                        scheduled_revision,
+                        "root_source_read_failed",
+                        RunError::from(error),
+                    )
+                    .await;
             }
-            .await;
-            match probe {
-                Ok(current) => break current,
-                Err((stage, error)) => {
+        };
+        let view = loop {
+            match self.durable.frontier(run).await {
+                Ok(view) => break view,
+                Err(error) => {
+                    let error = RunError::from(error);
                     let transient = transient_driver_error(&error);
                     if transient && probe_retries < DRIVER_RETRY_DELAYS.len() {
                         tracing::debug!(
                             %run,
                             %error,
-                            stage,
+                            stage = "run_frontier_read_failed",
                             retry = probe_retries + 1,
                             "Agent Run capability probe will retry"
                         );
+                        let retirement = claim.retirement();
                         let cancelled = tokio::select! {
                             biased;
-                            _ = cancellation.cancelled() => true,
+                            _ = retirement.cancelled() => true,
                             _ = tokio::time::sleep(DRIVER_RETRY_DELAYS[probe_retries]) => false,
                         };
                         probe_retries += 1;
@@ -1276,7 +1280,7 @@ impl Owner {
                             activity,
                             &session,
                             scheduled_revision,
-                            stage,
+                            "run_frontier_read_failed",
                             error,
                         )
                         .await;
@@ -1467,7 +1471,7 @@ impl Owner {
     ) -> (OperationCleanup, bool) {
         let run = claim.run();
         let cancelled = self.stop.is_cancelled() || claim.retirement().is_cancelled();
-        let mut retry = false;
+        let mut probe_authority = false;
         let mut pin = false;
         if cancelled {
             tracing::info!(%run, %error, stage, "Agent Run capability probe was cancelled");
@@ -1482,38 +1486,67 @@ impl Owner {
             pin = true;
         } else {
             let diagnostic = format!("Maka could not continue this turn: {error}");
-            match Engine::new(self.durable.clone())
-                .fail_after_driver_error(claim, diagnostic, UnixMillis(now() as i64))
-                .await
-            {
-                Ok(_) => {
-                    tracing::error!(%run, %error, stage, "Agent Run reached a terminal state after a capability probe error");
-                }
-                Err(failure) if transient_driver_error(&failure) => {
-                    if transient_driver_error(&error) {
-                        tracing::warn!(
-                            %run,
-                            %error,
-                            %failure,
-                            stage,
-                            "Agent Run failure could not be recorded; the scheduler will retry"
-                        );
-                        retry = true;
-                    } else {
-                        tracing::error!(
-                            %run,
-                            %error,
-                            %failure,
-                            stage,
-                            "Agent Run failure could not be recorded after a non-transient probe error"
-                        );
-                        pin = true;
+            let mut recorded = false;
+            let mut failure = None;
+            let mut attempts = 0;
+            loop {
+                match Engine::new(self.durable.clone())
+                    .fail_after_driver_error(claim, diagnostic.clone(), UnixMillis(now() as i64))
+                    .await
+                {
+                    Ok(_) => {
+                        recorded = true;
+                        break;
+                    }
+                    Err(current)
+                        if transient_driver_error(&current)
+                            && attempts < DRIVER_RETRY_DELAYS.len() =>
+                    {
+                        let retirement = claim.retirement();
+                        let interrupted = tokio::select! {
+                            biased;
+                            _ = retirement.cancelled() => true,
+                            _ = tokio::time::sleep(DRIVER_RETRY_DELAYS[attempts]) => false,
+                        };
+                        if interrupted {
+                            break;
+                        }
+                        attempts += 1;
+                    }
+                    Err(current) => {
+                        let transient = transient_driver_error(&current);
+                        failure = Some((current, transient));
+                        break;
                     }
                 }
-                Err(failure) => {
+            }
+            if recorded {
+                tracing::error!(%run, %error, stage, "Agent Run reached a terminal state after a capability probe error");
+            } else if let Some((failure, transient)) = failure {
+                if transient && transient_driver_error(&error) {
+                    tracing::warn!(
+                        %run,
+                        %error,
+                        %failure,
+                        stage,
+                        "Agent Run failure could not be recorded; the scheduler will retry"
+                    );
+                    probe_authority = true;
+                } else if transient {
+                    tracing::error!(
+                        %run,
+                        %error,
+                        %failure,
+                        stage,
+                        "Agent Run failure could not be recorded after a non-transient probe error"
+                    );
+                    pin = true;
+                } else {
                     tracing::error!(%run, %error, %failure, stage, "Agent Run failure could not be recorded");
                     pin = true;
                 }
+            } else {
+                pin = true;
             }
         }
         drop(activity);
@@ -1530,7 +1563,7 @@ impl Owner {
                 .insert(session.to_owned(), (run, scheduled_revision));
         }
         drop(runs);
-        (OperationCleanup::Confirmed, retry)
+        (OperationCleanup::Confirmed, probe_authority)
     }
 
     pub(super) async fn finish_local_probe(
