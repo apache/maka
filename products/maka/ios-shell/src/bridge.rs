@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    io::ErrorKind,
     path::PathBuf,
     sync::{
         Arc, Mutex as SyncMutex,
@@ -1888,6 +1889,7 @@ impl Bridge {
                         "ios.subscriptionEnded",
                         json!({
                             "rootId": host_root, "subscriptionId": key, "generation": generation,
+                            "interrupted": outcome.as_ref().is_err_and(subscription_interrupted),
                             "error": outcome.err().map(error),
                         }),
                     ).expect("valid subscription event name");
@@ -1956,6 +1958,18 @@ fn directory_failure(cause: &RemoteClientError) -> ServerConnectFailure {
         RemoteClientError::RelayAuth(_) => ServerConnectFailure::AccessDenied,
         _ => cause.server_connect_failure(),
     }
+}
+
+fn subscription_interrupted(cause: &RemoteClientError) -> bool {
+    matches!(cause, RemoteClientError::Io(error) if matches!(
+        error.kind(),
+        ErrorKind::UnexpectedEof
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NotConnected
+            | ErrorKind::BrokenPipe
+            | ErrorKind::TimedOut
+    ))
 }
 
 fn retryable(cause: &RemoteClientError) -> bool {

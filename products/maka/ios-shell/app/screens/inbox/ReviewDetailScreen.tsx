@@ -42,6 +42,7 @@ import {
 import {
   hostQuery,
   watchHost,
+  onWatchResume,
   type AgentDeliveryPage,
   type AgentInteractionRecord,
 } from '../../bridge';
@@ -69,6 +70,7 @@ let reviewSequence = 0;
 
 export function ReviewDetailScreen(props: {
   item: InboxItem;
+  active: () => boolean;
   onBack: () => void;
   onOpenConversation: (
     rootId: string,
@@ -112,20 +114,22 @@ export function ReviewDetailScreen(props: {
     const generation = connectionGeneration();
     if (generation === undefined) return;
     untracked(() => void refreshAuthoritativeRecord());
-    cleanup(
-      watchHost<AgentDeliveryPage>(
-        rootId,
-        generation,
-        'review:' + ++reviewSequence,
-        'watch',
-        { sessionId, after: 0 },
-        (page) => {
-          if (page.kind === 'interactions' && !liveRecord()?.outcome)
-            void refreshAuthoritativeRecord();
-        },
-        (cause) => console.warn('Could not watch review', cause),
-      ),
+    const input = { sessionId, after: 0 };
+    const watch = watchHost<AgentDeliveryPage>(
+      rootId,
+      generation,
+      'review:' + ++reviewSequence,
+      'watch',
+      input,
+      (page) => {
+        if (page.kind === 'events') input.after = page.nextAfter;
+        if (page.kind === 'interactions' && !liveRecord()?.outcome)
+          void refreshAuthoritativeRecord();
+      },
+      (cause) => console.warn('Could not watch review', cause),
     );
+    onWatchResume(watch.resume, props.active);
+    cleanup(watch.stop);
   });
   cleanup(() => {
     disposed = true;
