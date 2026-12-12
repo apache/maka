@@ -658,7 +658,7 @@ async fn reloading_closes_live_subscriptions_and_rejects_late_registrations() {
             .unwrap();
         assert_eq!(received.recv().await.unwrap().1, json!({"cancelled":false}));
 
-        channel.send("test.subscribe", input).unwrap();
+        channel.send("test.subscribe", input.clone()).unwrap();
         let mut new_stream = accept().await;
         assert_eq!(
             received.recv().await.unwrap().1["handle"]["subscriptionId"],
@@ -678,6 +678,31 @@ async fn reloading_closes_live_subscriptions_and_rejects_late_registrations() {
         assert!(matches!(late_stream.next().await, None | Some(Err(_))));
         send_frame(&mut new_stream, json!({"kind":"item","value":"new app"})).await;
         assert_eq!(received.recv().await.unwrap().1, json!({"item":"new app"}));
+
+        // A lost stream and a terminal Host reply can both leave the anchor alive.
+        assert_eq!(read_frame(&mut new_stream).await["kind"], "pull");
+        new_stream.close(None).await.unwrap();
+        assert_eq!(
+            received.recv().await.unwrap().1["ended"]["interrupted"],
+            true
+        );
+
+        channel.send("test.subscribe", input).unwrap();
+        let mut stream = accept().await;
+        assert_eq!(
+            received.recv().await.unwrap().1["handle"]["subscriptionId"],
+            id
+        );
+        assert_eq!(read_frame(&mut stream).await["kind"], "pull");
+        send_frame(
+            &mut stream,
+            json!({"kind":"aborted","reason":"access denied"}),
+        )
+        .await;
+        assert_eq!(
+            received.recv().await.unwrap().1["ended"]["interrupted"],
+            false
+        );
     })
     .await
     .expect("reloading must close the old stream without disturbing the replacement");

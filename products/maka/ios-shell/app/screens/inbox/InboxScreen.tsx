@@ -172,7 +172,7 @@ export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
             hosts={savedHosts()}
             sync={hostInboxSync}
             syncErrorTitle={tr('Could not sync Pending')}
-            onRetry={refreshHostInbox}
+            onRetry={(rootId) => refreshHostInbox(rootId, true)}
             showSyncProgress={
               !pullRefreshing() && (allInboxItems().length > 0 || savedHosts().length > 1)
             }

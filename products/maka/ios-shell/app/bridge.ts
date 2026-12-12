@@ -22,7 +22,7 @@ import type {
   HistoryOrder,
   HistoryRowAddress,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { host, signal, untracked } from 'nsh';
+import { effect, host, lifecycle, network, signal, untracked } from 'nsh';
 import { tr } from './locale';
 
 export type HostPlatform = 'macOS' | 'Windows' | 'Linux';
@@ -125,7 +125,8 @@ interface SubscriptionEndedPayload {
   rootId: string;
   subscriptionId: string;
   generation: number;
-  error?: string;
+  interrupted: boolean;
+  error: string | null;
 }
 
 import type {
@@ -471,8 +472,20 @@ const dispatchSubscription = (payload: unknown) => {
 host.on('ios.subscriptionItem', dispatchSubscription);
 host.on('ios.subscriptionEnded', dispatchSubscription);
 
-// IDs are unique per watch attempt. The native reply precedes stream startup,
-// but the event and promise can reach JS in different turns.
+export interface HostWatch {
+  stop(): void;
+  retry(): void;
+  resume(): void;
+}
+
+export function onWatchResume(resume: () => void, active?: () => boolean) {
+  effect(() => {
+    if (lifecycle() === 'active' && network().online && (!active || active())) untracked(resume);
+  });
+}
+
+// One ID per owner. Each open has a distinct native generation; its events
+// and the promise resolving the handle can reach JS in different turns.
 export function watchHost<T>(
   rootId: string,
   connectionGeneration: number,
@@ -482,53 +495,64 @@ export function watchHost<T>(
   onItem: (item: T) => void,
   onError: (cause: unknown) => void,
   onOpen?: () => void,
-): () => void {
-  let handle: SubscriptionHandle | undefined;
-  let stopped = false;
+): HostWatch {
+  let state: 'opening' | 'interrupted' | 'ended' | 'stopped' | SubscriptionHandle = 'opening';
   const early: SubscriptionEvent[] = [];
-  const current = () => !stopped && connection(rootId)?.generation === connectionGeneration;
-  const detach = () => {
-    stopped = true;
+  const current = () => connection(rootId)?.generation === connectionGeneration;
+  const detach = (reason: 'interrupted' | 'ended' | 'stopped') => {
+    state = reason;
     early.length = 0;
     subscriptionRoutes.delete(subscriptionId);
   };
   const receive = (event: SubscriptionEvent) => {
     if (!current() || event.rootId !== rootId || event.subscriptionId !== subscriptionId) return;
-    if (!handle) {
+    if (state === 'opening') {
       early.push(event);
       return;
     }
-    if (event.generation !== handle.generation) return;
+    if (typeof state === 'string' || event.generation !== state.generation) return;
     if ('item' in event) onItem(event.item as T);
     else {
-      detach();
+      detach(event.interrupted ? 'interrupted' : 'ended');
       onError(event.error ?? 'Host subscription ended');
     }
   };
-  subscriptionRoutes.set(subscriptionId, receive);
   const cancel = (opened: SubscriptionHandle) =>
     void unsubscribe(opened).catch((cause) => console.warn('Could not stop Host watch', cause));
-  void subscribe(subscriptionId, 'agent', method, input, rootId, connectionGeneration).then(
-    (opened) => {
-      if (!current()) {
-        detach();
-        cancel(opened);
-        return;
-      }
-      handle = opened;
-      onOpen?.();
-      for (const event of early.splice(0)) receive(event);
+  const open = () => {
+    state = 'opening';
+    subscriptionRoutes.set(subscriptionId, receive);
+    void subscribe(subscriptionId, 'agent', method, input, rootId, connectionGeneration).then(
+      (opened) => {
+        if (state === 'stopped' || !current()) {
+          detach('stopped');
+          cancel(opened);
+          return;
+        }
+        state = opened;
+        onOpen?.();
+        for (const event of early.splice(0)) receive(event);
+      },
+      (cause) => {
+        if (state === 'stopped') return;
+        detach('ended');
+        if (current()) onError(cause);
+      },
+    );
+  };
+  open();
+  return {
+    stop() {
+      const handle = state;
+      detach('stopped');
+      if (typeof handle !== 'string') cancel(handle);
     },
-    (cause) => {
-      const report = current();
-      detach();
-      if (report) onError(cause);
+    retry() {
+      if ((state === 'ended' || state === 'interrupted') && current()) open();
     },
-  );
-  return () => {
-    if (stopped) return;
-    detach();
-    if (handle) cancel(handle);
+    resume() {
+      if (state === 'interrupted' && current()) open();
+    },
   };
 }
 
@@ -570,7 +594,7 @@ export const goalHost = {
       { ...input },
       onItem,
       onError,
-    ),
+    ).stop,
   change: (rootId: string, generation: number, input: AgentGoalChange) =>
     hostMutate<AgentGoalResult>('agent', 'changeGoal', input, { rootId, generation }),
 };
