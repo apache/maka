@@ -43,7 +43,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['chat-line-spacing', 'Chat body line spacing', 'line height 行高 行距'],
     [
       'export-image-theme',
-      'Screenshot export theme',
+      'Message image export theme',
       'screenshot image export picture theme light dark 截图 截屏 消息截图 导出 图片 浅色 深色 主题',
     ],
     ['language', 'Language', '语言 中文 英文'],

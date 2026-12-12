@@ -1014,8 +1014,7 @@ function AppearanceRows(props: { openTheme(): void; openAppIcon(): void }) {
       </SettingsAnchor>
       <SettingsAnchor id="export-image-theme">
         <SettingsSelect
-          label={tr('Screenshot export theme')}
-          description={tr('Theme used when copying or saving messages as images.')}
+          label={tr('Message image export theme')}
           value={appearance.exportImageTheme()}
           choices={exportImageThemes.map((theme) => ({
             value: theme,

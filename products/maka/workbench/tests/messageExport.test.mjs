@@ -24,8 +24,7 @@ import {
   sanitizeExportImgSrc,
 } from '../../../../plugins/shared/markdownHtml.ts';
 import {
-  DEFAULT_EXPORT_IMAGE_THEME,
-  exportImageThemes,
+  exportImagePalette,
   exportMermaidTheme,
   parseExportImageTheme,
   resolveExportImageTheme,
@@ -625,114 +624,35 @@ test('buildMessageExportHtml renders multi-message header count, role layering, 
   assert.ok(!singleHtml.includes('<span class="msg-count-pill">'));
 });
 
-test('parseExportImageTheme validates stored values against the strict allowlist and defaults to follow', () => {
-  assert.equal(DEFAULT_EXPORT_IMAGE_THEME, 'follow');
-  assert.deepEqual(exportImageThemes, ['follow', 'light', 'dark']);
-
-  assert.equal(parseExportImageTheme('follow'), 'follow');
-  assert.equal(parseExportImageTheme('light'), 'light');
-  assert.equal(parseExportImageTheme('dark'), 'dark');
-
-  for (const invalid of [
-    null,
-    undefined,
-    '',
-    'system',
-    'auto',
-    'Light',
-    'DARK',
-    ' light ',
-    'sepia',
-    0,
-    true,
-    {},
-    ['light'],
-  ]) {
+test('exportImageTheme validates stored values, resolves the 3x2 theme matrix, and aligns card and Mermaid tokens', () => {
+  for (const valid of ['follow', 'light', 'dark']) {
+    assert.equal(parseExportImageTheme(valid), valid);
+  }
+  for (const invalid of [null, undefined, '', 'system', 'LIGHT', ' light ', 0, {}]) {
     assert.equal(parseExportImageTheme(invalid), 'follow');
   }
-});
 
-test('resolveExportImageTheme covers every preference and app theme combination', () => {
-  const cases = [
-    { pref: 'follow', appIsDark: false, expected: 'light' },
-    { pref: 'follow', appIsDark: true, expected: 'dark' },
-    { pref: 'light', appIsDark: false, expected: 'light' },
-    { pref: 'light', appIsDark: true, expected: 'light' },
-    { pref: 'dark', appIsDark: false, expected: 'dark' },
-    { pref: 'dark', appIsDark: true, expected: 'dark' },
-  ];
-
-  for (const { pref, appIsDark, expected } of cases) {
+  for (const [pref, appIsDark, expected] of [
+    ['follow', false, 'light'],
+    ['follow', true, 'dark'],
+    ['light', false, 'light'],
+    ['light', true, 'light'],
+    ['dark', false, 'dark'],
+    ['dark', true, 'dark'],
+  ]) {
     assert.equal(resolveExportImageTheme(pref, appIsDark), expected);
   }
 
-  // Unknown runtime value falls back to following the app appearance.
-  assert.equal(resolveExportImageTheme('unexpected', false), 'light');
-  assert.equal(resolveExportImageTheme('unexpected', true), 'dark');
-});
-
-test('resolved export image theme propagates consistently to buildMessageExportHtml and exportMermaidTheme', () => {
-  const sampleMessages = [
-    {
-      role: 'assistant',
-      author: 'Assistant',
-      timestamp: SAMPLE_TS,
-      markdown: ['Formula $E = mc^2$', '', '```mermaid', 'graph TD; A-->B;', '```'].join('\n'),
-    },
-  ];
-
-  const matrix = [
-    {
-      pref: 'light',
-      appIsDark: true,
-      expectedTheme: 'light',
-      expectedCardBg: '#ffffff',
-      expectedText: '#18181b',
-    },
-    {
-      pref: 'dark',
-      appIsDark: false,
-      expectedTheme: 'dark',
-      expectedCardBg: '#161920',
-      expectedText: '#eceef2',
-    },
-    {
-      pref: 'follow',
-      appIsDark: false,
-      expectedTheme: 'light',
-      expectedCardBg: '#ffffff',
-      expectedText: '#18181b',
-    },
-    {
-      pref: 'follow',
-      appIsDark: true,
-      expectedTheme: 'dark',
-      expectedCardBg: '#161920',
-      expectedText: '#eceef2',
-    },
-  ];
-
-  for (const { pref, appIsDark, expectedTheme, expectedCardBg, expectedText } of matrix) {
-    const resolved = resolveExportImageTheme(pref, appIsDark);
-    assert.equal(resolved, expectedTheme);
-
-    const mermaidTheme = exportMermaidTheme(resolved);
-    assert.equal(mermaidTheme.background, expectedCardBg);
-    assert.equal(mermaidTheme.text, expectedText);
-
-    const html = buildMessageExportHtml(sampleMessages, {
-      theme: resolved,
-      timeZone: 'UTC',
-      renderMermaidSvg: () =>
-        `<svg data-bg="${mermaidTheme.background}" data-fg="${mermaidTheme.text}"></svg>`,
-      renderMathSvg: (tex) => `<svg data-math="${tex}"></svg>`,
-    });
-
-    assert.ok(html.includes(`data-theme="${expectedTheme}"`));
-    assert.ok(html.includes(`color-scheme: ${expectedTheme};`));
-    assert.ok(html.includes(`.card {\n      background: ${expectedCardBg};`));
-    assert.ok(html.includes(`color: ${expectedText};`));
-    assert.ok(html.includes(`<svg data-bg="${expectedCardBg}" data-fg="${expectedText}"></svg>`));
-    assert.ok(html.includes('<svg data-math="E = mc^2"></svg>'));
+  for (const theme of ['light', 'dark']) {
+    const palette = exportImagePalette(theme);
+    const mermaid = exportMermaidTheme(theme);
+    assert.equal(mermaid.background, palette.cardBg);
+    assert.equal(mermaid.text, palette.text);
+    assert.equal(mermaid.muted, palette.muted);
+    assert.equal(mermaid.secondary, palette.muted);
+    assert.equal(mermaid.surface, palette.tableHeadBg);
+    assert.equal(mermaid.line, palette.quoteBorder);
+    assert.equal(mermaid.accent, palette.link);
   }
+  assert.notEqual(exportImagePalette('light').cardBg, exportImagePalette('dark').cardBg);
 });

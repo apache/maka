@@ -320,10 +320,9 @@ function createAppearanceOwner() {
     },
     exportImageTheme: () => exportImageTheme(),
     chooseExportImageTheme(value: ExportImageTheme) {
-      const normalized = parseExportImageTheme(value);
       selected(EXPORT_IMAGE_THEME);
-      exportImageTheme.set(normalized);
-      persist(EXPORT_IMAGE_THEME, normalized);
+      exportImageTheme.set(value);
+      persist(EXPORT_IMAGE_THEME, value);
     },
     /** The look shown, the default's when none is set. */
     shown: (): Look => look() ?? presetLooks.default,
