@@ -197,6 +197,7 @@ const glyphs = {
     { tag: 'path', d: 'm7 11 5-5 5 5' },
   ],
   stop: [{ tag: 'filledPath', d: 'M4 4h16v16H4z' }],
+  share: [{ tag: 'path', d: 'M8 9H4v12h16V9h-4M12 15V2m-4 4 4-4 4 4' }],
   play: [{ tag: 'filledPath', d: 'M6 3 21 12 6 21z' }],
   folder: [
     {
