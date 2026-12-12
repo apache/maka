@@ -19,7 +19,7 @@
 
 use crate::{
     DeviceIdentity, RegisteredRootId, RemoteClientError, RemoteHostConnection, RootId,
-    ServerDirectorySnapshot, ServerHostEntry, link::Link,
+    ServerDirectorySnapshot, ServerHostEntry, ServerPeerId, link::Link,
 };
 use maka_remote_pairing::{DevicePublicKey, RelayEndpoint, parse_peer_id, valid_relay_bearer};
 use maka_remote_transport::{PeerEndpoint, Relay, RelayAuthRejected, TlsTrust};
@@ -392,9 +392,19 @@ pub enum MirrorRequest {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum ServerDeviceDenial {
+    #[error("Server revoked access")]
+    Revoked,
+    #[error("This device is not authorized by Server")]
+    NotAuthorized,
+}
+
 pub struct ServerDirectory {
     pub hosts: Vec<ServerHostEntry>,
     pub revoked: Vec<RootId>,
+    devices: Vec<ServerPeerId>,
+    revoked_devices: Vec<ServerPeerId>,
     relays: Vec<RelayEndpoint>,
     relay_token: Option<String>,
     endpoints: Arc<Mutex<Vec<DirectoryEndpoint>>>,
@@ -825,6 +835,13 @@ impl ServerConnection {
         Ok(ServerDirectory {
             hosts,
             revoked,
+            devices: snapshot
+                .devices
+                .into_iter()
+                .filter(|device| device.revoked_at_ms.is_none())
+                .map(|device| device.peer_id)
+                .collect(),
+            revoked_devices: snapshot.revoked_peers,
             relays: health.relay_urls,
             relay_token: snapshot.relay_auth_token,
             endpoints: self.endpoints.clone(),
@@ -855,6 +872,18 @@ impl ServerConnection {
 }
 
 impl ServerDirectory {
+    /// Check the snapshot fetched for this attempt, not a cached directory after an auth failure.
+    pub fn device_denial(&self, identity: &DeviceIdentity) -> Option<ServerDeviceDenial> {
+        let peer = identity.public_key().to_string();
+        if self.revoked_devices.iter().any(|id| id.as_str() == peer) {
+            Some(ServerDeviceDenial::Revoked)
+        } else if !self.devices.iter().any(|id| id.as_str() == peer) {
+            Some(ServerDeviceDenial::NotAuthorized)
+        } else {
+            None
+        }
+    }
+
     async fn endpoint(
         &self,
         identity: &DeviceIdentity,
@@ -914,19 +943,30 @@ impl ServerDirectory {
         let dial = async {
             let key = parse_peer_id(host.peer_id.as_str())?;
             let endpoint = self.endpoint(identity, &host.relay_urls).await?;
-            let peer = endpoint
-                .connect_shared(&key)
-                .await
-                .map_err(|cause| match cause.downcast::<RelayAuthRejected>() {
-                    Ok(rejected) => RemoteClientError::RelayAuth(*rejected),
-                    Err(cause) => RemoteClientError::Transport(cause),
-                })?;
+            let peer = endpoint.connect_shared(&key).await.map_err(|cause| {
+                if cause.is::<maka_remote_transport::LocalAccessBlocked>() {
+                    RemoteClientError::LocalAccessBlocked
+                } else if cause.is::<maka_remote_transport::PeerAccessRevoked>() {
+                    RemoteClientError::PeerAccessRevoked
+                } else {
+                    match cause.downcast::<RelayAuthRejected>() {
+                        Ok(rejected) => RemoteClientError::RelayAuth(*rejected),
+                        Err(cause) => RemoteClientError::Transport(cause),
+                    }
+                }
+            })?;
             RemoteHostConnection::connect(
                 Link::peer(endpoint, peer),
                 host.root_id.as_str(),
                 identity.public_key().to_string().into(),
             )
             .await
+            .map_err(|cause| match cause {
+                RemoteClientError::LocalAccessBlocked | RemoteClientError::PeerAccessRevoked => {
+                    cause
+                }
+                _ => RemoteClientError::HostHandshakeFailed(Box::new(cause)),
+            })
         };
         tokio::time::timeout(Duration::from_secs(5), dial)
             .await

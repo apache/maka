@@ -373,6 +373,10 @@
       "plugins/agent/state/migrations/0093_restore_session_history_namespace_index.sql": {
         "version": 93,
         "sha384": "b9a4bda979c3beee726d4462feb8129ef3bc50e904e4050dcc44b4e0cdd5be62ac8994d20e4e27559526e5eabf381e16"
+      },
+      "plugins/agent/state/migrations/0095_narrow_catalog_revision_triggers.sql": {
+        "version": 95,
+        "sha384": "d7de83c5634e6f7781874343512d83b3be925dc5ee6020d088c67ab73ad5019a4f3105f5fdb77911bf8fd3f93c16100b"
       }
     },
     "checkpoint-repository": {

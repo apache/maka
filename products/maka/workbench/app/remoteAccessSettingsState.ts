@@ -42,6 +42,11 @@ type Status = {
   status: 'disabled' | 'starting' | 'connected' | 'error';
   peerId: string;
   connectedRelays: string[];
+  serverDevices: {
+    rosterId: string;
+    error: string | null;
+    devices: { peerId: string; name: string; allowedOnHost: boolean; grantApplied: boolean }[];
+  } | null;
   sas: { peerId: string; sas: string; at: number } | null;
   inviteState: 'pending' | 'expired' | 'consumed' | null;
   error: string | null;
@@ -662,6 +667,12 @@ export function createRemoteAccessSettings() {
   return {
     status,
     devices,
+    setServerDeviceAccess(rosterId: string, peerId: string, allowed: boolean) {
+      return perform(async (current) => {
+        await host.setServerDeviceAccess(rosterId, peerId, allowed);
+        if (current()) await load(generation);
+      });
+    },
     draft,
     builtinStatus,
     builtinDraft,

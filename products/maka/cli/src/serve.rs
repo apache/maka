@@ -119,9 +119,12 @@ pub(super) async fn run(
     expected_root: Option<&str>,
     remote: Option<Remote>,
 ) -> Result<(), maka_host_runtime::HostError> {
+    let startup_started = tokio::time::Instant::now();
     let cancellation = CancellationToken::new();
     let _signals = super::signals::watch(cancellation.clone())?;
+    let root_open_started = tokio::time::Instant::now();
     let mut owner = open_owner(path, expected_root).await?;
+    let root_open_elapsed = root_open_started.elapsed();
     if expected_root.is_none() {
         owner = tokio::task::spawn_blocking(move || -> Result<_, HostError> {
             let logs = maka_host_runtime::logs::Source::from_owner(&owner)?;
@@ -131,7 +134,16 @@ pub(super) async fn run(
         })
         .await??;
     }
-    run_owned(owner, websocket, expected_root, remote, cancellation).await
+    run_owned_timed(
+        owner,
+        websocket,
+        expected_root,
+        remote,
+        cancellation,
+        startup_started,
+        root_open_elapsed,
+    )
+    .await
 }
 
 pub(super) async fn open_owner(
@@ -183,6 +195,27 @@ pub(super) async fn run_owned(
     remote: Option<Remote>,
     cancellation: CancellationToken,
 ) -> Result<(), HostError> {
+    run_owned_timed(
+        owner,
+        websocket,
+        expected_root,
+        remote,
+        cancellation,
+        tokio::time::Instant::now(),
+        std::time::Duration::ZERO,
+    )
+    .await
+}
+
+async fn run_owned_timed(
+    owner: RootOwner,
+    websocket: Option<SocketAddr>,
+    expected_root: Option<&str>,
+    remote: Option<Remote>,
+    cancellation: CancellationToken,
+    startup_started: tokio::time::Instant,
+    root_open_elapsed: std::time::Duration,
+) -> Result<(), HostError> {
     let background = BackgroundRouting::load(owner.canonical_path()).await;
     let routing = match (remote, background) {
         (Some(remote), BackgroundRouting::Saved) => Routing::Override(remote),
@@ -217,7 +250,16 @@ pub(super) async fn run_owned(
         Some(router.clone()),
     )
     .await?;
-    serve_product(host, websocket, routing, cancellation, router).await
+    serve_product(
+        host,
+        websocket,
+        routing,
+        cancellation,
+        router,
+        startup_started,
+        root_open_elapsed,
+    )
+    .await
 }
 enum Routing {
     Override(Remote),
@@ -254,6 +296,8 @@ async fn serve_product(
     routing: Routing,
     cancellation: CancellationToken,
     router: Arc<root_routes::DirectoryRouter>,
+    startup_started: tokio::time::Instant,
+    root_open_elapsed: std::time::Duration,
 ) -> Result<(), HostError> {
     let result = async {
         let host = &product.host;
@@ -296,7 +340,14 @@ async fn serve_product(
                 ReadyRouting::Background(routing)
             }
         };
+        let publish_started = tokio::time::Instant::now();
         let registration = host.publish_registration(&endpoint.path, websocket_addr)?;
+        product.log_startup(
+            "serve",
+            root_open_elapsed,
+            publish_started.elapsed(),
+            startup_started.elapsed(),
+        );
         println!("{ready}");
         let result = listen_with_routing(endpoint, websocket, &product, cancellation, routing, router).await;
         result.and(registration.remove().map_err(Into::into))

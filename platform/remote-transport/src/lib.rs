@@ -31,8 +31,8 @@ pub mod network;
 pub mod server;
 
 pub use peer::{
-    HOST_ALPN, PathSummary, PeerAccessRevoked, PeerConnection, PeerEndpoint, PeerStream, Relay,
-    RelayAuthRejected, SLEEP_WATCH_TICK, sleep_resume_detected,
+    HOST_ALPN, LocalAccessBlocked, PathSummary, PeerAccessRevoked, PeerConnection, PeerEndpoint,
+    PeerStream, Relay, RelayAuthRejected, SLEEP_WATCH_TICK, sleep_resume_detected,
 };
 pub use tls::TlsTrust;
 

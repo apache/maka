@@ -206,7 +206,7 @@ impl Publisher<'_> {
             cursor: point.cursor.clone(),
         });
         let mut checkpoints = BTreeMap::new();
-        let mut client = Client::connect(source.socket, Some(source.epoch)).await?;
+        let mut client = Client::connect_internal(source.socket, source.epoch).await?;
         let published = async {
             loop {
                 let page: HistoryPage = query(

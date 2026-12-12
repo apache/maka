@@ -284,7 +284,7 @@ impl Owner {
             let floor = self.capture_sandbox(&parent, scope.sandbox_floor()).await?;
             self.mcp_projects.capture(&parent.workspace, &floor).await?
         } else {
-            self.mcp_projects.base()
+            self.mcp_projects.base_ready().await
         };
         let (incognito, parent_session_id, tools, permissions, caller_fence) =
             match self.agent_caller(scope).await? {

@@ -766,8 +766,7 @@ impl Owner {
             &tools,
             &producers,
             stop.child_token(),
-        )
-        .await;
+        );
         let mcp_projects = Arc::new(crate::mcp::Projects::new(
             crate::mcp::Catalog {
                 revision: None,
@@ -1346,6 +1345,13 @@ impl Owner {
         };
         if let Some(execution) = managed {
             let grant = execution.grant();
+            if let Some(names) = &tools
+                && names
+                    .iter()
+                    .any(|name| !self.tools.contains(name) && !self.tool_providers.contains(name))
+            {
+                self.tool_providers.wait_initial_ready().await;
+            }
             if tools.as_ref().is_none_or(|names| {
                 names.iter().any(|name| {
                     (!self.tools.contains(name) && !self.tool_providers.contains(name))
@@ -1441,19 +1447,29 @@ impl Owner {
                 .iter()
                 .any(|name| !self.tools.contains(name) && !self.tool_providers.contains(name))
         {
-            // A ceiling containing only baseline tools never starts project servers.
-            let floor = self
-                .requested_workspace_sandbox(&selected, permissions.access, scope.sandbox_floor())
-                .await?;
-            let catalog = self.mcp_projects.available(&selected, &floor).await?;
-            if names.iter().any(|name| {
-                !self.tools.contains(name)
-                    && !self.tool_providers.contains(name)
-                    && !catalog.tools.contains(name)
-            }) {
-                return Ok(creation::PreparedCreation::Rejected(
-                    Rejection::ToolsUnavailable,
-                ));
+            self.tool_providers.wait_initial_ready().await;
+            if names
+                .iter()
+                .any(|name| !self.tools.contains(name) && !self.tool_providers.contains(name))
+            {
+                // A ceiling containing only baseline tools never starts project servers.
+                let floor = self
+                    .requested_workspace_sandbox(
+                        &selected,
+                        permissions.access,
+                        scope.sandbox_floor(),
+                    )
+                    .await?;
+                let catalog = self.mcp_projects.available(&selected, &floor).await?;
+                if names.iter().any(|name| {
+                    !self.tools.contains(name)
+                        && !self.tool_providers.contains(name)
+                        && !catalog.tools.contains(name)
+                }) {
+                    return Ok(creation::PreparedCreation::Rejected(
+                        Rejection::ToolsUnavailable,
+                    ));
+                }
             }
         }
         let system_prompt = matches!(input.kind, SessionKind::Agent)
