@@ -74,10 +74,24 @@ pub(super) struct FileStageCache {
 }
 
 impl FileStageCache {
-    pub(super) fn evict(&self, keys: &[CacheKey]) {
+    pub(super) fn evict_for_error(&self, reused: &[(CacheKey, String)], error: &ModelError) {
+        let error_message = missing_file_error_message(error);
+        let matched_any = error_message.is_some_and(|msg| {
+            reused
+                .iter()
+                .any(|(_, file_id)| !file_id.is_empty() && msg.contains(file_id.as_str()))
+        });
         let mut entries = self.entries.lock().unwrap();
-        for key in keys {
-            if matches!(entries.get(key), Some(CacheEntry::Ready(_))) {
+        for (key, expected_id) in reused {
+            if matched_any
+                && !error_message.is_some_and(|msg| {
+                    !expected_id.is_empty() && msg.contains(expected_id.as_str())
+                })
+            {
+                continue;
+            }
+            if matches!(entries.get(key), Some(CacheEntry::Ready(current_id)) if current_id == expected_id)
+            {
                 entries.remove(key);
             }
         }
@@ -108,13 +122,16 @@ impl Drop for InflightGuard<'_> {
 pub(crate) struct StagedFiles {
     files: Arc<BTreeMap<(usize, usize, usize), String>>,
     pub(crate) has_video_ref: bool,
-    pub(super) used_cache_keys: Vec<CacheKey>,
-    pub(super) any_reused_from_cache: bool,
+    pub(super) reused_entries: Vec<(CacheKey, String)>,
 }
 
 impl StagedFiles {
     pub(crate) fn is_empty(&self) -> bool {
         self.files.is_empty()
+    }
+
+    pub(super) fn has_reused_cache(&self) -> bool {
+        !self.reused_entries.is_empty()
     }
 
     pub(crate) fn lookup(&self, message: usize, sub: usize, media_ordinal: usize) -> Option<&str> {
@@ -189,16 +206,23 @@ fn canonical_mime(media_type: &str) -> String {
         .to_ascii_lowercase()
 }
 
-pub(super) fn is_missing_file_error(error: &ModelError) -> bool {
-    let msg = match error {
-        ModelError::Provider(failure) => failure.message().to_ascii_lowercase(),
+fn missing_file_error_message(error: &ModelError) -> Option<&str> {
+    match error {
+        ModelError::Provider(failure) => Some(failure.message()),
         ModelError::Http {
             status: 400 | 404,
             message: Some(message),
-        } => message.to_ascii_lowercase(),
-        ModelError::Adapter(message) => message.to_ascii_lowercase(),
-        _ => return false,
+        } => Some(message.as_str()),
+        ModelError::Adapter(message) => Some(message.as_str()),
+        _ => None,
+    }
+}
+
+pub(super) fn is_missing_file_error(error: &ModelError) -> bool {
+    let Some(raw) = missing_file_error_message(error) else {
+        return false;
     };
+    let msg = raw.to_ascii_lowercase();
     msg.contains("no such file")
         || msg.contains("file not found")
         || msg.contains("invalid_file")
@@ -604,8 +628,7 @@ pub(super) async fn stage_request(
 
     let mut staged = BTreeMap::new();
     let mut has_video_ref = false;
-    let mut used_cache_keys = Vec::new();
-    let mut any_reused_from_cache = false;
+    let mut reused_entries = Vec::new();
 
     if let Some(recipes) = request.prompt.recipes() {
         let mut messages = recipes.open(0);
@@ -641,10 +664,11 @@ pub(super) async fn stage_request(
                                     cancellation,
                                 )
                                 .await?;
+                                if reused {
+                                    reused_entries.push((key, file_id.clone()));
+                                }
                                 staged.insert((msg_idx, 0, media_ord), file_id);
                                 has_video_ref |= is_video;
-                                any_reused_from_cache |= reused;
-                                used_cache_keys.push(key);
                             }
                             media_ord += 1;
                         }
@@ -684,10 +708,11 @@ pub(super) async fn stage_request(
                                             cancellation,
                                         )
                                         .await?;
+                                        if reused {
+                                            reused_entries.push((key, file_id.clone()));
+                                        }
                                         staged.insert((msg_idx, sub_idx, media_ord), file_id);
                                         has_video_ref |= is_video;
-                                        any_reused_from_cache |= reused;
-                                        used_cache_keys.push(key);
                                     }
                                     media_ord += 1;
                                 }
@@ -738,10 +763,11 @@ pub(super) async fn stage_request(
                                     cancellation,
                                 )
                                 .await?;
+                                if reused {
+                                    reused_entries.push((key, file_id.clone()));
+                                }
                                 staged.insert((msg_idx, 0, media_ord), file_id);
                                 has_video_ref |= is_video;
-                                any_reused_from_cache |= reused;
-                                used_cache_keys.push(key);
                             }
                             media_ord += 1;
                         }
@@ -789,10 +815,11 @@ pub(super) async fn stage_request(
                                             cancellation,
                                         )
                                         .await?;
+                                        if reused {
+                                            reused_entries.push((key, file_id.clone()));
+                                        }
                                         staged.insert((msg_idx, sub_idx, media_ord), file_id);
                                         has_video_ref |= is_video;
-                                        any_reused_from_cache |= reused;
-                                        used_cache_keys.push(key);
                                     }
                                     media_ord += 1;
                                 }
@@ -808,7 +835,6 @@ pub(super) async fn stage_request(
     Ok(StagedFiles {
         files: Arc::new(staged),
         has_video_ref,
-        used_cache_keys,
-        any_reused_from_cache,
+        reused_entries,
     })
 }

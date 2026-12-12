@@ -705,3 +705,134 @@ connection: close
             .any(|t| t["type"] == "video_read")
     );
 }
+
+#[tokio::test]
+async fn missing_file_recovery_evicts_only_failed_id_and_preserves_fresh_upload() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}/v1");
+
+    let file_uploads = Arc::new(AtomicUsize::new(0));
+    let response_bodies = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let srv_uploads = file_uploads.clone();
+    let srv_bodies = response_bodies.clone();
+
+    let server = tokio::spawn(async move {
+        // 1. POST /v1/files (video A) -> file-1
+        // 2. POST /v1/responses (Turn 1: video A = file-1) -> 200 SSE
+        // 3. POST /v1/files (Turn 2 fresh video B) -> file-2
+        // 4. POST /v1/responses (Turn 2: file-1 + file-2) -> 404 No such File object: file-1
+        // 5. POST /v1/files (re-upload ONLY video A, NOT video B!) -> file-3
+        // 6. POST /v1/responses (retry: file-3 + cached file-2) -> 200 SSE
+        let mut resp_count = 0usize;
+        for _ in 0..6 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (head, _total, captured) =
+                read_request_head_and_count_body(&mut socket, 256 * 1024).await;
+            let first_line = head.lines().next().unwrap_or("");
+            if first_line.starts_with("POST /v1/files ") {
+                let n = srv_uploads.fetch_add(1, Ordering::SeqCst) + 1;
+                let body = json!({"id": format!("file-{n}"), "object": "file"}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK
+content-type: application/json
+content-length: {}
+connection: close
+
+{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(resp.as_bytes()).await.unwrap();
+            } else if first_line.starts_with("POST /v1/responses ") {
+                srv_bodies
+                    .lock()
+                    .await
+                    .push(serde_json::from_slice(&captured).unwrap());
+                resp_count += 1;
+                if resp_count == 2 {
+                    let body = r#"{"error":{"message":"No such File object: file-1","type":"invalid_request_error"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 404 Not Found
+content-type: application/json
+content-length: {}
+connection: close
+
+{}",
+                        body.len(),
+                        body
+                    );
+                    socket.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    socket
+                        .write_all(sse_ok_response().as_bytes())
+                        .await
+                        .unwrap();
+                }
+            } else {
+                panic!("unexpected request: {first_line}");
+            }
+        }
+    });
+
+    let executor = ModelExecutor::new(Duration::from_secs(30)).expect("executor");
+    let transport = MediaTransportCapabilities {
+        files_api: true,
+        server_video_read: true,
+        inline_video_file: false,
+    };
+
+    let video_a = MediaByteSource::new(
+        Arc::new(SyntheticStream::new(16 * 1024, 0xA1)),
+        "sha256:a100000000000000000000000000000000000000000000000000000000000000".into(),
+        16 * 1024,
+    );
+    let video_b = MediaByteSource::new(
+        Arc::new(SyntheticStream::new(24 * 1024, 0xB2)),
+        "sha256:b200000000000000000000000000000000000000000000000000000000000000".into(),
+        24 * 1024,
+    );
+    let msg_a = Message::User {
+        content: vec![ContentPart::File {
+            data: FileData::Source(video_a),
+            media_type: "video/mp4".into(),
+            provider_options: None,
+        }],
+        provider_options: None,
+    };
+    let msg_b = Message::User {
+        content: vec![ContentPart::File {
+            data: FileData::Source(video_b),
+            media_type: "video/mp4".into(),
+            provider_options: None,
+        }],
+        provider_options: None,
+    };
+
+    // Turn 1 caches file-1 for video A.
+    drain_ok(
+        &executor,
+        responses_request(&base_url, transport, vec![msg_a.clone()]),
+    )
+    .await;
+    // Turn 2 reuses file-1, freshly uploads file-2 for video B, hits 404 on file-1,
+    // and must re-upload ONLY video A (-> file-3) while keeping file-2 cached.
+    drain_ok(
+        &executor,
+        responses_request(&base_url, transport, vec![msg_a, msg_b]),
+    )
+    .await;
+
+    server.await.unwrap();
+    assert_eq!(
+        file_uploads.load(Ordering::SeqCst),
+        3,
+        "freshly uploaded video B must not be evicted when only cached file-1 expires"
+    );
+    let bodies = response_bodies.lock().await;
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies[1]["input"][0]["content"][0]["file_id"], "file-1");
+    assert_eq!(bodies[1]["input"][1]["content"][0]["file_id"], "file-2");
+    assert_eq!(bodies[2]["input"][0]["content"][0]["file_id"], "file-3");
+    assert_eq!(bodies[2]["input"][1]["content"][0]["file_id"], "file-2");
+}

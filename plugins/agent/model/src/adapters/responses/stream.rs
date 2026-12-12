@@ -189,7 +189,7 @@ async fn run(
         return Err(ModelError::Adapter("Responses primary conversation cannot silently use HTTP for custom headers or request overlays".into()));
     }
     let request_compression = request.provider.request_compression;
-    let retry_request = staged.any_reused_from_cache.then_some(request);
+    let retry_request = staged.has_reused_cache().then_some(request);
     let frozen_for_retry = retry_request
         .as_ref()
         .and_then(|_| source.as_ref().map(|s| s.frozen.clone()));
@@ -255,10 +255,12 @@ async fn run(
                         Err(err)
                             if !retried_missing_file
                                 && !decoder.observed_output
-                                && staged.any_reused_from_cache
+                                && staged.has_reused_cache()
                                 && super::files::is_missing_file_error(&err) =>
                         {
-                            transport.files.evict(&staged.used_cache_keys);
+                            transport
+                                .files
+                                .evict_for_error(&staged.reused_entries, &err);
                             let Some(retry_req) = retry_request.as_ref() else {
                                 return Err(err);
                             };
@@ -343,14 +345,16 @@ async fn run(
             Err(err)
                 if !retried_missing_file
                     && !decoder.observed_output
-                    && staged.any_reused_from_cache
+                    && staged.has_reused_cache()
                     && super::files::is_missing_file_error(&err) =>
             {
                 let Some(retry_req) = retry_request.as_ref() else {
                     return Err(err);
                 };
                 retried_missing_file = true;
-                transport.files.evict(&staged.used_cache_keys);
+                transport
+                    .files
+                    .evict_for_error(&staged.reused_entries, &err);
                 let mut reopened_request = retry_req.clone();
                 if let Some(frozen) = frozen_for_retry.as_ref() {
                     let reopened = frozen.open(cancellation.clone()).await?;

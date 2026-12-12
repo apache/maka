@@ -5587,15 +5587,15 @@ fn validate_provider_input_policy(
         }
         return Ok(());
     }
-    // Pre-audio/video frozen requests recorded {"vision": bool, "imageInput": ...}; preserve their
-    // exact original authority without granting audio/video modalities or Files API transport.
-    if original
-        != &json!({"vision": provider.input_modalities.image, "imageInput": provider.image_input})
-    {
+    // Pre-audio/video frozen requests recorded {"vision": capabilities.vision != Some(false), "imageInput": ...};
+    // preserve that exact original authority without granting audio/video modalities or Files API transport.
+    let legacy_vision = provider.capabilities.vision != Some(false);
+    if original != &json!({"vision": legacy_vision, "imageInput": provider.image_input}) {
         return Err(super::driver::source_authority_changed(
             "original model input policy changed",
         ));
     }
+    provider.input_modalities.image = legacy_vision;
     provider.input_modalities.audio = false;
     provider.input_modalities.video = false;
     provider.media_transport = Default::default();
@@ -6528,5 +6528,140 @@ fn format_retry_diagnostic(error: &RunError, now_unix_ms: u64) -> String {
     {
         Some(ts) => format!("{base} (the service asks to retry after {ts})"),
         None => format!("{base} (the service asks to retry after more than 15 minutes)"),
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use maka_agent_facts::configuration::{
+        InputModalities, MediaTransportCapabilities, ModelCapabilities,
+    };
+    use maka_model::{ProviderConfig, ProviderKind};
+
+    fn sample_provider(
+        vision: Option<bool>,
+        modalities: InputModalities,
+        media_transport: MediaTransportCapabilities,
+    ) -> ProviderConfig {
+        ProviderConfig {
+            adapter: None,
+            connection_id: Some("conn-1".into()),
+            kind: ProviderKind::OpenaiResponses,
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-6.3-astra".into(),
+            auth: maka_model::ProviderAuth::ApiKey("sk-test".into()),
+            headers: Default::default(),
+            network: Default::default(),
+            capabilities: ModelCapabilities {
+                vision,
+                ..Default::default()
+            },
+            image_input: None,
+            body_overlay: None,
+            request_compression: Default::default(),
+            input_modalities: modalities,
+            media_transport,
+        }
+    }
+
+    #[test]
+    fn legacy_vision_policy_matches_capabilities_vision_and_survives_compaction_redispatch() {
+        let legacy_provenance = json!({
+            "modelInputPolicy": { "vision": true, "imageInput": null }
+        });
+        let legacy_route_baseline = preparation::route_identity(&sample_provider(
+            None,
+            InputModalities {
+                image: true,
+                audio: false,
+                video: false,
+                pdf: false,
+            },
+            MediaTransportCapabilities::default(),
+        ))
+        .unwrap();
+
+        // Upgraded provider has explicit text-only modalities (image=false) + vision=None,
+        // plus newly enabled OpenAI Files API media_transport.
+        let mut adopted_provider = sample_provider(
+            None,
+            InputModalities {
+                image: false,
+                audio: true,
+                video: true,
+                pdf: false,
+            },
+            MediaTransportCapabilities {
+                files_api: true,
+                server_video_read: true,
+                inline_video_file: false,
+            },
+        );
+        validate_provider_input_policy(&legacy_provenance, &mut adopted_provider).unwrap();
+        assert_eq!(
+            adopted_provider.input_modalities,
+            InputModalities {
+                image: true,
+                audio: false,
+                video: false,
+                pdf: false,
+            }
+        );
+        assert_eq!(
+            adopted_provider.media_transport,
+            MediaTransportCapabilities::default()
+        );
+        assert_eq!(
+            preparation::route_identity(&adopted_provider).unwrap(),
+            legacy_route_baseline
+        );
+
+        // Second dispatch after compaction keeps the original legacy provenance untouched,
+        // so fresh provider capture validates and reproduces the exact same route_identity.
+        let mut redispatch_provider = sample_provider(
+            None,
+            InputModalities {
+                image: false,
+                audio: true,
+                video: true,
+                pdf: false,
+            },
+            MediaTransportCapabilities {
+                files_api: true,
+                server_video_read: true,
+                inline_video_file: false,
+            },
+        );
+        validate_provider_input_policy(&legacy_provenance, &mut redispatch_provider).unwrap();
+        assert_eq!(
+            preparation::route_identity(&redispatch_provider).unwrap(),
+            legacy_route_baseline
+        );
+
+        // Mismatched legacy vision (false vs capabilities.vision=None -> true) is rejected.
+        let mismatched = json!({
+            "modelInputPolicy": { "vision": false, "imageInput": null }
+        });
+        assert!(validate_provider_input_policy(&mismatched, &mut redispatch_provider).is_err());
+
+        // New modalities-format policy remains strict without relaxing to legacy semantics.
+        let modern_provenance = json!({
+            "modelInputPolicy": {
+                "modalities": { "image": false, "audio": false, "video": false, "pdf": false },
+                "imageInput": null
+            }
+        });
+        let mut audio_provider = sample_provider(
+            None,
+            InputModalities {
+                image: false,
+                audio: true,
+                video: false,
+                pdf: false,
+            },
+            MediaTransportCapabilities::default(),
+        );
+        assert!(validate_provider_input_policy(&modern_provenance, &mut audio_provider).is_err());
     }
 }

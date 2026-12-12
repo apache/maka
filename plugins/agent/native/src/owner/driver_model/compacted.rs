@@ -482,7 +482,6 @@ impl DriverModel {
                     .then(|| ContentBlob::json(&tool_contracts))
                     .transpose()?;
                 let fields=provenance.as_object_mut().ok_or_else(||unsupported("frozen-main-provenance"))?;
-                fields.insert("modelInputPolicy".into(), json!({"modalities": model.input_modalities(), "imageInput": model.provider.image_input}));
                 fields.remove("toolContracts");
                 fields.remove("notifications");
                 fields.remove("recoveredCells");
