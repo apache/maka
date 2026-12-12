@@ -20,7 +20,8 @@
 import { SettingsAnchor } from './SettingsAnchor';
 import { Canvas, Text, View, platform, signal } from 'nsh';
 import { SettingsSkeleton } from './Loading';
-import { messageDateTime, tr } from './locale';
+import { messageDateTime } from './localDayClock';
+import { tr } from './locale';
 import {
   RowLine,
   SettingsBody,

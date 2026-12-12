@@ -48,6 +48,7 @@ import {
   RoomQuickReactBar,
   RoomReactionStrip,
 } from './RoomReactions';
+import { messageDateTime, messageTime } from './localDayClock';
 import { tr } from './locale';
 import {
   formatRoomPreviewText,
@@ -88,7 +89,6 @@ export function RoomMessageRow(props: {
   showDateDivider(): boolean;
   showNewDivider?(): boolean;
   dayLabel(): DayLabel;
-  timeLabel: string;
   isLive(): boolean;
   isHighlighted(): boolean;
   highlightTick(): number;
@@ -605,29 +605,7 @@ export function RoomMessageRow(props: {
                   else={
                     /* Agent voice: left-aligned avatar + full-width Markdown */
                     <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 10 }}>
-                      <If
-                        when={!props.isContinuation()}
-                        else={
-                          <View
-                            style={{
-                              width: 30,
-                              paddingTop: 3,
-                              alignItems: 'flex-end',
-                            }}
-                          >
-                            <Text
-                              class={
-                                platform.idiom === 'terminal' || isTouchIdiom()
-                                  ? undefined
-                                  : 'opacity-0 group-hover:opacity-100'
-                              }
-                              style={{ fontSize: fontSizes.micro, color: C.muted }}
-                            >
-                              {props.timeLabel}
-                            </Text>
-                          </View>
-                        }
-                      >
+                      <If when={!props.isContinuation()} else={<View style={{ width: 30 }} />}>
                         <Button
                           accessibilityLabel={props.name(authorId()!)}
                           tooltip={textTooltip(() => props.name(authorId()!))}
@@ -661,7 +639,14 @@ export function RoomMessageRow(props: {
 
                       <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
                         <If when={!props.isContinuation()}>
-                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
+                          <View
+                            style={{
+                              flexDirection: 'row',
+                              flexWrap: 'wrap',
+                              alignItems: 'center',
+                              gap: 7,
+                            }}
+                          >
                             <Button
                               accessibilityLabel={props.name(authorId()!)}
                               onPress={() => authorId() && props.onOpenAgent(authorId()!)}
@@ -678,8 +663,11 @@ export function RoomMessageRow(props: {
                                 {props.name(authorId()!)}
                               </Text>
                             </Button>
-                            <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
-                              {props.timeLabel}
+                            <Text
+                              tooltip={textTooltip(() => messageDateTime(props.message().at))}
+                              style={{ fontSize: fontSizes.caption, color: C.muted }}
+                            >
+                              {messageTime(props.message().at)}
                             </Text>
                             <If when={Boolean(props.message().editedAt) && !isDeleted()}>
                               <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
@@ -724,6 +712,24 @@ export function RoomMessageRow(props: {
                           </If>
                         </View>
 
+                        <If when={props.isContinuation()}>
+                          <View
+                            class={
+                              platform.idiom === 'terminal' || isTouchIdiom()
+                                ? undefined
+                                : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+                            }
+                            style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap' }}
+                          >
+                            <Text
+                              tooltip={textTooltip(() => messageDateTime(props.message().at))}
+                              style={{ fontSize: fontSizes.caption, color: C.muted }}
+                            >
+                              {messageTime(props.message().at)}
+                            </Text>
+                          </View>
+                        </If>
+
                         <If when={!isDeleted()}>
                           <RoomReactionStrip
                             reactions={() => props.message().reactions ?? []}
@@ -751,24 +757,49 @@ export function RoomMessageRow(props: {
                     <View
                       style={{
                         width: '100%',
-                        flexDirection: 'row',
+                        flexDirection: 'row-reverse',
+                        flexWrap: 'wrap',
                         alignItems: 'flex-end',
-                        justifyContent: 'flex-end',
+                        justifyContent: 'flex-start',
                         gap: 8,
                       }}
                     >
                       <View
+                        style={{
+                          width: humanCardNeedsFixedWidth() ? '78%' : undefined,
+                          maxWidth: '78%',
+                          paddingHorizontal: 15,
+                          paddingVertical: 10,
+                          ...(platform.idiom === 'terminal'
+                            ? { borderRadius: radius(18), ...raisedShadow() }
+                            : sheetStyle(18, true)),
+                          borderTopRightRadius: props.isContinuation() ? radius(8) : radius(18),
+                          backgroundColor: isDeleted()
+                            ? C.surface
+                            : platform.idiom === 'terminal'
+                              ? C.card
+                              : C.sheet,
+                          gap: 6,
+                        }}
+                      >
+                        {replyQuoteBlock()}
+                        {bodySection()}
+                      </View>
+                      <View
                         class={
                           platform.idiom === 'terminal' || isTouchIdiom() || props.sending
                             ? undefined
-                            : 'opacity-0 group-hover:opacity-100'
+                            : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
                         }
                         style={{
                           flexDirection: 'row',
+                          flexWrap: 'wrap',
                           alignItems: 'center',
+                          justifyContent: 'flex-end',
                           gap: 4,
                           paddingBottom: 4,
-                          flexShrink: 0,
+                          flexShrink: 1,
+                          minWidth: 0,
                         }}
                       >
                         <If when={props.message().pinned}>
@@ -782,8 +813,13 @@ export function RoomMessageRow(props: {
                         <If when={props.sending}>
                           <LoadingIndicator size={12} color={C.muted} label={tr('Sending…')} />
                         </If>
-                        <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
-                          {props.sending ? tr('Sending…') : props.timeLabel}
+                        <Text
+                          tooltip={textTooltip(() =>
+                            props.sending ? undefined : messageDateTime(props.message().at),
+                          )}
+                          style={{ fontSize: fontSizes.caption, color: C.muted }}
+                        >
+                          {props.sending ? tr('Sending…') : messageTime(props.message().at)}
                         </Text>
                         <If when={isTouchIdiom() && !isDeleted() && !props.sending}>
                           <Menu
@@ -809,27 +845,6 @@ export function RoomMessageRow(props: {
                             {contextMenuContent()}
                           </Menu>
                         </If>
-                      </View>
-                      <View
-                        style={{
-                          width: humanCardNeedsFixedWidth() ? '78%' : undefined,
-                          maxWidth: '78%',
-                          paddingHorizontal: 15,
-                          paddingVertical: 10,
-                          ...(platform.idiom === 'terminal'
-                            ? { borderRadius: radius(18), ...raisedShadow() }
-                            : sheetStyle(18, true)),
-                          borderTopRightRadius: props.isContinuation() ? radius(8) : radius(18),
-                          backgroundColor: isDeleted()
-                            ? C.surface
-                            : platform.idiom === 'terminal'
-                              ? C.card
-                              : C.sheet,
-                          gap: 6,
-                        }}
-                      >
-                        {replyQuoteBlock()}
-                        {bodySection()}
                       </View>
                     </View>
 

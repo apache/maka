@@ -24,6 +24,7 @@ import {
   createAnimatedValue,
   Easing,
   effect,
+  lifecycle,
   reduceMotion,
   Scroll,
   signal,
@@ -66,7 +67,7 @@ import { HostProvider, searchSessions, type Host, type Output } from './host';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
 import { SidebarUpdateButton } from './SidebarUpdateButton';
-import { tr, currentLocale } from './locale';
+import { tr } from './locale';
 import { isObservationCancelled } from './text';
 import {
   Button,
@@ -120,6 +121,7 @@ import {
   selectOrderedExportables,
 } from './messageExportSelectionCore';
 import { createMessageBatchExportController, MessageSelectionBar } from './MessageSelectionBar';
+import { currentTimeZone, useLocalDayClock } from './localDayClock';
 import { dayLabel } from './TimelineDividers';
 import { resolveRoomVisit, roomOpenTarget, type RoomVisitMessage } from './timelineMarksCore';
 import {
@@ -1320,7 +1322,7 @@ export function RoomTimeline(props: {
   let lastMarked: string | null = null;
   let viewportHeight = 0;
   const viewing = () => props.visible() && props.foreground();
-  const todayKey = signal(roomDayKey(Date.now()));
+  useLocalDayClock(() => props.visible() && lifecycle() !== 'background');
 
   const focused = signal(false);
   const batchExport = createMessageBatchExportController({
@@ -1497,7 +1499,6 @@ export function RoomTimeline(props: {
         watchState.through = Math.max(watchState.through, tailSeq);
       }
       throughSignal.set(Math.max(throughSignal(), page.through));
-      todayKey.set(roomDayKey(Date.now()));
       if (after() === null && tailSeq >= watchState.through) unseenCount.set(0);
       ready.set(true);
     });
@@ -1626,7 +1627,6 @@ export function RoomTimeline(props: {
     const ticket = ++tickets;
     pendingBoundary = null;
     visit.set({ phase: 'capturing' });
-    todayKey.set(roomDayKey(Date.now()));
     const captured = (async () => {
       let boundary: RoomBoundary | null = null;
       try {
@@ -2116,10 +2116,7 @@ export function RoomTimeline(props: {
     }
   };
 
-  const time = (at: number) =>
-    new Date(at).toLocaleTimeString(currentLocale(), { hour: '2-digit', minute: '2-digit' });
-
-  const dayLabelOf = (at: number) => dayLabel(at, todayKey());
+  const dayLabelOf = (at: number) => dayLabel(at);
 
   const roomMenuExtras = () => (
     <>
@@ -2248,12 +2245,18 @@ export function RoomTimeline(props: {
             <Each of={messages()} key={(message) => message.id}>
               {(message, index) => {
                 const prev = () => (index() > 0 ? messages()[index() - 1] : undefined);
-                const showDate = () => {
+                const sameDayAsPrev = computed(() => {
                   const p = prev();
-                  return !p || roomDayKey(p.at) !== roomDayKey(message().at);
-                };
+                  if (!p) return false;
+                  const tz = currentTimeZone();
+                  return roomDayKey(p.at, tz) === roomDayKey(message().at, tz);
+                });
+                const showDate = () => !sameDayAsPrev();
                 const startsNew = () => firstUnreadId() === message().id;
-                const continuation = () => !startsNew() && isGroupContinuation(prev(), message());
+                const continuation = () =>
+                  !startsNew() &&
+                  sameDayAsPrev() &&
+                  isGroupContinuation(prev(), message(), currentTimeZone());
                 return (
                   <RoomMessageRow
                     sessionId={props.sessionId}
@@ -2266,7 +2269,6 @@ export function RoomTimeline(props: {
                     showDateDivider={showDate}
                     showNewDivider={startsNew}
                     dayLabel={() => dayLabelOf(message().at)}
-                    timeLabel={time(message().at)}
                     isLive={() => liveAddedIds.has(message().id)}
                     isHighlighted={() => highlightedId() === message().id}
                     highlightTick={highlightTick}
@@ -2315,13 +2317,15 @@ export function RoomTimeline(props: {
                     through={throughSignal}
                     message={outgoing}
                     isFirst={() => messages().length === 0}
-                    isContinuation={() => isGroupContinuation(prev(), outgoing())}
+                    isContinuation={() =>
+                      isGroupContinuation(prev(), outgoing(), currentTimeZone())
+                    }
                     showDateDivider={() => {
                       const p = prev();
-                      return !p || roomDayKey(p.at) !== roomDayKey(outgoing().at);
+                      const tz = currentTimeZone();
+                      return !p || roomDayKey(p.at, tz) !== roomDayKey(outgoing().at, tz);
                     }}
                     dayLabel={() => dayLabelOf(outgoing().at)}
-                    timeLabel={time(outgoing().at)}
                     isLive={() => true}
                     isHighlighted={() => false}
                     highlightTick={() => 0}

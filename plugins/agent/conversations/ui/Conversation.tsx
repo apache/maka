@@ -87,6 +87,7 @@ import {
   createAnimatedValue,
   effect,
   inputAction,
+  lifecycle,
   List,
   signal,
   Text,
@@ -219,12 +220,16 @@ import type {
 } from '../../../../products/maka/workbench/app/modelSelection';
 import { CompactionDivider } from '../../../../products/maka/workbench/app/CompactionDivider';
 import {
+  currentTimeZone,
+  useLocalDayClock,
+} from '../../../../products/maka/workbench/app/localDayClock';
+import {
   DayDivider,
   dayLabel,
   NewDivider,
 } from '../../../../products/maka/workbench/app/TimelineDividers';
+import { dayKey } from '../../../../products/maka/workbench/app/timelineMarksCore';
 import {
-  dayKey,
   dayMarks,
   turnHeads,
   unreadAfter,
@@ -2228,7 +2233,7 @@ export function Conversation(props: ConversationProps) {
   // Chat shows day dividers and a New line above what was unread when this visit began. The
   // line is a snapshot: the read acknowledgements wait until it is taken and placed.
   const timelineMarks = platform.idiom !== 'terminal';
-  const todayKey = signal(dayKey(Date.now()));
+  useLocalDayClock(() => props.visible() && lifecycle() !== 'background');
   const chatVisit = signal<ChatVisit>({ phase: 'away' });
   let chatVisits = 0;
   const entryRowIds = (entry: DisplayEntry) =>
@@ -2252,24 +2257,35 @@ export function Conversation(props: ConversationProps) {
     rows: entryRowIds,
     skip: (entry: DisplayEntry) => entry.kind === 'botWorking' || ownEntry(entry),
   };
-  // Streaming replaces only the section it writes to; finished sections keep their heads.
-  const sectionHeads = new WeakMap<DisplayEntry[], TurnHead[]>();
-  const headsOf = (entries: DisplayEntry[]) => {
+  // Streaming replaces only the section it writes to; finished sections keep their heads and day keys.
+  const sectionHeads = new WeakMap<
+    DisplayEntry[],
+    { zone: string | undefined; heads: TurnHead[] }
+  >();
+  const headsOf = (entries: DisplayEntry[], timeZone: string | undefined) => {
     const cached = sectionHeads.get(entries);
-    if (cached) return cached;
+    if (cached && cached.zone === timeZone) return cached.heads;
     const { heads, complete } = turnHeads(entries, entryAccess);
+    for (const head of heads) {
+      if (head.at !== undefined) head.day = dayKey(head.at, timeZone);
+    }
     // Bot reply times load after the section is built.
     if (complete && !entries.some((entry) => entry.kind === 'bot'))
-      sectionHeads.set(entries, heads);
+      sectionHeads.set(entries, { zone: timeZone, heads });
     return heads;
   };
   const sameDays = (previous: Map<string, number>, next: Map<string, number>) =>
     previous.size === next.size && [...next].every(([key, at]) => previous.get(key) === at);
   const dayDividers = computed(
-    () =>
-      timelineMarks && reading() === 'chat'
-        ? dayMarks(displaySections().map(headsOf), historyWindow()?.before == null)
-        : new Map<string, number>(),
+    () => {
+      if (!timelineMarks || reading() !== 'chat') return new Map<string, number>();
+      const timeZone = currentTimeZone();
+      return dayMarks(
+        displaySections().map((section) => headsOf(section, timeZone)),
+        historyWindow()?.before == null,
+        timeZone,
+      );
+    },
     { equals: sameDays },
   );
   const unreadKey = computed(() => {
@@ -2290,7 +2306,6 @@ export function Conversation(props: ConversationProps) {
   });
   const beginReadVisit = async () => {
     const ticket = ++chatVisits;
-    todayKey.set(dayKey(Date.now()));
     if (!timelineMarks) {
       chatVisit.set({ phase: 'reading', boundary: null });
       return;
@@ -7286,7 +7301,7 @@ export function Conversation(props: ConversationProps) {
           >
             <If when={dayDividers().has(rowId)}>
               <DayDivider
-                label={() => dayLabel(dayDividers().get(rowId) ?? 0, todayKey())}
+                label={() => dayLabel(dayDividers().get(rowId) ?? 0)}
                 tight={unreadKey() === rowId}
               />
             </If>

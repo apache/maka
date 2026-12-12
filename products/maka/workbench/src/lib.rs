@@ -294,20 +294,21 @@ mod tests {
         }
     }
 
-    fn start_selection_context_fixture(idiom: nsh_core::platform::Idiom) -> nsh_testing::Headless {
-        use nsh_core::{
-            Size,
-            element::Instance,
-            platform::{Environment, Os},
-            prelude::px,
-        };
+    fn start_export_fixture(
+        fixture: &str,
+        viewport: (f32, f32),
+        clock: Option<nsh_engine::Clock>,
+        environment: nsh_core::platform::Environment,
+    ) -> nsh_testing::Headless {
+        use nsh_core::{Size, element::Instance, prelude::px};
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut registry = crate::bindings::ui_registry();
         registry.value("host", || Instance::new(ExportTestHost));
         let sets = vec![nsh_base::registry(), registry];
         let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
             entry: manifest_dir
-                .join("tests/fixtures/selection-context-copy.tsx")
+                .join("tests/fixtures")
+                .join(fixture)
                 .canonicalize()
                 .unwrap(),
             minify: false,
@@ -321,17 +322,30 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        nsh_testing::Headless::start(nsh_engine::EngineConfig {
-            viewport: Size::new(px(800.0), px(900.0)),
-            environment: Environment {
+        let mut config = nsh_engine::EngineConfig {
+            viewport: Size::new(px(viewport.0), px(viewport.1)),
+            environment,
+            ui_sets: sets,
+            ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
+        };
+        if let Some(clock) = clock {
+            config.clock = clock;
+        }
+        nsh_testing::Headless::start(config).unwrap()
+    }
+
+    fn start_selection_context_fixture(idiom: nsh_core::platform::Idiom) -> nsh_testing::Headless {
+        use nsh_core::platform::{Environment, Os};
+        start_export_fixture(
+            "selection-context-copy.tsx",
+            (800.0, 900.0),
+            None,
+            Environment {
                 os: Os::MacOs,
                 idiom,
                 ..Environment::default()
             },
-            ui_sets: sets,
-            ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
-        })
-        .unwrap()
+        )
     }
 
     #[test]
@@ -953,41 +967,19 @@ mod tests {
     #[test]
     fn link_context_menu_copies_and_opens_links_across_chat_room_bot_and_sources() {
         use nsh_core::{
-            Size,
-            platform::{Environment, Os},
+            platform::{Environment, Idiom, Os},
             prelude::px,
         };
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut registry = crate::bindings::ui_registry();
-        registry.value("host", || nsh_core::element::Instance::new(ExportTestHost));
-        let sets = vec![nsh_base::registry(), registry];
-        let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
-            entry: manifest_dir
-                .join("tests/fixtures/link-context-copy.tsx")
-                .canonicalize()
-                .unwrap(),
-            minify: false,
-            split: false,
-            ui_sets: sets
-                .iter()
-                .flat_map(nsh_core::element::Registry::sets)
-                .map(Into::into)
-                .collect(),
-            asset_root_from: Some(manifest_dir.join("../../..")),
-            ..Default::default()
-        })
-        .unwrap();
-        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig {
-            viewport: Size::new(px(800.0), px(900.0)),
-            environment: Environment {
+        let mut app = start_export_fixture(
+            "link-context-copy.tsx",
+            (800.0, 900.0),
+            None,
+            Environment {
                 os: Os::Windows,
-                idiom: nsh_core::platform::Idiom::Desktop,
+                idiom: Idiom::Desktop,
                 ..Environment::default()
             },
-            ui_sets: sets,
-            ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
-        })
-        .unwrap();
+        );
 
         let menu_labels = |app: &nsh_testing::Headless| -> Vec<String> {
             app.menu()
@@ -1426,5 +1418,64 @@ mod tests {
         quit_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("closing the startup window must emit desktop.quit");
+    }
+
+    #[test]
+    fn local_day_clock_tracks_locale_midnight_wake_and_background() {
+        use nsh_core::platform::{
+            Environment, HourCycle, Idiom, Lifecycle, LocaleSettings, Os, TimeZone,
+        };
+        use std::time::{Duration, SystemTime};
+
+        let dec_12_0200z = SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_040_800);
+        let mut locale_settings = LocaleSettings::default();
+        locale_settings.time_zone = TimeZone::parse("-05:00").unwrap();
+        locale_settings.hour_cycle = HourCycle::H23;
+        let mut app = start_export_fixture(
+            "local-day-clock.tsx",
+            (400.0, 200.0),
+            Some(nsh_engine::Clock::manual(dec_12_0200z)),
+            Environment {
+                os: Os::MacOs,
+                idiom: Idiom::Desktop,
+                locale_settings,
+                ..Environment::default()
+            },
+        );
+
+        app.wait_for("text:19:30").unwrap();
+        app.set_environment("utc h12", |e| {
+            e.locale_settings.time_zone = TimeZone::UTC;
+            e.locale_settings.hour_cycle = HourCycle::H12;
+        })
+        .unwrap();
+        app.wait_for("text:12:30 AM").unwrap();
+
+        app.set_environment("inactive h23", |e| {
+            e.locale_settings.hour_cycle = HourCycle::H23;
+            e.lifecycle = Lifecycle::Inactive;
+        })
+        .unwrap();
+        app.fast_forward(Duration::from_secs(22 * 3600 - 1))
+            .unwrap();
+        app.wait_for("text:00:30").unwrap();
+        app.fast_forward(Duration::from_secs(2)).unwrap();
+        app.wait_for("text:/Dec 12.*00:30/").unwrap();
+
+        app.set_system_time(dec_12_0200z).unwrap();
+        app.set_environment("wake same day", |e| {
+            e.wake_count = e.wake_count.wrapping_add(1);
+        })
+        .unwrap();
+        app.wait_for("text:00:30").unwrap();
+
+        app.set_environment("background", |e| e.lifecycle = Lifecycle::Background)
+            .unwrap();
+        app.fast_forward(Duration::from_secs(22 * 3600 + 5))
+            .unwrap();
+        app.wait_for("text:00:30").unwrap();
+        app.set_environment("resume active", |e| e.lifecycle = Lifecycle::Active)
+            .unwrap();
+        app.wait_for("text:/Dec 12.*00:30/").unwrap();
     }
 }

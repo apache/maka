@@ -26,6 +26,7 @@ import type {
   RolePermissions,
   RoleWorkspace,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { calendarDayKey } from './messageTimeCore.ts';
 import type { RoleSummary } from './roleSettingsState';
 import {
   INLINE_MARKDOWN_RE,
@@ -82,13 +83,14 @@ const GROUP_WINDOW_MS = 5 * 60 * 1000;
 export function isGroupContinuation(
   prev: AgentRoomMessage | undefined,
   curr: AgentRoomMessage,
+  timeZone?: string,
 ): boolean {
   if (!prev) return false;
   if (prev.deletedAt || curr.deletedAt) return false;
   if (curr.replyTo) return false;
   if (!sameRoomAuthor(prev, curr)) return false;
-  if (roomDayKey(prev.at) !== roomDayKey(curr.at)) return false;
-  return curr.at >= prev.at && curr.at - prev.at < GROUP_WINDOW_MS;
+  if (curr.at < prev.at || curr.at - prev.at >= GROUP_WINDOW_MS) return false;
+  return roomDayKey(prev.at, timeZone) === roomDayKey(curr.at, timeZone);
 }
 
 /**
@@ -469,9 +471,8 @@ export function roomAvatarInitial(title: string): string {
   return Array.from(trimmed)[0]!.toUpperCase();
 }
 
-export function roomDayKey(at: number): string {
-  const d = new Date(at);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+export function roomDayKey(at: number, timeZone?: string): string {
+  return calendarDayKey(at, timeZone);
 }
 
 export function workspaceTailName(path: string): string {

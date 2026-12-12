@@ -31,7 +31,8 @@ import {
   type QuickToolInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { createHost, type Host, type Output } from '../../../../products/maka/workbench/app/host';
-import { localizedKeywords, messageTime, tr } from '../../../../products/maka/workbench/app/locale';
+import { messageTime } from '../../../../products/maka/workbench/app/localDayClock';
+import { localizedKeywords, tr } from '../../../../products/maka/workbench/app/locale';
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
 import { afterKeyword, search } from '../../../shared/quick-search';
 import {
