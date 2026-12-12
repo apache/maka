@@ -31,6 +31,12 @@ the same message commands. Keep the system back gesture free; picking a mention
 replaces the range at the caret without submitting. Use system keyboard activation
 and dismissal, and return to the composer for replies.
 
+Keep the Room’s New messages line with the first incoming row of the visit, not
+with the live read cursor. Opening uses native list positioning with context above
+the row, without animation. A drag, a specific jump or a return to latest wins.
+Read position is shared with other clients of the same Host identity. Only the
+visible live tail above the composer can advance it, never a history window.
+
 ## Motion inventory
 
 | Change | Motion and Reduce Motion |

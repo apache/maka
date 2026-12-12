@@ -24,6 +24,7 @@ import {
   fontScale,
   keyboardFrame,
   keymap,
+  lifecycle,
   List,
   platform,
   reduceMotion,
@@ -38,6 +39,8 @@ import {
   type InputRef,
   type JSX,
   type ListRef,
+  type ViewRef,
+  untracked,
 } from 'nsh';
 import { Input, MenuButton, NavPage, Sheet, TextView, type MenuButtonItem } from 'nsh/base';
 import { InputAccessoryView } from 'nsh/mobile';
@@ -96,6 +99,7 @@ import {
   hostStatusKind,
   hostStatusText,
   isHostConnected,
+  isPairingModalOpen,
   manualHostConnection,
   openChatLink,
   savedHosts,
@@ -141,6 +145,7 @@ import {
   roomMemberId,
   roomMentionAt,
 } from '../../../../workbench/app/roomMessage';
+import { roomTailExposed } from '../../state/roomVisit';
 import { roomReply, roomText, type RoomReply } from '../../state/roomDraft';
 import type { RoomMember } from '../../state/sessions';
 import { RoomInfoSheet } from './RoomInfoSheet';
@@ -699,7 +704,7 @@ export function ChatScreen(
     queueExpanded.set(true);
     composerSheet.set('pending');
   };
-  const followLatest = signal(true);
+  const followLatest = signal(!ctrl.isRoom());
   const transcriptRef = signal<ListRef | undefined>(undefined);
   let pagingDrag: number | undefined;
   let transcriptCanScroll = false;
@@ -1408,6 +1413,7 @@ export function ChatScreen(
   });
 
   const scrollToBottom = (animated = true) => {
+    openedTranscript = true;
     ctrl.leaveRoomWindow();
     followLatest.set(true);
     transcriptRef()?.scrollToEnd({ animated });
@@ -1415,6 +1421,7 @@ export function ChatScreen(
   };
 
   const jumpTo = async (key: string, page = false) => {
+    if (ctrl.isRoom()) openedTranscript = true;
     detailsOpen.set(false);
     tocOpen.set(false);
     pagingDrag = undefined;
@@ -1465,10 +1472,45 @@ export function ChatScreen(
     if (props.active() && pagingDrag !== undefined && pagingDrag === generation()) startEarlier();
   };
 
+  const roomVisit = signal<{ generation: number; target?: string }>();
+  const roomForeground = () => props.active() && lifecycle() === 'active' && !isPairingModalOpen();
+  const visitingRoom = computed(() => props.active() && lifecycle() !== 'background');
   effect(() => {
-    if (openedTranscript || !ctrl.historyLoaded()) return;
-    openedTranscript = true;
-    scrollToBottom(false);
+    if (!ctrl.isRoom()) {
+      if (!openedTranscript && ctrl.historyLoaded()) scrollToBottom(false);
+      return;
+    }
+    const connection = generation();
+    if (connection === undefined || !visitingRoom()) return;
+    let live = true;
+    cleanup(() => {
+      live = false;
+      roomVisit.set(undefined);
+    });
+    const mayPlace = () =>
+      live && !openedTranscript && roomForeground() && generation() === connection;
+    void untracked(async () => {
+      try {
+        const plan = await ctrl.beginRoomVisit(connection, mayPlace);
+        if (!live || generation() !== connection) return;
+        if (plan) {
+          const target = plan.kind === 'none' ? undefined : plan.target;
+          roomVisit.set({ generation: connection, target });
+          if (plan.kind === 'place' && mayPlace()) {
+            const index = transcript().findIndex((row) => row.key === target);
+            if (index >= 0) {
+              openedTranscript = true;
+              followLatest.set(false);
+              // Native List clamps the 80 pt reading offset to the end as rows measure.
+              transcriptRef()?.scrollToIndex({ index, viewOffset: 80, animated: false });
+            }
+          }
+        }
+      } catch (cause) {
+        if (live) console.warn('Could not locate the Room read position', cause);
+      }
+      if (mayPlace() && ctrl.historyLoaded()) scrollToBottom(false);
+    });
   });
 
   const expandedUserMessages = signal<ReadonlySet<string>>(new Set());
@@ -2003,6 +2045,112 @@ export function ChatScreen(
     const insets = safeAreaInsets();
     const composerLayout = signal<{ compact: boolean; height: number } | undefined>(undefined);
 
+    const composerRef = signal<ViewRef>();
+    const lastViewable = signal<string>();
+    const dragging = signal(false);
+    const roomMenuOpen = signal(false);
+    const readableTail = computed(() => {
+      const visit = roomVisit();
+      if (
+        !visit ||
+        !roomForeground() ||
+        visit.generation !== generation() ||
+        ctrl.roomWindow() ||
+        ctrl.jumping() ||
+        dragging() ||
+        !atBottom() ||
+        detailsOpen() ||
+        roomMenuOpen() ||
+        thinkingOpen() ||
+        goalOpen() ||
+        composerSheet() ||
+        picker() ||
+        attachments?.picking() ||
+        attachmentPreview.state() ||
+        !composerLayout()
+      )
+        return;
+      const tail = ctrl.roomMessages().at(-1);
+      return tail && lastViewable() === tail.id ? tail.id : undefined;
+    });
+
+    function RoomRow(props: { message: AgentRoomMessage }) {
+      const row = signal<ViewRef>();
+      effect(() => {
+        const tail = readableTail();
+        if (!tail || tail !== props.message.id) return;
+        const connection = generation();
+        const list = transcriptRef();
+        const composer = composerRef();
+        const cell = row();
+        if (connection === undefined || !list || !composer || !cell) return;
+        let live = true;
+        // A transient viewability event during a jump is not evidence of reading.
+        const timer = setTimeout(async () => {
+          const [viewport, dock, frame] = await Promise.all([
+            list.measure(),
+            composer.measure(),
+            cell.measure(),
+          ]);
+          if (
+            !live ||
+            !roomForeground() ||
+            !viewport ||
+            !dock ||
+            !frame ||
+            readableTail() !== tail ||
+            frame.bounds.size.width <= 0 ||
+            dock.bounds.size.height <= 0
+          )
+            return;
+          if (
+            roomTailExposed(
+              viewport.pagePosition.y,
+              Math.min(dock.pagePosition.y, viewport.pagePosition.y + viewport.bounds.size.height),
+              frame.pagePosition.y,
+              frame.bounds.size.height,
+            )
+          )
+            void ctrl.markRoomRead(connection, tail);
+        }, 400);
+        cleanup(() => {
+          live = false;
+          clearTimeout(timer);
+        });
+      });
+      return (
+        <View ref={(ref) => row.set(ref)}>
+          <If when={roomVisit()?.target === props.message.id}>
+            <View
+              style={{ flexDirection: 'row', alignItems: 'center', gap: 10, paddingBottom: 12 }}
+            >
+              <View style={{ flex: 1, height: 1, backgroundColor: token('separator') }} />
+              <Text style={{ ...type.footnote, color: token('glass-accent') }}>
+                {tr('New messages')}
+              </Text>
+              <View style={{ flex: 1, height: 1, backgroundColor: token('separator') }} />
+            </View>
+          </If>
+          <RoomTranscriptItem
+            rootId={rootId}
+            message={props.message}
+            members={members()}
+            pinned={ctrl.roomState() ? pinIds().has(props.message.id) : !!props.message.pinned}
+            disabled={roomDisabled()}
+            reply={replyFor(props.message.replyTo)}
+            replyName={replyName}
+            onJump={(id) => void jumpTo(id)}
+            onMenuChange={roomMenuOpen.set}
+            onReply={startReply}
+            change={(action) => void ctrl.changeRoom(action)}
+            onPreview={openRemotePreview}
+            expanded={expandedUserMessages().has(props.message.id)}
+            onToggle={() => toggleUserMessage(props.message.id)}
+          />
+        </View>
+      );
+    }
+
     const transcriptGap = 16;
     const keyboardHeight = () => keyboardFrame().height;
     // The keyboard frame already covers the home indicator; the page's safe area doesn't change.
@@ -2451,9 +2599,18 @@ export function ChatScreen(
           style={{ flex: 1 }}
           keyboardShouldPersistTaps="handled"
           maintainVisibleContentPosition={followLatest() ? { autoscrollToBottomThreshold: 64 } : {}}
+          onViewableItemsChange={
+            ctrl.isRoom()
+              ? ({ viewableItems }) => lastViewable.set(viewableItems.at(-1)?.key)
+              : undefined
+          }
           onLoadMoreAtStart={loadEarlierFromDrag}
           loadMoreAtStartThreshold={0.2}
           onScrollDragStart={({ offset }) => {
+            if (ctrl.isRoom()) {
+              openedTranscript = true;
+              dragging.set(true);
+            }
             pagingDrag =
               ctrl.loading() || ctrl.loadingEarlier() || ctrl.earlierFailed()
                 ? undefined
@@ -2465,12 +2622,14 @@ export function ChatScreen(
             transcriptCanScroll = contentSize.height - size.height > 1;
             const nearEnd = contentSize.height - offset.y - size.height <= 64;
             atBottom.set(nearEnd);
+            if (ctrl.isRoom() && !openedTranscript) return;
             if (!transcriptCanScroll && !ctrl.loadingEarlier()) followLatest.set(true);
             if (delta.y < 0 && !nearEnd) followLatest.set(false);
             if (delta.y > 0 && nearEnd) followLatest.set(true);
             if (delta.y < 0 && offset.y <= size.height * 0.2) loadEarlierFromDrag();
           }}
           onScrollEnd={() => {
+            dragging.set(false);
             pagingDrag = undefined;
           }}
           contentStyle={{
@@ -2677,25 +2836,7 @@ export function ChatScreen(
                     </If>
                   }
                 >
-                  <RoomTranscriptItem
-                    rootId={rootId}
-                    message={(row() as RoomTranscriptRow).message}
-                    members={members()}
-                    pinned={
-                      ctrl.roomState()
-                        ? pinIds().has(row().key)
-                        : !!(row() as RoomTranscriptRow).message.pinned
-                    }
-                    disabled={roomDisabled()}
-                    reply={replyFor((row() as RoomTranscriptRow).message.replyTo)}
-                    replyName={replyName}
-                    onJump={(id) => void jumpTo(id)}
-                    onReply={startReply}
-                    change={(action) => void ctrl.changeRoom(action)}
-                    onPreview={openRemotePreview}
-                    expanded={expandedUserMessages().has(row().key)}
-                    onToggle={() => toggleUserMessage(row().key)}
-                  />
+                  <RoomRow message={(row() as RoomTranscriptRow).message} />
                 </If>
               )}
             </Each>
@@ -2703,6 +2844,7 @@ export function ChatScreen(
         </List>
 
         <View
+          ref={(ref) => composerRef.set(ref)}
           testID="chat-composer"
           ios={{
             scrollEdgeElement: transcriptRef()

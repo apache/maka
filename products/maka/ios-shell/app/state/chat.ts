@@ -70,6 +70,7 @@ import {
   type RoomAction,
   type RoomState,
 } from './sessions';
+import { roomVisitPlan } from './roomVisit';
 import { roomAddress, roomReply, type RoomReply } from './roomDraft';
 import {
   loadModelCatalog,
@@ -1106,6 +1107,7 @@ export function createConversationController(
   // Never hide a Room post. The bridge supplies our exact ID before confirming
   // the mutation; handoff can then use identity even before the final receipt.
   type RoomPage = Extract<AgentHistoryPage, { kind: 'room' }>['page'];
+  let roomTailLength = 0;
   const roomWindow = signal<{ anchor: string; page: RoomPage } | null>(null);
   const visibleRoomMessages = computed(() => roomWindow()?.page.items ?? roomMessages() ?? []);
   const roomState = signal<RoomState | null>(null);
@@ -1455,6 +1457,7 @@ export function createConversationController(
         batch(() => {
           isRoom.set(true);
           const { items: tail, before, through } = page.page;
+          roomTailLength = tail.length;
           const existing = roomMessages() ?? [];
           // Room sequences need not be consecutive. A shared message proves overlap.
           const overlaps = tail.length > 0 && existing.some((item) => item.id === tail[0].id);
@@ -1661,6 +1664,61 @@ export function createConversationController(
     })();
     observeFlight = flight;
     return flight.promise;
+  };
+
+  const beginRoomVisit = async (generation: number, mayPlace: () => boolean) => {
+    const snapshot = await loadObserve(false);
+    if (!snapshot || !isCurrent(generation)) return;
+    await historyFlight;
+    if (!isCurrent(generation) || historyFence()?.generation !== generation) return;
+    const { session } = snapshot;
+    // Only inspect the current page, even if the user paged back during observation.
+    const window = roomWindow();
+    const messages = roomMessages();
+    if (!messages) return;
+    const rows = window?.page.items ?? messages.slice(messages.length - roomTailLength);
+    const startLoaded = window
+      ? window.page.before == null
+      : earlierHistory() === null && messages.length === roomTailLength;
+    const plan = roomVisitPlan(session, rows, startLoaded, !window && mayPlace());
+    if (plan.kind !== 'fetch') return plan;
+    const anchor = session.lastReadMessageId!;
+    const page = await around(anchor);
+    if (!isCurrent(generation) || !mayPlace()) return { kind: 'none' } as const;
+    const found = roomVisitPlan(session, page.items, false, true);
+    if (found.kind !== 'place') return { kind: 'none' } as const;
+    roomWindow.set({ anchor, page });
+    return found;
+  };
+
+  let attemptedRead: { generation: number; sequence: number } | undefined;
+  const markRoomRead = async (generation: number, messageId: string) => {
+    const tail = roomMessages()?.at(-1);
+    const session = observation()?.session;
+    if (
+      !active() ||
+      !isCurrent(generation) ||
+      historyFence()?.generation !== generation ||
+      roomWindow() ||
+      tail?.id !== messageId ||
+      !session ||
+      session.lastReadMessageId === messageId ||
+      (session.tailMessageId === messageId && !session.hasUnread) ||
+      (attemptedRead?.generation === generation && attemptedRead.sequence >= tail.sequence)
+    )
+      return;
+    attemptedRead = { generation, sequence: tail.sequence };
+    try {
+      const result = await hostMutate<AgentOutput<'markRead'>>(
+        'agent',
+        'markRead',
+        { sessionId, messageId },
+        { rootId, generation },
+      );
+      if (result.kind === 'rejected') throw new Error(result.reason);
+    } catch (cause) {
+      if (isCurrent(generation)) console.warn('Room read position not confirmed', cause);
+    }
   };
 
   const syncIdleTail = (snapshot: AgentObservation) => {
@@ -2986,6 +3044,8 @@ export function createConversationController(
     replyTo,
     roomWindow,
     jumping,
+    beginRoomVisit,
+    markRoomRead,
     openRoomWindow,
     leaveRoomWindow,
     historyLoaded: () => chunks() !== null || roomMessages() !== null,
