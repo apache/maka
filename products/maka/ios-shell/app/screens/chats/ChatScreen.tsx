@@ -1214,12 +1214,16 @@ export function ChatScreen(
   const queueEditor = signal<QueueEdit | null>(null);
   const hasQueueDock = () => !!(ctrl.queuedMessages().length || queueEditor() || ctrl.queueError());
   const hasDeliveryDock = () => !!(ctrl.pendingSends().length || ctrl.steeringMessages().length);
+  const composerInputHeight = () => Math.max(30, type.body.lineHeight * fontScale() + 8);
+  // Three lines on a short screen leave the attachment strip and the last reply visible.
+  const inputLimit = () => Math.max(composerInputHeight(), availableHeight() < 320 ? 72 : 116);
   // Leave room for the input at full height, context and at least two lines of transcript.
   // On short pages the secondary controls move into a menu, not on top of the reader.
   const compact = computed(
     () =>
       availableHeight() <
-      228 +
+      inputLimit() +
+        112 +
         (attachmentCount() ? attachmentStripReserve() : 0) +
         (hasReferences() ? (canAskFromTray() ? 148 : 104) : 0) +
         // Reserve the expanded dock too, so opening it cannot change the mode.
@@ -1933,6 +1937,7 @@ export function ChatScreen(
     // The keyboard frame already covers the home indicator; the page's safe area doesn't change.
     const bottomInset = () => keyboardHeight() || insets().bottom;
 
+    const showContext = () => !compact() && !keyboardHeight();
     const pageHeight = signal(windowSize().height);
     effect(() => availableHeight.set(pageHeight() - insets().top - bottomInset()));
     const left = () => Math.max(spacing.pageX, insets().left);
@@ -1953,7 +1958,6 @@ export function ChatScreen(
         composerSheet.set('pending');
     });
     const bottomGap = () => (compact() ? 6 : 8);
-    const composerInputHeight = () => Math.max(30, type.body.lineHeight * fontScale() + 8);
     const composerMinHeight = () => Math.max(48, composerInputHeight() + 12);
     const composerHeight = () => {
       const measured = composerLayout();
@@ -2541,7 +2545,7 @@ export function ChatScreen(
           )}
         </List>
 
-        <If when={!compact()}>
+        <If when={showContext()}>
           <View
             style={{
               position: 'absolute',
@@ -2700,11 +2704,11 @@ export function ChatScreen(
                 {(current) => <DictationStatus recording={current()} />}
               </If>
               <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 6 }}>
-                <If when={compact()}>
+                <If when={!showContext()}>
                   <View
                     accessible
                     accessibilityLabel={hostStatusText(rootId)}
-                    style={{ position: 'absolute', left: -12, alignSelf: 'center' }}
+                    style={{ position: 'absolute', left: -12, bottom: 14 }}
                   >
                     <StatusDot kind={hostStatusKind(rootId)} size={7} />
                   </View>
@@ -2741,9 +2745,7 @@ export function ChatScreen(
                     flex: 1,
                     minWidth: 0,
                     alignSelf: 'center',
-                    maxHeight: compact()
-                      ? composerInputHeight()
-                      : Math.max(116, composerInputHeight()),
+                    maxHeight: compact() ? composerInputHeight() : inputLimit(),
                   }}
                 />
                 <If when={composerMenu().length > 0} else={primaryButton()}>
