@@ -219,14 +219,19 @@ const scopedCatalog = computed(() => {
 
 export const scopedCatalogPartial = () => scopedCatalog().partial;
 
-export const filteredSessions = computed<ScopedSession[]>(() => {
-  const q = searchQuery().trim().toLowerCase();
+export const catalogSessions = computed(() => {
   const archived = showArchived();
   const bots = botsByHost();
-  return scopedCatalog().rows.filter((item) => {
-    if (bots[item.rootId]?.sessionId === item.session.id) return false;
-    if (Boolean(item.session.archived) !== archived) return false;
-    if (!q) return true;
+  return scopedCatalog().rows.filter(
+    ({ rootId, session }) =>
+      bots[rootId]?.sessionId !== session.id && Boolean(session.archived) === archived,
+  );
+});
+
+export const filteredSessions = computed(() => {
+  const q = searchQuery().trim().toLowerCase();
+  if (!q) return catalogSessions();
+  return catalogSessions().filter((item) => {
     const hay = [item.session.title, item.session.workspace?.path ?? '', item.hostName]
       .join(' ')
       .toLowerCase();

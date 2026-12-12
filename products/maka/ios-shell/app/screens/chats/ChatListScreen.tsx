@@ -98,6 +98,8 @@ import {
 import { HostListNotices } from '../../ui/HostListNotices';
 import { ListSkeleton } from '../../ui/Skeleton';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
+import { createChatProjects } from '../../state/chatProjects';
+import { ProjectFilter } from './ProjectFilter';
 import { NewChatSheet } from './NewChatSheet';
 
 const catalogEdge = 160;
@@ -129,7 +131,7 @@ function SessionRow(props: {
 }) {
   const s = () => props.item.session;
   const workerRunning = () => s().activity === 'idle' && s().hasActiveChildren;
-  const workspaceName = () => s().workspace?.path?.split('/').filter(Boolean).pop() || '';
+  const workspaceName = () => s().workspace?.path?.split(/[\\/]/).filter(Boolean).pop() || '';
   const showComputer = () => savedHosts().length > 1 && selectedScopeRootId() === null;
   const attribution = () =>
     [showComputer() ? props.item.hostName : '', workspaceName()].filter(Boolean).join(' · ');
@@ -336,12 +338,14 @@ export function ChatListScreen(props: {
   const renamingBusy = signal(false);
 
   const category = signal(0);
+  const projects = createChatProjects();
   const listScope = computed(() =>
     JSON.stringify([
       selectedScopeRootId(),
       showingArchivedSessions(),
       sessionSearchQuery(),
       category(),
+      projects.selectionKey(),
     ]),
   );
   const pagingScope = computed(() =>
@@ -369,11 +373,22 @@ export function ChatListScreen(props: {
   const viewportHeight = signal(0);
   const catalogEnd = signal(0);
   const bottomPadding = () => insets().bottom + spacing.tabBarClearance;
-  const hasRooms = () => filteredSessions().some((item) => item.session.kind === 'room');
-  const inCategory = (items: ScopedSession[]) =>
-    !hasRooms() || category() === 0
-      ? items
-      : items.filter((item) => item.session.kind === (category() === 2 ? 'room' : 'agent'));
+  const hasRooms = computed(
+    () => !projects.selected() && filteredSessions().some((item) => item.session.kind === 'room'),
+  );
+  const inCategory = (read: () => ScopedSession[]) =>
+    computed(() => {
+      const items = read();
+      const project = projects.selected();
+      if (project) return items.filter((item) => project.sessions.has(item.session));
+      if (!hasRooms() || category() === 0) return items;
+      const kind = category() === 2 ? 'room' : 'agent';
+      return items.filter((item) => item.session.kind === kind);
+    });
+  const attention = inCategory(needsAttentionSessions);
+  const working = inCategory(workingSessions);
+  const pinned = inCategory(pinnedSessions);
+  const recent = inCategory(recentSessions);
   const canCompose = () =>
     connectedHosts().some(
       (c) =>
@@ -399,10 +414,7 @@ export function ChatListScreen(props: {
   ];
 
   const hasAnySessions = () =>
-    inCategory(needsAttentionSessions()).length > 0 ||
-    inCategory(workingSessions()).length > 0 ||
-    inCategory(pinnedSessions()).length > 0 ||
-    inCategory(recentSessions()).length > 0;
+    attention().length > 0 || working().length > 0 || pinned().length > 0 || recent().length > 0;
 
   const initialLoading = () => {
     const load = scopedSessionLoad();
@@ -489,6 +501,14 @@ export function ChatListScreen(props: {
       headerBackgroundOnScroll
       headerShadowVisible={false}
       ios={{
+        headerLeftItems: [
+          {
+            key: 'chat-projects',
+            symbol: projects.selected() ? 'folder.fill' : 'folder',
+            title: tr('Projects'),
+            onPress: () => projects.open.set(true),
+          },
+        ],
         headerRightItems: [
           {
             key: 'compose',
@@ -594,6 +614,8 @@ export function ChatListScreen(props: {
             onChange={setSessionSearchQuery}
           />
 
+          <ProjectFilter projects={projects} />
+
           <If when={savedHosts().length > 1}>
             <ScopePills
               items={scopeItems()}
@@ -604,6 +626,7 @@ export function ChatListScreen(props: {
 
           <If
             when={
+              !projects.selected() &&
               !showingArchivedSessions() &&
               scopedBots().length > 0 &&
               (!hasRooms() || category() !== 2)
@@ -800,25 +823,25 @@ export function ChatListScreen(props: {
 
           <SessionSection
             title={tr('Needs Attention')}
-            items={inCategory(needsAttentionSessions())}
+            items={attention()}
             onOpen={openRow}
             onRequestRename={openRename}
           />
           <SessionSection
             title={tr('Running')}
-            items={inCategory(workingSessions())}
+            items={working()}
             onOpen={openRow}
             onRequestRename={openRename}
           />
           <SessionSection
             title={tr('Pinned')}
-            items={inCategory(pinnedSessions())}
+            items={pinned()}
             onOpen={openRow}
             onRequestRename={openRename}
           />
           <SessionSection
             title={showingArchivedSessions() ? tr('Archived') : tr('Recent')}
-            items={inCategory(recentSessions())}
+            items={recent()}
             onOpen={openRow}
             onRequestRename={openRename}
           />
@@ -842,26 +865,34 @@ export function ChatListScreen(props: {
               <EmptyState
                 icon="chat"
                 title={
-                  sessionSearchQuery().trim()
+                  sessionSearchQuery().trim() || projects.selected()
                     ? hasMoreSessions()
                       ? tr('No matches in loaded chats')
                       : tr('No matching chats')
                     : tr('No conversations yet')
                 }
                 subtitle={
-                  sessionSearchQuery().trim()
-                    ? tr('Try a different search term or switch the computer filter.')
-                    : tr(
-                        'Start a conversation on any connected computer and it will appear here automatically.',
-                      )
+                  projects.selected()
+                    ? undefined
+                    : sessionSearchQuery().trim()
+                      ? tr('Try a different search term or switch the computer filter.')
+                      : tr(
+                          'Start a conversation on any connected computer and it will appear here automatically.',
+                        )
                 }
                 actionTitle={
-                  !sessionSearchQuery().trim() && canCompose() ? tr('New Chat') : undefined
+                  projects.selected()
+                    ? tr('Clear project filter')
+                    : !sessionSearchQuery().trim() && canCompose()
+                      ? tr('New Chat')
+                      : undefined
                 }
                 onAction={
-                  !sessionSearchQuery().trim() && canCompose()
-                    ? () => newChatOpen.set(true)
-                    : undefined
+                  projects.selected()
+                    ? () => projects.choose(null)
+                    : !sessionSearchQuery().trim() && canCompose()
+                      ? () => newChatOpen.set(true)
+                      : undefined
                 }
               />
             </View>
@@ -884,7 +915,8 @@ export function ChatListScreen(props: {
           <If
             when={
               canLoadMoreSessions() &&
-              (!hasAnySessions() ||
+              (projects.selected() !== null ||
+                !hasAnySessions() ||
                 (viewportHeight() > 0 && catalogEnd() + bottomPadding() <= viewportHeight() + 1))
             }
           >

@@ -772,5 +772,8 @@
   "Could not load skills.": "無法載入技能。",
   "No skills match this search.": "沒有符合搜尋條件的技能。",
   "Selected": "已選",
-  "Failed": "失敗"
+  "Failed": "失敗",
+  "All projects": "所有專案",
+  "Clear project filter": "清除專案篩選",
+  "No projects in loaded chats": "已載入的聊天中沒有專案"
 }

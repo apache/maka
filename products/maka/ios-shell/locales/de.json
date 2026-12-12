@@ -772,5 +772,8 @@
   "Could not load skills.": "Fähigkeiten konnten nicht geladen werden.",
   "No skills match this search.": "Keine Fähigkeiten entsprechen dieser Suche.",
   "Selected": "Ausgewählt",
-  "Failed": "Fehlgeschlagen"
+  "Failed": "Fehlgeschlagen",
+  "All projects": "Alle Projekte",
+  "Clear project filter": "Projektfilter entfernen",
+  "No projects in loaded chats": "Keine Projekte in den geladenen Chats"
 }
