@@ -364,3 +364,87 @@ test('appUpdater shares one globalThis singleton across independent bundles', as
     else globalThis.__makaAppUpdaterTestNsh = previousNsh;
   }
 });
+
+test('whatsNew snapshot tracks dismissWhatsNew and loadReleaseNotes via updater bridge', async () => {
+  const calls = [];
+  let serverState = makeSnapshot({
+    currentVersion: '0.4.0',
+    whatsNew: {
+      currentVersion: '0.4.0',
+      previousVersion: '0.3.0',
+      shouldPresent: true,
+      notes: null,
+      releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0',
+    },
+  });
+
+  const updater = createAppUpdaterWithSignal(
+    {
+      call: async (method) => {
+        calls.push(method);
+        if (method === 'updater.state') return serverState;
+        if (method === 'updater.loadReleaseNotes') {
+          serverState = {
+            ...serverState,
+            whatsNew: {
+              ...serverState.whatsNew,
+              notes: '## Highlights\n- Channels support',
+            },
+          };
+          return serverState;
+        }
+        if (method === 'updater.dismissWhatsNew') {
+          serverState = {
+            ...serverState,
+            whatsNew: {
+              ...serverState.whatsNew,
+              shouldPresent: false,
+            },
+          };
+          return serverState;
+        }
+        return null;
+      },
+      on: () => () => {},
+      openUrl: async () => {},
+    },
+    true,
+    makeSignal,
+  );
+
+  const off = updater.init();
+  await Promise.resolve();
+  assert.equal(updater.whatsNew()?.shouldPresent, true);
+  assert.equal(updater.whatsNew()?.notes, null);
+
+  await updater.loadReleaseNotes();
+  assert.equal(updater.whatsNew()?.notes, '## Highlights\n- Channels support');
+
+  await updater.dismissWhatsNew();
+  assert.equal(updater.whatsNew()?.shouldPresent, false);
+  assert.deepEqual(calls, ['updater.state', 'updater.loadReleaseNotes', 'updater.dismissWhatsNew']);
+  off();
+
+  const devUpdater = createAppUpdaterWithSignal(
+    {
+      call: async () =>
+        makeSnapshot({
+          channel: 'dev',
+          whatsNew: {
+            currentVersion: '0.3.0',
+            shouldPresent: true,
+            notes: 'Ignored in dev',
+            releaseUrl: 'https://github.com/apache/maka/releases',
+          },
+        }),
+      on: () => () => {},
+      openUrl: async () => {},
+    },
+    true,
+    makeSignal,
+  );
+  const offDev = devUpdater.init();
+  await Promise.resolve();
+  assert.equal(devUpdater.whatsNew(), null);
+  offDev();
+});

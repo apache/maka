@@ -55,6 +55,14 @@ export type ScheduledCountdown = {
   endsAtMs: number;
 };
 
+export type WhatsNewSnapshot = {
+  currentVersion: string;
+  previousVersion?: string | null;
+  shouldPresent: boolean;
+  notes?: string | null;
+  releaseUrl: string;
+};
+
 export type UpdaterSnapshot = {
   channel: UpdateChannel;
   currentVersion: string;
@@ -65,6 +73,7 @@ export type UpdaterSnapshot = {
   error?: string | null;
   preferences?: UpdaterPreferences;
   countdown?: ScheduledCountdown | null;
+  whatsNew?: WhatsNewSnapshot | null;
 };
 
 export const DEFAULT_SCHEDULED_RESTART_TIME = '04:00';
@@ -159,11 +168,33 @@ export function isUpdaterSnapshot(value: unknown): value is UpdaterSnapshot {
   );
 }
 
+export function normalizeWhatsNew(value: unknown, currentVersion: string): WhatsNewSnapshot | null {
+  if (!value || typeof value !== 'object') return null;
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.shouldPresent !== 'boolean' || typeof raw.releaseUrl !== 'string') {
+    return null;
+  }
+  return {
+    currentVersion:
+      typeof raw.currentVersion === 'string' && raw.currentVersion.trim()
+        ? raw.currentVersion
+        : currentVersion,
+    previousVersion:
+      typeof raw.previousVersion === 'string' && raw.previousVersion.trim()
+        ? raw.previousVersion
+        : null,
+    shouldPresent: raw.shouldPresent,
+    notes: typeof raw.notes === 'string' && raw.notes.trim() ? raw.notes : null,
+    releaseUrl: raw.releaseUrl,
+  };
+}
+
 export function normalizeSnapshot(value: UpdaterSnapshot): UpdaterSnapshot {
   return {
     ...value,
     preferences: normalizePreferences(value.preferences),
     countdown: isScheduledCountdown(value.countdown) ? value.countdown : null,
+    whatsNew: normalizeWhatsNew(value.whatsNew, value.currentVersion),
   };
 }
 
@@ -171,6 +202,8 @@ export function sameSnapshot(a: UpdaterSnapshot | null, b: UpdaterSnapshot): boo
   if (a === null) return false;
   const ap = normalizePreferences(a.preferences);
   const bp = normalizePreferences(b.preferences);
+  const aw = a.whatsNew ?? null;
+  const bw = b.whatsNew ?? null;
   return (
     a.channel === b.channel &&
     a.currentVersion === b.currentVersion &&
@@ -178,6 +211,7 @@ export function sameSnapshot(a: UpdaterSnapshot | null, b: UpdaterSnapshot): boo
     a.status === b.status &&
     (a.error ?? null) === (b.error ?? null) &&
     (a.available?.version ?? null) === (b.available?.version ?? null) &&
+    (a.available?.notes ?? null) === (b.available?.notes ?? null) &&
     (a.available?.url ?? null) === (b.available?.url ?? null) &&
     (a.available?.size ?? null) === (b.available?.size ?? null) &&
     (a.progress?.received ?? null) === (b.progress?.received ?? null) &&
@@ -186,7 +220,12 @@ export function sameSnapshot(a: UpdaterSnapshot | null, b: UpdaterSnapshot): boo
     ap.scheduledRestartEnabled === bp.scheduledRestartEnabled &&
     ap.scheduledRestartTime === bp.scheduledRestartTime &&
     (a.countdown?.version ?? null) === (b.countdown?.version ?? null) &&
-    (a.countdown?.endsAtMs ?? null) === (b.countdown?.endsAtMs ?? null)
+    (a.countdown?.endsAtMs ?? null) === (b.countdown?.endsAtMs ?? null) &&
+    (aw?.currentVersion ?? null) === (bw?.currentVersion ?? null) &&
+    (aw?.previousVersion ?? null) === (bw?.previousVersion ?? null) &&
+    (aw?.shouldPresent ?? null) === (bw?.shouldPresent ?? null) &&
+    (aw?.notes ?? null) === (bw?.notes ?? null) &&
+    (aw?.releaseUrl ?? null) === (bw?.releaseUrl ?? null)
   );
 }
 
@@ -325,6 +364,35 @@ export function createAppUpdaterWithSignal(
     }
   };
 
+  const dismissWhatsNew = async () => {
+    const current = snapshot();
+    if (current?.whatsNew?.shouldPresent) {
+      snapshot.set({
+        ...current,
+        whatsNew: {
+          ...current.whatsNew,
+          shouldPresent: false,
+        },
+      });
+    }
+    if (!supported) return;
+    try {
+      apply(await bridge.call('updater.dismissWhatsNew'));
+    } catch {
+      // Keep local dismissal active so an offline or transient RPC failure does not re-nag.
+    }
+  };
+
+  const loadReleaseNotes = async () => {
+    if (!supported) return snapshot()?.whatsNew ?? null;
+    try {
+      apply(await bridge.call('updater.loadReleaseNotes'));
+    } catch {
+      // Callers fall back to structured summary and the GitHub Releases link.
+    }
+    return snapshot()?.whatsNew ?? null;
+  };
+
   const openDownload = async () => {
     const url = snapshot()?.available?.url;
     if (!url) return;
@@ -346,6 +414,12 @@ export function createAppUpdaterWithSignal(
     return current.countdown ?? null;
   };
 
+  const whatsNew = () => {
+    const current = snapshot();
+    if (!current || current.channel === 'dev') return null;
+    return current.whatsNew ?? null;
+  };
+
   const isInstalling = () => snapshot()?.status === 'installing';
 
   const progressPercent = () => {
@@ -360,6 +434,7 @@ export function createAppUpdaterWithSignal(
     preferences,
     preferencesError,
     countdown,
+    whatsNew,
     init,
     check,
     refreshReady,
@@ -367,6 +442,8 @@ export function createAppUpdaterWithSignal(
     installAndRestart,
     setPreferences,
     cancelScheduledRestart,
+    dismissWhatsNew,
+    loadReleaseNotes,
     openDownload,
     sidebarVisible,
     isInstalling,
