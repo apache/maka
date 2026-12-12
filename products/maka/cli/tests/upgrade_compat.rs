@@ -5337,6 +5337,10 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             upgraded_migrations["configuration-rust.sqlite"].contains(&10),
             "cold startup must apply the channels migration (0010)",
         );
+        assert!(
+            upgraded_migrations["runtime-rust.sqlite"].contains(&97),
+            "cold startup must converge legacy archive retirements (0097)",
+        );
         {
             use maka_config::channels::{
                 Admission, BumpGeneration, CredentialAction, CredentialReadResult,

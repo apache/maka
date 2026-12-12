@@ -64,6 +64,9 @@ mod terminal_shell;
 #[path = "../bot_watch.rs"]
 mod bot_watch;
 
+#[path = "../retirement_recovery.rs"]
+mod retirement_recovery;
+
 #[cfg(unix)]
 #[path = "../codemode_reopen.rs"]
 mod codemode_reopen;
