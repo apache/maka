@@ -842,5 +842,14 @@
   "Send": "Invia",
   "Insert": "Inserisci",
   "Could not load prompt templates.": "Impossibile caricare i modelli di prompt.",
-  "Send template only": "Invia solo il modello"
+  "Send template only": "Invia solo il modello",
+  "Posted to Room. Not delivered to {name}: {reason}": "Messaggio pubblicato nella stanza. Non recapitato a {name}: {reason}",
+  "Delivery failed": "Esecuzione non riuscita",
+  "Delivery waiting": "Richiede attenzione",
+  "Reason hop limit": "Limite del ciclo di menzioni automatiche raggiunto — necessario intervento umano",
+  "Reason model unavailable": "Modello non disponibile",
+  "Reason reply tool unavailable": "La sessione di destinazione non può rispondere (SessionSend disattivato)",
+  "Reason room has no backend": "Impossibile menzionare un’altra Stanza",
+  "Reason session unavailable": "La sessione di destinazione è stata archiviata o rimossa",
+  "Reason turn stopped": "L’esecuzione di destinazione è stata interrotta"
 }

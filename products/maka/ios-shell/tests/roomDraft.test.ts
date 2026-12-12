@@ -20,7 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { formatInlineMention } from '../../workbench/app/roomMessage.ts';
-import { roomAddress, roomText } from '../app/state/roomDraft.ts';
+import { roomAddress, roomDeliveryNotices, roomText } from '../app/state/roomDraft.ts';
 
 test('a reply wakes its sender once alongside inline recipients, ignoring quotes and the Room itself', () => {
   const remote = 'maka://root/' + 'a'.repeat(64) + '/session/visitor';
@@ -42,4 +42,16 @@ test('a selected name with Markdown delimiters stays readable without changing i
   const text = 'First line\n' + formatInlineMention('one', 'A [B]') + '你好';
   assert.equal(roomText(text), 'First line\n@A [B] 你好');
   assert.deepEqual(roomAddress('room', text), { mentions: ['one'], replyTo: null });
+});
+
+test('a posted Room message reports only the rejected recipient alongside successful deliveries', () => {
+  const target = 'maka://root/' + 'a'.repeat(64) + '/session/reviewer';
+  const notices = roomDeliveryNotices([
+    { kind: 'silent', sessionId: 'editor', messageId: 'accepted' },
+    { kind: 'rejected', sessionId: target, reason: 'agent_model_unavailable' },
+    { kind: 'rejected', sessionId: 'author', reason: 'agent_room_self_mention' },
+  ]);
+  assert.deepEqual(notices, [
+    { kind: 'rejected', sessionId: target, reason: 'Reason model unavailable' },
+  ]);
 });

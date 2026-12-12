@@ -842,5 +842,14 @@
   "Send": "Send",
   "Insert": "Insert",
   "Could not load prompt templates.": "Could not load prompt templates.",
-  "Send template only": "Send template only"
+  "Send template only": "Send template only",
+  "Posted to Room. Not delivered to {name}: {reason}": "Posted to Room. Not delivered to {name}: {reason}",
+  "Delivery failed": "Run failed",
+  "Delivery waiting": "Needs attention",
+  "Reason hop limit": "Auto-mention loop limit reached — human input needed",
+  "Reason model unavailable": "Model unavailable",
+  "Reason reply tool unavailable": "Target session cannot post back (SessionSend disabled)",
+  "Reason room has no backend": "Cannot mention another Room",
+  "Reason session unavailable": "Target session was archived or removed",
+  "Reason turn stopped": "Target run was stopped"
 }

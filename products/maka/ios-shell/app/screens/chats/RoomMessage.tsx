@@ -28,7 +28,7 @@ import {
 import type { AgentRoomMessage } from '../../bridge';
 import { tr } from '../../locale';
 import { openChatLink, showToast } from '../../state/hostPool';
-import { roomReply, roomText, type RoomReply } from '../../state/roomDraft';
+import { roomDeliveryNotices, roomReply, roomText, type RoomReply } from '../../state/roomDraft';
 import type { RoomMember, RoomAction } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
 import { Button, Icon } from '../../ui';
@@ -231,7 +231,7 @@ export function PinnedBanner(props: {
 export function RoomTranscriptItem(props: {
   rootId: string;
   message: AgentRoomMessage;
-  member?: RoomMember;
+  members: ReadonlyMap<string, RoomMember>;
   pinned: boolean;
   disabled: boolean;
   reply?: RoomReply;
@@ -244,8 +244,23 @@ export function RoomTranscriptItem(props: {
   onToggle(): void;
 }) {
   const sender = () => roomAuthorSession(props.message);
-  const name = () =>
-    props.member ? memberName(props.member) : sender() ? tr('Unknown') : tr('You');
+  const recipient = (id: string) => {
+    const member = props.members.get(id);
+    return member ? memberName(member) : tr('Unknown');
+  };
+  const name = () => (sender() ? recipient(sender()!) : tr('You'));
+  const notices = computed(() => roomDeliveryNotices(props.message.deliveryStates));
+  const noticeLabel = (notice: ReturnType<typeof roomDeliveryNotices>[number]) => {
+    const name = recipient(notice.sessionId);
+    if (notice.kind === 'rejected')
+      return tr('Posted to Room. Not delivered to {name}: {reason}', {
+        name,
+        reason: tr(notice.reason),
+      });
+    return (
+      name + ' · ' + (notice.kind === 'waiting' ? tr('Delivery waiting') : tr('Delivery failed'))
+    );
+  };
   const mine = (emoji: string) =>
     !!props.message.reactions?.some(
       (r) => r.emoji === emoji && r.actors.some((a) => a.kind === 'human'),
@@ -325,7 +340,7 @@ export function RoomTranscriptItem(props: {
                 }}
               >
                 <Text style={{ ...type.caption, ...oneLine, color: token('glass-muted') }}>
-                  {props.member?.roleName ?? tr('Agent')}
+                  {props.members.get(sender()!)?.roleName ?? tr('Agent')}
                 </Text>
               </View>
             </If>
@@ -402,6 +417,20 @@ export function RoomTranscriptItem(props: {
             />
           </View>
         </View>
+        <Each of={notices()} key={(notice) => notice.sessionId}>
+          {(notice) => (
+            <Text
+              style={{
+                ...type.footnote,
+                maxWidth: sender() ? '100%' : '84%',
+                marginTop: 4,
+                color: token(notice().kind === 'waiting' ? 'warning-ink' : 'glass-destructive'),
+              }}
+            >
+              {noticeLabel(notice())}
+            </Text>
+          )}
+        </Each>
         <If when={props.message.reactions?.length}>
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
             <Each of={props.message.reactions ?? []} key={(r) => r.emoji}>

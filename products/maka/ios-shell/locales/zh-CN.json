@@ -842,5 +842,14 @@
   "Send": "发送",
   "Insert": "插入",
   "Could not load prompt templates.": "无法加载快捷提示词。",
-  "Send template only": "仅发送快捷提示词"
+  "Send template only": "仅发送快捷提示词",
+  "Posted to Room. Not delivered to {name}: {reason}": "已发到协作室，未送达 {name}：{reason}",
+  "Delivery failed": "运行失败",
+  "Delivery waiting": "等待确认",
+  "Reason hop limit": "已达自动互 @ 轮次上限，需人工介入",
+  "Reason model unavailable": "模型不可用",
+  "Reason reply tool unavailable": "目标会话未启用 SessionSend，无法回房发言",
+  "Reason room has no backend": "不能 @ 另一个房间",
+  "Reason session unavailable": "目标会话已归档或不存在",
+  "Reason turn stopped": "目标回合已停止"
 }

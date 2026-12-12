@@ -842,5 +842,14 @@
   "Send": "Enviar",
   "Insert": "Insertar",
   "Could not load prompt templates.": "No se pudieron cargar las plantillas de prompts.",
-  "Send template only": "Enviar solo la plantilla"
+  "Send template only": "Enviar solo la plantilla",
+  "Posted to Room. Not delivered to {name}: {reason}": "Publicado en la sala. No se entregó a {name}: {reason}",
+  "Delivery failed": "Error en la ejecución",
+  "Delivery waiting": "Requiere atención",
+  "Reason hop limit": "Se alcanzó el límite de menciones automáticas; se requiere intervención humana",
+  "Reason model unavailable": "Modelo no disponible",
+  "Reason reply tool unavailable": "La sesión de destino no puede responder (SessionSend desactivado)",
+  "Reason room has no backend": "No se puede mencionar otra sala",
+  "Reason session unavailable": "La sesión de destino fue archivada o eliminada",
+  "Reason turn stopped": "Se detuvo la ejecución de destino"
 }

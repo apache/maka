@@ -842,5 +842,14 @@
   "Send": "送信",
   "Insert": "挿入",
   "Could not load prompt templates.": "プロンプトテンプレートを読み込めませんでした。",
-  "Send template only": "テンプレートのみ送信"
+  "Send template only": "テンプレートのみ送信",
+  "Posted to Room. Not delivered to {name}: {reason}": "ルームに投稿しました。{name} には届きませんでした：{reason}",
+  "Delivery failed": "実行失敗",
+  "Delivery waiting": "対応が必要",
+  "Reason hop limit": "自動メンションの連鎖上限に達しました — 人間の入力が必要です",
+  "Reason model unavailable": "モデルを使用できません",
+  "Reason reply tool unavailable": "対象セッションは返信できません（SessionSend が無効）",
+  "Reason room has no backend": "別のルームはメンションできません",
+  "Reason session unavailable": "対象セッションはアーカイブまたは削除されました",
+  "Reason turn stopped": "対象の実行が停止されました"
 }

@@ -21,6 +21,7 @@ import {
   extractInlineMentionIds,
   formatRoomPreviewText,
   roomAuthorSession,
+  roomDeliveryReasonKey,
   roomInlineSegments,
 } from '../../../workbench/app/roomMessage.ts';
 import type { AgentRoomMessage } from '../bridge';
@@ -55,4 +56,23 @@ export function roomAddress(roomId: string, text: string, reply?: RoomReply) {
   if (reply?.sender) mentions.add(reply.sender);
   mentions.delete(roomId);
   return { mentions: [...mentions], replyTo: reply?.id ?? null };
+}
+
+// A post is already in the Room even when an individual recipient rejected it.
+export function roomDeliveryNotices(states: AgentRoomMessage['deliveryStates']) {
+  const notices = [];
+  for (const state of states ?? []) {
+    if (state.kind === 'waiting' || state.kind === 'failed') {
+      notices.push(state);
+    } else if (state.kind === 'rejected') {
+      const reason = roomDeliveryReasonKey(state.reason);
+      if (reason !== 'Reason self mention')
+        notices.push({
+          kind: state.kind,
+          sessionId: state.sessionId,
+          reason: reason ?? 'Rejected',
+        } as const);
+    }
+  }
+  return notices;
 }

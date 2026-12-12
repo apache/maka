@@ -842,5 +842,14 @@
   "Send": "Envoyer",
   "Insert": "Insérer",
   "Could not load prompt templates.": "Impossible de charger les modèles de prompts.",
-  "Send template only": "Envoyer uniquement le modèle"
+  "Send template only": "Envoyer uniquement le modèle",
+  "Posted to Room. Not delivered to {name}: {reason}": "Message publié dans le salon. Non remis à {name} : {reason}",
+  "Delivery failed": "Échec de l’exécution",
+  "Delivery waiting": "Requiert votre attention",
+  "Reason hop limit": "Limite de boucle de mentions automatiques atteinte — intervention humaine requise",
+  "Reason model unavailable": "Modèle indisponible",
+  "Reason reply tool unavailable": "La session cible ne peut pas répondre (SessionSend désactivé)",
+  "Reason room has no backend": "Impossible de mentionner un autre salon",
+  "Reason session unavailable": "La session cible a été archivée ou supprimée",
+  "Reason turn stopped": "L’exécution cible a été arrêtée"
 }

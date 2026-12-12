@@ -138,7 +138,6 @@ import {
 } from './AttachmentStrip';
 import {
   formatInlineMention,
-  roomAuthorSession,
   roomMemberId,
   roomMentionAt,
 } from '../../../../workbench/app/roomMessage';
@@ -2681,9 +2680,7 @@ export function ChatScreen(
                   <RoomTranscriptItem
                     rootId={rootId}
                     message={(row() as RoomTranscriptRow).message}
-                    member={members().get(
-                      roomAuthorSession((row() as RoomTranscriptRow).message) ?? '',
-                    )}
+                    members={members()}
                     pinned={
                       ctrl.roomState()
                         ? pinIds().has(row().key)

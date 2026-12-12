@@ -842,5 +842,14 @@
   "Send": "Senden",
   "Insert": "Einfügen",
   "Could not load prompt templates.": "Prompt-Vorlagen konnten nicht geladen werden.",
-  "Send template only": "Nur Vorlage senden"
+  "Send template only": "Nur Vorlage senden",
+  "Posted to Room. Not delivered to {name}: {reason}": "Im Raum gepostet. Nicht an {name} zugestellt: {reason}",
+  "Delivery failed": "Lauf fehlgeschlagen",
+  "Delivery waiting": "Aufmerksamkeit erforderlich",
+  "Reason hop limit": "Limit für automatische Erwähnungsschleifen erreicht — menschliche Eingabe erforderlich",
+  "Reason model unavailable": "Modell nicht verfügbar",
+  "Reason reply tool unavailable": "Zielsitzung kann nicht antworten (SessionSend deaktiviert)",
+  "Reason room has no backend": "Ein anderer Raum kann nicht erwähnt werden",
+  "Reason session unavailable": "Zielsitzung wurde archiviert oder entfernt",
+  "Reason turn stopped": "Ziellauf wurde gestoppt"
 }
