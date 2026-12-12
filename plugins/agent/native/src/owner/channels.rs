@@ -840,7 +840,12 @@ impl Owner {
                         )
                         .await;
                 }
-                if chunk.text.is_empty() {
+                let text = if chunk.text.trim().is_empty() {
+                    super::bot::preview_message(&chunk)
+                } else {
+                    chunk.text.clone()
+                };
+                if text.is_empty() {
                     self.configuration
                         .channel_inbox_advance(
                             deployment,
@@ -860,7 +865,7 @@ impl Owner {
                         account.generation,
                         pending.sequence,
                         chunk.sequence,
-                        chunk.text.clone(),
+                        text,
                     )
                     .await
                     .map_err(|error| error.to_string())?

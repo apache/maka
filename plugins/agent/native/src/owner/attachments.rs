@@ -134,6 +134,124 @@ impl Owner {
         self.session(target_session_id).await.map(|_| ())
     }
 
+    /// Validates and prepares zero-byte `CopyArtifact` projections for a Bot `SendUser`
+    /// message without mutating storage. Callers commit the returned copies only after
+    /// every message in the `SendUser` batch passes validation.
+    pub(super) async fn prepare_bot_outbox_attachments(
+        &self,
+        bot_session_id: &str,
+        ids: &[String],
+        call_digest: &str,
+        msg_index: usize,
+        at: u64,
+    ) -> Result<
+        (
+            Vec<crate::contract::BotAttachment>,
+            Vec<maka_agent_state::artifacts::CopyArtifact>,
+        ),
+        String,
+    > {
+        use sha2::{Digest as _, Sha256};
+        if ids.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let artifacts = self.durable.artifacts();
+        let target_scope = SessionScope {
+            owner: self.run_owner(),
+            session: bot_session_id.to_owned(),
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut delivered = Vec::with_capacity(ids.len());
+        let mut pending_copies = Vec::new();
+
+        for raw in ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("attachments must not contain empty references".into());
+            }
+            let (source_session, id_or_prefix) =
+                match parse_explicit_attachment_input(trimmed, bot_session_id)? {
+                    Some((src, id)) => {
+                        self.authorize_session_attachment_read(bot_session_id, &src)
+                            .await?;
+                        (src, id)
+                    }
+                    None => {
+                        if maka_agent_facts::interaction::entity_id(trimmed).is_err() {
+                            return Err(format!("invalid attachment reference: {trimmed}"));
+                        }
+                        (bot_session_id.to_owned(), trimmed.to_owned())
+                    }
+                };
+            let src_scope = SessionScope {
+                owner: self.run_owner(),
+                session: source_session.clone(),
+            };
+            let resolved = artifacts
+                .resolve(src_scope.clone(), id_or_prefix)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("attachment not found: {trimmed}"))?;
+            let source = artifacts
+                .reference_copy_source(src_scope, resolved.id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("attachment unavailable: {trimmed}"))?;
+            let (art_session, art_id, name, mime_type, size_bytes) = {
+                let art = &source.record().artifact;
+                let mime_type = art
+                    .mime_type
+                    .clone()
+                    .ok_or_else(|| format!("attachment lacks MIME type: {trimmed}"))?;
+                (
+                    art.session_id.clone(),
+                    art.id.clone(),
+                    art.name.clone(),
+                    mime_type,
+                    art.size_bytes,
+                )
+            };
+            if !seen.insert((art_session.clone(), art_id.clone())) {
+                return Err(format!("duplicate attachment reference: {trimmed}"));
+            }
+            let kind = AttachmentKind::from_metadata(&mime_type, &name);
+
+            let bot_artifact_id = if source.is_session_registration_in(bot_session_id) {
+                art_id
+            } else {
+                let mut hasher = Sha256::new();
+                hasher.update(b"bot_outbox_copy_v1\0");
+                hasher.update(call_digest.as_bytes());
+                hasher.update(b"\0");
+                hasher.update((msg_index as u64).to_be_bytes());
+                hasher.update(b"\0");
+                hasher.update(art_session.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(art_id.as_bytes());
+                let digest = hex::encode(hasher.finalize());
+                let copy_key = format!("bot_outbox_{}", &digest[..32]);
+                let copy = maka_agent_state::artifacts::CopyArtifact::new(
+                    source,
+                    target_scope.clone(),
+                    copy_key,
+                    at,
+                );
+                let id = copy.artifact().id.clone();
+                pending_copies.push(copy);
+                id
+            };
+
+            delivered.push(crate::contract::BotAttachment {
+                id: bot_artifact_id,
+                name,
+                mime_type,
+                bytes: size_bytes,
+                kind,
+            });
+        }
+        Ok((delivered, pending_copies))
+    }
+
     /// Resolves input attachments for local `SessionSend` and Room sends.
     ///
     /// Accepts raw artifact IDs (preferring an existing registration on `target_session`,

@@ -24,6 +24,7 @@ import { Image, inputAction, Scroll, signal, Text, View } from 'nsh';
 import type { JSX, ViewRef } from 'nsh';
 import type {
   AgentAttachmentImageRead,
+  AgentBotAttachment,
   AgentHistoryAttachment,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { ComposerAttachments } from '../../../../packages/plugin-sdk/src/composer-view.js';
@@ -509,6 +510,96 @@ export function HistoryAttachments(props: {
                 })()}
               >
                 <HistoryImage />
+              </If>
+            );
+          }}
+        </Each>
+      </View>
+    </Scroll>
+  );
+}
+
+export function ArtifactAttachments(props: {
+  sessionId: string;
+  attachments: readonly AgentBotAttachment[];
+  preview?(image: ImagePreview): void;
+  openAttachment?(attachment: AttachmentFilePreview): void;
+  userScroll(): void;
+}) {
+  const host = useHost();
+  return (
+    <Scroll
+      horizontal
+      onScrollIntent={props.userScroll}
+      accessibilityLabel={tr('Message attachments')}
+      style={{ flexShrink: 0 }}
+    >
+      <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 8 }}>
+        <Each of={[...props.attachments]} key={(attachment) => attachment.id}>
+          {(attachment) => {
+            const original = attachment();
+            const source: AgentAttachmentImageRead['source'] = {
+              kind: 'artifact',
+              id: original.id,
+            };
+            const ArtifactImage = () => {
+              const read = {
+                sessionId: props.sessionId,
+                offset: 0,
+                source,
+              };
+              return (
+                <ImageThumbnail
+                  compact
+                  source={{ kind: 'attachment-image', read }}
+                  uri={host.assetUri(immutableAsset('attachment-image', read))}
+                  label={tr('Open attachment {name}', { name: original.name })}
+                  tooltip={`${original.name}\n${size(original.bytes)} · ${original.kind}`}
+                  preview={(img) => props.preview?.(img)}
+                />
+              );
+            };
+            return (
+              <If
+                when={image(original.mimeType)}
+                else={(() => {
+                  const canPlay = playableMedia(original.mimeType, original.kind);
+                  return (
+                    <FileTile
+                      name={original.name}
+                      bytes={original.bytes}
+                      mimeType={original.mimeType}
+                      kind={original.kind}
+                      subtitle={`${size(original.bytes)} · ${original.kind}`}
+                      padRight={false}
+                      media={
+                        canPlay
+                          ? {
+                              kind: 'attachment',
+                              sessionId: props.sessionId,
+                              source,
+                              name: original.name,
+                              mimeType: original.mimeType,
+                              bytes: original.bytes,
+                            }
+                          : undefined
+                      }
+                      onOpen={
+                        !canPlay && props.openAttachment
+                          ? (restoreFocus) =>
+                              props.openAttachment!({
+                                sessionId: props.sessionId,
+                                source,
+                                name: original.name,
+                                restoreFocus,
+                              })
+                          : undefined
+                      }
+                    />
+                  );
+                })()}
+              >
+                <ArtifactImage />
               </If>
             );
           }}

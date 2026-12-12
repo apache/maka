@@ -267,6 +267,14 @@ export type AgentAutomaticMemoryOutput_MemoryResult =
   | {
       kind: 'invalid_state';
     };
+export type AgentBotOutboxOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
 export type AgentChangeMemoryInput_MemoryScope =
   | {
       kind: 'personal';
@@ -1402,6 +1410,14 @@ export type AgentLoadedHistoryCheckpointToolImageInput_HistoryRowAddress =
     };
 export type AgentLoadedHistoryCheckpointToolImageInput_FactId = string;
 export type AgentLoadedHistoryCheckpointToolImageInput_RunId = string;
+export type AgentMarkBotReadOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
 export type AgentMemoriesOutput_MemoryMode = 'auto_recall' | 'user_recall' | 'user_always';
 export type AgentMemoriesOutput_MemoryState = 'active' | 'suppressed';
 export type AgentMemoriesOutput_MemoryKind = 'unspecified' | 'fact' | 'preference' | 'instruction';
@@ -4068,6 +4084,14 @@ export type AgentSystemPermissionStatusOutput_ClosureReason =
 export type AgentSystemPermissionStatusOutput_SystemPermissionGrant =
   | 'accessibility'
   | 'screen_recording';
+export type AgentWatchBotOutboxOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
 /**
  * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
  */
@@ -8947,6 +8971,10 @@ export interface AgentBotOutboxOutput_AgentBotMessage {
   index: number;
   text: string;
   /**
+   * Optional attachments delivered alongside or instead of text.
+   */
+  attachments?: AgentBotOutboxOutput_AgentBotAttachment[];
+  /**
    * Milliseconds since the Unix epoch when the message was recorded.
    */
   at: number;
@@ -8955,6 +8983,17 @@ export interface AgentBotOutboxOutput_AgentBotMessage {
    * Turn's reply.
    */
   turnId?: string | null;
+}
+/**
+ * One attachment delivered by the Bot inside a `SendUser` message.
+ * Always owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).
+ */
+export interface AgentBotOutboxOutput_AgentBotAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: AgentBotOutboxOutput_AttachmentKind;
 }
 export interface AgentChangeMemoryInput_MemoryEvidenceReference {
   sessionId: string;
@@ -9906,6 +9945,10 @@ export interface AgentMarkBotReadOutput_AgentBotMessage {
   index: number;
   text: string;
   /**
+   * Optional attachments delivered alongside or instead of text.
+   */
+  attachments?: AgentMarkBotReadOutput_AgentBotAttachment[];
+  /**
    * Milliseconds since the Unix epoch when the message was recorded.
    */
   at: number;
@@ -9914,6 +9957,17 @@ export interface AgentMarkBotReadOutput_AgentBotMessage {
    * Turn's reply.
    */
   turnId?: string | null;
+}
+/**
+ * One attachment delivered by the Bot inside a `SendUser` message.
+ * Always owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).
+ */
+export interface AgentMarkBotReadOutput_AgentBotAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: AgentMarkBotReadOutput_AttachmentKind;
 }
 export interface AgentMemoriesOutput_MemoryRecord {
   assertion: number;
@@ -11141,6 +11195,10 @@ export interface AgentWatchBotOutboxOutput_AgentBotMessage {
   index: number;
   text: string;
   /**
+   * Optional attachments delivered alongside or instead of text.
+   */
+  attachments?: AgentWatchBotOutboxOutput_AgentBotAttachment[];
+  /**
    * Milliseconds since the Unix epoch when the message was recorded.
    */
   at: number;
@@ -11149,6 +11207,17 @@ export interface AgentWatchBotOutboxOutput_AgentBotMessage {
    * Turn's reply.
    */
   turnId?: string | null;
+}
+/**
+ * One attachment delivered by the Bot inside a `SendUser` message.
+ * Always owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).
+ */
+export interface AgentWatchBotOutboxOutput_AgentBotAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: AgentWatchBotOutboxOutput_AttachmentKind;
 }
 export interface AgentWatchRolesOutput_RoleSummary {
   slug: AgentWatchRolesOutput_RoleSlug;
