@@ -414,7 +414,11 @@ export function createAppUpdaterWithSignal(
     return current.countdown ?? null;
   };
 
-  const whatsNew = () => snapshot()?.whatsNew ?? null;
+  const whatsNew = () => {
+    const current = snapshot();
+    if (!current || current.channel === 'dev') return null;
+    return current.whatsNew ?? null;
+  };
 
   const isInstalling = () => snapshot()?.status === 'installing';
 

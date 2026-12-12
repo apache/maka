@@ -19,14 +19,13 @@
 
 import { mount, signal, Text, View } from 'nsh';
 import { createAppUpdater } from '../../app/appUpdater';
-import { Button } from '../../app/ui';
-import { createWhatsNewController } from '../../app/whatsNewState';
-import { WhatsNewOverlay } from '../../app/WhatsNew';
 import type { UpdaterSnapshot } from '../../app/appUpdaterCore';
+import { Button } from '../../app/ui';
+import { WhatsNewOverlay } from '../../app/WhatsNew';
+import { createWhatsNewController } from '../../app/whatsNewState';
 
 function Fixture() {
   const dismissedCount = signal(0);
-  const jumpedRoute = signal('');
   const currentSnapshot = signal<UpdaterSnapshot>({
     channel: 'release',
     currentVersion: '0.4.0',
@@ -36,11 +35,10 @@ function Fixture() {
       currentVersion: '0.4.0',
       previousVersion: '0.3.0',
       shouldPresent: true,
-      notes: '## Highlights\n- Improved Channels routing\n- Faster workspace startup',
-      releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0',
+      notes: '- Added PDF preview\n- Faster workspace startup',
+      releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0-incubating',
     },
   });
-  let pushState: ((payload: unknown) => void) | null = null;
 
   const updater = createAppUpdater(
     {
@@ -60,12 +58,7 @@ function Fixture() {
         if (method === 'updater.loadReleaseNotes') return currentSnapshot();
         return null;
       },
-      on: (_event, listener) => {
-        pushState = listener;
-        return () => {
-          pushState = null;
-        };
-      },
+      on: () => () => {},
       openUrl: async () => {},
     },
     true,
@@ -73,34 +66,13 @@ function Fixture() {
 
   const controller = createWhatsNewController({ updater, settleMs: 0 });
 
-  const switchToFreshInstall = () => {
-    const next: UpdaterSnapshot = {
-      ...currentSnapshot(),
-      whatsNew: {
-        currentVersion: '0.4.0',
-        previousVersion: null,
-        shouldPresent: false,
-        notes: '## Highlights\n- Fresh install release notes',
-        releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0',
-      },
-    };
-    currentSnapshot.set(next);
-    pushState?.(next);
-  };
-
   return (
     <View style={{ flex: 1, padding: 16, gap: 12 }}>
       <Text>{`dismissed:${dismissedCount()}`}</Text>
-      <Text>{`jumped:${jumpedRoute()}`}</Text>
-      <View style={{ flexDirection: 'row', gap: 8 }}>
-        <Button accessibilityLabel="Manual What's New" onPress={controller.openManual}>
-          <Text>Manual What&apos;s New</Text>
-        </Button>
-        <Button accessibilityLabel="Mode Fresh Install" onPress={switchToFreshInstall}>
-          <Text>Mode Fresh Install</Text>
-        </Button>
-      </View>
-      <WhatsNewOverlay controller={controller} openSettings={(page) => jumpedRoute.set(page)} />
+      <Button accessibilityLabel="Manual What's New" onPress={controller.openManual}>
+        <Text>Manual What&apos;s New</Text>
+      </Button>
+      <WhatsNewOverlay controller={controller} />
     </View>
   );
 }

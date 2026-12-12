@@ -4529,6 +4529,5 @@
   "See what changed in {version}.": "Посмотрите изменения в {version}.",
   "Loading release notes…": "Загрузка описания обновления…",
   "Full release notes": "Полное описание выпуска",
-  "Jump to settings": "Перейти к настройкам",
   "Updated to {version}. Open the full release notes on GitHub to view every change.": "Обновлено до {version}. Откройте полное описание выпуска на GitHub, чтобы увидеть все изменения."
 }

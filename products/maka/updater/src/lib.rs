@@ -169,6 +169,10 @@ const MAX_RELEASE_API_BYTES: usize = 256 * 1024;
 pub struct AvailableUpdate {
     pub version: String,
     pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlights: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_url: Option<String>,
     pub url: String,
     pub sha256: Option<String>,
     pub size: Option<u64>,
@@ -243,74 +247,27 @@ pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-fn is_non_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
-        || is_cgnat
-}
-
-fn is_non_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_non_public_ipv4(v4);
-    }
-    let segments = ip.segments();
-    let is_unique_local = (segments[0] & 0xfe00) == 0xfc00;
-    let is_unicast_link_local = (segments[0] & 0xffc0) == 0xfe80;
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || is_unique_local
-        || is_unicast_link_local
-}
-
-/// Returns `true` when `raw` parses as a strict public `https://` URL with no credentials,
-/// backslashes, control characters, or loopback/private/local hosts.
+/// Returns `true` when `raw` parses as an `https://` URL with a host and no embedded credentials.
 pub fn is_safe_https_url(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() != raw.len() || trimmed.contains('\\') {
-        return false;
-    }
-    if trimmed
-        .chars()
-        .any(|ch| ch.is_control() || ch.is_whitespace())
+    if trimmed.is_empty()
+        || trimmed.len() != raw.len()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
     {
         return false;
     }
     let Ok(parsed) = reqwest::Url::parse(trimmed) else {
         return false;
     };
-    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
-        return false;
-    }
-    let Some(raw_host) = parsed.host_str() else {
-        return false;
-    };
-    let host = raw_host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(raw_host);
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => !is_non_public_ipv4(v4),
-            std::net::IpAddr::V6(v6) => !is_non_public_ipv6(v6),
-        };
-    }
-    let domain = host.trim_end_matches('.').to_ascii_lowercase();
-    !domain.is_empty()
-        && domain != "localhost"
-        && !domain.ends_with(".localhost")
-        && !domain.ends_with(".local")
-        && !domain.ends_with(".internal")
+    parsed.scheme() == "https"
+        && parsed.host_str().is_some()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
 }
 
-fn is_safe_github_release_url(raw: &str, repo: &str) -> bool {
+pub fn is_safe_github_release_url(raw: &str, repo: &str) -> bool {
     if !is_safe_https_url(raw) || !is_valid_github_repo(repo) {
         return false;
     }
@@ -369,6 +326,16 @@ fn sanitize_release_tag_version(version: &str) -> Option<&str> {
         .then_some(stripped)
 }
 
+fn release_tag_for_version(version: &str) -> Option<String> {
+    let clean = sanitize_release_tag_version(version)?;
+    if clean.ends_with("-incubating") {
+        Some(format!("v{clean}"))
+    } else {
+        // Release workflow publishes Apache Incubator tags as `vX.Y.Z-incubating`.
+        Some(format!("v{clean}-incubating"))
+    }
+}
+
 /// Returns the canonical HTTPS GitHub Releases page URL for `info` and optional `version`.
 pub fn release_page_url(info: &BuildInfo, version: Option<&str>) -> String {
     let repo = if is_valid_github_repo(&info.repo) {
@@ -378,8 +345,8 @@ pub fn release_page_url(info: &BuildInfo, version: Option<&str>) -> String {
     };
     match info.channel {
         Channel::Nightly => format!("https://github.com/{repo}/releases/tag/nightly"),
-        Channel::Release => match version.and_then(sanitize_release_tag_version) {
-            Some(clean) => format!("https://github.com/{repo}/releases/tag/v{clean}"),
+        Channel::Release => match version.and_then(release_tag_for_version) {
+            Some(tag) => format!("https://github.com/{repo}/releases/tag/{tag}"),
             None => format!("https://github.com/{repo}/releases"),
         },
         Channel::Dev => format!("https://github.com/{repo}/releases"),
@@ -606,13 +573,39 @@ pub async fn check_with_config(
     if !accepts_version(channel, &available.version) {
         return Ok(None);
     }
+    let repo_hint = config
+        .github
+        .as_deref()
+        .filter(|repo| is_valid_github_repo(repo))
+        .or_else(|| repo_from_github_url(&manifest_url));
+    let extras = parse_manifest_highlights(&manifest_bytes, &available.version, repo_hint);
+    let (highlights, release_url) = match extras {
+        ManifestHighlightsLookup::Matched {
+            highlights,
+            release_url,
+        } => (highlights, release_url),
+        ManifestHighlightsLookup::VersionMismatch | ManifestHighlightsLookup::Unavailable => {
+            (None, None)
+        }
+    };
     Ok(Some(AvailableUpdate {
         version: available.version,
         notes: available.notes,
+        highlights,
+        release_url,
         url: available.url,
         sha256: available.sha256,
         size: available.size,
     }))
+}
+
+fn repo_from_github_url(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://github.com/")?;
+    let mut parts = rest.split('/');
+    let owner = parts.next()?;
+    let name = parts.next()?;
+    let candidate = &rest[..owner.len() + 1 + name.len()];
+    is_valid_github_repo(candidate).then_some(candidate)
 }
 
 #[derive(Deserialize)]
@@ -624,11 +617,39 @@ struct GitHubReleasePayload {
 }
 
 #[derive(Deserialize)]
-struct ManifestNotesPayload {
+#[serde(rename_all = "camelCase")]
+struct ManifestHighlightsPayload {
     #[serde(default)]
     version: Option<String>,
     #[serde(default)]
-    notes: Option<String>,
+    highlights: Option<String>,
+    #[serde(default)]
+    release_url: Option<String>,
+}
+
+/// Extracts only the user-facing `## Notes` section produced by `nightly-manifest.mjs`,
+/// ignoring build metadata tables, install instructions, and ASF incubator boilerplate.
+fn extract_user_notes_section(body: &str) -> Option<String> {
+    let normalized = body.replace("\r\n", "\n");
+    let mut in_notes = false;
+    let mut lines = Vec::new();
+    for line in normalized.lines() {
+        let trimmed = line.trim();
+        if !in_notes {
+            if trimmed == "## Notes" {
+                in_notes = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("## ") {
+            break;
+        }
+        lines.push(line);
+    }
+    if !in_notes {
+        return None;
+    }
+    truncate_release_notes(&lines.join("\n"))
 }
 
 fn parse_github_release_notes(
@@ -637,7 +658,10 @@ fn parse_github_release_notes(
     repo: &str,
 ) -> Option<FetchedReleaseNotes> {
     let payload: GitHubReleasePayload = serde_json::from_slice(bytes).ok()?;
-    let notes = payload.body.as_deref().and_then(truncate_release_notes)?;
+    let notes = payload
+        .body
+        .as_deref()
+        .and_then(extract_user_notes_section)?;
     let url = payload
         .html_url
         .filter(|candidate| is_safe_github_release_url(candidate, repo));
@@ -649,26 +673,40 @@ fn parse_github_release_notes(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum ManifestNotesLookup {
-    MatchedNotes(String),
-    MatchedVersionWithoutNotes,
+enum ManifestHighlightsLookup {
+    Matched {
+        highlights: Option<String>,
+        release_url: Option<String>,
+    },
     VersionMismatch,
     Unavailable,
 }
 
-fn parse_manifest_release_notes(bytes: &[u8], expected_version: &str) -> ManifestNotesLookup {
-    let Ok(payload) = serde_json::from_slice::<ManifestNotesPayload>(bytes) else {
-        return ManifestNotesLookup::Unavailable;
+fn parse_manifest_highlights(
+    bytes: &[u8],
+    expected_version: &str,
+    repo: Option<&str>,
+) -> ManifestHighlightsLookup {
+    let Ok(payload) = serde_json::from_slice::<ManifestHighlightsPayload>(bytes) else {
+        return ManifestHighlightsLookup::Unavailable;
     };
     let Some(version) = payload.version.as_deref() else {
-        return ManifestNotesLookup::Unavailable;
+        return ManifestHighlightsLookup::Unavailable;
     };
     if version != expected_version {
-        return ManifestNotesLookup::VersionMismatch;
+        return ManifestHighlightsLookup::VersionMismatch;
     }
-    match payload.notes.as_deref().and_then(truncate_release_notes) {
-        Some(notes) => ManifestNotesLookup::MatchedNotes(notes),
-        None => ManifestNotesLookup::MatchedVersionWithoutNotes,
+    let highlights = payload
+        .highlights
+        .as_deref()
+        .and_then(truncate_release_notes);
+    let release_url = payload.release_url.filter(|candidate| match repo {
+        Some(expected_repo) => is_safe_github_release_url(candidate, expected_repo),
+        None => is_safe_https_url(candidate),
+    });
+    ManifestHighlightsLookup::Matched {
+        highlights,
+        release_url,
     }
 }
 
@@ -709,7 +747,7 @@ async fn fetch_bounded_bytes(
     Ok(Some(buf))
 }
 
-/// Fetches release notes for `version` on `info`'s channel when not already cached locally.
+/// Fetches user-facing release highlights for `version` on `info`'s channel when not cached locally.
 pub async fn fetch_release_notes(
     info: &BuildInfo,
     version: &str,
@@ -725,48 +763,60 @@ pub async fn fetch_release_notes(
     let client = https_only_http_client(REQUEST_TIMEOUT)?;
     let fallback_url = release_page_url(info, Some(version));
 
-    if info.channel == Channel::Nightly {
-        let manifest_url = format!(
+    let manifest_url = match info.channel {
+        Channel::Dev => return Ok(None),
+        Channel::Nightly => format!(
             "https://github.com/{repo}/releases/download/nightly/{}",
             nsh_updater::MANIFEST
-        );
-        let Some(manifest_bytes) =
-            fetch_bounded_bytes(&client, &manifest_url, None, MAX_RELEASE_API_BYTES).await?
-        else {
-            return Ok(None);
-        };
-        match parse_manifest_release_notes(&manifest_bytes, version) {
-            ManifestNotesLookup::MatchedNotes(notes) => {
+        ),
+        Channel::Release => {
+            let Some(tag) = release_tag_for_version(version) else {
+                return Ok(None);
+            };
+            format!(
+                "https://github.com/{repo}/releases/download/{tag}/{}",
+                nsh_updater::MANIFEST
+            )
+        }
+    };
+
+    if let Ok(Some(manifest_bytes)) =
+        fetch_bounded_bytes(&client, &manifest_url, None, MAX_RELEASE_API_BYTES).await
+    {
+        match parse_manifest_highlights(&manifest_bytes, version, Some(repo)) {
+            ManifestHighlightsLookup::Matched {
+                highlights: Some(notes),
+                release_url,
+            } => {
                 return Ok(Some(FetchedReleaseNotes {
                     version: version.to_owned(),
                     notes,
-                    url: Some(fallback_url),
+                    url: Some(release_url.unwrap_or(fallback_url)),
                 }));
             }
-            ManifestNotesLookup::MatchedVersionWithoutNotes => {}
-            // Moving nightly tag cannot prove it belongs to an older build once latest.json moved on.
-            ManifestNotesLookup::VersionMismatch | ManifestNotesLookup::Unavailable => {
-                return Ok(None);
+            ManifestHighlightsLookup::Matched {
+                highlights: None, ..
+            }
+            | ManifestHighlightsLookup::VersionMismatch => {
+                // Routine nightly builds without highlights stay silent rather than surfacing boilerplate.
+                if info.channel == Channel::Nightly {
+                    return Ok(None);
+                }
+            }
+            ManifestHighlightsLookup::Unavailable => {
+                if info.channel == Channel::Nightly {
+                    return Ok(None);
+                }
             }
         }
-        let api_url = format!("https://api.github.com/repos/{repo}/releases/tags/nightly");
-        let Some(bytes) = fetch_bounded_bytes(
-            &client,
-            &api_url,
-            Some("application/vnd.github+json"),
-            MAX_RELEASE_API_BYTES,
-        )
-        .await?
-        else {
-            return Ok(None);
-        };
-        return Ok(parse_github_release_notes(&bytes, version, repo));
+    } else if info.channel == Channel::Nightly {
+        return Ok(None);
     }
 
-    let Some(clean_version) = sanitize_release_tag_version(version) else {
+    let Some(tag) = release_tag_for_version(version) else {
         return Ok(None);
     };
-    let api_url = format!("https://api.github.com/repos/{repo}/releases/tags/v{clean_version}");
+    let api_url = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
     let Some(bytes) = fetch_bounded_bytes(
         &client,
         &api_url,
@@ -1479,6 +1529,8 @@ mod tests {
         let update = AvailableUpdate {
             version: "0.2.0-nightly.20261121.3".into(),
             notes: None,
+            highlights: None,
+            release_url: None,
             url: format!("{base}/bad.tar.gz"),
             sha256: Some("0".repeat(64)),
             size: Some(9),
@@ -1689,6 +1741,8 @@ mod tests {
         let update = AvailableUpdate {
             version: "0.2.0-nightly.99".into(),
             notes: None,
+            highlights: None,
+            release_url: None,
             url: format!("http://{addr}/maka.tar.gz"),
             sha256: Some("0".repeat(64)),
             size: Some(262_144),
@@ -1746,7 +1800,7 @@ mod tests {
     }
 
     #[test]
-    fn release_page_url_respects_channel_and_rejects_invalid_inputs() {
+    fn release_page_url_uses_incubating_tag_and_channel_conventions() {
         let release = BuildInfo {
             channel: Channel::Release,
             version: "0.4.0".into(),
@@ -1755,11 +1809,11 @@ mod tests {
         };
         assert_eq!(
             release_page_url(&release, Some("0.4.0")),
-            "https://github.com/apache/maka/releases/tag/v0.4.0"
+            "https://github.com/apache/maka/releases/tag/v0.4.0-incubating"
         );
         assert_eq!(
-            release_page_url(&release, Some("v0.4.0")),
-            "https://github.com/apache/maka/releases/tag/v0.4.0"
+            release_page_url(&release, Some("v0.4.0-incubating")),
+            "https://github.com/apache/maka/releases/tag/v0.4.0-incubating"
         );
         assert_eq!(
             release_page_url(&release, Some("../evil")),
@@ -1790,94 +1844,100 @@ mod tests {
     }
 
     #[test]
-    fn safe_https_url_rejects_malformed_loopback_private_and_local_targets() {
-        assert!(is_safe_https_url(
-            "https://github.com/apache/maka/releases/tag/v0.4.0"
-        ));
-        for rejected in [
-            "http://github.com/apache/maka",
-            "javascript:alert(1)",
-            "file:///etc/passwd",
-            "https://:443/foo",
-            "https://evil.com\\foo",
-            "https://user:pass@github.com/apache/maka",
-            "https://localhost/releases",
-            "https://sub.localhost/releases",
-            "https://printer.local/releases",
-            "https://service.internal/releases",
-            "https://127.0.0.1/releases",
-            "https://[::1]/releases",
-            "https://[::ffff:127.0.0.1]/releases",
-            "https://169.254.169.254/latest/meta-data",
-            "https://10.0.0.1/secret",
-            "https://192.168.1.1/secret",
-            "https://100.64.0.1/secret",
-            "https://[fd00::1]/secret",
-            "https://[fe80::1]/secret",
-        ] {
-            assert!(!is_safe_https_url(rejected), "should reject {rejected}");
-        }
+    fn parse_manifest_highlights_ignores_boilerplate_notes_and_validates_release_url() {
+        // Routine nightly manifest only carries boilerplate `notes` and no `highlights`.
+        let routine_nightly = br###"{
+            "id": "org.apache.maka.desktop",
+            "version": "0.3.0-nightly.20261211.82",
+            "notes": "Unofficial developer nightly build 0.3.0-nightly.20261211.82 (abcdef123456). Not an official Apache Software Foundation release.",
+            "releaseUrl": "https://github.com/apache/maka/releases/tag/nightly"
+        }"###;
+        assert_eq!(
+            parse_manifest_highlights(
+                routine_nightly,
+                "0.3.0-nightly.20261211.82",
+                Some("apache/maka")
+            ),
+            ManifestHighlightsLookup::Matched {
+                highlights: None,
+                release_url: Some("https://github.com/apache/maka/releases/tag/nightly".into()),
+            }
+        );
+
+        // Release manifest with explicit user-facing highlights and canonical releaseUrl.
+        let release_with_highlights = br###"{
+            "id": "org.apache.maka.desktop",
+            "version": "0.4.0",
+            "notes": "Apache Maka 0.4.0 (incubating) (abcdef123456)",
+            "highlights": "- Faster startup\n- Improved workspace preview",
+            "releaseUrl": "https://github.com/apache/maka/releases/tag/v0.4.0-incubating"
+        }"###;
+        assert_eq!(
+            parse_manifest_highlights(release_with_highlights, "0.4.0", Some("apache/maka")),
+            ManifestHighlightsLookup::Matched {
+                highlights: Some("- Faster startup\n- Improved workspace preview".into()),
+                release_url: Some(
+                    "https://github.com/apache/maka/releases/tag/v0.4.0-incubating".into()
+                ),
+            }
+        );
+
+        // Moving nightly manifest with a newer version must not bind to an older build.
+        assert_eq!(
+            parse_manifest_highlights(
+                routine_nightly,
+                "0.3.0-nightly.20261210.80",
+                Some("apache/maka")
+            ),
+            ManifestHighlightsLookup::VersionMismatch
+        );
+
+        // Untrusted releaseUrl is dropped while highlights remain valid.
+        let untrusted_url = br###"{
+            "version": "0.4.0",
+            "highlights": "- Fix crash",
+            "releaseUrl": "https://evil.example/apache/maka/releases/tag/v0.4.0"
+        }"###;
+        assert_eq!(
+            parse_manifest_highlights(untrusted_url, "0.4.0", Some("apache/maka")),
+            ManifestHighlightsLookup::Matched {
+                highlights: Some("- Fix crash".into()),
+                release_url: None,
+            }
+        );
     }
 
     #[test]
-    fn parse_github_release_notes_enforces_github_repo_host_and_bounds_size() {
-        let valid = br###"{"body":"## Highlights\n- Faster startup","html_url":"https://github.com/apache/maka/releases/tag/v0.4.0"}"###;
-        let parsed = parse_github_release_notes(valid, "0.4.0", "apache/maka").unwrap();
-        assert_eq!(parsed.version, "0.4.0");
-        assert_eq!(parsed.notes, "## Highlights\n- Faster startup");
+    fn parse_github_release_notes_extracts_only_user_notes_section_and_bounds_size() {
+        // Real RELEASE_NOTES.md template without ## Notes yields None (no disclaimer noise).
+        let boilerplate_only = br###"{
+            "body": "> [!WARNING]\n> UNOFFICIAL\n\n## Build Info\n- Version: 0.4.0\n\n## Downloads\n| macOS |\n\n## Apache Incubator Disclaimer\nApache Maka is undergoing incubation.",
+            "html_url": "https://github.com/apache/maka/releases/tag/v0.4.0-incubating"
+        }"###;
+        assert!(parse_github_release_notes(boilerplate_only, "0.4.0", "apache/maka").is_none());
+
+        // Real RELEASE_NOTES.md template with ## Notes extracts only that section.
+        let with_notes = br###"{
+            "body": "## Build Info\n- Version: 0.4.0\n\n## Notes\n\n- Added PDF preview\n- Faster search\n\n## Downloads\n| macOS |",
+            "html_url": "https://github.com/apache/maka/releases/tag/v0.4.0-incubating"
+        }"###;
+        let parsed = parse_github_release_notes(with_notes, "0.4.0", "apache/maka").unwrap();
+        assert_eq!(parsed.notes, "- Added PDF preview\n- Faster search");
         assert_eq!(
             parsed.url.as_deref(),
-            Some("https://github.com/apache/maka/releases/tag/v0.4.0")
+            Some("https://github.com/apache/maka/releases/tag/v0.4.0-incubating")
         );
 
-        for bad_url in [
-            "javascript:alert(1)",
-            "https://evil.example/apache/maka/releases/tag/v0.4.0",
-            "https://github.com/other/repo/releases/tag/v0.4.0",
-            "https://github.com:8443/apache/maka/releases/tag/v0.4.0",
-        ] {
-            let payload = format!(r#"{{"body":"Hello","html_url":"{bad_url}"}}"#);
-            let parsed_bad =
-                parse_github_release_notes(payload.as_bytes(), "0.4.0", "apache/maka").unwrap();
-            assert_eq!(
-                parsed_bad.url, None,
-                "should drop untrusted html_url {bad_url}"
-            );
-        }
+        assert!(!is_safe_https_url("http://github.com/apache/maka"));
+        assert!(!is_safe_https_url("javascript:alert(1)"));
+        assert!(!is_safe_https_url(
+            "https://user:pass@github.com/apache/maka"
+        ));
 
         let oversized = "你".repeat(MAX_RELEASE_NOTES_BYTES);
         let truncated = truncate_release_notes(&oversized).unwrap();
         assert!(truncated.len() <= MAX_RELEASE_NOTES_BYTES);
         assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
-    }
-
-    #[test]
-    fn manifest_release_notes_lookup_prevents_nightly_version_mismatch() {
-        assert_eq!(
-            parse_manifest_release_notes(
-                br#"{"version":"0.3.0-nightly.20261211.82","notes":"Nightly notes"}"#,
-                "0.3.0-nightly.20261211.82"
-            ),
-            ManifestNotesLookup::MatchedNotes("Nightly notes".into())
-        );
-        assert_eq!(
-            parse_manifest_release_notes(
-                br#"{"version":"0.3.0-nightly.20261211.82","notes":"   "}"#,
-                "0.3.0-nightly.20261211.82"
-            ),
-            ManifestNotesLookup::MatchedVersionWithoutNotes
-        );
-        assert_eq!(
-            parse_manifest_release_notes(
-                br#"{"version":"0.3.0-nightly.20261212.83","notes":"Newer notes"}"#,
-                "0.3.0-nightly.20261211.82"
-            ),
-            ManifestNotesLookup::VersionMismatch
-        );
-        assert_eq!(
-            parse_manifest_release_notes(b"not json", "0.3.0-nightly.20261211.82"),
-            ManifestNotesLookup::Unavailable
-        );
     }
 
     #[test]

@@ -3423,7 +3423,7 @@ function App(
       </HostProvider>
       <Toaster />
       <UpdateCountdownBanner />
-      <WhatsNewOverlay openSettings={(page) => shell.openSettings(undefined, page)} />
+      <WhatsNewOverlay />
     </View>
   );
 }

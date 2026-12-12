@@ -424,4 +424,27 @@ test('whatsNew snapshot tracks dismissWhatsNew and loadReleaseNotes via updater 
   assert.equal(updater.whatsNew()?.shouldPresent, false);
   assert.deepEqual(calls, ['updater.state', 'updater.loadReleaseNotes', 'updater.dismissWhatsNew']);
   off();
+
+  const devUpdater = createAppUpdaterWithSignal(
+    {
+      call: async () =>
+        makeSnapshot({
+          channel: 'dev',
+          whatsNew: {
+            currentVersion: '0.3.0',
+            shouldPresent: true,
+            notes: 'Ignored in dev',
+            releaseUrl: 'https://github.com/apache/maka/releases',
+          },
+        }),
+      on: () => () => {},
+      openUrl: async () => {},
+    },
+    true,
+    makeSignal,
+  );
+  const offDev = devUpdater.init();
+  await Promise.resolve();
+  assert.equal(devUpdater.whatsNew(), null);
+  offDev();
 });

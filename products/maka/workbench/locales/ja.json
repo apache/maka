@@ -4529,6 +4529,5 @@
   "See what changed in {version}.": "{version} の変更点を確認します。",
   "Loading release notes…": "リリースノートを読み込み中…",
   "Full release notes": "すべてのリリースノート",
-  "Jump to settings": "関連する設定を開く",
   "Updated to {version}. Open the full release notes on GitHub to view every change.": "{version} に更新しました。すべての変更点は GitHub のリリースノートで確認できます。"
 }

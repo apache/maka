@@ -4529,6 +4529,5 @@
   "See what changed in {version}.": "查看 {version} 的更新內容。",
   "Loading release notes…": "正在載入更新說明…",
   "Full release notes": "完整更新日誌",
-  "Jump to settings": "前往相關設定",
   "Updated to {version}. Open the full release notes on GitHub to view every change.": "已更新至 {version}。可前往 GitHub 查看完整更新日誌。"
 }

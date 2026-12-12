@@ -75,6 +75,8 @@ fn sample_available(version: &str) -> AvailableUpdate {
     AvailableUpdate {
         version: version.to_owned(),
         notes: None,
+        highlights: None,
+        release_url: None,
         url: format!("https://example.invalid/maka-{version}.tar.gz"),
         sha256: None,
         size: Some(1024),
@@ -1125,63 +1127,111 @@ fn build_controller_with_notes_fetch(
 }
 
 #[tokio::test]
-async fn whats_new_lifecycle_covers_first_install_upgrade_precached_notes_dismiss_and_downgrade() {
+async fn whats_new_lifecycle_covers_first_install_upgrade_silent_nightly_and_dev_isolation() {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("client");
     std::fs::create_dir_all(&data_dir).unwrap();
 
     // Fresh install stays silent and seeds last_seen_version on disk.
     let v1 = build_controller_in(dir.path(), &data_dir, "0.3.0", Channel::Release);
-    let snap1 = v1.snapshot();
-    assert!(!snap1.whats_new.should_present);
-    assert_eq!(snap1.whats_new.previous_version, None);
-    assert_eq!(snap1.whats_new.current_version, "0.3.0");
+    let wn1 = v1.snapshot().whats_new.expect("release snapshot");
+    assert!(!wn1.should_present);
+    assert_eq!(wn1.previous_version, None);
+    assert_eq!(wn1.current_version, "0.3.0");
     assert_eq!(
-        snap1.whats_new.release_url,
-        "https://github.com/apache/maka/releases/tag/v0.3.0"
+        wn1.release_url,
+        "https://github.com/apache/maka/releases/tag/v0.3.0-incubating"
     );
     v1.seed_first_run_version().await.unwrap();
 
-    // Cache release notes for upcoming 0.4.0 before upgrade restart.
-    v1.cache_release_notes(
-        "0.4.0",
-        "## Highlights\n- Channels integration\n- Faster startup",
-        Some("https://github.com/apache/maka/releases/tag/v0.4.0"),
-    )
-    .await
-    .unwrap();
-
-    // Same-version restart remains silent.
-    let v1_again = build_controller_in(dir.path(), &data_dir, "0.3.0", Channel::Release);
-    assert!(!v1_again.snapshot().whats_new.should_present);
-
-    // Upgrade to 0.4.0 presents once with pre-cached notes available offline at 0ms.
-    let v2 = build_controller_in(dir.path(), &data_dir, "0.4.0", Channel::Release);
-    let snap2 = v2.snapshot();
-    assert!(snap2.whats_new.should_present);
-    assert_eq!(snap2.whats_new.previous_version.as_deref(), Some("0.3.0"));
+    // Upgrade without user-facing highlights stays silent and advances last_seen_version quietly.
+    let v1_patch = build_controller_in(dir.path(), &data_dir, "0.3.1", Channel::Release);
+    assert!(!v1_patch.snapshot().whats_new.unwrap().should_present);
+    v1_patch.seed_first_run_version().await.unwrap();
     assert_eq!(
-        snap2.whats_new.notes.as_deref(),
-        Some("## Highlights\n- Channels integration\n- Faster startup")
+        PreferencesStore::load(&data_dir).last_seen_version(),
+        Some("0.3.1")
+    );
+
+    // Cache user-facing highlights for upcoming 0.4.0 before upgrade restart.
+    v1_patch
+        .cache_release_notes(
+            "0.4.0",
+            "## Highlights\n- Faster startup\n- Improved workspace preview",
+            Some("https://github.com/apache/maka/releases/tag/v0.4.0-incubating"),
+        )
+        .await
+        .unwrap();
+
+    // Upgrade to 0.4.0 presents once with pre-cached highlights available offline at 0ms.
+    let v2 = build_controller_in(dir.path(), &data_dir, "0.4.0", Channel::Release);
+    let wn2 = v2.snapshot().whats_new.expect("upgraded release snapshot");
+    assert!(wn2.should_present);
+    assert_eq!(wn2.previous_version.as_deref(), Some("0.3.1"));
+    assert_eq!(
+        wn2.notes.as_deref(),
+        Some("## Highlights\n- Faster startup\n- Improved workspace preview")
     );
 
     // Dismissing persists last_seen_version = 0.4.0 so subsequent restarts stay silent.
     let dismissed = v2.dismiss_whats_new().await.unwrap();
-    assert!(!dismissed.whats_new.should_present);
+    assert!(!dismissed.whats_new.unwrap().should_present);
     let v2_again = build_controller_in(dir.path(), &data_dir, "0.4.0", Channel::Release);
-    assert!(!v2_again.snapshot().whats_new.should_present);
-    assert_eq!(
-        v2_again.snapshot().whats_new.notes.as_deref(),
-        Some("## Highlights\n- Channels integration\n- Faster startup")
-    );
+    assert!(!v2_again.snapshot().whats_new.unwrap().should_present);
 
     // Downgrade to 0.3.5 stays silent and preserves the 0.4.0 high-water mark even if dismissed.
     let downgrade = build_controller_in(dir.path(), &data_dir, "0.3.5", Channel::Release);
-    assert!(!downgrade.snapshot().whats_new.should_present);
-    assert_eq!(downgrade.snapshot().whats_new.previous_version, None);
+    assert!(!downgrade.snapshot().whats_new.unwrap().should_present);
     downgrade.dismiss_whats_new().await.unwrap();
-    let store = PreferencesStore::load(&data_dir);
-    assert_eq!(store.last_seen_version(), Some("0.4.0"));
+    assert_eq!(
+        PreferencesStore::load(&data_dir).last_seen_version(),
+        Some("0.4.0")
+    );
+
+    // Channel::Dev is completely isolated: whats_new is None and never mutates Nightly high-water mark.
+    let nightly_dir = tempfile::tempdir().unwrap();
+    let nightly_data = nightly_dir.path().join("client");
+    std::fs::create_dir_all(&nightly_data).unwrap();
+    let n1 = build_controller_in(
+        nightly_dir.path(),
+        &nightly_data,
+        "0.3.0-nightly.20261210.80",
+        Channel::Nightly,
+    );
+    n1.seed_first_run_version().await.unwrap();
+
+    // Local Dev build carries bare 0.3.0 (> 0.3.0-nightly.* in SemVer) and must not pollute state.
+    let dev = build_controller_in(nightly_dir.path(), &nightly_data, "0.3.0", Channel::Dev);
+    assert!(dev.snapshot().whats_new.is_none());
+    dev.seed_first_run_version().await.unwrap();
+    dev.dismiss_whats_new().await.unwrap();
+    assert_eq!(
+        PreferencesStore::load(&nightly_data).last_seen_version(),
+        Some("0.3.0-nightly.20261210.80")
+    );
+
+    // Routine Nightly upgrade with no highlights stays silent; upgrade with highlights presents.
+    let n2_quiet = build_controller_in(
+        nightly_dir.path(),
+        &nightly_data,
+        "0.3.0-nightly.20261211.81",
+        Channel::Nightly,
+    );
+    assert!(!n2_quiet.snapshot().whats_new.unwrap().should_present);
+    n1.cache_release_notes(
+        "0.3.0-nightly.20261212.82",
+        "- Notable nightly change",
+        Some("https://github.com/apache/maka/releases/tag/nightly"),
+    )
+    .await
+    .unwrap();
+    let n3 = build_controller_in(
+        nightly_dir.path(),
+        &nightly_data,
+        "0.3.0-nightly.20261212.82",
+        Channel::Nightly,
+    );
+    assert!(n3.snapshot().whats_new.unwrap().should_present);
 }
 
 #[tokio::test]
@@ -1212,8 +1262,10 @@ async fn load_release_notes_deduplicates_concurrent_fetches_and_respects_shutdow
                 gate.notified().await;
                 Ok(Some(maka_updater::FetchedReleaseNotes {
                     version,
-                    notes: "## Highlights\n- Single-flight notes".into(),
-                    url: Some("https://github.com/apache/maka/releases/tag/v0.4.0".into()),
+                    notes: "- Single-flight notes".into(),
+                    url: Some(
+                        "https://github.com/apache/maka/releases/tag/v0.4.0-incubating".into(),
+                    ),
                 }))
             })
         }),
@@ -1231,10 +1283,10 @@ async fn load_release_notes_deduplicates_concurrent_fetches_and_respects_shutdow
     let s2 = t2.await.unwrap().unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        s1.whats_new.notes.as_deref(),
-        Some("## Highlights\n- Single-flight notes")
+        s1.whats_new.as_ref().and_then(|wn| wn.notes.as_deref()),
+        Some("- Single-flight notes")
     );
-    assert_eq!(s1.whats_new.notes, s2.whats_new.notes);
+    assert_eq!(s1.whats_new, s2.whats_new);
 
     // Shutdown cancels an in-flight notes fetch without stalling or overwriting notes.
     let dir2 = tempfile::tempdir().unwrap();
@@ -1266,36 +1318,33 @@ async fn load_release_notes_deduplicates_concurrent_fetches_and_respects_shutdow
         .expect("load_release_notes should exit promptly on shutdown")
         .unwrap()
         .unwrap();
-    assert_eq!(cancelled.whats_new.notes, None);
+    assert_eq!(cancelled.whats_new.and_then(|wn| wn.notes), None);
 }
 
 #[tokio::test]
-async fn cached_release_notes_are_bounded_and_reject_unsafe_urls() {
+async fn cached_release_notes_stores_single_entry_and_rejects_unsafe_urls() {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("client");
     std::fs::create_dir_all(&data_dir).unwrap();
     let controller = build_controller_in(dir.path(), &data_dir, "0.5.0", Channel::Release);
 
-    for minor in 1..=8 {
-        controller
-            .cache_release_notes(
-                &format!("0.{minor}.0"),
-                &format!("Release 0.{minor}.0"),
-                Some(if minor == 8 {
-                    "javascript:alert(1)"
-                } else {
-                    "https://github.com/apache/maka/releases/tag/v0.5.0"
-                }),
-            )
-            .await
-            .unwrap();
-    }
+    controller
+        .cache_release_notes(
+            "0.4.0",
+            "Old notes",
+            Some("https://github.com/apache/maka/releases/tag/v0.4.0-incubating"),
+        )
+        .await
+        .unwrap();
+    controller
+        .cache_release_notes("0.6.0", "New notes", Some("javascript:alert(1)"))
+        .await
+        .unwrap();
 
     let raw: serde_json::Value =
         serde_json::from_slice(&std::fs::read(data_dir.join(PREFERENCES_FILE)).unwrap()).unwrap();
-    let entries = raw["cachedReleaseNotes"].as_object().unwrap();
-    assert!(entries.len() <= super::prefs::MAX_CACHED_RELEASE_NOTES);
-    assert!(entries.contains_key("0.5.0"));
-    assert!(entries.contains_key("0.8.0"));
-    assert!(entries["0.8.0"].get("url").is_none());
+    let entry = raw["cachedReleaseNotes"].as_object().unwrap();
+    assert_eq!(entry["version"], "0.6.0");
+    assert_eq!(entry["notes"], "New notes");
+    assert!(entry.get("url").is_none());
 }

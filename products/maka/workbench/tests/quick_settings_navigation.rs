@@ -957,10 +957,10 @@ fn transient_loading_spinners_defer_short_loads_and_use_pane_skeleton_for_lazy_s
 }
 
 #[test]
-fn whats_new_upgrade_card_opens_details_jumps_to_settings_and_persists_dismiss() {
+fn whats_new_upgrade_card_opens_details_persists_dismiss_and_reopens_manually() {
     let mut app = fixture_app("tests/fixtures/whats-new.tsx");
     app.wait_for("text:Updated to 0.4.0").unwrap();
-    app.wait_for("text:Improved Channels routing").unwrap();
+    app.wait_for("text:Added PDF preview").unwrap();
     app.wait_for("text:dismissed:0").unwrap();
 
     // Open full details panel from the non-blocking corner card.
@@ -968,11 +968,11 @@ fn whats_new_upgrade_card_opens_details_jumps_to_settings_and_persists_dismiss()
     app.wait_for("text:What's New in 0.4.0").unwrap();
     app.wait_for("text:Updated from 0.3.0").unwrap();
 
-    // Jump to whitelisted settings page closes panel and persists dismissal.
-    app.press("role:button[Channels]").unwrap();
-    app.wait_for("text:jumped:channels").unwrap();
+    // Closing the details dialog persists dismissal and hides the corner card.
+    app.press("role:button[Done]").unwrap();
     app.wait_for("text:dismissed:1").unwrap();
     assert_eq!(app.screen().matches("text:Updated to 0.4.0"), Ok(false));
+    assert_eq!(app.screen().matches("text:What's New in 0.4.0"), Ok(false));
 
     // Manual reopen from Settings always works even after dismissal.
     app.press("role:button[Manual What's New]").unwrap();

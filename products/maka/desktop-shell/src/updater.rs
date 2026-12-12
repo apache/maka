@@ -107,7 +107,8 @@ pub(crate) struct Snapshot {
     pub error: Option<String>,
     pub preferences: UpdaterPreferences,
     pub countdown: Option<ScheduledCountdown>,
-    pub whats_new: WhatsNewSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub whats_new: Option<WhatsNewSnapshot>,
 }
 
 struct ActiveCountdown {
@@ -379,8 +380,8 @@ impl Controller {
             runtime.clone(),
             RuntimeHooks::production(),
         );
-        controller.spawn_seed_first_run_version();
         if controller.info.channel != Channel::Dev {
+            controller.spawn_seed_first_run_version();
             controller.spawn_background_check_loop();
             controller.spawn_scheduler_loop();
         }
@@ -454,7 +455,13 @@ impl Controller {
         })
     }
 
-    fn initial_whats_new(info: &BuildInfo, prefs_store: &PreferencesStore) -> WhatsNewSnapshot {
+    fn initial_whats_new(
+        info: &BuildInfo,
+        prefs_store: &PreferencesStore,
+    ) -> Option<WhatsNewSnapshot> {
+        if info.channel == Channel::Dev {
+            return None;
+        }
         let previous = prefs_store.last_seen_version();
         let upgraded = previous
             .filter(|prev| maka_updater::is_newer_version(&info.version, prev))
@@ -463,24 +470,35 @@ impl Controller {
         let release_url = cached
             .and_then(|entry| entry.url.clone())
             .unwrap_or_else(|| maka_updater::release_page_url(info, Some(&info.version)));
-        WhatsNewSnapshot {
+        // Present automatically only when an upgrade carries real user-facing highlights.
+        let should_present = upgraded.is_some() && cached.is_some();
+        Some(WhatsNewSnapshot {
             current_version: info.version.clone(),
-            should_present: upgraded.is_some(),
+            should_present,
             previous_version: upgraded,
             notes: cached.map(|entry| entry.notes.clone()),
             release_url,
-        }
+        })
     }
 
     fn spawn_seed_first_run_version(self: &Arc<Self>) {
-        let needs_seed = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .prefs_store
-            .last_seen_version()
-            .is_none();
-        if !needs_seed {
+        if self.info.channel == Channel::Dev {
+            return;
+        }
+        let needs_sync = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let presenting = guard
+                .snapshot
+                .whats_new
+                .as_ref()
+                .is_some_and(|wn| wn.should_present);
+            !presenting
+                && guard
+                    .prefs_store
+                    .plan_mark_version_seen(&self.info.version)
+                    .is_some()
+        };
+        if !needs_sync {
             return;
         }
         let controller = Arc::clone(self);
@@ -490,10 +508,18 @@ impl Controller {
     }
 
     pub(crate) async fn seed_first_run_version(&self) -> Result<(), String> {
+        if self.info.channel == Channel::Dev {
+            return Ok(());
+        }
         let persist_guard = self.persist_lock.lock().await;
         let plan = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.prefs_store.last_seen_version().is_some() {
+            let presenting = guard
+                .snapshot
+                .whats_new
+                .as_ref()
+                .is_some_and(|wn| wn.should_present);
+            if presenting {
                 None
             } else {
                 guard
@@ -512,6 +538,9 @@ impl Controller {
     }
 
     pub(crate) async fn dismiss_whats_new(&self) -> Result<Snapshot, String> {
+        if self.info.channel == Channel::Dev {
+            return Ok(self.snapshot());
+        }
         let persist_guard = self.persist_lock.lock().await;
         let plan = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -527,7 +556,9 @@ impl Controller {
         }
         let snapshot = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.snapshot.whats_new.should_present = false;
+            if let Some(wn) = guard.snapshot.whats_new.as_mut() {
+                wn.should_present = false;
+            }
             guard.snapshot()
         };
         drop(persist_guard);
@@ -541,12 +572,15 @@ impl Controller {
         notes: &str,
         url: Option<&str>,
     ) -> Result<Snapshot, String> {
+        if self.info.channel == Channel::Dev {
+            return Ok(self.snapshot());
+        }
         let persist_guard = self.persist_lock.lock().await;
         let plan = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .prefs_store
-                .plan_cache_release_notes(version, notes, url, &self.info.version)
+                .plan_cache_release_notes(version, notes, url)
                 .map(|next| (guard.prefs_store.path().to_path_buf(), next))
         };
         let mut changed_current = false;
@@ -559,10 +593,11 @@ impl Controller {
                     .prefs_store
                     .cached_release_notes(&self.info.version)
                     .map(|cached| (cached.notes.clone(), cached.url.clone()))
+                && let Some(wn) = guard.snapshot.whats_new.as_mut()
             {
-                guard.snapshot.whats_new.notes = Some(notes);
+                wn.notes = Some(notes);
                 if let Some(cached_url) = cached_url {
-                    guard.snapshot.whats_new.release_url = cached_url;
+                    wn.release_url = cached_url;
                 }
                 changed_current = true;
             }
@@ -580,38 +615,49 @@ impl Controller {
     }
 
     fn spawn_cache_available_notes(self: &Arc<Self>, available: &AvailableUpdate) {
-        let Some(notes) = available
-            .notes
+        if self.info.channel == Channel::Dev {
+            return;
+        }
+        let Some(highlights) = available
+            .highlights
             .as_deref()
             .and_then(maka_updater::truncate_release_notes)
         else {
             return;
         };
         let version = available.version.clone();
-        let release_url = maka_updater::release_page_url(&self.info, Some(&version));
+        let release_url = available
+            .release_url
+            .clone()
+            .unwrap_or_else(|| maka_updater::release_page_url(&self.info, Some(&version)));
         let controller = Arc::clone(self);
         self.runtime.spawn(async move {
             let _ = controller
-                .cache_release_notes(&version, &notes, Some(&release_url))
+                .cache_release_notes(&version, &highlights, Some(&release_url))
                 .await;
         });
     }
 
     async fn persist_available_notes_before_swap(&self) {
+        if self.info.channel == Channel::Dev {
+            return;
+        }
         let pending = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.snapshot.available.as_ref().and_then(|available| {
-                let notes = available
-                    .notes
+                let highlights = available
+                    .highlights
                     .as_deref()
                     .and_then(maka_updater::truncate_release_notes)?;
-                Some((available.version.clone(), notes))
+                let release_url = available.release_url.clone().unwrap_or_else(|| {
+                    maka_updater::release_page_url(&self.info, Some(&available.version))
+                });
+                Some((available.version.clone(), highlights, release_url))
             })
         };
-        if let Some((version, notes)) = pending {
-            let release_url = maka_updater::release_page_url(&self.info, Some(&version));
+        if let Some((version, highlights, release_url)) = pending {
             let _ = self
-                .cache_release_notes(&version, &notes, Some(&release_url))
+                .cache_release_notes(&version, &highlights, Some(&release_url))
                 .await;
         }
     }
@@ -619,8 +665,11 @@ impl Controller {
     pub(crate) async fn load_release_notes(&self) -> Result<Snapshot, String> {
         let current = self.snapshot();
         if *self.shutdown.borrow()
-            || current.whats_new.notes.is_some()
             || self.info.channel == Channel::Dev
+            || current
+                .whats_new
+                .as_ref()
+                .is_none_or(|wn| wn.notes.is_some())
         {
             return Ok(current);
         }
@@ -631,7 +680,12 @@ impl Controller {
             guard = self.notes_fetch_lock.lock() => guard,
         };
         let current = self.snapshot();
-        if *shutdown.borrow() || current.whats_new.notes.is_some() {
+        if *shutdown.borrow()
+            || current
+                .whats_new
+                .as_ref()
+                .is_none_or(|wn| wn.notes.is_some())
+        {
             return Ok(current);
         }
         let fetch_future =

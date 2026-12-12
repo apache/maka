@@ -4529,6 +4529,5 @@
   "See what changed in {version}.": "Consulta los cambios de {version}.",
   "Loading release notes…": "Cargando notas de la versión…",
   "Full release notes": "Notas completas de la versión",
-  "Jump to settings": "Ir a ajustes",
   "Updated to {version}. Open the full release notes on GitHub to view every change.": "Actualizado a {version}. Abre las notas completas en GitHub para ver todos los cambios."
 }

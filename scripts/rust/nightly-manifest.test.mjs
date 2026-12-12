@@ -208,6 +208,11 @@ test('release channel signs versioned latest.json, omits nightly-meta.json, and 
 
   const manifest = JSON.parse(manifestBytes.toString('utf8'));
   assert.equal(manifest.version, '0.3.0');
+  assert.equal(
+    manifest.releaseUrl,
+    'https://github.com/apache/maka/releases/tag/v0.3.0-incubating',
+  );
+  assert.equal(manifest.highlights, undefined);
   assert.equal(manifest.platforms['macos-aarch64'].url, 'Maka-0.3.0-macos-arm64.tar.gz');
   assert.equal(manifest.platforms['linux-x86_64'].url, 'Maka-0.3.0-linux-x64.tar.gz');
   assert.equal(manifest.platforms['linux-aarch64'].url, 'Maka-0.3.0-linux-arm64.tar.gz');
@@ -227,4 +232,20 @@ test('release channel signs versioned latest.json, omits nightly-meta.json, and 
   assert.match(notes, /releases\/download\/v0\.3\.0-incubating\/Maka-0\.3\.0-macos-arm64\.dmg/);
   assert.match(notes, /Update Channel\*\*: `release`/);
   assert.match(notes, /@maka-agent\/cli@0\.3\.0/);
+
+  const withHighlights = await generateNightlyMetadata({
+    ...options,
+    extraNotes: '## Highlights\n- Faster startup\n- Improved Channels routing',
+  });
+  assert.equal(
+    withHighlights.manifest.highlights,
+    '## Highlights\n- Faster startup\n- Improved Channels routing',
+  );
+  assert.equal(
+    withHighlights.manifest.releaseUrl,
+    'https://github.com/apache/maka/releases/tag/v0.3.0-incubating',
+  );
+  const signedBytes = await readFile(join(dir, 'latest.json'));
+  const signedSig = await readFile(join(dir, 'latest.json.sig'), 'utf8');
+  assert.equal(verifyManifest(keys.publicKey, signedBytes, signedSig), true);
 });

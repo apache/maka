@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, openUrl, platform, Scroll, Text, View, windowSize } from 'nsh';
+import { cleanup, openUrl, Scroll, Text, View, windowSize } from 'nsh';
 import { TextView } from 'nsh/base';
 import { PANEL_INSET } from './chrome';
 import { Icon } from './Icon';
@@ -26,8 +26,8 @@ import { tr } from './locale';
 import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';
 import {
   actionFocusStyle,
-  bodyTextStyle,
   Button,
+  bodyTextStyle,
   C,
   captionTextStyle,
   floatingStyle,
@@ -35,26 +35,17 @@ import {
   fontWeights,
   IconButton,
   interactiveTransition,
-  lineWidth,
   PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
 } from './ui';
-import { whatsNew, type createWhatsNewController } from './whatsNewState';
-import {
-  extractActionableSettingsLinks,
-  resolveWhatsNewLink,
-  sanitizeReleaseNotesMarkdown,
-  sanitizeWhatsNewExternalUrl,
-  summarizeReleaseNotes,
-  type WhatsNewSettingsRoute,
-} from './whatsNewCore';
+import { sanitizeWhatsNewExternalUrl, summarizeReleaseNotes } from './whatsNewCore';
+import { type createWhatsNewController, whatsNew } from './whatsNewState';
 
 export type WhatsNewOverlayProps = {
   controller?: ReturnType<typeof createWhatsNewController>;
-  openSettings?: (page: WhatsNewSettingsRoute) => void;
 };
 
 export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
@@ -65,38 +56,18 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
   const snap = () => controller.snapshot();
   const version = () => snap()?.currentVersion ?? '';
   const previousVersion = () => snap()?.previousVersion ?? null;
-  const routeOptions = () => ({
-    allowSystemPermissions: platform.os === 'macos' && platform.idiom !== 'terminal',
-  });
-  const sanitizedNotes = () => sanitizeReleaseNotesMarkdown(snap()?.notes, routeOptions());
+  const notes = () => snap()?.notes?.trim() ?? '';
   const highlights = () =>
-    summarizeReleaseNotes(snap()?.notes, 2).map((text, index) => ({
+    summarizeReleaseNotes(notes(), 2).map((text, index) => ({
       id: `${index}:${text}`,
       text,
     }));
   const safeReleaseUrl = () => sanitizeWhatsNewExternalUrl(snap()?.releaseUrl);
-  const actionLinks = () =>
-    props.openSettings ? extractActionableSettingsLinks(snap()?.notes, routeOptions()) : [];
 
   const openExternal = (url: string) => {
     const safe = sanitizeWhatsNewExternalUrl(url);
     if (!safe) return;
     void openUrl(safe).catch(() => undefined);
-  };
-
-  const jumpToSettings = (route: WhatsNewSettingsRoute) => {
-    controller.closePanel();
-    props.openSettings?.(route);
-  };
-
-  const handleMarkdownLink = (rawUrl: string) => {
-    const resolved = resolveWhatsNewLink(rawUrl, routeOptions());
-    if (!resolved) return;
-    if (resolved.kind === 'settings') {
-      jumpToSettings(resolved.route);
-      return;
-    }
-    void openUrl(resolved.url).catch(() => undefined);
   };
 
   const showCornerCard = () => controller.bannerVisible() && !hasOpenModalSurface();
@@ -250,13 +221,13 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
 
           <Scroll style={{ maxHeight: Math.min(360, Math.max(160, windowSize().height - 280)) }}>
             <View style={{ gap: 12 }}>
-              <If when={controller.loadingNotes() && !sanitizedNotes()}>
+              <If when={controller.loadingNotes() && !notes()}>
                 <View style={{ paddingVertical: 12 }}>
                   <LoadingIndicator label={tr('Loading release notes…')} />
                 </View>
               </If>
               <If
-                when={Boolean(sanitizedNotes())}
+                when={Boolean(notes())}
                 else={
                   <If when={!controller.loadingNotes()}>
                     <Text style={{ ...bodyTextStyle, color: C.secondary }}>
@@ -270,7 +241,7 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
               >
                 <TextView
                   selectable
-                  markdown={sanitizedNotes()}
+                  markdown={notes()}
                   options={{
                     html: false,
                     images: false,
@@ -279,7 +250,7 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
                     links: true,
                     preserveLineBreaks: true,
                   }}
-                  onLinkPress={({ url }) => handleMarkdownLink(url)}
+                  onLinkPress={({ url }) => openExternal(url)}
                   styles={{
                     root: { ...bodyTextStyle, color: C.text },
                     paragraph: bodyTextStyle,
@@ -304,51 +275,6 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
               </If>
             </View>
           </Scroll>
-
-          <If when={actionLinks().length > 0}>
-            <View
-              style={{
-                gap: 8,
-                paddingTop: 10,
-                borderTopWidth: lineWidth(),
-                borderTopColor: C.lineSoft,
-              }}
-            >
-              <Text style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.muted }}>
-                {tr('Jump to settings')}
-              </Text>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                <Each of={actionLinks()} key={(link) => link.route}>
-                  {(link) => (
-                    <Button
-                      accessibilityLabel={tr(link().labelKey)}
-                      onPress={() => jumpToSettings(link().route)}
-                      style={{
-                        ...interactiveTransition(),
-                        height: 28,
-                        paddingHorizontal: 10,
-                        borderRadius: radius(PILL),
-                        backgroundColor: C.cardRaised,
-                        borderWidth: lineWidth(),
-                        borderColor: C.lineSoft,
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: 4,
-                      }}
-                      hoverStyle={quietHoverStyle()}
-                      activeStyle={quietActiveStyle()}
-                      focusStyle={quietFocusStyle()}
-                    >
-                      <Text style={{ ...captionTextStyle, color: C.text }}>
-                        {tr(link().labelKey)}
-                      </Text>
-                      <Icon name="right" size={12} color={C.muted} />
-                    </Button>
-                  )}
-                </Each>
-              </View>
-            </View>
-          </If>
 
           <DialogFooter>
             <If when={Boolean(safeReleaseUrl())}>

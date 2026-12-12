@@ -893,18 +893,18 @@ function UpdatesSection() {
                 />
               </If>
             </If>
-          </If>
-          <If when={appUpdater.whatsNew() !== null}>
-            <SettingsAnchor id="whats-new">
-              <SettingsRow
-                label={tr("What's New")}
-                description={tr('See what changed in {version}.', {
-                  version: appUpdater.snapshot()?.currentVersion ?? '',
-                })}
-                opens
-                onPress={whatsNew.openManual}
-              />
-            </SettingsAnchor>
+            <If when={appUpdater.whatsNew() !== null}>
+              <SettingsAnchor id="whats-new">
+                <SettingsRow
+                  label={tr("What's New")}
+                  description={tr('See what changed in {version}.', {
+                    version: appUpdater.snapshot()?.currentVersion ?? '',
+                  })}
+                  opens
+                  onPress={whatsNew.openManual}
+                />
+              </SettingsAnchor>
+            </If>
           </If>
         </SettingsSection>
       </SettingsAnchor>
