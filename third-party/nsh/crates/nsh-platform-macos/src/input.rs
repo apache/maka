@@ -535,7 +535,6 @@ pub(crate) fn gestures(surface: &Rc<Surface>, view: &NshView, values: GestureVal
 pub(crate) fn events_changed(surface: &Rc<Surface>, view: &NshView) {
     update_hover_tracking(surface, view);
     surface.input.cursor_dirty.set(true);
-    release_invalid_control_focus(surface, view);
 }
 
 /// The view's props changed (`pointerEvents`, `windowResize`, `disabled`).
@@ -549,24 +548,6 @@ pub(crate) fn props_changed(surface: &Rc<Surface>, view: &NshView, old: &nsh_cor
     };
     if cursor_affected {
         surface.input.cursor_dirty.set(true);
-    }
-    release_invalid_control_focus(surface, view);
-}
-
-fn release_invalid_control_focus(surface: &Surface, view: &NshView) {
-    let Some(window) = view.key_window() else {
-        return;
-    };
-    let focused = crate::popup::focus_window(&window)
-        .firstResponder()
-        .is_some_and(|responder| {
-            responder
-                .downcast_ref::<objc2_app_kit::NSView>()
-                .and_then(NshView::from_ns)
-                .is_some_and(|focused| focused == *view)
-        });
-    if focused && view.id() != ROOT_ID {
-        crate::popup::make_first_responder(&window, Some(root_in(surface, &window).ns()));
     }
 }
 
@@ -590,6 +571,7 @@ pub(crate) fn release_hidden_focus(surface: &Surface) {
         if !crate::view::is_descendant(&at, root.ns()) {
             continue;
         }
+        let is_stop_self = at.downcast_ref::<ViewObj>().is_some();
         // The stop itself, or the view of ours holding the field (a field
         // that edits has the window's field editor in it).
         let view = loop {
@@ -603,7 +585,11 @@ pub(crate) fn release_hidden_focus(surface: &Surface) {
         };
         if let Some(view) = view
             && view != root
-            && !view.seen_by_keys()
+            && if is_stop_self {
+                !is_key_stop(&view)
+            } else {
+                !view.seen_by_keys()
+            }
         {
             crate::popup::make_first_responder(&window, Some(root.ns()));
         }
@@ -613,7 +599,6 @@ pub(crate) fn release_hidden_focus(surface: &Surface) {
 /// The view's style changed (`cursor`, `visibility`). Batched updates
 /// refresh once at [`content_moved`].
 pub(crate) fn style_changed(surface: &Rc<Surface>, view: &NshView, old: &nsh_core::ViewStyle) {
-    release_invalid_control_focus(surface, view);
     let cursor_affected = {
         let s = view.state();
         let new = s.style();
