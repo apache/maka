@@ -1651,6 +1651,23 @@ export type AgentQuickToolsSyncInput_ScreenshotInkSize = 'small' | 'medium' | 'l
 /**
  * A file selected for reading. Only workspace paths are accepted by editing APIs.
  */
+export type AgentReadDocxPreviewInput_FileReadPath =
+  | AgentReadDocxPreviewInput_WorkspacePath
+  | {
+      absolute: string;
+    };
+export type AgentReadDocxPreviewOutput_AgentFileKind = 'file' | 'directory' | 'symlink' | 'other';
+/**
+ * Reason a `.docx` archive could not be extracted for preview.
+ */
+export type AgentReadDocxPreviewOutput_AgentDocxInvalidReason =
+  | 'corrupt_archive'
+  | 'missing_document'
+  | 'malformed_xml'
+  | 'xml_too_large';
+/**
+ * A file selected for reading. Only workspace paths are accepted by editing APIs.
+ */
 export type AgentReadFileInput_FileReadPath =
   | AgentReadFileInput_WorkspacePath
   | {
@@ -5807,6 +5824,50 @@ export interface ServiceMethods {
         revision: number;
       };
     };
+    readDocxPreview: {
+      mode: 'query';
+      /**
+       * One bounded read-only OOXML (`.docx`) preview extraction request.
+       */
+      input: {
+        sessionId: string;
+        path: AgentReadDocxPreviewInput_FileReadPath;
+      };
+      /**
+       * Extracted Markdown and metadata from an authorized `.docx` file.
+       */
+      output:
+        | {
+            kind: 'ready';
+            version: string;
+            bytes: number;
+            markdown: string;
+            title?: string | null;
+            author?: string | null;
+            paragraphCount: number;
+            wordCount: number;
+            truncated: boolean;
+          }
+        | {
+            kind: 'absent';
+          }
+        | {
+            kind: 'changed';
+          }
+        | {
+            kind: 'unsupported';
+            fileKind: AgentReadDocxPreviewOutput_AgentFileKind;
+          }
+        | {
+            kind: 'encrypted';
+            bytes: number;
+          }
+        | {
+            kind: 'invalid';
+            bytes: number;
+            reason: AgentReadDocxPreviewOutput_AgentDocxInvalidReason;
+          };
+    };
     readFile: {
       mode: 'subscription';
       /**
@@ -9763,6 +9824,9 @@ export interface AgentQuickToolsSyncInput_QuickToolCommandInfo {
   key: string;
   title: string;
   keywords?: string[];
+}
+export interface AgentReadDocxPreviewInput_WorkspacePath {
+  bytesBase64: string;
 }
 export interface AgentReadFileInput_WorkspacePath {
   bytesBase64: string;

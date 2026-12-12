@@ -4508,5 +4508,16 @@
   "This spreadsheet format is not supported for preview.": "このスプレッドシート形式はプレビューに対応していません。",
   "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "このスプレッドシートを解析できませんでした。破損または不完全な可能性があります。",
   "Fallback model": "フォールバックモデル",
-  "Used for conversations powered by external agents. Leave off to skip predictions there.": "外部エージェントを使う会話で使用されます。オフのままにすると、それらの会話では入力予測をスキップします。"
+  "Used for conversations powered by external agents. Leave off to skip predictions there.": "外部エージェントを使う会話で使用されます。オフのままにすると、それらの会話では入力予測をスキップします。",
+  "Copy document text": "ドキュメントのテキストをコピー",
+  "Could not open the link.": "リンクを開けませんでした。",
+  "Word document preview": "Word ドキュメントプレビュー",
+  "{words} words": "{words} 語",
+  "{paragraphs} paragraphs": "{paragraphs} 段落",
+  "Truncated": "省略済み",
+  "This Word document has no readable text.": "この Word ドキュメントには読み取り可能なテキストがありません。",
+  "This Word document was truncated for preview.": "プレビューのため、この Word ドキュメントは途中で省略されました。",
+  "This Word document is password-protected or encrypted and cannot be previewed.": "この Word ドキュメントはパスワード保護または暗号化されているためプレビューできません。",
+  "This Word document is too large to preview safely.": "この Word ドキュメントは大きすぎるため安全にプレビューできません。",
+  "This Word document appears to be corrupted or unreadable.": "この Word ドキュメントは破損しているか読み取れないようです。"
 }

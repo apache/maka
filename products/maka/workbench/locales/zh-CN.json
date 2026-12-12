@@ -4508,5 +4508,16 @@
   "This spreadsheet format is not supported for preview.": "暂不支持预览此电子表格格式。",
   "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "无法解析此电子表格，文件可能已损坏或不完整。",
   "Fallback model": "回退模型",
-  "Used for conversations powered by external agents. Leave off to skip predictions there.": "用于由外部 Agent 驱动的对话。保持关闭则会跳过这些对话的输入预测。"
+  "Used for conversations powered by external agents. Leave off to skip predictions there.": "用于由外部 Agent 驱动的对话。保持关闭则会跳过这些对话的输入预测。",
+  "Copy document text": "复制文档文本",
+  "Could not open the link.": "无法打开链接。",
+  "Word document preview": "Word 文档预览",
+  "{words} words": "{words} 字",
+  "{paragraphs} paragraphs": "{paragraphs} 段",
+  "Truncated": "已截断",
+  "This Word document has no readable text.": "此 Word 文档没有可读取的文本。",
+  "This Word document was truncated for preview.": "此 Word 文档预览已截断。",
+  "This Word document is password-protected or encrypted and cannot be previewed.": "此 Word 文档已加密或受密码保护，无法预览。",
+  "This Word document is too large to preview safely.": "此 Word 文档过大，无法安全预览。",
+  "This Word document appears to be corrupted or unreadable.": "此 Word 文档可能已损坏或无法读取。"
 }

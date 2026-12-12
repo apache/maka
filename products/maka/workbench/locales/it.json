@@ -4508,5 +4508,16 @@
   "This spreadsheet format is not supported for preview.": "Questo formato di foglio di calcolo non è supportato per l’anteprima.",
   "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "Impossibile analizzare questo foglio di calcolo. Potrebbe essere danneggiato o incompleto.",
   "Fallback model": "Modello di fallback",
-  "Used for conversations powered by external agents. Leave off to skip predictions there.": "Usato per le conversazioni gestite da agenti esterni. Lascia disattivato per saltare le previsioni lì."
+  "Used for conversations powered by external agents. Leave off to skip predictions there.": "Usato per le conversazioni gestite da agenti esterni. Lascia disattivato per saltare le previsioni lì.",
+  "Copy document text": "Copia testo del documento",
+  "Could not open the link.": "Impossibile aprire il link.",
+  "Word document preview": "Anteprima documento Word",
+  "{words} words": "{words} parole",
+  "{paragraphs} paragraphs": "{paragraphs} paragrafi",
+  "Truncated": "Troncato",
+  "This Word document has no readable text.": "Questo documento Word non contiene testo leggibile.",
+  "This Word document was truncated for preview.": "Questo documento Word è stato troncato per l’anteprima.",
+  "This Word document is password-protected or encrypted and cannot be previewed.": "Questo documento Word è protetto da password o crittografato e non può essere visualizzato in anteprima.",
+  "This Word document is too large to preview safely.": "Questo documento Word è troppo grande per un’anteprima sicura.",
+  "This Word document appears to be corrupted or unreadable.": "Questo documento Word sembra danneggiato o illeggibile."
 }

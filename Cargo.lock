@@ -6961,6 +6961,7 @@ dependencies = [
  "maka-code-runtime",
  "maka-computer-use",
  "maka-config",
+ "maka-docx-preview",
  "maka-event-log",
  "maka-external-agent",
  "maka-files-native",
@@ -7434,6 +7435,14 @@ dependencies = [
  "uuid",
  "which 8.0.6",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "maka-docx-preview"
+version = "0.3.0"
+dependencies = [
+ "quick-xml 0.42.0",
+ "zip",
 ]
 
 [[package]]

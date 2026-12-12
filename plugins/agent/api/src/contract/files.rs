@@ -199,6 +199,68 @@ pub enum FileRangeResult {
     },
 }
 
+/// Reason a `.docx` archive could not be extracted for preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentDocxInvalidReason")]
+pub enum DocxInvalidReason {
+    CorruptArchive,
+    MissingDocument,
+    MalformedXml,
+    XmlTooLarge,
+}
+
+/// One bounded read-only OOXML (`.docx`) preview extraction request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentDocxPreviewRead")]
+pub struct DocxPreviewRead {
+    pub session_id: String,
+    pub path: FileReadPath,
+}
+
+/// Extracted Markdown and metadata from an authorized `.docx` file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "AgentDocxPreviewResult")]
+pub enum DocxPreviewResult {
+    Ready {
+        #[schemars(length(min = 71, max = 71), regex(pattern = "^sha256:[a-f0-9]{64}$"))]
+        version: String,
+        #[schemars(range(max = 9_007_199_254_740_991u64))]
+        bytes: u64,
+        markdown: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<String>,
+        #[schemars(range(max = 9_007_199_254_740_991u64))]
+        paragraph_count: u64,
+        #[schemars(range(max = 9_007_199_254_740_991u64))]
+        word_count: u64,
+        truncated: bool,
+    },
+    Absent,
+    Changed,
+    Unsupported {
+        file_kind: FileKind,
+    },
+    Encrypted {
+        #[schemars(range(max = 9_007_199_254_740_991u64))]
+        bytes: u64,
+    },
+    Invalid {
+        #[schemars(range(max = 9_007_199_254_740_991u64))]
+        bytes: u64,
+        reason: DocxInvalidReason,
+    },
+}
+
 fn default_spreadsheet_page_rows() -> u32 {
     DEFAULT_SPREADSHEET_PAGE_ROWS
 }
@@ -316,6 +378,11 @@ mod tests {
             input_schema["properties"]["limit"]["maximum"],
             MAX_RANGE_BYTES
         );
+
+        let docx_rpc = methods
+            .get("readDocxPreview")
+            .expect("readDocxPreview registered on agent contract");
+        assert_eq!(docx_rpc.mode, MethodMode::Query);
     }
 
     #[test]

@@ -35,6 +35,7 @@ mod watch;
 pub use watch::Watch;
 mod candidates;
 mod capture;
+pub use capture::{RegularFileCapture, RegularFileSnapshot};
 mod fuzzy;
 mod preview;
 pub use preview::{FileCapture, FileContent, FileSnapshot};

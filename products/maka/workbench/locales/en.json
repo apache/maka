@@ -4508,5 +4508,16 @@
   "This spreadsheet format is not supported for preview.": "This spreadsheet format is not supported for preview.",
   "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "This spreadsheet could not be parsed. It may be corrupted or incomplete.",
   "Fallback model": "Fallback model",
-  "Used for conversations powered by external agents. Leave off to skip predictions there.": "Used for conversations powered by external agents. Leave off to skip predictions there."
+  "Used for conversations powered by external agents. Leave off to skip predictions there.": "Used for conversations powered by external agents. Leave off to skip predictions there.",
+  "Copy document text": "Copy document text",
+  "Could not open the link.": "Could not open the link.",
+  "Word document preview": "Word document preview",
+  "{words} words": "{words} words",
+  "{paragraphs} paragraphs": "{paragraphs} paragraphs",
+  "Truncated": "Truncated",
+  "This Word document has no readable text.": "This Word document has no readable text.",
+  "This Word document was truncated for preview.": "This Word document was truncated for preview.",
+  "This Word document is password-protected or encrypted and cannot be previewed.": "This Word document is password-protected or encrypted and cannot be previewed.",
+  "This Word document is too large to preview safely.": "This Word document is too large to preview safely.",
+  "This Word document appears to be corrupted or unreadable.": "This Word document appears to be corrupted or unreadable."
 }
