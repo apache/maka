@@ -23,6 +23,15 @@ import { host as shell, platform, setColorScheme, setTheme, signal, Storage } fr
 import { ownTitleBar } from './chrome';
 import { parseHex, presetRecipes, type PaletteRecipe } from './colorPalette';
 import {
+  DEFAULT_EXPORT_IMAGE_THEME,
+  exportImageThemes,
+  isExportImageDark,
+  parseExportImageTheme,
+  resolveExportImageTheme,
+  type ExportImageTheme,
+  type ResolvedExportImageTheme,
+} from './exportImageTheme';
+import {
   contrast,
   lookFromRecipe,
   lookTokens,
@@ -64,9 +73,20 @@ export type TrayIcon = 'line' | 'bold' | 'tile' | 'none';
 export const trayIcons: TrayIcon[] =
   platform.os === 'macos' ? ['line', 'bold', 'tile', 'none'] : ['line', 'bold', 'tile'];
 
+export {
+  DEFAULT_EXPORT_IMAGE_THEME,
+  exportImageThemes,
+  isExportImageDark,
+  parseExportImageTheme,
+  resolveExportImageTheme,
+  type ExportImageTheme,
+  type ResolvedExportImageTheme,
+};
+
 const THEME = 'appearance-theme';
 export type ChatLineSpacing = 'standard' | 'compact';
 const CHAT_LINE_SPACING = 'appearance-chat-line-spacing';
+const EXPORT_IMAGE_THEME = 'appearance-export-image-theme';
 const TEXT_SIZE = 'appearance-text-size';
 const FONT_WEIGHT = 'appearance-font-weight';
 const LOOK = 'appearance-look';
@@ -79,6 +99,7 @@ type StorageKey =
   | typeof TEXT_SIZE
   | typeof FONT_WEIGHT
   | typeof CHAT_LINE_SPACING
+  | typeof EXPORT_IMAGE_THEME
   | typeof LOOK
   | typeof TRAY_ICON;
 // Steps a look's edits can be undone.
@@ -106,6 +127,7 @@ function createAppearanceOwner() {
   const textSize = signal(1);
   const fontWeight = signal(defaultFontWeight);
   const chatLineSpacing = signal<ChatLineSpacing>('standard');
+  const exportImageTheme = signal<ExportImageTheme>(DEFAULT_EXPORT_IMAGE_THEME);
   // Null: the default look unchanged, which the window's own colors draw.
   const look = signal<Look | null>(null);
   // The looks before each saved change, latest last.
@@ -115,7 +137,15 @@ function createAppearanceOwner() {
   const trayIconKnown = signal(platform.os !== 'macos' || !ownTitleBar);
   let initialization: Initialization = {
     kind: 'uninitialized',
-    pending: new Set([THEME, TEXT_SIZE, FONT_WEIGHT, CHAT_LINE_SPACING, LOOK, TRAY_ICON]),
+    pending: new Set([
+      THEME,
+      TEXT_SIZE,
+      FONT_WEIGHT,
+      CHAT_LINE_SPACING,
+      EXPORT_IMAGE_THEME,
+      LOOK,
+      TRAY_ICON,
+    ]),
   };
   let persistence: Persistence = { kind: 'idle' };
   // The look last saved, which an undo step goes back to.
@@ -299,6 +329,13 @@ function createAppearanceOwner() {
       chatLineSpacing.set(value);
       persist(CHAT_LINE_SPACING, value);
     },
+    exportImageTheme: () => exportImageTheme(),
+    setExportImageTheme(value: ExportImageTheme) {
+      const normalized = parseExportImageTheme(value);
+      selected(EXPORT_IMAGE_THEME);
+      exportImageTheme.set(normalized);
+      persist(EXPORT_IMAGE_THEME, normalized);
+    },
     /** The look shown, the default's when none is set. */
     shown: (): Look => look() ?? presetLooks.default,
     /** Starts over from a preset. */
@@ -367,6 +404,9 @@ function createAppearanceOwner() {
         }).then(() => trayIconKnown.set(true)),
         restore(CHAT_LINE_SPACING, (value) => {
           if (value === 'standard' || value === 'compact') chatLineSpacing.set(value);
+        }),
+        restore(EXPORT_IMAGE_THEME, (value) => {
+          exportImageTheme.set(parseExportImageTheme(value));
         }),
         restore(TEXT_SIZE, (value) => {
           const scale = Number(value);

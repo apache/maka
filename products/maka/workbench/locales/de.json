@@ -4519,5 +4519,8 @@
   "This Word document was truncated for preview.": "Dieses Word-Dokument wurde für die Vorschau gekürzt.",
   "This Word document is password-protected or encrypted and cannot be previewed.": "Dieses Word-Dokument ist passwortgeschützt oder verschlüsselt und kann nicht in der Vorschau angezeigt werden.",
   "This Word document is too large to preview safely.": "Dieses Word-Dokument ist zu groß für eine sichere Vorschau.",
-  "This Word document appears to be corrupted or unreadable.": "Dieses Word-Dokument scheint beschädigt oder unlesbar zu sein."
+  "This Word document appears to be corrupted or unreadable.": "Dieses Word-Dokument scheint beschädigt oder unlesbar zu sein.",
+  "Screenshot export theme": "Design für Bildexport",
+  "Theme used when copying or saving messages as images.": "Design zum Kopieren oder Speichern von Nachrichten als Bild.",
+  "Follow app": "App folgen"
 }

@@ -4519,5 +4519,8 @@
   "This Word document was truncated for preview.": "プレビューのため、この Word ドキュメントは途中で省略されました。",
   "This Word document is password-protected or encrypted and cannot be previewed.": "この Word ドキュメントはパスワード保護または暗号化されているためプレビューできません。",
   "This Word document is too large to preview safely.": "この Word ドキュメントは大きすぎるため安全にプレビューできません。",
-  "This Word document appears to be corrupted or unreadable.": "この Word ドキュメントは破損しているか読み取れないようです。"
+  "This Word document appears to be corrupted or unreadable.": "この Word ドキュメントは破損しているか読み取れないようです。",
+  "Screenshot export theme": "メッセージ画像エクスポートのテーマ",
+  "Theme used when copying or saving messages as images.": "メッセージを画像としてコピーまたは保存するときに使用するテーマです。",
+  "Follow app": "アプリに合わせる"
 }

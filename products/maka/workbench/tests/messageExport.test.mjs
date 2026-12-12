@@ -24,6 +24,14 @@ import {
   sanitizeExportImgSrc,
 } from '../../../../plugins/shared/markdownHtml.ts';
 import {
+  DEFAULT_EXPORT_IMAGE_THEME,
+  exportImageThemes,
+  exportMermaidTheme,
+  isExportImageDark,
+  parseExportImageTheme,
+  resolveExportImageTheme,
+} from '../app/exportImageTheme.ts';
+import {
   buildMessageExportHtml,
   buildSuggestedExportTitle,
   exportMessageFromBotMessage,
@@ -616,4 +624,117 @@ test('buildMessageExportHtml renders multi-message header count, role layering, 
   assert.ok(singleHtml.includes('<main class="card">'));
   assert.ok(!singleHtml.includes('class="card card-multi"'));
   assert.ok(!singleHtml.includes('<span class="msg-count-pill">'));
+});
+
+test('parseExportImageTheme validates stored values against the strict allowlist and defaults to follow', () => {
+  assert.equal(DEFAULT_EXPORT_IMAGE_THEME, 'follow');
+  assert.deepEqual(exportImageThemes, ['follow', 'light', 'dark']);
+
+  assert.equal(parseExportImageTheme('follow'), 'follow');
+  assert.equal(parseExportImageTheme('light'), 'light');
+  assert.equal(parseExportImageTheme('dark'), 'dark');
+
+  for (const invalid of [
+    null,
+    undefined,
+    '',
+    'system',
+    'auto',
+    'Light',
+    'DARK',
+    ' light ',
+    'sepia',
+    0,
+    true,
+    {},
+    ['light'],
+  ]) {
+    assert.equal(parseExportImageTheme(invalid), 'follow');
+  }
+});
+
+test('resolveExportImageTheme and isExportImageDark cover every preference and app theme combination', () => {
+  const cases = [
+    { pref: 'follow', appIsDark: false, expected: 'light', expectedDark: false },
+    { pref: 'follow', appIsDark: true, expected: 'dark', expectedDark: true },
+    { pref: 'light', appIsDark: false, expected: 'light', expectedDark: false },
+    { pref: 'light', appIsDark: true, expected: 'light', expectedDark: false },
+    { pref: 'dark', appIsDark: false, expected: 'dark', expectedDark: true },
+    { pref: 'dark', appIsDark: true, expected: 'dark', expectedDark: true },
+  ];
+
+  for (const { pref, appIsDark, expected, expectedDark } of cases) {
+    assert.equal(resolveExportImageTheme(pref, appIsDark), expected);
+    assert.equal(isExportImageDark(pref, appIsDark), expectedDark);
+  }
+
+  // Unknown runtime value falls back to following the app appearance.
+  assert.equal(resolveExportImageTheme('unexpected', false), 'light');
+  assert.equal(resolveExportImageTheme('unexpected', true), 'dark');
+});
+
+test('resolved export image theme propagates consistently to buildMessageExportHtml and exportMermaidTheme', () => {
+  const sampleMessages = [
+    {
+      role: 'assistant',
+      author: 'Assistant',
+      timestamp: SAMPLE_TS,
+      markdown: ['Formula $E = mc^2$', '', '```mermaid', 'graph TD; A-->B;', '```'].join('\n'),
+    },
+  ];
+
+  const matrix = [
+    {
+      pref: 'light',
+      appIsDark: true,
+      expectedTheme: 'light',
+      expectedCardBg: '#ffffff',
+      expectedText: '#18181b',
+    },
+    {
+      pref: 'dark',
+      appIsDark: false,
+      expectedTheme: 'dark',
+      expectedCardBg: '#161920',
+      expectedText: '#eceef2',
+    },
+    {
+      pref: 'follow',
+      appIsDark: false,
+      expectedTheme: 'light',
+      expectedCardBg: '#ffffff',
+      expectedText: '#18181b',
+    },
+    {
+      pref: 'follow',
+      appIsDark: true,
+      expectedTheme: 'dark',
+      expectedCardBg: '#161920',
+      expectedText: '#eceef2',
+    },
+  ];
+
+  for (const { pref, appIsDark, expectedTheme, expectedCardBg, expectedText } of matrix) {
+    const resolved = resolveExportImageTheme(pref, appIsDark);
+    assert.equal(resolved, expectedTheme);
+
+    const mermaidTheme = exportMermaidTheme(resolved);
+    assert.equal(mermaidTheme.background, expectedCardBg);
+    assert.equal(mermaidTheme.text, expectedText);
+
+    const html = buildMessageExportHtml(sampleMessages, {
+      theme: resolved,
+      timeZone: 'UTC',
+      renderMermaidSvg: () =>
+        `<svg data-bg="${mermaidTheme.background}" data-fg="${mermaidTheme.text}"></svg>`,
+      renderMathSvg: (tex) => `<svg data-math="${tex}"></svg>`,
+    });
+
+    assert.ok(html.includes(`data-theme="${expectedTheme}"`));
+    assert.ok(html.includes(`color-scheme: ${expectedTheme};`));
+    assert.ok(html.includes(`.card {\n      background: ${expectedCardBg};`));
+    assert.ok(html.includes(`color: ${expectedText};`));
+    assert.ok(html.includes(`<svg data-bg="${expectedCardBg}" data-fg="${expectedText}"></svg>`));
+    assert.ok(html.includes('<svg data-math="E = mc^2"></svg>'));
+  }
 });

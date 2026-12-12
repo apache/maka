@@ -4519,5 +4519,8 @@
   "This Word document was truncated for preview.": "此 Word 文档预览已截断。",
   "This Word document is password-protected or encrypted and cannot be previewed.": "此 Word 文档已加密或受密码保护，无法预览。",
   "This Word document is too large to preview safely.": "此 Word 文档过大，无法安全预览。",
-  "This Word document appears to be corrupted or unreadable.": "此 Word 文档可能已损坏或无法读取。"
+  "This Word document appears to be corrupted or unreadable.": "此 Word 文档可能已损坏或无法读取。",
+  "Screenshot export theme": "消息截图主题",
+  "Theme used when copying or saving messages as images.": "将消息复制或保存为图片时使用的主题。",
+  "Follow app": "跟随应用"
 }
