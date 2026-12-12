@@ -231,7 +231,7 @@ export function createStorageSettings(
     const seq = ++lifecyclePreviewSeq;
     lifecyclePreviewing.set(true);
     try {
-      const res = (await host.mutate('settings', 'storageCleanup', {
+      const res = (await operations.mutate('settings', 'storageCleanup', {
         action: {
           kind: 'apply_storage_lifecycle',
           dryRun: true,

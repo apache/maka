@@ -2631,7 +2631,7 @@ export function ChatScreen(
           ios={{
             scrollEdgeElement: transcriptRef()
               ? { scrollView: transcriptRef()!, edge: 'bottom' }
-              : null,
+              : undefined,
           }}
           onLayout={({ bounds }) =>
             composerLayout.set({ compact: compact(), height: Math.ceil(bounds.size.height) })
