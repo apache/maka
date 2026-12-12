@@ -794,5 +794,14 @@
   "Dictation stopped. Try again.": "Diktat beendet. Versuche es erneut.",
   "On-device dictation is unavailable. You can still type.": "Lokales Diktieren ist nicht verfügbar. Du kannst weiterhin tippen.",
   "Dictate chat messages and record sound for videos you take in chat.": "Chatnachrichten diktieren und Ton für Videos aufnehmen, die du im Chat filmst.",
-  "Turn speech into editable message text on this device.": "Wandle Sprache auf diesem Gerät in bearbeitbaren Nachrichtentext um."
+  "Turn speech into editable message text on this device.": "Wandle Sprache auf diesem Gerät in bearbeitbaren Nachrichtentext um.",
+  "Prompt templates": "Prompt-Vorlagen",
+  "No matching prompt templates.": "Keine passenden Prompt-Vorlagen.",
+  "No prompt templates yet.": "Noch keine Prompt-Vorlagen.",
+  "Search prompt templates…": "Prompt-Vorlagen suchen…",
+  "Insert into input": "In Eingabe einfügen",
+  "Send": "Senden",
+  "Insert": "Einfügen",
+  "Could not load prompt templates.": "Prompt-Vorlagen konnten nicht geladen werden.",
+  "Send template only": "Nur Vorlage senden"
 }

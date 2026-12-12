@@ -794,5 +794,14 @@
   "Dictation stopped. Try again.": "Dettatura interrotta. Riprova.",
   "On-device dictation is unavailable. You can still type.": "La dettatura sul dispositivo non è disponibile. Puoi continuare a scrivere.",
   "Dictate chat messages and record sound for videos you take in chat.": "Detta i messaggi e registra l’audio dei video che realizzi nella chat.",
-  "Turn speech into editable message text on this device.": "Converti la voce in testo modificabile su questo dispositivo."
+  "Turn speech into editable message text on this device.": "Converti la voce in testo modificabile su questo dispositivo.",
+  "Prompt templates": "Modelli di prompt",
+  "No matching prompt templates.": "Nessun modello di prompt corrispondente.",
+  "No prompt templates yet.": "Nessun modello di prompt ancora.",
+  "Search prompt templates…": "Cerca modelli di prompt…",
+  "Insert into input": "Inserisci nel campo",
+  "Send": "Invia",
+  "Insert": "Inserisci",
+  "Could not load prompt templates.": "Impossibile caricare i modelli di prompt.",
+  "Send template only": "Invia solo il modello"
 }

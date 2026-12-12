@@ -794,5 +794,14 @@
   "Dictation stopped. Try again.": "Диктовка прервана. Попробуйте ещё раз.",
   "On-device dictation is unavailable. You can still type.": "Диктовка на устройстве недоступна. Можно продолжать печатать.",
   "Dictate chat messages and record sound for videos you take in chat.": "Диктовка сообщений и запись звука при съёмке видео в чате.",
-  "Turn speech into editable message text on this device.": "Преобразовывать речь в редактируемый текст сообщения на этом устройстве."
+  "Turn speech into editable message text on this device.": "Преобразовывать речь в редактируемый текст сообщения на этом устройстве.",
+  "Prompt templates": "Шаблоны промптов",
+  "No matching prompt templates.": "Подходящих шаблонов промптов не найдено.",
+  "No prompt templates yet.": "Шаблонов промптов пока нет.",
+  "Search prompt templates…": "Поиск шаблонов промптов…",
+  "Insert into input": "Вставить в поле ввода",
+  "Send": "Отправить",
+  "Insert": "Вставить",
+  "Could not load prompt templates.": "Не удалось загрузить шаблоны промптов.",
+  "Send template only": "Отправить только шаблон"
 }

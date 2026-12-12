@@ -2056,6 +2056,12 @@ export function createConversationController(
     const snapshot = captureDraft(rootId, sessionId);
     return snapshot ? submit(snapshot, delivery) : false;
   };
+  const canSendTemplate = () =>
+    active() && !!activeHostInfo(rootId) && !isRoom() && !sending() && !runControlBusy();
+  const sendTemplate = async (text: string) => {
+    if (!canSendTemplate()) return false;
+    return submit({ input: { text }, quotes: [], links: [], attachments: [] }, 'steer');
+  };
   const failedSend = (id: number) =>
     composerSends().find(
       (send) => send.id === id && (send.state === 'failed' || send.state === 'unknown'),
@@ -2776,6 +2782,8 @@ export function createConversationController(
     historyFence,
     readHistoryDetail,
     sendMessage,
+    canSendTemplate,
+    sendTemplate,
     runTarget,
     stoppingTarget,
     stopRun,
