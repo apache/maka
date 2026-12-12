@@ -193,6 +193,7 @@ export function ReplyActions(props: {
   limitReached: boolean;
   onQuote: (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) => boolean;
   onAskSide?: () => void;
+  fork?: { disabled: boolean; onPress: () => void };
 }) {
   const sources = computed(() => props.bodies.filter(isQuotable));
   const canQuote = () =>
@@ -236,6 +237,18 @@ export function ReplyActions(props: {
       >
         <Icon name="copy" color={token('muted-foreground')} size={16} />
       </Button>
+      <If when={props.fork}>
+        {(action) => (
+          <Button
+            accessibilityLabel={tr('Fork from this turn')}
+            disabled={action().disabled}
+            style={replyActionStyle}
+            onPress={() => action().onPress()}
+          >
+            <Icon name="fork" color={token('muted-foreground')} size={16} />
+          </Button>
+        )}
+      </If>
       <If when={sources().length}>
         <Button
           accessibilityLabel={tr('Quote')}

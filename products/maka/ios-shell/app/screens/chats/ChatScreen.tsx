@@ -780,6 +780,7 @@ export function ChatScreen(
   const sessionTitle = () => (sideDraft ? tr('Side Question') : session().title);
   const hostName = () => hostById(rootId)?.hostName ?? props.item.hostName;
   const subtitleLine = () => {
+    if (ctrl.forking()) return tr('Creating fork…');
     const main = pending?.request.main ?? props.mainChat;
     if (main) return tr('Side Question · {title}', { title: main.session.title });
     if (side()) return tr('Side Question');
@@ -1052,10 +1053,20 @@ export function ChatScreen(
     tr(attachmentFailed() ? 'Attachments ({count}) · Upload failed' : 'Attachments ({count})', {
       count: attachmentCount(),
     });
-  const canAskSide = computed(
+  const canBranch = computed(
     () =>
       !sideDraft && generation() != null && session().kind === 'agent' && !ctrl.isRoom() && !side(),
   );
+  const canFork = () => canBranch() && !!ctrl.nonBotSession();
+  const forkDisabled = () => ctrl.forking() || !!ctrl.selectingModel();
+  const fork = (anchor: SideAnchor | null) => {
+    if (!canFork() || forkDisabled() || !props.onFamily) return;
+    inputRef?.blur();
+    void ctrl.fork(
+      anchor ? { kind: 'through_source_turn', position: anchor.position } : { kind: 'end' },
+      (session) => props.onFamily?.({ kind: 'session', session }),
+    );
+  };
   const rowAnchor = (row: HistoryRow): SideAnchor | undefined => {
     const body = row.first;
     if (
@@ -1085,12 +1096,12 @@ export function ChatScreen(
     inputRef?.blur();
     return true;
   };
-  const sideCatalog = pending?.request.catalog ?? watchSideQuestions(props.item, canAskSide);
+  const sideCatalog = pending?.request.catalog ?? watchSideQuestions(props.item, canBranch);
   const traySource = { kind: 'tray' } as const;
-  const canAskFromTray = computed(() => canAskSide() && !!sideDraftAnchor(traySource, quotes()));
+  const canAskFromTray = computed(() => canBranch() && !!sideDraftAnchor(traySource, quotes()));
   const askSide = (source: SideDraftSource, selected?: DraftQuote) => {
     const connection = generation();
-    if (!canAskSide() || connection == null || !props.onAskSideQuestion) return false;
+    if (!canBranch() || connection == null || !props.onAskSideQuestion) return false;
     const current = source.kind === 'row' ? quotes().filter(({ anchor }) => anchor) : quotes();
     const next =
       selected &&
@@ -1125,6 +1136,10 @@ export function ChatScreen(
         selection ? draftQuote(row.key, historyQuote(row, selection), anchor) : undefined,
       )
     );
+  };
+  const forkReply = (rows: readonly HistoryRow[]) => {
+    const anchor = replyAnchor(rows);
+    return anchor ? { disabled: forkDisabled(), onPress: () => fork(anchor) } : undefined;
   };
   const askAboutReply = (rows: readonly HistoryRow[]) => {
     const anchor = replyAnchor(rows);
@@ -1578,13 +1593,11 @@ export function ChatScreen(
         }
         limitReached={quoteLimitReached()}
         onQuote={quoteMessage}
-        onAskSide={
-          props.projected && canAskSide() && rowAnchor(props.row) ? askAboutRow : undefined
-        }
+        onAskSide={props.projected && canBranch() && rowAnchor(props.row) ? askAboutRow : undefined}
       />
       <If
         when={
-          props.projected && canAskSide() && props.row.first.position
+          props.projected && canBranch() && props.row.first.position
             ? sideAtAnchor().get(historyAddressKey(props.row.first.position))
             : undefined
         }
@@ -1684,8 +1697,9 @@ export function ChatScreen(
                 loadBodies={props.turn.folded ? () => fullReply(props.turn.folded!) : undefined}
                 limitReached={quoteLimitReached()}
                 onQuote={quoteMessage}
+                fork={canFork() ? forkReply(props.turn.bodies) : undefined}
                 onAskSide={
-                  canAskSide() && replyAnchor(props.turn.bodies)
+                  canBranch() && replyAnchor(props.turn.bodies)
                     ? () => askAboutReply(props.turn.bodies)
                     : undefined
                 }
@@ -1768,7 +1782,17 @@ export function ChatScreen(
               },
             ]
           : []),
-        ...(canAskSide()
+        ...(canFork()
+          ? [
+              {
+                id: 'fork',
+                label: ctrl.forking() ? tr('Creating fork…') : tr('Fork conversation'),
+                icon: 'arrow.triangle.branch',
+                disabled: forkDisabled(),
+              },
+            ]
+          : []),
+        ...(canBranch()
           ? [{ id: 'sides', label: tr('All Side Questions'), icon: 'bubble.left.and.bubble.right' }]
           : []),
         ...(count
@@ -1802,6 +1826,8 @@ export function ChatScreen(
       case 'family':
         if (familyAvailable()) familyOpen.set(true);
         return;
+      case 'fork':
+        return fork(null);
       case 'sides':
         return showAllSides();
       case 'pending':
@@ -2945,7 +2971,7 @@ export function ChatScreen(
             onClose={() => familyOpen.set(false)}
           />
         </If>
-        <If when={canAskSide() || sideDraft?.uncertain()}>
+        <If when={canBranch() || sideDraft?.uncertain()}>
           <SideQuestionList
             open={sideList() !== null}
             title={
