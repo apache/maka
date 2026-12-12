@@ -58,11 +58,12 @@ export type MirrorTranscriptContext = {
 };
 
 type Labels = {
-  title: string;
+  title(searching: boolean): string;
   offline: string;
   synced(timestamp: number): string;
   readOnly(computer: string): string;
   pendingApprovals: string;
+  user: string;
   assistant: string;
   connect?: string;
   projects: string;
@@ -114,6 +115,7 @@ export function MirrorBrowser(props: {
   } | null>(null);
   const hits = signal<MirrorSearch['hits']>([]);
   const searched = signal('');
+  const desktopSearch = () => !touch && Boolean(searched());
   const query = signal('');
   const title = signal('');
   const failure = signal('');
@@ -160,7 +162,7 @@ export function MirrorBrowser(props: {
   });
   effect(() => {
     if (touch || !focused() || (!searched() && !query().trim())) return;
-    return keymap.bind('escape', clearSearch);
+    return keymap.bind('escape', clearSearch, { when: 'always' });
   });
 
   const focusRing = () => {
@@ -248,10 +250,10 @@ export function MirrorBrowser(props: {
   effect(() => {
     const nextSession = props.session();
     const nextRoute = JSON.stringify([nextSession ?? null, props.rootId ?? null]);
-    const nextProject = project();
+    project();
     const routeChanged = nextRoute !== prevRoute;
     prevRoute = nextRoute;
-    if (!routeChanged && nextProject === null && untracked(searched)) {
+    if (!routeChanged && untracked(searched)) {
       return;
     }
     cursor.set(null);
@@ -292,8 +294,7 @@ export function MirrorBrowser(props: {
     }
     const id = ++generation;
     searched.set(text);
-    // Global search ignores project scope; clear any active chip so hits match what is shown.
-    if (project()) {
+    if (touch && project()) {
       project.set(null);
       sessions.set([]);
       cursor.set(null);
@@ -498,10 +499,12 @@ export function MirrorBrowser(props: {
                   { numberOfLines: 1 },
                 ]}
               >
-                {title() || project()?.name || props.labels().title}
+                {title() ||
+                  (!searched() && project()?.name) ||
+                  props.labels().title(desktopSearch())}
               </Text>
             </If>
-            <If when={computer() || lastSynced() !== null}>
+            <If when={!desktopSearch() && (computer() || lastSynced() !== null)}>
               <View
                 style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}
               >
@@ -566,6 +569,7 @@ export function MirrorBrowser(props: {
             accessibilityLabel={props.labels().search}
             placeholder={props.labels().search}
             returnKeyType={touch ? 'search' : undefined}
+            submitBehavior={touch ? undefined : 'submit'}
             value={query()}
             onChange={({ value }) => {
               query.set(value);
@@ -604,7 +608,7 @@ export function MirrorBrowser(props: {
         </View>
       </If>
 
-      <If when={!props.session() && project()}>
+      <If when={!props.session() && !searched() && project()}>
         <View
           style={{
             flexDirection: 'row',
@@ -899,20 +903,20 @@ export function MirrorBrowser(props: {
                             gap: 4,
                           }}
                         >
-                          <If when={!isUser()}>
-                            <Text
-                              style={{
-                                ...props.theme().type.caption,
-                                color: props.theme().colors.muted,
-                              }}
-                            >
-                              {message().role === 'assistant'
+                          <Text
+                            style={{
+                              ...props.theme().type.caption,
+                              color: props.theme().colors.muted,
+                            }}
+                          >
+                            {isUser()
+                              ? props.labels().user
+                              : message().role === 'assistant'
                                 ? props.labels().assistant
                                 : message().role}
-                              {message().createdAtMs != null &&
-                                ` · ${formatTime(message().createdAtMs!)}`}
-                            </Text>
-                          </If>
+                            {message().createdAtMs != null &&
+                              ` · ${formatTime(message().createdAtMs!)}`}
+                          </Text>
                           <If
                             when={!isUser() && Boolean(props.renderMarkdown)}
                             else={
@@ -928,17 +932,6 @@ export function MirrorBrowser(props: {
                             }
                           >
                             {props.renderMarkdown!(message().bodyText, message())}
-                          </If>
-                          <If when={isUser() && message().createdAtMs != null}>
-                            <Text
-                              style={{
-                                ...props.theme().type.caption,
-                                color: props.theme().colors.muted,
-                                alignSelf: 'flex-end',
-                              }}
-                            >
-                              {formatTime(message().createdAtMs!)}
-                            </Text>
                           </If>
                         </View>
                       );
