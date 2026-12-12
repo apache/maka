@@ -775,5 +775,12 @@
   "Failed": "Non riuscito",
   "All projects": "Tutti i progetti",
   "Clear project filter": "Rimuovi filtro progetto",
-  "No projects in loaded chats": "Nessun progetto nelle chat caricate"
+  "No projects in loaded chats": "Nessun progetto nelle chat caricate",
+  "Fork conversation": "Fork conversazione",
+  "Fork from this turn": "Crea fork da questo turno",
+  "Fork · {title}": "Fork · {title}",
+  "Creating fork…": "Creazione fork in corso…",
+  "Could not fork the conversation.": "Impossibile creare un fork della conversazione.",
+  "The Host cannot copy this history yet. Fork a completed turn, or wait for the current turn to finish.": "L’Host non può ancora copiare questa cronologia. Crea un fork da un turno completato o attendi la fine del turno corrente.",
+  "Could not confirm the fork. Check Chats before trying again.": "Impossibile confermare la creazione del fork. Controlla le chat prima di riprovare."
 }

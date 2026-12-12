@@ -775,5 +775,12 @@
   "Failed": "失敗",
   "All projects": "所有專案",
   "Clear project filter": "清除專案篩選",
-  "No projects in loaded chats": "已載入的聊天中沒有專案"
+  "No projects in loaded chats": "已載入的聊天中沒有專案",
+  "Fork conversation": "分支對話",
+  "Fork from this turn": "從本輪建立分支",
+  "Fork · {title}": "分支 · {title}",
+  "Creating fork…": "正在建立分支對話…",
+  "Could not fork the conversation.": "無法分支對話。",
+  "The Host cannot copy this history yet. Fork a completed turn, or wait for the current turn to finish.": "主機暫時無法複製此歷史。請分支一個已完成的回合，或等待目前回合結束。",
+  "Could not confirm the fork. Check Chats before trying again.": "無法確認是否已建立分支，請先查看對話列表再試。"
 }

@@ -775,5 +775,12 @@
   "Failed": "Fehlgeschlagen",
   "All projects": "Alle Projekte",
   "Clear project filter": "Projektfilter entfernen",
-  "No projects in loaded chats": "Keine Projekte in den geladenen Chats"
+  "No projects in loaded chats": "Keine Projekte in den geladenen Chats",
+  "Fork conversation": "Unterhaltung abzweigen",
+  "Fork from this turn": "Ab diesem Durchgang abzweigen",
+  "Fork · {title}": "Abzweigung · {title}",
+  "Creating fork…": "Abzweigung wird erstellt…",
+  "Could not fork the conversation.": "Unterhaltung konnte nicht abgezweigt werden.",
+  "The Host cannot copy this history yet. Fork a completed turn, or wait for the current turn to finish.": "Der Host kann diesen Verlauf noch nicht kopieren. Zweigen Sie einen abgeschlossenen Durchgang ab oder warten Sie auf das Ende des aktuellen.",
+  "Could not confirm the fork. Check Chats before trying again.": "Abzweigung nicht bestätigt. Prüfe vor einem erneuten Versuch die Chats."
 }

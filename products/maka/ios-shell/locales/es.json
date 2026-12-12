@@ -775,5 +775,12 @@
   "Failed": "Fallido",
   "All projects": "Todos los proyectos",
   "Clear project filter": "Quitar el filtro de proyecto",
-  "No projects in loaded chats": "No hay proyectos en los chats cargados"
+  "No projects in loaded chats": "No hay proyectos en los chats cargados",
+  "Fork conversation": "Bifurcar conversación",
+  "Fork from this turn": "Bifurcar desde este turno",
+  "Fork · {title}": "Bifurcación · {title}",
+  "Creating fork…": "Creando bifurcación…",
+  "Could not fork the conversation.": "No se pudo bifurcar la conversación.",
+  "The Host cannot copy this history yet. Fork a completed turn, or wait for the current turn to finish.": "El Host aún no puede copiar este historial. Bifurca un turno completado o espera a que finalice el turno actual.",
+  "Could not confirm the fork. Check Chats before trying again.": "No se pudo confirmar la bifurcación. Revisa los chats antes de volver a intentarlo."
 }

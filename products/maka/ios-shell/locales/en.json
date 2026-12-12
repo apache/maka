@@ -775,5 +775,12 @@
   "Failed": "Failed",
   "All projects": "All projects",
   "Clear project filter": "Clear project filter",
-  "No projects in loaded chats": "No projects in loaded chats"
+  "No projects in loaded chats": "No projects in loaded chats",
+  "Fork conversation": "Fork conversation",
+  "Fork from this turn": "Fork from this turn",
+  "Fork · {title}": "Fork · {title}",
+  "Creating fork…": "Creating fork…",
+  "Could not fork the conversation.": "Could not fork the conversation.",
+  "The Host cannot copy this history yet. Fork a completed turn, or wait for the current turn to finish.": "The Host cannot copy this history yet. Fork a completed turn, or wait for the current turn to finish.",
+  "Could not confirm the fork. Check Chats before trying again.": "Could not confirm the fork. Check Chats before trying again."
 }
