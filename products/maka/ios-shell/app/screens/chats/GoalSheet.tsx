@@ -600,7 +600,7 @@ export function ChatContextLabel(props: { subtitle: string; goal: AgentGoalDetai
       windowSize().width -
         Math.max(spacing.pageX, insets().left) -
         Math.max(spacing.pageX, insets().right) -
-        33, // Pill padding, status dot and gap.
+        33, // Header padding, status dot and gap.
     );
   const sample = computed(() => (candidate() ? JSON.stringify([candidate(), fontScale()]) : null));
   const measured = signal<{ key: string; width: number } | null>(null);

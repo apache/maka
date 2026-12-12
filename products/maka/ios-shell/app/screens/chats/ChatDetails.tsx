@@ -17,9 +17,10 @@
  * under the License.
  */
 
-import { computed, View } from 'nsh';
+import { computed, Text, token, View } from 'nsh';
 import type { AgentSessionMetrics } from '../../bridge';
 import { currentLocale, tr } from '../../locale';
+import { spacing, type } from '../../theme/tokens';
 import { GroupRow, InsetGroup } from '../../ui';
 
 function contextRatio(metrics: AgentSessionMetrics) {
@@ -46,7 +47,11 @@ function contextReading(metrics: AgentSessionMetrics) {
   ] as const;
 }
 
-export function ChatDetails(props: { metrics: AgentSessionMetrics | null; cached: boolean }) {
+export function ChatDetails(props: {
+  title: string;
+  metrics: AgentSessionMetrics | null;
+  cached: boolean;
+}) {
   const context = computed(() => {
     const metrics = props.metrics;
     if (!metrics) return tr('No usage data yet');
@@ -77,6 +82,16 @@ export function ChatDetails(props: { metrics: AgentSessionMetrics | null; cached
   };
   return (
     <View style={{ paddingTop: 8 }}>
+      <Text
+        style={{
+          ...type.headline,
+          color: token('foreground'),
+          marginHorizontal: spacing.pageX,
+          marginBottom: 16,
+        }}
+      >
+        {props.title}
+      </Text>
       <InsetGroup
         variant="glass"
         header={tr('Usage')}

@@ -270,6 +270,10 @@ function MirrorMessageView(props: { message(): MirrorMessage }) {
   );
 }
 
+function mirrorActivity(row: CompactMirrorRow) {
+  return row.kind === 'activity' ? row : undefined;
+}
+
 function MirrorTranscriptList(props: { ctx: MirrorTranscriptContext }) {
   const insets = safeAreaInsets();
   const rows = () => compactMirrorMessages(props.ctx.messages());
@@ -373,7 +377,7 @@ function MirrorTranscriptList(props: { ctx: MirrorTranscriptContext }) {
         <Each of={[item()]} key={(entry) => entry.key}>
           {(entry) => (
             <If
-              when={entry().kind === 'activity'}
+              when={mirrorActivity(entry())}
               else={
                 <MirrorMessageView
                   message={() =>
@@ -382,25 +386,27 @@ function MirrorTranscriptList(props: { ctx: MirrorTranscriptContext }) {
                 />
               }
             >
-              <View
-                style={{
-                  alignSelf: 'flex-start',
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
-                  borderRadius: 10,
-                  borderCurve: 'continuous',
-                  backgroundColor: token('inline-card'),
-                }}
-              >
-                <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-                  {tr('Used {count, plural, one {# tool} other {# tools}}', {
-                    count: (entry() as Extract<CompactMirrorRow, { kind: 'activity' }>).count,
-                  })}
-                  {entry().createdAtMs != null
-                    ? ` · ${formatCompactTime(entry().createdAtMs!)}`
-                    : ''}
-                </Text>
-              </View>
+              {(activity) => (
+                <View
+                  style={{
+                    alignSelf: 'flex-start',
+                    paddingHorizontal: 10,
+                    paddingVertical: 6,
+                    borderRadius: 10,
+                    borderCurve: 'continuous',
+                    backgroundColor: token('inline-card'),
+                  }}
+                >
+                  <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                    {tr('Used {count, plural, one {# tool} other {# tools}}', {
+                      count: activity().count,
+                    })}
+                    {activity().createdAtMs != null
+                      ? ` · ${formatCompactTime(activity().createdAtMs!)}`
+                      : ''}
+                  </Text>
+                </View>
+              )}
             </If>
           )}
         </Each>
