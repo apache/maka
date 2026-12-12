@@ -1028,9 +1028,10 @@ export function ChatScreen(
     () =>
       !sideDraft && generation() != null && session().kind === 'agent' && !ctrl.isRoom() && !side(),
   );
-  const forkDisabled = () => ctrl.forking() || !!ctrl.selectingModel() || !ctrl.observation();
+  const canFork = () => canBranch() && !!ctrl.nonBotSession();
+  const forkDisabled = () => ctrl.forking() || !!ctrl.selectingModel();
   const fork = (anchor: SideAnchor | null) => {
-    if (!canBranch() || forkDisabled() || !props.onFamily) return;
+    if (!canFork() || forkDisabled() || !props.onFamily) return;
     inputRef?.blur();
     void ctrl.fork(
       anchor ? { kind: 'through_source_turn', position: anchor.position } : { kind: 'end' },
@@ -1661,7 +1662,7 @@ export function ChatScreen(
                 loadBodies={props.turn.folded ? () => fullReply(props.turn.folded!) : undefined}
                 limitReached={quoteLimitReached()}
                 onQuote={quoteMessage}
-                fork={canBranch() ? forkReply(props.turn.bodies) : undefined}
+                fork={canFork() ? forkReply(props.turn.bodies) : undefined}
                 onAskSide={
                   canBranch() && replyAnchor(props.turn.bodies)
                     ? () => askAboutReply(props.turn.bodies)
@@ -1746,7 +1747,7 @@ export function ChatScreen(
               },
             ]
           : []),
-        ...(canBranch()
+        ...(canFork()
           ? [
               {
                 id: 'fork',
@@ -1754,12 +1755,10 @@ export function ChatScreen(
                 icon: 'arrow.triangle.branch',
                 disabled: forkDisabled(),
               },
-              {
-                id: 'sides',
-                label: tr('All Side Questions'),
-                icon: 'bubble.left.and.bubble.right',
-              },
             ]
+          : []),
+        ...(canBranch()
+          ? [{ id: 'sides', label: tr('All Side Questions'), icon: 'bubble.left.and.bubble.right' }]
           : []),
         ...(count
           ? [{ id: 'pending', label: tr('Queued Messages ({count})', { count }), icon: 'tray' }]
