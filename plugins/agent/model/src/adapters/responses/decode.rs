@@ -103,6 +103,7 @@ impl Decoder {
     pub fn end(&self) -> Result<()> {
         if self.compaction.is_some() && !self.inner.finished() {
             return Err(super::Error::Truncated {
+                message: "model stream ended without finish",
                 replay_safe: false,
                 retained_output_safe: false,
             });
@@ -175,24 +176,52 @@ impl Decoder {
             .push_with_terminal_usage(value, |usage| observe_terminal_usage(model_usage(usage)));
         self.observed_output = self.inner.observed_output || self.compaction.is_some();
         self.replay_safe = self.inner.replay_safe && self.compaction.is_none();
-        events.map_err(Into::into).map(|events| {
-            let mut projected = Vec::with_capacity(events.len());
-            for event in events {
-                let event = self.project(event);
-                if live_item
-                    && let ModelEvent::ToolCall(call) = &event
-                    && call.provider_executed
-                {
-                    projected.push(ModelEvent::ToolInputStarted {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        provider_executed: true,
-                    });
+        events
+            .map_err(|err| {
+                let mut err = super::Error::from(err);
+                if self.compaction.is_some() {
+                    match &mut err {
+                        super::Error::Truncated {
+                            replay_safe,
+                            retained_output_safe,
+                            ..
+                        } => {
+                            *replay_safe = false;
+                            *retained_output_safe = false;
+                        }
+                        super::Error::Provider {
+                            observed_output,
+                            replay_safe,
+                            retained_output_safe,
+                            ..
+                        } => {
+                            *observed_output = true;
+                            *replay_safe = false;
+                            *retained_output_safe = false;
+                        }
+                        _ => {}
+                    }
                 }
-                projected.push(event);
-            }
-            projected
-        })
+                err
+            })
+            .map(|events| {
+                let mut projected = Vec::with_capacity(events.len());
+                for event in events {
+                    let event = self.project(event);
+                    if live_item
+                        && let ModelEvent::ToolCall(call) = &event
+                        && call.provider_executed
+                    {
+                        projected.push(ModelEvent::ToolInputStarted {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            provider_executed: true,
+                        });
+                    }
+                    projected.push(event);
+                }
+                projected
+            })
     }
 
     fn project(&self, event: Event) -> ModelEvent {

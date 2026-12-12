@@ -67,8 +67,22 @@ enum Event {
     Incomplete { response: Response },
     #[serde(rename = "response.failed")]
     Failed { response: Response },
+    #[serde(rename = "response.cancelled")]
+    Cancelled {
+        #[serde(default)]
+        response: Response,
+    },
     #[serde(rename = "error")]
-    Error { error: ProviderError },
+    Error {
+        #[serde(default)]
+        status: Option<Value>,
+        #[serde(default)]
+        headers: Option<BTreeMap<String, Value>>,
+        #[serde(default)]
+        error: Option<Value>,
+        #[serde(flatten)]
+        flat: BTreeMap<String, Value>,
+    },
     #[serde(other)]
     Other,
 }
@@ -329,12 +343,72 @@ impl From<Usage> for OutputUsage {
         }
     }
 }
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 pub(crate) struct ProviderError {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<Value>,
-    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
+}
+
+impl ProviderError {
+    fn from_fields(mut fields: BTreeMap<String, Value>) -> Self {
+        let code = fields.remove("code").filter(|value| !value.is_null());
+        let message = fields.remove("message").and_then(|value| match value {
+            Value::String(text) => Some(text),
+            _ => None,
+        });
+        Self {
+            code,
+            message,
+            fields,
+        }
+    }
+
+    fn from_frame(error: Option<Value>, flat: BTreeMap<String, Value>) -> Self {
+        match error {
+            Some(Value::Object(map)) => Self::from_fields(map.into_iter().collect()),
+            Some(Value::String(message)) => Self {
+                code: flat.get("code").filter(|value| !value.is_null()).cloned(),
+                message: Some(message),
+                fields: flat,
+            },
+            _ => Self::from_fields(flat),
+        }
+    }
+}
+
+fn parse_status(value: Option<Value>) -> Option<u16> {
+    value
+        .as_ref()
+        .and_then(Value::as_u64)
+        .and_then(|status| u16::try_from(status).ok())
+        .filter(|status| (100..600).contains(status))
+}
+
+fn parse_headers(raw: Option<BTreeMap<String, Value>>) -> BTreeMap<String, String> {
+    let Some(raw) = raw else {
+        return BTreeMap::new();
+    };
+    let mut headers = BTreeMap::new();
+    for (key, value) in raw {
+        let parsed = match value {
+            Value::String(text) => Some(text),
+            Value::Number(number) => Some(number.to_string()),
+            Value::Array(values) => values.into_iter().find_map(|item| match item {
+                Value::String(text) => Some(text),
+                Value::Number(number) => Some(number.to_string()),
+                _ => None,
+            }),
+            _ => None,
+        };
+        if let Some(value) = parsed {
+            headers.insert(key.to_ascii_lowercase(), value);
+        }
+    }
+    headers
 }
 struct Part {
     kind: TextKind,
@@ -389,6 +463,7 @@ impl Decoder {
             Ok(())
         } else {
             Err(Error::Truncated {
+                message: "model stream ended without finish",
                 replay_safe: self.replay_safe,
                 retained_output_safe: self.retained_output_safe(),
             })
@@ -1117,16 +1192,44 @@ impl Decoder {
                     );
                 }
             }
-            Event::Error { error } => return Err(self.provider(error)),
+            Event::Error {
+                status,
+                headers,
+                error,
+                flat,
+            } => {
+                return Err(self.provider(
+                    ProviderError::from_frame(error, flat),
+                    parse_status(status),
+                    parse_headers(headers),
+                ));
+            }
             Event::Failed { response } => {
                 if let Some(usage) = response.usage {
                     observe_terminal_usage(&usage.into());
                 }
-                return Err(self.provider(response.error.unwrap_or(ProviderError {
-                    code: None,
-                    fields: BTreeMap::new(),
-                    message: "Responses request failed".into(),
-                })));
+                return Err(self.provider(
+                    response.error.unwrap_or(ProviderError {
+                        code: None,
+                        fields: BTreeMap::new(),
+                        message: Some("Responses request failed".into()),
+                    }),
+                    None,
+                    BTreeMap::new(),
+                ));
+            }
+            Event::Cancelled { response } => {
+                if let Some(usage) = response.usage {
+                    observe_terminal_usage(&usage.into());
+                }
+                if let Some(error) = response.error {
+                    return Err(self.provider(error, None, BTreeMap::new()));
+                }
+                return Err(Error::Truncated {
+                    message: "Responses request was cancelled by the provider",
+                    replay_safe: self.replay_safe,
+                    retained_output_safe: self.retained_output_safe(),
+                });
             }
             Event::Completed { response } | Event::Incomplete { response } => {
                 let usage = response.usage.map(OutputUsage::from);
@@ -1190,17 +1293,23 @@ impl Decoder {
         }
         Ok(out)
     }
-    fn provider(&self, error: ProviderError) -> Error {
+    fn provider(
+        &self,
+        error: ProviderError,
+        status: Option<u16>,
+        headers: BTreeMap<String, String>,
+    ) -> Error {
         let data = serde_json::to_value(&error).expect("provider error contains only JSON fields");
         Error::Provider {
             error: Box::new(crate::output::ProviderError {
                 kind: data.get("type").and_then(Value::as_str).map(str::to_owned),
                 code: error.code,
-                message: Some(error.message),
-                status: None,
+                message: error.message.filter(|message| !message.is_empty()),
+                status,
                 retryable: None,
                 data,
             }),
+            headers,
             observed_output: self.observed_output,
             replay_safe: self.replay_safe,
             retained_output_safe: self.retained_output_safe(),
@@ -1949,5 +2058,178 @@ mod tests {
             OutputEvent::HostedResult { id, items, is_error: false, .. }
                 if id == "call_vr_2" && items.len() == 1
         )));
+    }
+
+    #[test]
+    fn cancelled_terminals_preserve_usage_replay_safety_and_optional_error() {
+        let mut decoder = Decoder::new(ReasoningMode::Encrypted, None);
+        let mut observed_usage = None;
+        let err = decoder
+            .push_with_terminal_usage(
+                json!({
+                    "type": "response.cancelled",
+                    "response": {
+                        "id": "resp_cancel_1",
+                        "status": "cancelled",
+                        "usage": {"input_tokens": 10, "output_tokens": 2}
+                    }
+                }),
+                |usage| observed_usage = Some((usage.input, usage.output)),
+            )
+            .unwrap_err();
+        assert_eq!(observed_usage, Some((Some(10), Some(2))));
+        assert!(matches!(
+            err,
+            Error::Truncated {
+                replay_safe: true,
+                retained_output_safe: true,
+                ..
+            }
+        ));
+
+        let mut decoder = Decoder::new(ReasoningMode::Encrypted, None);
+        decoder
+            .push(json!({"type":"response.output_item.added","item":{"type":"message","id":"m1","role":"assistant","content":[]}}))
+            .unwrap();
+        decoder
+            .push(json!({"type":"response.output_item.done","item":{"type":"message","id":"m1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"settled","annotations":[]}]}}))
+            .unwrap();
+        let err = decoder
+            .push(json!({"type":"response.cancelled","response":{"id":"resp_cancel_2","status":"cancelled"}}))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Truncated {
+                replay_safe: false,
+                retained_output_safe: true,
+                ..
+            }
+        ));
+
+        let mut decoder = Decoder::new(ReasoningMode::Encrypted, Some("WebSearch".into()));
+        decoder
+            .push(json!({"type":"response.output_item.added","item":{"type":"web_search_call","id":"ws_1","status":"in_progress"}}))
+            .unwrap();
+        let err = decoder
+            .push(json!({"type":"response.cancelled"}))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Truncated {
+                replay_safe: false,
+                retained_output_safe: false,
+                ..
+            }
+        ));
+
+        let mut decoder = Decoder::new(ReasoningMode::Encrypted, None);
+        let err = decoder
+            .push(json!({
+                "type": "response.cancelled",
+                "response": {
+                    "id": "resp_cancel_err",
+                    "status": "cancelled",
+                    "error": {"code": "server_error", "message": "upstream cancelled"}
+                }
+            }))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Provider { error, .. }
+                if error.code == Some(json!("server_error"))
+                    && error.message.as_deref() == Some("upstream cancelled")
+        ));
+    }
+
+    #[test]
+    fn error_frames_preserve_top_level_status_headers_and_flat_payloads() {
+        let mut decoder = Decoder::new(ReasoningMode::Encrypted, None);
+        let err = decoder
+            .push(json!({
+                "type": "error",
+                "status": 429,
+                "headers": {
+                    "Retry-After": "12",
+                    "x-ratelimit-remaining": 0,
+                    "x-multi": ["first", "second"]
+                },
+                "error": {
+                    "type": "proxy_limit",
+                    "code": "burst_exceeded",
+                    "message": "slow down"
+                }
+            }))
+            .unwrap_err();
+        match err {
+            Error::Provider {
+                error,
+                headers,
+                replay_safe,
+                ..
+            } => {
+                assert!(replay_safe);
+                assert_eq!(error.status, Some(429));
+                assert_eq!(error.kind.as_deref(), Some("proxy_limit"));
+                assert_eq!(error.code, Some(json!("burst_exceeded")));
+                assert_eq!(error.message.as_deref(), Some("slow down"));
+                assert_eq!(headers.get("retry-after").map(String::as_str), Some("12"));
+                assert_eq!(
+                    headers.get("x-ratelimit-remaining").map(String::as_str),
+                    Some("0")
+                );
+                assert_eq!(headers.get("x-multi").map(String::as_str), Some("first"));
+            }
+            other => panic!("expected Provider error, got {other:?}"),
+        }
+
+        let mut decoder = Decoder::new(ReasoningMode::Encrypted, None);
+        let err = decoder
+            .push(json!({
+                "type": "error",
+                "code": "server_error",
+                "message": "flat SSE error",
+                "param": null,
+                "sequence_number": 2
+            }))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Provider { error, .. }
+                if error.status.is_none()
+                    && error.code == Some(json!("server_error"))
+                    && error.message.as_deref() == Some("flat SSE error")
+        ));
+
+        let mut decoder = Decoder::new(ReasoningMode::Encrypted, None);
+        let err = decoder
+            .push(json!({
+                "type": "error",
+                "status": 502,
+                "error": {"type": "bad_gateway"}
+            }))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Provider { error, .. }
+                if error.status == Some(502)
+                    && error.kind.as_deref() == Some("bad_gateway")
+                    && error.message.is_none()
+        ));
+
+        let mut decoder = Decoder::new(ReasoningMode::Encrypted, None);
+        let err = decoder
+            .push(json!({
+                "type": "error",
+                "status": 0,
+                "error": {"code": "server_error", "message": null}
+            }))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Provider { error, .. }
+                if error.status.is_none()
+                    && error.code == Some(json!("server_error"))
+                    && error.message.is_none()
+        ));
     }
 }
