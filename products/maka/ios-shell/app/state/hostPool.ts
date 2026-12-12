@@ -652,6 +652,25 @@ export function retrySavedHostNow(rootId: string) {
   syncHostReconnect(rootId, true);
 }
 
+function refreshDirectory() {
+  if (serverConfigured() && reconnectAvailable())
+    void discoverServer().catch((cause) =>
+      console.warn('Could not refresh Maka Server directory', cause),
+    );
+}
+
+export function retryDisconnectedHosts(scopeRootId: string | null = null) {
+  let refreshMirrors = false;
+  for (const { rootId, mirrored, ephemeral } of savedHosts()) {
+    if (ephemeral || (scopeRootId !== null && scopeRootId !== rootId)) continue;
+    const state = hostConnectionState(rootId);
+    if (state.status !== 'offline' && state.status !== 'error') continue;
+    if (mirrored) refreshMirrors = true;
+    else if (state.autoReconnect !== false) retrySavedHostNow(rootId);
+  }
+  if (refreshMirrors) refreshDirectory();
+}
+
 async function manualHostAction(
   rootId: string,
   action: () => Promise<HostStateSnapshot>,
@@ -772,12 +791,6 @@ export function startHostPool() {
     if (url) handleIncomingUrl(url);
   });
 
-  const refreshDirectory = () => {
-    if (serverConfigured() && lifecycle() === 'active' && network().online)
-      void discoverServer().catch((cause) =>
-        console.warn('Could not refresh Maka Server directory', cause),
-      );
-  };
   let wasActive: boolean | undefined;
   let previousNetwork: ReturnType<typeof network> | undefined;
   effect(() => {

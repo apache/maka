@@ -268,15 +268,18 @@ function MainTabShell() {
       {
         title: tr('Chats'),
         icon: 'bubble.left.and.bubble.right',
+        selectedIcon: 'bubble.left.and.bubble.right.fill',
       },
       {
         title: tr('Pending'),
         icon: pending > 0 ? 'tray.full' : 'tray',
+        selectedIcon: pending > 0 ? 'tray.full.fill' : 'tray.fill',
         badge: pending > 0 ? formatCount(pending) : undefined,
       },
       {
         title: tr('Settings'),
         icon: 'gearshape',
+        selectedIcon: 'gearshape.fill',
       },
     ];
   };

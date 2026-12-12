@@ -25,9 +25,9 @@ import { spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, Icon } from '../../ui';
 import { sizeLabel } from './AttachmentStrip';
 
-function previewGlass() {
+function previewGlass(interactive = false) {
   return {
-    ...glassSurfaceStyle(22),
+    ...glassSurfaceStyle(22, { interactive }),
     backgroundColor: token('image-viewer-glass'),
     borderColor: token('image-viewer-border'),
   };
@@ -148,7 +148,7 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
                   onPress={props.preview.retry}
                   activeStyle={{ backgroundColor: token('image-viewer-pressed') }}
                   style={{
-                    ...previewGlass(),
+                    ...previewGlass(true),
                     minHeight: spacing.rowMinHeight,
                     justifyContent: 'center',
                     paddingHorizontal: 16,
@@ -200,7 +200,7 @@ function PreviewButton(props: { name: 'close' | 'trash'; label: string; onPress:
       onPress={props.onPress}
       activeStyle={{ backgroundColor: token('image-viewer-pressed') }}
       style={{
-        ...previewGlass(),
+        ...previewGlass(true),
         width: spacing.rowMinHeight,
         height: spacing.rowMinHeight,
         alignItems: 'center',

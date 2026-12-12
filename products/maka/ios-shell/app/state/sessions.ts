@@ -35,6 +35,7 @@ import {
   activeHostInfo,
   connectedHosts,
   hostById,
+  retryDisconnectedHosts,
   savedHosts,
   scopedHosts,
   selectedScopeRootId,
@@ -634,10 +635,16 @@ export async function refreshHostSessions(
   ]);
 }
 
-export async function refreshAllSessions() {
-  const hosts = connectedHosts().filter((entry) => hasAgentEndpoint(entry.connection));
+export async function refreshAllSessions(
+  reason: 'background' | 'mutation' | 'retry' = 'background',
+  rootId?: string | null,
+) {
+  if (reason === 'retry') retryDisconnectedHosts(rootId);
+  const hosts = connectedHosts().filter(
+    (entry) => hasAgentEndpoint(entry.connection) && (!rootId || entry.host.rootId === rootId),
+  );
   await Promise.all(
-    hosts.map((entry) => refreshHostSessions(entry.host.rootId, entry.host.hostName)),
+    hosts.map((entry) => refreshHostSessions(entry.host.rootId, entry.host.hostName, reason)),
   );
 }
 

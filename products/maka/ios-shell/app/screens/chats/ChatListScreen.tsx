@@ -414,6 +414,35 @@ export function ChatListScreen(props: {
   };
   const refreshingEmptyList = () =>
     !scopedSessionLoad().hasItems && scopedSessionLoad().refreshing && !initialLoading();
+
+  const pullRefreshing = signal(false);
+  const pullKeepEmpty = signal(false);
+  const showEmpty = () =>
+    !hasAnySessions() &&
+    (!scopedSessionLoad().failed || scopedSessionLoad().hasItems) &&
+    (canCompose() || scopedHosts().length === 0) &&
+    (pullKeepEmpty() || (!initialLoading() && !refreshingEmptyList()));
+
+  let pullToken = 0;
+  const resetPull = () => {
+    pullRefreshing.set(false);
+    pullKeepEmpty.set(false);
+  };
+  effect(() => {
+    selectedScopeRootId();
+    pullToken++;
+    resetPull();
+  });
+  const handleRefresh = () => {
+    if (pullRefreshing()) return;
+    const token = ++pullToken;
+    pullKeepEmpty.set(showEmpty());
+    pullRefreshing.set(true);
+    void refreshAllSessions('retry', selectedScopeRootId()).finally(() => {
+      if (token === pullToken) resetPull();
+    });
+  };
+
   const recoveryBannerText = (rec: OperationRecovery) => {
     if (rec.error) return tr('Could not recover operations');
     return rec.pending > 0
@@ -516,6 +545,8 @@ export function ChatListScreen(props: {
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <Scroll
           testID="chat-catalog"
+          refreshing={pullRefreshing()}
+          onRefresh={handleRefresh}
           style={{ flex: 1 }}
           onLayout={({ bounds }) => viewportHeight.set(bounds.size.height)}
           onScrollDragStart={() => {
@@ -732,7 +763,9 @@ export function ChatListScreen(props: {
             sync={hostSessionSync}
             syncErrorTitle={tr('Could not sync chats')}
             onRetry={retryHostSessions}
-            showSyncProgress={scopedSessionLoad().hasItems || scopedHosts().length > 1}
+            showSyncProgress={
+              !pullRefreshing() && (scopedSessionLoad().hasItems || scopedHosts().length > 1)
+            }
             showDisconnects
           />
 
@@ -790,10 +823,10 @@ export function ChatListScreen(props: {
             onRequestRename={openRename}
           />
 
-          <If when={initialLoading()}>
+          <If when={initialLoading() && !pullRefreshing()}>
             <ListSkeleton />
           </If>
-          <If when={refreshingEmptyList()}>
+          <If when={refreshingEmptyList() && !pullRefreshing()}>
             <Text
               style={{
                 ...type.footnote,
@@ -804,15 +837,7 @@ export function ChatListScreen(props: {
               {tr('Loading…')}
             </Text>
           </If>
-          <If
-            when={
-              !hasAnySessions() &&
-              !initialLoading() &&
-              !refreshingEmptyList() &&
-              (!scopedSessionLoad().failed || scopedSessionLoad().hasItems) &&
-              (canCompose() || scopedHosts().length === 0)
-            }
-          >
+          <If when={showEmpty()}>
             <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
               <EmptyState
                 icon="chat"
@@ -842,7 +867,14 @@ export function ChatListScreen(props: {
             </View>
           </If>
           <View onLayout={({ bounds }) => catalogEnd.set(bounds.origin.y)} />
-          <If when={loadingMoreSessions() && !initialLoading() && !refreshingEmptyList()}>
+          <If
+            when={
+              loadingMoreSessions() &&
+              !initialLoading() &&
+              !refreshingEmptyList() &&
+              !pullRefreshing()
+            }
+          >
             <Text
               style={{ ...type.footnote, color: token('muted-foreground'), textAlign: 'center' }}
             >

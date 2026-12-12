@@ -20,7 +20,7 @@
 import { token } from 'nsh';
 import { spacing } from '../theme/tokens';
 
-export function glassSurfaceStyle(radius: number) {
+export function glassSurfaceStyle(radius: number, options?: { interactive?: boolean }) {
   return {
     backgroundColor: token('glass-bg'),
     borderColor: token('glass-border'),
@@ -28,6 +28,6 @@ export function glassSurfaceStyle(radius: number) {
     borderCurve: 'continuous' as const,
     borderWidth: spacing.hairline,
     backdropFilter: 'blur(20px)',
-    glassEffect: 'regular' as const,
+    glassEffect: options?.interactive ? ('regular interactive' as const) : ('regular' as const),
   };
 }
