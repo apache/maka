@@ -74,7 +74,18 @@ test('device and simulator use their own platform and deployment target', () => 
     assert.equal(info.CFBundleExecutable, 'maka-ios-shell');
     assert.equal(info.CFBundleShortVersionString, '1.2.3');
     assert.deepEqual(info.CFBundleURLTypes[0].CFBundleURLSchemes, ['maka']);
-    assert.equal(info.NSCameraUsageDescription, 'Scan a QR code to pair with your Maka Host.');
+    assert.equal(
+      info.NSCameraUsageDescription,
+      'Take photos and videos in chat or scan a QR code to pair with your Maka Host.',
+    );
+    assert.equal(
+      info.NSMicrophoneUsageDescription,
+      'Dictate chat messages and record sound for videos you take in chat.',
+    );
+    assert.equal(
+      info.NSPhotoLibraryAddUsageDescription,
+      'Save photos and videos you choose to your photo library.',
+    );
     assert.deepEqual(info.NSAppTransportSecurity, {
       NSAllowsLocalNetworking: true,
     });
@@ -330,6 +341,7 @@ test('stages localized privacy prompts for every Apple bundle localization', {
       'NSCameraUsageDescription',
       'NSMicrophoneUsageDescription',
       'NSSpeechRecognitionUsageDescription',
+      'NSPhotoLibraryAddUsageDescription',
     ]) {
       assert.equal(localizedDescription('en', field), info[field]);
       for (const tag of info.CFBundleLocalizations.filter((tag) => tag !== 'en')) {

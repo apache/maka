@@ -844,8 +844,9 @@ impl Bridge {
                 let (root, id, calls, image) = {
                     let state = self.state.lock().await;
                     let active = Self::target(&state, &rpc)?;
-                    let image = (rpc.endpoint == "agent" && rpc.method == "attachmentImage")
-                        .then(|| (active.image_slots.clone(), active.retired.clone()));
+                    let image = (rpc.endpoint == "agent"
+                        && matches!(rpc.method.as_str(), "attachmentImage" | "readFileRange"))
+                    .then(|| (active.image_slots.clone(), active.retired.clone()));
                     (
                         rpc.root_id.clone(),
                         active.id,
@@ -863,7 +864,7 @@ impl Bridge {
                         result = tokio::time::timeout(Duration::from_secs(30), async {
                             let _slot = slots.acquire().await.expect("image slots never close");
                             query.await
-                        }) => result.map_err(|_| "attachment image query timed out")?,
+                        }) => result.map_err(|_| "attachment query timed out")?,
                     }
                 } else {
                     query.await
