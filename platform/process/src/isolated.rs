@@ -1449,11 +1449,7 @@ fn selected_executable(
     let file = options.open(&canonical)?;
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        if file.metadata()?.file_attributes()
-            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
-            != 0
-        {
+        if maka_sandbox::windows::is_disallowed_reparse_point(&file)? {
             return Err(Error::IsolationUnavailable(
                 "selected executable is a reparse point".into(),
             ));
