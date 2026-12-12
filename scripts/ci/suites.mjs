@@ -123,9 +123,10 @@ const distributionConsumers = [
 ];
 
 // Device packaging has its own macOS workflow. The Rust crates also run in
-// the normal root workspace suite, and the Node test in tooling-tests.
+// the normal root workspace suite, and the Node tests in tooling-tests.
 export const iosValidation = {
   scriptTest: 'scripts/rust/package-ios.test.mjs',
+  appTests: 'products/maka/ios-shell/tests/*.test.ts',
   packages: ['maka-remote-client', 'maka-ios-shell'],
   simulator: 'aarch64-apple-ios-sim',
 };
