@@ -162,6 +162,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             if (!workspace) throw new Error(tr('Workspace preview is unavailable.'));
             await workspace.openLink(id, target, restoreFocus);
           }}
+          openAttachment={(attachment) => {
+            window.workspace()?.openAttachment?.(attachment);
+          }}
           attach={(handle) => {
             composer = handle;
           }}

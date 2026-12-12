@@ -29,8 +29,10 @@ use maka_host_runtime::application::Context;
 use std::{io, path::Path};
 
 // The existing readFile byte quantum also targets path-observation batches.
-const FILE_STREAM_BYTES: usize = 32 * 1024;
+pub(super) const FILE_STREAM_BYTES: usize = 32 * 1024;
 const MAX_SAFE_JSON_OFFSET: u64 = 9_007_199_254_740_991;
+const MAX_ATTACHMENT_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ATTACHMENT_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum DraftWorkspace {
@@ -252,6 +254,11 @@ impl Owner {
         require_user_file_client(&scope.identity)?;
         self.resource_work(&scope, move |owner, scope| {
             Box::pin(async move {
+                if let FileReadTarget::Attachment { attachment } = &input.path {
+                    return owner
+                        .read_attachment_file(&input, attachment, &scope, &context)
+                        .await;
+                }
                 let (original, directory) = owner
                     .file_directory(&input.session_id, None, &scope)
                     .await?;
@@ -261,7 +268,7 @@ impl Owner {
                 let capture = worktrees::blocking(&scope, &owner.stop, move |cancel| {
                     let version = input.expected_version.as_deref();
                     match &input.path {
-                        FileReadPath::Workspace(path) => {
+                        FileReadTarget::Workspace(path) => {
                             let policy = read_policy(&sandbox)?;
                             directory.read_permitted_file(
                                 path,
@@ -271,7 +278,7 @@ impl Owner {
                                 &cancel,
                             )
                         }
-                        FileReadPath::External { absolute } => {
+                        FileReadTarget::External { absolute } => {
                             require_local_preview_workspace(&sandbox)?;
                             Directory::read_external_file(
                                 Path::new(absolute),
@@ -279,6 +286,9 @@ impl Owner {
                                 input.image_only,
                                 &cancel,
                             )
+                        }
+                        FileReadTarget::Attachment { .. } => {
+                            unreachable!("attachment read handled before workspace capture")
                         }
                     }
                     .map_err(file_failure)
@@ -355,6 +365,113 @@ impl Owner {
         .await
     }
 
+    async fn read_attachment_file(
+        &self,
+        input: &FileRead,
+        attachment: &AttachmentImageSource,
+        scope: &Scope,
+        context: &Context,
+    ) -> Result<Value, String> {
+        let (record, bytes, is_supported_image) =
+            match crate::service::history::read_attachment_bytes(
+                self,
+                scope,
+                &input.session_id,
+                attachment,
+                input.expected_version.as_deref(),
+                crate::service::history::AttachmentReadMode::FilePreview {
+                    image_only: input.image_only,
+                    max_text_bytes: MAX_ATTACHMENT_TEXT_BYTES,
+                    max_image_bytes: MAX_ATTACHMENT_IMAGE_BYTES,
+                },
+                &self.stop,
+            )
+            .await?
+            {
+                crate::service::history::AttachmentReadOutcome::Absent => {
+                    self.emit_file_part(FileReadPart::Absent, context).await?;
+                    return Ok(Value::Null);
+                }
+                crate::service::history::AttachmentReadOutcome::VersionMismatch { .. } => {
+                    self.emit_file_part(FileReadPart::Changed, context).await?;
+                    return Ok(Value::Null);
+                }
+                crate::service::history::AttachmentReadOutcome::TooLarge { total_bytes }
+                | crate::service::history::AttachmentReadOutcome::Binary { total_bytes } => {
+                    self.emit_file_part(FileReadPart::Binary { bytes: total_bytes }, context)
+                        .await?;
+                    return Ok(Value::Null);
+                }
+                crate::service::history::AttachmentReadOutcome::Ready {
+                    record,
+                    bytes,
+                    is_supported_image,
+                } => (record, bytes, is_supported_image),
+            };
+        let version = record.payload.digest.clone();
+        let digest = version.clone();
+        let total = record.payload.bytes;
+        let content = if is_supported_image {
+            match maka_fs_tools::image::validate(&bytes) {
+                Ok(mime_type) => FileContent::Image {
+                    mime_type: mime_type.into(),
+                },
+                Err(_) => {
+                    self.emit_file_part(FileReadPart::Binary { bytes: total }, context)
+                        .await?;
+                    return Ok(Value::Null);
+                }
+            }
+        } else if !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok() {
+            FileContent::Text
+        } else {
+            self.emit_file_part(FileReadPart::Binary { bytes: total }, context)
+                .await?;
+            return Ok(Value::Null);
+        };
+        self.emit_file_part(
+            FileReadPart::Begin {
+                version: version.clone(),
+                digest: digest.clone(),
+                bytes: total,
+                content: content.clone(),
+            },
+            context,
+        )
+        .await?;
+        let text = matches!(content, FileContent::Text)
+            .then(|| std::str::from_utf8(&bytes).expect("verified UTF-8 attachment text"));
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let mut end = (offset + FILE_STREAM_BYTES).min(bytes.len());
+            if let Some(text) = text {
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+            }
+            self.emit_file_part(
+                FileReadPart::Chunk {
+                    offset: offset as u64,
+                    data: STANDARD.encode(&bytes[offset..end]),
+                },
+                context,
+            )
+            .await?;
+            offset = end;
+        }
+        self.scoped_session(scope, &input.session_id).await?;
+        self.emit_file_part(
+            FileReadPart::End {
+                version,
+                digest,
+                bytes: total,
+            },
+            context,
+        )
+        .await?;
+        Ok(Value::Null)
+    }
+
     pub async fn read_file_range(
         self: &Arc<Self>,
         input: FileRangeRead,
@@ -367,6 +484,11 @@ impl Owner {
         }
         self.resource_work(scope, move |owner, scope| {
             Box::pin(async move {
+                if let FileReadTarget::Attachment { attachment } = &input.path {
+                    return owner
+                        .read_attachment_file_range(&input, attachment, &scope)
+                        .await;
+                }
                 let (original, directory) = owner
                     .file_directory(&input.session_id, None, &scope)
                     .await?;
@@ -376,7 +498,7 @@ impl Owner {
                 let capture = worktrees::blocking(&scope, &owner.stop, move |cancel| {
                     let version = input.expected_version.as_deref();
                     match &input.path {
-                        FileReadPath::Workspace(path) => {
+                        FileReadTarget::Workspace(path) => {
                             let policy = read_policy(&sandbox)?;
                             directory.read_permitted_file_range(
                                 path,
@@ -387,7 +509,7 @@ impl Owner {
                                 &cancel,
                             )
                         }
-                        FileReadPath::External { absolute } => {
+                        FileReadTarget::External { absolute } => {
                             require_local_preview_workspace(&sandbox)?;
                             Directory::read_external_file_range(
                                 Path::new(absolute),
@@ -396,6 +518,9 @@ impl Owner {
                                 version,
                                 &cancel,
                             )
+                        }
+                        FileReadTarget::Attachment { .. } => {
+                            unreachable!("attachment range read handled before workspace capture")
                         }
                     }
                     .map_err(file_failure)
@@ -431,6 +556,97 @@ impl Owner {
         .await
     }
 
+    async fn read_attachment_file_range(
+        &self,
+        input: &FileRangeRead,
+        attachment: &AttachmentImageSource,
+        scope: &Scope,
+    ) -> Result<FileRangeResult, String> {
+        let fetched = crate::service::history::attachment_chunk(
+            self,
+            scope,
+            &input.session_id,
+            attachment,
+            input.offset,
+            input.limit,
+        )
+        .await;
+        let chunk = match fetched {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => return Ok(FileRangeResult::Absent),
+            Err(err) if input.offset > 0 => {
+                let Some(head) = crate::service::history::attachment_chunk(
+                    self,
+                    scope,
+                    &input.session_id,
+                    attachment,
+                    0,
+                    1,
+                )
+                .await?
+                else {
+                    return Ok(FileRangeResult::Absent);
+                };
+                if input.offset < head.total_bytes {
+                    return Err(err);
+                }
+                let version = head.record.payload.digest;
+                if input
+                    .expected_version
+                    .as_deref()
+                    .is_some_and(|expected| expected != version)
+                {
+                    return Ok(FileRangeResult::VersionMismatch {
+                        current_version: version,
+                        total_bytes: head.total_bytes,
+                    });
+                }
+                let mime_type = head
+                    .record
+                    .artifact
+                    .mime_type
+                    .unwrap_or_else(|| "application/octet-stream".into());
+                return Ok(FileRangeResult::Ready {
+                    data_base64: String::new(),
+                    offset: input.offset,
+                    bytes_read: 0,
+                    total_bytes: head.total_bytes,
+                    eof: true,
+                    version,
+                    mime_type,
+                });
+            }
+            Err(err) => return Err(err),
+        };
+        let version = chunk.record.payload.digest;
+        if input
+            .expected_version
+            .as_deref()
+            .is_some_and(|expected| expected != version)
+        {
+            return Ok(FileRangeResult::VersionMismatch {
+                current_version: version,
+                total_bytes: chunk.total_bytes,
+            });
+        }
+        let mime_type = chunk
+            .record
+            .artifact
+            .mime_type
+            .unwrap_or_else(|| "application/octet-stream".into());
+        let bytes_read = chunk.bytes.len() as u64;
+        let eof = input.offset.saturating_add(bytes_read) >= chunk.total_bytes;
+        Ok(FileRangeResult::Ready {
+            data_base64: STANDARD.encode(&chunk.bytes),
+            offset: input.offset,
+            bytes_read,
+            total_bytes: chunk.total_bytes,
+            eof,
+            version,
+            mime_type,
+        })
+    }
+
     pub async fn read_docx_preview(
         self: &Arc<Self>,
         input: DocxPreviewRead,
@@ -439,6 +655,80 @@ impl Owner {
         require_user_file_client(&scope.identity)?;
         self.resource_work(scope, move |owner, scope| {
             Box::pin(async move {
+                if let FileReadTarget::Attachment { attachment } = &input.path {
+                    let (record, bytes) = match crate::service::history::read_attachment_bytes(
+                        &owner,
+                        &scope,
+                        &input.session_id,
+                        attachment,
+                        None,
+                        crate::service::history::AttachmentReadMode::Raw {
+                            max_bytes: MAX_ATTACHMENT_IMAGE_BYTES,
+                        },
+                        &owner.stop,
+                    )
+                    .await?
+                    {
+                        crate::service::history::AttachmentReadOutcome::Absent => {
+                            return Ok(DocxPreviewResult::Absent);
+                        }
+                        crate::service::history::AttachmentReadOutcome::VersionMismatch {
+                            ..
+                        } => {
+                            return Ok(DocxPreviewResult::Changed);
+                        }
+                        crate::service::history::AttachmentReadOutcome::TooLarge {
+                            total_bytes,
+                        } => {
+                            return Ok(DocxPreviewResult::Invalid {
+                                bytes: total_bytes,
+                                reason: DocxInvalidReason::XmlTooLarge,
+                            });
+                        }
+                        crate::service::history::AttachmentReadOutcome::Binary { .. } => {
+                            unreachable!("raw attachment read does not emit Binary")
+                        }
+                        crate::service::history::AttachmentReadOutcome::Ready {
+                            record,
+                            bytes,
+                            ..
+                        } => (record, bytes),
+                    };
+                    let total = record.payload.bytes;
+                    let version = record.payload.digest;
+                    let parsed = worktrees::blocking(&scope, &owner.stop, move |cancel| {
+                        Ok(maka_docx_preview::parse_docx(
+                            std::io::Cursor::new(bytes),
+                            &cancel,
+                        ))
+                    })
+                    .await?;
+                    owner.scoped_session(&scope, &input.session_id).await?;
+                    return Ok(match parsed {
+                        Ok(doc) => DocxPreviewResult::Ready {
+                            version,
+                            bytes: total,
+                            markdown: doc.markdown,
+                            title: doc.title,
+                            author: doc.author,
+                            paragraph_count: doc.paragraph_count,
+                            word_count: doc.word_count,
+                            truncated: doc.truncated,
+                        },
+                        Err(maka_docx_preview::DocxParseError::Encrypted) => {
+                            DocxPreviewResult::Encrypted { bytes: total }
+                        }
+                        Err(maka_docx_preview::DocxParseError::Invalid(reason)) => {
+                            DocxPreviewResult::Invalid {
+                                bytes: total,
+                                reason: map_docx_invalid_reason(reason),
+                            }
+                        }
+                        Err(maka_docx_preview::DocxParseError::Cancelled) => {
+                            return Err("agent_files_cancelled".into());
+                        }
+                    });
+                }
                 let (original, directory) = owner
                     .file_directory(&input.session_id, None, &scope)
                     .await?;
@@ -447,7 +737,7 @@ impl Owner {
                     .await?;
                 let capture = worktrees::blocking(&scope, &owner.stop, move |cancel| {
                     match &input.path {
-                        FileReadPath::Workspace(path) => {
+                        FileReadTarget::Workspace(path) => {
                             let policy = read_policy(&sandbox)?;
                             directory.read_permitted_regular_file(
                                 path,
@@ -456,13 +746,16 @@ impl Owner {
                                 |file, _| Ok(maka_docx_preview::parse_docx(file, &cancel)),
                             )
                         }
-                        FileReadPath::External { absolute } => {
+                        FileReadTarget::External { absolute } => {
                             require_local_preview_workspace(&sandbox)?;
                             Directory::read_external_regular_file(
                                 Path::new(absolute),
                                 &cancel,
                                 |file, _| Ok(maka_docx_preview::parse_docx(file, &cancel)),
                             )
+                        }
+                        FileReadTarget::Attachment { .. } => {
+                            unreachable!("attachment docx read handled before workspace capture")
                         }
                     }
                     .map_err(file_failure)
@@ -523,21 +816,120 @@ impl Owner {
         }
         self.resource_work(scope, move |owner, scope| {
             Box::pin(async move {
-                let (original, directory) = owner
-                    .file_directory(&input.session_id, None, &scope)
-                    .await?;
-                let sandbox = owner
-                    .capture_sandbox(&original, scope.sandbox_floor())
-                    .await?;
                 let options = SpreadsheetReadOptions {
                     sheet: input.sheet,
                     row_offset: input.row_offset,
                     row_limit: input.row_limit,
                     expected_version: input.expected_version,
                 };
+                if let FileReadTarget::Attachment { attachment } = &input.path {
+                    let (record, bytes) = match crate::service::history::read_attachment_bytes(
+                        &owner,
+                        &scope,
+                        &input.session_id,
+                        attachment,
+                        options.expected_version.as_deref(),
+                        crate::service::history::AttachmentReadMode::Raw {
+                            max_bytes: maka_fs_tools::files::MAX_SPREADSHEET_FILE_BYTES,
+                        },
+                        &owner.stop,
+                    )
+                    .await?
+                    {
+                        crate::service::history::AttachmentReadOutcome::Absent => {
+                            return Ok(SpreadsheetPreviewResult::Absent);
+                        }
+                        crate::service::history::AttachmentReadOutcome::VersionMismatch {
+                            current_version,
+                            total_bytes,
+                        } => {
+                            return Ok(SpreadsheetPreviewResult::VersionMismatch {
+                                current_version,
+                                total_bytes,
+                            });
+                        }
+                        crate::service::history::AttachmentReadOutcome::TooLarge {
+                            total_bytes,
+                        } => {
+                            return Ok(SpreadsheetPreviewResult::TooLarge {
+                                bytes: total_bytes,
+                                max_bytes: maka_fs_tools::files::MAX_SPREADSHEET_FILE_BYTES,
+                            });
+                        }
+                        crate::service::history::AttachmentReadOutcome::Binary { .. } => {
+                            unreachable!("raw attachment read does not emit Binary")
+                        }
+                        crate::service::history::AttachmentReadOutcome::Ready {
+                            record,
+                            bytes,
+                            ..
+                        } => (record, bytes),
+                    };
+                    let version = record.payload.digest;
+                    let extension = std::path::Path::new(&record.artifact.name)
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .map(str::to_ascii_lowercase);
+                    let capture = worktrees::blocking(&scope, &owner.stop, move |cancel| {
+                        Directory::preview_spreadsheet_bytes(
+                            &bytes,
+                            extension.as_deref(),
+                            &version,
+                            &options,
+                            &cancel,
+                        )
+                        .map_err(file_failure)
+                    })
+                    .await?;
+                    owner.scoped_session(&scope, &input.session_id).await?;
+                    return Ok(match capture {
+                        SpreadsheetCapture::Ready(preview) => SpreadsheetPreviewResult::Ready {
+                            version: preview.version,
+                            file_bytes: preview.file_bytes,
+                            sheets: preview.sheets,
+                            total_sheets: preview.total_sheets,
+                            sheets_truncated: preview.sheets_truncated,
+                            active_sheet: preview.active_sheet,
+                            active_sheet_index: preview.active_sheet_index,
+                            headers: preview.headers,
+                            rows: preview.rows,
+                            row_offset: preview.row_offset,
+                            total_rows: preview.total_rows,
+                            total_cols: preview.total_cols,
+                            rows_truncated: preview.rows_truncated,
+                            cols_truncated: preview.cols_truncated,
+                            omitted_rows: preview.omitted_rows,
+                            omitted_cols: preview.omitted_cols,
+                            cells_truncated: preview.cells_truncated,
+                        },
+                        SpreadsheetCapture::VersionMismatch {
+                            current_version,
+                            total_bytes,
+                        } => SpreadsheetPreviewResult::VersionMismatch {
+                            current_version,
+                            total_bytes,
+                        },
+                        SpreadsheetCapture::TooLarge { bytes, max_bytes } => {
+                            SpreadsheetPreviewResult::TooLarge { bytes, max_bytes }
+                        }
+                        SpreadsheetCapture::Invalid { reason, bytes } => {
+                            SpreadsheetPreviewResult::Invalid { reason, bytes }
+                        }
+                        SpreadsheetCapture::Absent => SpreadsheetPreviewResult::Absent,
+                        SpreadsheetCapture::Unsupported { file_kind } => {
+                            SpreadsheetPreviewResult::Unsupported { file_kind }
+                        }
+                    });
+                }
+                let (original, directory) = owner
+                    .file_directory(&input.session_id, None, &scope)
+                    .await?;
+                let sandbox = owner
+                    .capture_sandbox(&original, scope.sandbox_floor())
+                    .await?;
                 let capture = worktrees::blocking(&scope, &owner.stop, move |cancel| {
                     match &input.path {
-                        FileReadPath::Workspace(path) => {
+                        FileReadTarget::Workspace(path) => {
                             let policy = read_policy(&sandbox)?;
                             directory.preview_permitted_spreadsheet(
                                 path,
@@ -546,12 +938,17 @@ impl Owner {
                                 &cancel,
                             )
                         }
-                        FileReadPath::External { absolute } => {
+                        FileReadTarget::External { absolute } => {
                             require_local_preview_workspace(&sandbox)?;
                             Directory::preview_external_spreadsheet(
                                 Path::new(absolute),
                                 &options,
                                 &cancel,
+                            )
+                        }
+                        FileReadTarget::Attachment { .. } => {
+                            unreachable!(
+                                "attachment spreadsheet read handled before workspace capture"
                             )
                         }
                     }
@@ -604,7 +1001,11 @@ impl Owner {
         .await
     }
 
-    async fn emit_file_part(&self, part: FileReadPart, context: &Context) -> Result<(), String> {
+    pub(super) async fn emit_file_part(
+        &self,
+        part: FileReadPart,
+        context: &Context,
+    ) -> Result<(), String> {
         if context.scope().cancellation.is_cancelled() || self.stop.is_cancelled() {
             return Err("agent_files_cancelled".into());
         }
@@ -1097,7 +1498,9 @@ fn next_file_scan(elapsed: std::time::Duration) -> tokio::time::Instant {
     tokio::time::Instant::now() + pause
 }
 
-fn require_user_file_client(identity: &maka_capabilities::call::Identity) -> Result<(), String> {
+pub(super) fn require_user_file_client(
+    identity: &maka_capabilities::call::Identity,
+) -> Result<(), String> {
     use maka_capabilities::call::Identity;
     match identity {
         // User-facing Workbench/Web clients reach the Host via Native or Remote transport.
@@ -1231,6 +1634,7 @@ mod tests {
         _dir: tempfile::TempDir,
         ws_dir: std::path::PathBuf,
         outside_dir: std::path::PathBuf,
+        state: maka_agent_state::Store,
         _host: Arc<Host>,
         services: NativeServices,
     }
@@ -1263,9 +1667,14 @@ mod tests {
             let data = store.data_writer().expect("data writer");
             let state = maka_agent_state::Store::new(
                 data.clone(),
-                maka_agent_state::DriverDomain::new(data).expect("driver domain"),
+                maka_agent_state::DriverDomain::new(data.clone()).expect("driver domain"),
             )
             .expect("agent state");
+            let test_state = maka_agent_state::Store::new(
+                data.clone(),
+                maka_agent_state::DriverDomain::new(data).expect("driver domain"),
+            )
+            .expect("test agent state");
 
             let (tx, rx) = tokio::sync::oneshot::channel();
             let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
@@ -1387,7 +1796,7 @@ mod tests {
                         "consumer": [gateway_key],
                         "import": "agent",
                         "grant": {
-                            "methods": ["create", "readFileRange", "readDocxPreview", "previewSpreadsheet"],
+                            "methods": ["create", "uploadAttachment", "attachmentDescriptor", "send", "history", "readFile", "readFileRange", "readDocxPreview", "previewSpreadsheet", "saveFile", "resolveRevealTarget", "readRemoteImage"],
                             "recovery": false
                         }
                     }
@@ -1422,6 +1831,7 @@ mod tests {
                 _dir: dir,
                 ws_dir,
                 outside_dir,
+                state: test_state,
                 _host: host,
                 services,
             }
@@ -1472,33 +1882,273 @@ mod tests {
                 .map_err(|error| error.to_string())
         }
 
-        async fn create_session(&self) -> String {
+        async fn read_file_parts(
+            &self,
+            req: &NativeRequest,
+            input: Value,
+        ) -> Result<Vec<Value>, String> {
+            let mut sub = req
+                .subscribe("agent", 0, "readFile".into(), input, Attachments::new())
+                .map_err(|error| error.to_string())?
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut parts = Vec::new();
+            while let Some(value) = sub.recv().await {
+                if !value.is_null() {
+                    parts.push(value);
+                }
+            }
+            Ok(parts)
+        }
+
+        async fn upload_attachment(&self, session_id: &str, name: &str, bytes: &[u8]) -> String {
             let user = self.remote_req();
+            let digest = maka_agent_facts::artifact::content_digest(bytes);
+            let mut attachments = Attachments::new();
+            attachments.insert(
+                "file".into(),
+                maka_capabilities::call::immutable_bytes(name.into(), bytes.to_vec()),
+            );
             let reply = user
                 .mutate(
                     "agent",
                     0,
-                    "create".into(),
+                    "uploadAttachment".into(),
                     json!({
-                        "title": "file-range-test",
-                        "automaticTitle": false,
-                        "labels": [],
-                        "tools": [],
-                        "workspace": { "kind": "directory", "path": self.ws_dir.to_string_lossy() }
+                        "sessionId": session_id,
+                        "name": name,
+                        "bytes": bytes.len(),
+                        "digest": digest,
                     }),
+                    Uuid::new_v4(),
+                    json!({}),
+                    attachments,
+                )
+                .expect("upload call")
+                .await
+                .expect("upload reply");
+            let uploaded = returned_result(&reply).expect("uploaded attachment");
+            assert_eq!(uploaded["kind"], "uploaded", "{uploaded}");
+            uploaded["attachment"]["id"]
+                .as_str()
+                .expect("attachment id")
+                .to_owned()
+        }
+
+        async fn mutate(
+            &self,
+            req: &NativeRequest,
+            method: &str,
+            input: Value,
+        ) -> Result<Value, String> {
+            let reply = req
+                .mutate(
+                    "agent",
+                    0,
+                    method.into(),
+                    input,
                     Uuid::new_v4(),
                     json!({}),
                     Attachments::new(),
                 )
-                .expect("create call")
+                .map_err(|error| error.to_string())?
                 .await
-                .expect("create reply");
-            let created = returned_result(&reply).expect("created session");
+                .map_err(|error| error.to_string())?;
+            returned_result(&reply)
+        }
+
+        async fn subscribe_error(
+            &self,
+            req: &NativeRequest,
+            method: &str,
+            input: Value,
+        ) -> Result<Vec<Value>, String> {
+            let mut sub = req
+                .subscribe("agent", 0, method.into(), input, Attachments::new())
+                .map_err(|error| error.to_string())?
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut parts = Vec::new();
+            while let Some(value) = sub.recv().await {
+                if !value.is_null() {
+                    parts.push(value);
+                }
+            }
+            sub.completion().await.result.map(|_| parts)
+        }
+
+        async fn create_session_record(&self, kind: Option<&str>) -> Value {
+            let mut input = json!({
+                "title": "file-range-test",
+                "automaticTitle": false,
+                "labels": [],
+                "tools": [],
+                "workspace": { "kind": "directory", "path": self.ws_dir.to_string_lossy() }
+            });
+            if let Some(kind) = kind {
+                input["kind"] = json!(kind);
+            }
+            let created = self
+                .mutate(&self.remote_req(), "create", input)
+                .await
+                .expect("created session");
             assert_eq!(created["kind"], "created", "{created}");
-            created["session"]["id"]
+            created["session"].clone()
+        }
+
+        async fn create_session(&self) -> String {
+            self.create_session_record(None).await["id"]
                 .as_str()
                 .expect("session id")
                 .to_owned()
+        }
+
+        async fn create_room(&self) -> String {
+            self.create_session_record(Some("room")).await["id"]
+                .as_str()
+                .expect("room id")
+                .to_owned()
+        }
+
+        async fn admit_history_attachment(
+            &self,
+            session: &Value,
+            artifact_id: &str,
+            name: &str,
+            mime_type: &str,
+            bytes_len: u64,
+        ) -> (u64, Value) {
+            use maka_agent_facts::{
+                attachment::{AttachmentKind, AttachmentRef, StorageRef},
+                durable::{
+                    BackendSpec, Budget, RunOrigin, RunOwner, RunSpec, SCHEMA_VERSION, Trigger,
+                    UnixMillis,
+                },
+                execution::{CollaborationMode, ModelBinding},
+                input::{DeliveredMessage, MessageInput, RunInput},
+                language::Language,
+                message::{MessageDisposition, Placement, RootSourceMessage},
+            };
+            use maka_agent_state::{Admission, ContentBlob};
+            let session_id = session["id"].as_str().expect("session id").to_owned();
+            let owner = RunOwner {
+                deployment: session["dataSource"]["deployment"]
+                    .as_str()
+                    .expect("deployment")
+                    .parse()
+                    .expect("deployment uuid"),
+                namespace: serde_json::from_value(session["dataSource"]["namespace"].clone())
+                    .expect("namespace instance id"),
+            };
+            let mut content = MessageInput::from("attached document");
+            content.attachments = Some(vec![AttachmentRef {
+                kind: AttachmentKind::Other,
+                name: name.to_owned(),
+                mime_type: mime_type.to_owned(),
+                bytes: bytes_len,
+                storage_ref: StorageRef::SessionFile {
+                    session_id: session_id.clone(),
+                    relative_path: artifact_id.to_owned(),
+                },
+            }]);
+            let msg_id = format!("hist-msg-{}", Uuid::new_v4());
+            let source_msg = RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: msg_id.clone(),
+                    content: content.clone(),
+                    submitted_content_digest: ContentBlob::json(&content)
+                        .expect("digest blob")
+                        .reference()
+                        .digest
+                        .clone(),
+                    origin: None,
+                },
+                unprepared_content: content.clone(),
+                submitted_placement: Placement::CurrentTurn,
+                disposition: MessageDisposition::TurnStarted,
+                submitted_intent: None,
+                from_channel: false,
+            };
+            let dummy = ContentBlob::new(b"test".to_vec());
+            let input = ContentBlob::json(&RunInput::Message {
+                content,
+                request_fingerprint: None,
+                source_messages: vec![source_msg],
+            })
+            .expect("input blob");
+            let spec = RunSpec {
+                schema_version: SCHEMA_VERSION,
+                session_id: session_id.clone(),
+                owner: owner.clone(),
+                turn_id: format!("turn-{}", Uuid::new_v4()),
+                origin: RunOrigin::Local,
+                trigger: Trigger::Message { message_id: msg_id },
+                workspace: self.ws_dir.to_string_lossy().into_owned(),
+                permission_basis: maka_sandbox::workspace::PermissionBasis {
+                    boundary_revision: 1,
+                    binding: maka_sandbox::workspace::BindingStamp {
+                        id: Uuid::new_v4(),
+                        permission_epoch: 1,
+                    },
+                },
+                permission_ceiling: maka_sandbox::Permissions {
+                    sandbox: maka_sandbox::Sandbox::Disabled,
+                    approval: maka_sandbox::Approval::Never,
+                },
+                network_approval_ceiling: None,
+                filesystem_approval_ceiling: None,
+                backend: BackendSpec::Model {
+                    binding: ModelBinding {
+                        connection_id: "c1".into(),
+                        connection_slug: "test".into(),
+                        model: "test".into(),
+                    },
+                    descriptor: dummy.reference().clone(),
+                },
+                collaboration: CollaborationMode::Agent,
+                language: Language::EN,
+                tool_discovery: false,
+                allowed_tools: None,
+                mcp_revision: None,
+                compaction_prompt: None,
+                memory_projection: None,
+                memory_admission: Default::default(),
+                automatic_memory_epoch: None,
+                system_prompt: dummy.reference().clone(),
+                tool_selection: dummy.reference().clone(),
+                input: input.reference().clone(),
+                budget: Budget {
+                    tokens: None,
+                    retries: 0,
+                    deadline: None,
+                },
+                budget_basis: None,
+            };
+            self.state
+                .admit(Admission::with_identity(
+                    RunId::new(),
+                    spec,
+                    UnixMillis(100),
+                    vec![dummy, input],
+                ))
+                .await
+                .expect("admit history run");
+
+            let page = self
+                .query(
+                    &self.remote_req(),
+                    "history",
+                    json!({
+                        "sessionId": session_id,
+                        "position": { "kind": "tail" },
+                    }),
+                )
+                .await
+                .expect("read history page");
+            assert_eq!(page["kind"], "ready", "{page}");
+            let through = page["through"].as_u64().expect("through");
+            let position = page["chunks"][0]["position"].clone();
+            (through, position)
         }
     }
 
@@ -1632,6 +2282,168 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(traversal, "agent_files_invalid_path");
+    }
+
+    #[tokio::test]
+    async fn read_file_and_range_support_session_attachments_with_strict_isolation() {
+        let fx = FileRangeFixture::start().await;
+        let session_a = fx.create_session().await;
+        let session_b = fx.create_session().await;
+
+        let md_bytes = b"# Quarterly Notes\nRevenue,Q1\nAlpha,42\n";
+        let pdf_bytes = b"%PDF-1.7\n\x00binary-pdf-payload-for-range-reads";
+        let md_id = fx.upload_attachment(&session_a, "notes.md", md_bytes).await;
+        let pdf_id = fx
+            .upload_attachment(&session_a, "spec.pdf", pdf_bytes)
+            .await;
+
+        let md_path = json!({ "attachment": { "kind": "uploaded", "id": md_id } });
+        let pdf_path = json!({ "attachment": { "kind": "uploaded", "id": pdf_id } });
+
+        // Text attachment streams Begin(text) + Chunk + End via readFile.
+        let parts = fx
+            .read_file_parts(
+                &fx.remote_req(),
+                json!({ "sessionId": session_a, "path": md_path }),
+            )
+            .await
+            .expect("read text attachment");
+        assert_eq!(parts[0]["kind"], "begin");
+        assert_eq!(parts[0]["content"]["kind"], "text");
+        assert_eq!(parts[0]["bytes"], md_bytes.len());
+        let mut assembled = Vec::new();
+        for part in &parts[1..parts.len() - 1] {
+            assert_eq!(part["kind"], "chunk");
+            assembled.extend(STANDARD.decode(part["data"].as_str().unwrap()).unwrap());
+        }
+        assert_eq!(assembled, md_bytes);
+        assert_eq!(parts.last().unwrap()["kind"], "end");
+
+        // Binary attachment short-circuits to FileReadPart::Binary in readFile.
+        let pdf_parts = fx
+            .read_file_parts(
+                &fx.remote_req(),
+                json!({ "sessionId": session_a, "path": pdf_path }),
+            )
+            .await
+            .expect("read binary attachment");
+        assert_eq!(pdf_parts.len(), 1);
+        assert_eq!(pdf_parts[0]["kind"], "binary");
+        assert_eq!(pdf_parts[0]["bytes"], pdf_bytes.len());
+
+        // readFileRange paginates binary attachment bytes, checks version mismatch, and handles past-EOF.
+        let first = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_a,
+                    "path": pdf_path,
+                    "offset": 0,
+                    "limit": 10,
+                }),
+            )
+            .await
+            .expect("first range");
+        assert_eq!(first["kind"], "ready");
+        assert_eq!(first["bytesRead"], 10);
+        assert_eq!(first["totalBytes"], pdf_bytes.len());
+        assert_eq!(first["eof"], false);
+        assert_eq!(
+            STANDARD
+                .decode(first["dataBase64"].as_str().unwrap())
+                .unwrap(),
+            &pdf_bytes[..10]
+        );
+        let version = first["version"].as_str().unwrap().to_owned();
+
+        let tail = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_a,
+                    "path": pdf_path,
+                    "offset": 10,
+                    "limit": 128,
+                    "expectedVersion": version,
+                }),
+            )
+            .await
+            .expect("tail range");
+        assert_eq!(tail["kind"], "ready");
+        assert_eq!(tail["eof"], true);
+        assert_eq!(
+            STANDARD
+                .decode(tail["dataBase64"].as_str().unwrap())
+                .unwrap(),
+            &pdf_bytes[10..]
+        );
+
+        let past_eof = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_a,
+                    "path": pdf_path,
+                    "offset": pdf_bytes.len() + 64,
+                    "limit": 32,
+                }),
+            )
+            .await
+            .expect("past eof range");
+        assert_eq!(past_eof["kind"], "ready");
+        assert_eq!(past_eof["bytesRead"], 0);
+        assert_eq!(past_eof["eof"], true);
+
+        let stale = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_a,
+                    "path": pdf_path,
+                    "offset": 0,
+                    "limit": 10,
+                    "expectedVersion": format!("sha256:{}", "0".repeat(64)),
+                }),
+            )
+            .await
+            .expect("version mismatch");
+        assert_eq!(stale["kind"], "version_mismatch");
+
+        // Cross-session access must never read another session's attachment.
+        let cross_session = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_b,
+                    "path": pdf_path,
+                    "offset": 0,
+                    "limit": 10,
+                }),
+            )
+            .await
+            .expect("cross-session query");
+        assert_eq!(cross_session["kind"], "absent");
+
+        // Agent identities remain blocked from user file preview RPCs.
+        let denied = fx
+            .query(
+                &fx.agent_req(&session_a),
+                "readFileRange",
+                json!({
+                    "sessionId": session_a,
+                    "path": pdf_path,
+                    "offset": 0,
+                    "limit": 10,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(denied.contains("user client"), "unexpected error: {denied}");
     }
 
     fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -1917,6 +2729,486 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(traversal, "agent_files_invalid_path");
+    }
+
+    #[tokio::test]
+    async fn attachment_variants_enforce_cross_session_isolation_and_reject_write_or_reveal_rpcs() {
+        let fx = FileRangeFixture::start().await;
+        let session_a_rec = fx.create_session_record(None).await;
+        let session_a = session_a_rec["id"].as_str().expect("session_a").to_owned();
+        let session_b = fx.create_session().await;
+        let room_a = fx.create_room().await;
+
+        // 1. Artifact source variant: readable in owning session, absent in another session.
+        let artifact_bytes = b"artifact-scope-report-body";
+        let artifact_id = fx
+            .upload_attachment(&session_a, "report.txt", artifact_bytes)
+            .await;
+        let artifact_path = json!({ "attachment": { "kind": "artifact", "id": artifact_id } });
+        let art_ok = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_a,
+                    "path": artifact_path,
+                    "offset": 0,
+                    "limit": 64,
+                }),
+            )
+            .await
+            .expect("artifact range read in owner session");
+        assert_eq!(art_ok["kind"], "ready");
+        assert_eq!(
+            STANDARD
+                .decode(art_ok["dataBase64"].as_str().unwrap())
+                .unwrap(),
+            artifact_bytes
+        );
+        let art_cross = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_b,
+                    "path": artifact_path,
+                    "offset": 0,
+                    "limit": 64,
+                }),
+            )
+            .await
+            .expect("artifact cross-session range read");
+        assert_eq!(art_cross["kind"], "absent");
+
+        // 2. Room source variant: readable via owning room message, absent across sessions or OOB index.
+        let room_bytes = b"room-shared-notes-csv,1,2
+";
+        let room_att_id = fx
+            .upload_attachment(&room_a, "room-notes.csv", room_bytes)
+            .await;
+        let posted = fx
+            .mutate(
+                &fx.remote_req(),
+                "send",
+                json!({
+                    "sessionId": room_a,
+                    "message": "sharing csv",
+                    "attachments": [room_att_id],
+                }),
+            )
+            .await
+            .expect("post room message");
+        assert_eq!(posted["kind"], "posted", "{posted}");
+        let message_id = posted["messageId"].as_str().expect("room messageId");
+        let room_path = json!({
+            "attachment": {
+                "kind": "room",
+                "messageId": message_id,
+                "attachmentIndex": 0,
+            }
+        });
+        let room_parts = fx
+            .read_file_parts(
+                &fx.remote_req(),
+                json!({ "sessionId": room_a, "path": room_path }),
+            )
+            .await
+            .expect("read room attachment");
+        assert_eq!(room_parts[0]["kind"], "begin");
+        assert_eq!(room_parts[0]["bytes"], room_bytes.len());
+        let room_cross = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_b,
+                    "path": room_path,
+                    "offset": 0,
+                    "limit": 64,
+                }),
+            )
+            .await
+            .expect("room attachment cross-session query");
+        assert_eq!(room_cross["kind"], "absent");
+        let room_oob = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": room_a,
+                    "path": {
+                        "attachment": {
+                            "kind": "room",
+                            "messageId": message_id,
+                            "attachmentIndex": 1,
+                        }
+                    },
+                    "offset": 0,
+                    "limit": 64,
+                }),
+            )
+            .await
+            .expect("room oob index query");
+        assert_eq!(room_oob["kind"], "absent");
+
+        // 3. History source variant: readable in owning session, rejected across sessions.
+        let (through, position) = fx
+            .admit_history_attachment(
+                &session_a_rec,
+                &artifact_id,
+                "report.txt",
+                "text/plain",
+                artifact_bytes.len() as u64,
+            )
+            .await;
+        let history_path = json!({
+            "attachment": {
+                "kind": "history",
+                "through": through,
+                "position": position,
+                "attachmentIndex": 0,
+            }
+        });
+        let hist_ok = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_a,
+                    "path": history_path,
+                    "offset": 0,
+                    "limit": 64,
+                }),
+            )
+            .await
+            .expect("history attachment range read");
+        assert_eq!(hist_ok["kind"], "ready");
+        assert_eq!(
+            STANDARD
+                .decode(hist_ok["dataBase64"].as_str().unwrap())
+                .unwrap(),
+            artifact_bytes
+        );
+        let hist_cross = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_b,
+                    "path": history_path,
+                    "offset": 0,
+                    "limit": 64,
+                }),
+            )
+            .await;
+        assert!(
+            hist_cross.is_err() || hist_cross.as_ref().is_ok_and(|v| v["kind"] == "absent"),
+            "cross-session history attachment must be denied or absent, got: {hist_cross:?}"
+        );
+
+        // 4. saveFile and resolveRevealTarget strictly reject Attachment payloads at the RPC boundary.
+        let uploaded_target = json!({ "attachment": { "kind": "uploaded", "id": artifact_id } });
+        let save_err = fx
+            .mutate(
+                &fx.remote_req(),
+                "saveFile",
+                json!({
+                    "sessionId": session_a,
+                    "path": uploaded_target,
+                    "content": "must-not-write",
+                    "expectedVersion": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                }),
+            )
+            .await;
+        assert!(
+            save_err.is_err(),
+            "saveFile must reject attachment target, got: {save_err:?}"
+        );
+        let reveal_err = fx
+            .query(
+                &fx.native_req(),
+                "resolveRevealTarget",
+                json!({
+                    "sessionId": session_a,
+                    "path": uploaded_target,
+                }),
+            )
+            .await;
+        assert!(
+            reveal_err.is_err(),
+            "resolveRevealTarget must reject attachment target, got: {reveal_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn office_previews_support_session_attachments_with_strict_isolation() {
+        let fx = FileRangeFixture::start().await;
+        let session_a = fx.create_session().await;
+        let session_b = fx.create_session().await;
+
+        let doc_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Attachment Word Doc</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+        let docx_bytes = build_stored_zip(&[("word/document.xml", doc_xml)]);
+        let docx_id = fx
+            .upload_attachment(&session_a, "handoff.docx", &docx_bytes)
+            .await;
+        // attachmentDescriptor preserves the real filename for opaque attachment:<id> links with strict isolation.
+        let desc = fx
+            .query(
+                &fx.remote_req(),
+                "attachmentDescriptor",
+                json!({ "sessionId": session_a, "id": docx_id }),
+            )
+            .await
+            .expect("attachmentDescriptor in owner session");
+        assert_eq!(desc["name"], "handoff.docx");
+        assert_eq!(desc["isImage"], false);
+        assert_eq!(desc["bytes"], docx_bytes.len());
+        let desc_cross = fx
+            .query(
+                &fx.remote_req(),
+                "attachmentDescriptor",
+                json!({ "sessionId": session_b, "id": docx_id }),
+            )
+            .await
+            .expect("attachmentDescriptor cross-session");
+        assert!(
+            desc_cross.is_null(),
+            "expected null across sessions, got {desc_cross}"
+        );
+
+        let docx_target = json!({ "attachment": { "kind": "artifact", "id": docx_id } });
+
+        let docx_raw = fx
+            .query(
+                &fx.remote_req(),
+                "readDocxPreview",
+                json!({
+                    "sessionId": session_a,
+                    "path": docx_target,
+                }),
+            )
+            .await
+            .expect("docx attachment preview");
+        let docx_res: DocxPreviewResult = serde_json::from_value(docx_raw).expect("decode docx");
+        match docx_res {
+            DocxPreviewResult::Ready { markdown, .. } => {
+                assert!(markdown.contains("Attachment Word Doc"), "{markdown}");
+            }
+            other => panic!("expected Ready docx attachment preview, got {other:?}"),
+        }
+
+        let docx_cross: DocxPreviewResult = serde_json::from_value(
+            fx.query(
+                &fx.remote_req(),
+                "readDocxPreview",
+                json!({
+                    "sessionId": session_b,
+                    "path": docx_target,
+                }),
+            )
+            .await
+            .expect("cross-session docx query"),
+        )
+        .expect("decode cross-session docx");
+        assert!(matches!(docx_cross, DocxPreviewResult::Absent));
+
+        let docx_agent_err = fx
+            .query(
+                &fx.agent_req(&session_a),
+                "readDocxPreview",
+                json!({
+                    "sessionId": session_a,
+                    "path": docx_target,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(docx_agent_err.contains("user client"), "{docx_agent_err}");
+
+        // Spreadsheet attachment preview (valid minimal .xlsx ZIP + cross-session Absent + agent denied).
+        let xlsx_bytes = build_stored_zip(&[
+            (
+                "[Content_Types].xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Summary" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Metric</t></is></c><c r="B1" t="inlineStr"><is><t>Value</t></is></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>Revenue</t></is></c><c r="B2"><v>42</v></c></row>
+  </sheetData>
+</worksheet>"#,
+            ),
+        ]);
+        let xlsx_id = fx
+            .upload_attachment(&session_a, "metrics.xlsx", &xlsx_bytes)
+            .await;
+        let xlsx_target = json!({ "attachment": { "kind": "uploaded", "id": xlsx_id } });
+
+        let xlsx_res: SpreadsheetPreviewResult = serde_json::from_value(
+            fx.query(
+                &fx.remote_req(),
+                "previewSpreadsheet",
+                json!({
+                    "sessionId": session_a,
+                    "path": xlsx_target,
+                }),
+            )
+            .await
+            .expect("xlsx attachment preview"),
+        )
+        .expect("decode xlsx");
+        match xlsx_res {
+            SpreadsheetPreviewResult::Ready {
+                active_sheet,
+                headers,
+                rows,
+                ..
+            } => {
+                assert_eq!(active_sheet, "Summary");
+                assert_eq!(headers, vec!["A", "B"]);
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0][0], "Metric");
+                assert_eq!(rows[1][1], "42");
+            }
+            other => panic!("expected Ready xlsx attachment preview, got {other:?}"),
+        }
+
+        let xlsx_cross: SpreadsheetPreviewResult = serde_json::from_value(
+            fx.query(
+                &fx.remote_req(),
+                "previewSpreadsheet",
+                json!({
+                    "sessionId": session_b,
+                    "path": xlsx_target,
+                }),
+            )
+            .await
+            .expect("cross-session xlsx query"),
+        )
+        .expect("decode cross-session xlsx");
+        assert!(matches!(xlsx_cross, SpreadsheetPreviewResult::Absent));
+
+        let xlsx_agent_err = fx
+            .query(
+                &fx.agent_req(&session_a),
+                "previewSpreadsheet",
+                json!({
+                    "sessionId": session_a,
+                    "path": xlsx_target,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(xlsx_agent_err.contains("user client"), "{xlsx_agent_err}");
+    }
+
+    #[tokio::test]
+    async fn read_remote_image_rpc_enforces_user_auth_session_scope_and_ssrf_url_guard() {
+        let fx = FileRangeFixture::start().await;
+        let session_a = fx.create_session().await;
+
+        // Agent identity is rejected at RPC boundary.
+        let agent_err = fx
+            .subscribe_error(
+                &fx.agent_req(&session_a),
+                "readRemoteImage",
+                json!({
+                    "sessionId": session_a,
+                    "url": "https://127.0.0.1/blocked.png",
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(agent_err.contains("user client"), "{agent_err}");
+
+        // Unknown session is rejected before any URL fetch.
+        let missing_session_err = fx
+            .subscribe_error(
+                &fx.remote_req(),
+                "readRemoteImage",
+                json!({
+                    "sessionId": "nonexistent-session",
+                    "url": "https://127.0.0.1/blocked.png",
+                }),
+            )
+            .await;
+        assert!(
+            missing_session_err.is_err(),
+            "unknown session must be rejected"
+        );
+
+        // Offline SSRF / non-raster / non-443 URLs are rejected immediately without network I/O.
+        for (url, expected_code) in [
+            (
+                "http://cdn.example.com/a.png",
+                "agent_remote_image_invalid_url",
+            ),
+            ("https://127.0.0.1/a.png", "agent_remote_image_host_denied"),
+            (
+                "https://169.254.169.254/a.png",
+                "agent_remote_image_host_denied",
+            ),
+            (
+                "https://cdn.example.com:8443/a.png",
+                "agent_remote_image_port_denied",
+            ),
+            (
+                "https://cdn.example.com/a.svg",
+                "agent_remote_image_unsupported_type",
+            ),
+            (
+                "https://cdn.example.com/notapng",
+                "agent_remote_image_unsupported_type",
+            ),
+        ] {
+            let err = fx
+                .subscribe_error(
+                    &fx.remote_req(),
+                    "readRemoteImage",
+                    json!({
+                        "sessionId": session_a,
+                        "url": url,
+                    }),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err, expected_code, "url={url}");
+        }
     }
 
     #[test]

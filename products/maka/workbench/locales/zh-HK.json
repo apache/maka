@@ -580,6 +580,8 @@
   "This spreadsheet archive exceeded safety decompression limits and was not opened.": "此試算表壓縮檔超出安全解壓上限，已阻止開啟。",
   "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "無法解析此試算表，檔案可能已損毀或不完整。",
   "launcher.keywords.calculator": "計數機,計算",
+  "Ask about selection": "就所選內容提問",
+  "Ask about this file": "就呢個檔案提問",
   "Move to Trash": "移至垃圾桶",
   "Moving to Trash…": "正在移至垃圾桶…",
   "Move {app} to the Trash?": "將「{app}」移至垃圾桶？",

@@ -25,8 +25,8 @@ import type {
 
 // A selector for this same Host, never a local path or a byte store.
 export function immutableAsset(
-  kind: 'tool-image' | 'attachment-image',
-  source: AgentToolImageRead | AgentAttachmentImageRead,
+  kind: 'tool-image' | 'attachment-image' | 'remote-image',
+  source: AgentToolImageRead | AgentAttachmentImageRead | { sessionId: string; url: string },
 ): string {
   const encoded = Buffer.from(JSON.stringify(source))
     .toString('base64')

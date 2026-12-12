@@ -973,7 +973,11 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                     ]}
                   >
                     <If when={owner !== null}>
-                      <DraftAttachments draft={owner!.attachments} preview={owner!.previewImage} />
+                      <DraftAttachments
+                        draft={owner!.attachments}
+                        preview={owner!.previewImage}
+                        openAttachment={owner!.openAttachment}
+                      />
                       <DraftQuotes
                         owner={owner!}
                         focusEditor={focusEditor}

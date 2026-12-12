@@ -201,3 +201,82 @@ fn root_scoped_stage_opens_without_session_while_workspace_stage_remains_blocked
     )
     .unwrap();
 }
+
+#[test]
+fn stage_handoff_isolates_prompt_delivery_and_opens_attachments_and_remote_images() {
+    let mut app = stage_isolation_app();
+    app.wait_for("text:handoff:scope=none:active=none:none:ro=none:ext=none:delivered=none")
+        .unwrap();
+
+    // Open session-a Stage, then prompt session-a: delivery succeeds for the active scope.
+    app.press("role:button[Open Default Stage]").unwrap();
+    app.wait_for(
+        "text:handoff:scope=session-a:active=stage:Artideck:ro=none:ext=none:delivered=none",
+    )
+    .unwrap();
+    app.press("role:button[Prompt Session A]").unwrap();
+    app.wait_for(
+        "text:handoff:scope=session-a:active=stage:Artideck:ro=none:ext=none:delivered=session-a:README.md#L2",
+    )
+    .unwrap();
+
+    // Unadmitted background session attachment must be rejected without changing active scope.
+    app.press("role:button[Open Background Attachment]")
+        .unwrap();
+    app.wait_for(
+        "text:handoff:scope=session-a:active=stage:Artideck:ro=none:ext=none:delivered=session-a:README.md#L2",
+    )
+    .unwrap();
+
+    // Opening a session-b non-image attachment switches Stage to session-b with a read-only file tab.
+    app.press("role:button[Open Attachment B]").unwrap();
+    app.wait_for(
+        "text:handoff:scope=session-b:active=file:notes.md:ro=true:ext=none:delivered=session-a:README.md#L2",
+    )
+    .unwrap();
+
+    // Stale prompt delivery targeting session-a must be rejected while Stage is scoped to session-b.
+    app.press("role:button[Prompt Session A]").unwrap();
+    app.wait_for(
+        "text:state:opened=promptA=false:shown=true:full=false:tabs=1:owner=none:ctxA=null:ctxB=null:ctxAny=null",
+    )
+    .unwrap();
+
+    // Opening a safe HTTPS remote image link in session-b opens an image preview tab with externalUrl fallback.
+    app.press("role:button[Open Remote Image B]").unwrap();
+    app.wait_for(
+        "text:handoff:scope=session-b:active=image:chart.png:ro=none:ext=https://cdn.example.com/chart.png:delivered=session-a:README.md#L2",
+    )
+    .unwrap();
+
+    // Non-image attachment:<opaque-id> Markdown link resolves real filename via attachmentDescriptor
+    // and opens the real DocxDocumentView (never falling back to Binary with an opaque ID title).
+    app.press("role:button[Open Docx Attachment Link]").unwrap();
+    app.wait_for(
+        "text:handoff:scope=session-b:active=file:architecture.docx:ro=true:ext=none:delivered=session-a:README.md#L2",
+    )
+    .unwrap();
+    app.wait_for("text:Rendered from opaque attachment link.")
+        .unwrap();
+    app.press("role:button[Ask about this file]").unwrap();
+    app.wait_for(
+        "text:handoff:scope=session-b:active=file:architecture.docx:ro=true:ext=none:delivered=session-b:Attachment",
+    )
+    .unwrap();
+
+    // Viewer error state (encrypted .docx) must not show the Ask button.
+    app.press("role:button[Open Encrypted Docx Attachment Link]")
+        .unwrap();
+    app.wait_for(
+        "text:handoff:scope=session-b:active=file:locked.docx:ro=true:ext=none:delivered=session-b:Attachment",
+    )
+    .unwrap();
+    app.wait_for(
+        "text:This Word document is password-protected or encrypted and cannot be previewed.",
+    )
+    .unwrap();
+    assert!(
+        app.press("role:button[Ask about this file]").is_err(),
+        "Ask button must be hidden in docx_error state"
+    );
+}

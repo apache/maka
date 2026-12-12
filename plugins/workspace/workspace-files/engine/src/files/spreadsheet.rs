@@ -228,6 +228,42 @@ impl Directory {
         expose(capture_external_spreadsheet(path, options, cancel))
     }
 
+    /// Parse a bounded spreadsheet preview from already-captured immutable bytes (e.g. session attachments).
+    pub fn preview_spreadsheet_bytes(
+        bytes: &[u8],
+        extension: Option<&str>,
+        version: &str,
+        options: &SpreadsheetReadOptions,
+        cancel: &AtomicBool,
+    ) -> io::Result<SpreadsheetCapture> {
+        validate_options(options)?;
+        let total_bytes = bytes.len() as u64;
+        if options
+            .expected_version
+            .as_deref()
+            .is_some_and(|expected| expected != version)
+        {
+            return Ok(SpreadsheetCapture::VersionMismatch {
+                current_version: version.to_owned(),
+                total_bytes,
+            });
+        }
+        if total_bytes > MAX_SPREADSHEET_FILE_BYTES {
+            return Ok(SpreadsheetCapture::TooLarge {
+                bytes: total_bytes,
+                max_bytes: MAX_SPREADSHEET_FILE_BYTES,
+            });
+        }
+        expose(parse_captured_bytes(
+            bytes,
+            extension,
+            version,
+            total_bytes,
+            options,
+            cancel,
+        ))
+    }
+
     fn capture_workspace_spreadsheet(
         &self,
         path: &WorkspacePath,

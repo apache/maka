@@ -201,6 +201,7 @@ export function RoomView(props: {
     openAgent: openAgentFromRoom,
     openSettings: input.openSettings,
     openLink: resources.openLink,
+    openAttachment: resources.openAttachment,
   });
   input.attach({
     title: rooms.title,

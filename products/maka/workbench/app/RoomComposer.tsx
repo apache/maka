@@ -69,7 +69,7 @@ import {
 import { createAttachmentDraft } from './attachmentDraft';
 import { projectComposerAttachments } from './composerSession';
 import { createComposerPaste } from './composerPaste';
-import { DraftAttachments } from './Attachments';
+import { DraftAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ImagePreview } from './ImageThumbnail';
 import { SkillInput } from './SkillInput';
 import type { ComposerEditor } from './ComposerEditor';
@@ -163,6 +163,7 @@ export function RoomComposer(props: {
   /** Shows the message being sent in the timeline until the Host has posted it. */
   sending?(message: AgentRoomMessage | null): void;
   preview(image: ImagePreview): void;
+  openAttachment?(attachment: AttachmentFilePreview): void;
   attach(handle: RoomComposerHandle | null): void;
 }) {
   const host = useHost();
@@ -1478,7 +1479,11 @@ export function RoomComposer(props: {
             </View>
           </If>
 
-          <DraftAttachments draft={projection} preview={props.preview} />
+          <DraftAttachments
+            draft={projection}
+            preview={props.preview}
+            openAttachment={props.openAttachment}
+          />
 
           <SkillInput
             ref={(node) => editor.set(node)}
