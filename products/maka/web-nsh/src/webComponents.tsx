@@ -43,8 +43,6 @@ import { pickBrowserFiles, type PickedBrowserFile } from './webBridge';
 
 import { Button, C } from '../../workbench/app/ui';
 
-const MAX_COMPOSER_HEIGHT = 176;
-
 export type ComposerInputState = {
   readonly value: string;
   readonly selection: { start: number; end: number };
@@ -74,7 +72,6 @@ export type ComposerInputRef = {
   setSelection(start: number, end?: number): void;
   replaceRange(request: ComposerReplacement): Promise<boolean>;
   insertText(text: string): void;
-  contentHeight(): Promise<number | null>;
   caretBounds(): Promise<Bounds | null>;
 };
 
@@ -120,7 +117,6 @@ export function ComposerInput(props: ComposerInputProps) {
   let currentValue = props.value;
   let selection = { start: props.value.length, end: props.value.length };
   let composing = false;
-  let measuredContentHeight = 0;
   let lastLocalCaret: Bounds | null = null;
   let lastPageCaret: Bounds | null = null;
   const focused = signal(false);
@@ -229,10 +225,6 @@ export function ComposerInput(props: ComposerInputProps) {
     insertText(text: string) {
       applyEdit(selection.start, selection.end, text);
     },
-    async contentHeight() {
-      const base = measuredContentHeight > 0 ? measuredContentHeight : lineHeight();
-      return Math.min(MAX_COMPOSER_HEIGHT, Math.max(lineHeight(), base));
-    },
     async caretBounds(): Promise<Bounds | null> {
       if (lastPageCaret && lastPageCaret.size.height > 0) {
         return lastPageCaret;
@@ -290,7 +282,6 @@ export function ComposerInput(props: ComposerInputProps) {
           {
             flex: 1,
             minHeight: lineHeight(),
-            maxHeight: MAX_COMPOSER_HEIGHT,
             backgroundColor: 'transparent',
             borderWidth: 0,
             padding: 0,
@@ -299,11 +290,9 @@ export function ComposerInput(props: ComposerInputProps) {
         ]}
         onContentSizeChange={({ size }) => {
           if (size.height > 0) {
-            measuredContentHeight = size.height;
-            const nextHeight = props.readOnly
-              ? Math.max(lineHeight(), size.height)
-              : Math.min(MAX_COMPOSER_HEIGHT, Math.max(lineHeight(), size.height));
-            props.onContentSizeChange?.({ contentSize: { width: size.width, height: nextHeight } });
+            props.onContentSizeChange?.({
+              contentSize: { width: size.width, height: Math.max(lineHeight(), size.height) },
+            });
           }
         }}
         onChange={({ value }) => {
