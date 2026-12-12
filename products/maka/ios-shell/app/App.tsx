@@ -49,6 +49,8 @@ import { DiffScreen } from './screens/chats/DiffScreen';
 import { ProjectFilesScreen } from './screens/chats/ProjectFilesScreen';
 import { InboxScreen } from './screens/inbox/InboxScreen';
 import { ReviewDetailScreen } from './screens/inbox/ReviewDetailScreen';
+import { NotesScreen } from './screens/NotesScreen';
+import type { NotesTarget } from './state/notes';
 import { AdvancedConnectSheet } from './screens/onboarding/AdvancedConnectSheet';
 import { ConfirmDeviceScreen } from './screens/onboarding/ConfirmDeviceScreen';
 import { ScanScreen } from './screens/onboarding/ScanScreen';
@@ -143,6 +145,7 @@ type SettingsRoute =
   | { name: 'mcpServer'; rootId: string; target: McpTarget }
   | { name: 'skill'; rootId: string; target: SkillTarget }
   | { name: 'root' }
+  | ({ name: 'notes' } & NotesTarget)
   | { name: 'device'; rootId: string }
   | { name: 'computer'; rootId: string }
   | { name: 'hostSetting'; domain: HostSettingDomain; rootId: string; backLabel?: string }
@@ -276,6 +279,8 @@ function MainTabShell() {
   const modelSettingsRevision = signal(0);
   const modelSettingsChanged = () => modelSettingsRevision.update((value) => value + 1);
   const settingsNav = createNavStack<SettingsRoute>([{ name: 'root' }]);
+  const openNotes = (rootId: string, generation: number) =>
+    settingsNav.push({ name: 'notes', rootId, generation });
 
   const tabItems = (): TabBarItem[] => {
     const pending = totalPendingCount();
@@ -766,10 +771,19 @@ function MainTabShell() {
                 />
               );
 
+            if (route.name === 'notes')
+              return (
+                <NotesScreen
+                  target={route}
+                  onOpen={(noteId) => settingsNav.push({ ...route, noteId })}
+                  onBack={() => settingsNav.pop()}
+                />
+              );
             if (route.name === 'computer') {
               return (
                 <ComputerSettingsScreen
                   rootId={route.rootId}
+                  onOpenNotes={openNotes}
                   onBack={() => settingsNav.remove(route)}
                   onOpen={(domain, rootId) =>
                     settingsNav.push({
@@ -786,6 +800,7 @@ function MainTabShell() {
               return (
                 <DeviceDetailScreen
                   rootId={route.rootId}
+                  onOpenNotes={openNotes}
                   onBack={() => settingsNav.remove(route)}
                 />
               );

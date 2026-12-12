@@ -1,0 +1,347 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import {
+  cleanup,
+  effect,
+  Image,
+  List,
+  reduceMotion,
+  resource,
+  safeAreaInsets,
+  Scroll,
+  signal,
+  Text,
+  token,
+  View,
+} from 'nsh';
+import { Dialog, NavPage, TextView } from 'nsh/base';
+import { formatCompactTime } from '../../../../../plugins/shared/makaServer';
+import { tr } from '../locale';
+import { activeHostInfo, hostById } from '../state/hostPool';
+import { noteDocument, noteImage, noteTitle, queryNotes, type NotesTarget } from '../state/notes';
+import { spacing, type } from '../theme/tokens';
+import { ActionButton, EmptyState, GroupRow, ScreenHeader, SearchField } from '../ui';
+import { ListSkeleton } from '../ui/Skeleton';
+
+export function NotesScreen(props: {
+  target: NotesTarget;
+  onBack: () => void;
+  onOpen: (id: string) => void;
+}) {
+  const target = props.target;
+  const connected = () => {
+    const host = activeHostInfo(target.rootId);
+    return host?.generation === target.generation && host.endpoints.includes('notes');
+  };
+  const back = () => (target.noteId ? tr('Notes') : hostById(target.rootId)?.hostName);
+  return (
+    <NavPage
+      title={tr('Notes')}
+      headerBackTitle={tr('Notes')}
+      hidesBottomBarWhenPushed
+      header={<ScreenHeader title={tr('Notes')} backLabel={back()} onBack={props.onBack} />}
+      style={{ flex: 1 }}
+    >
+      <View style={{ flex: 1, paddingTop: 12, backgroundColor: token('background') }}>
+        <If
+          when={connected()}
+          else={<EmptyState icon="file" title={tr('Connection is unavailable')} />}
+        >
+          {target.noteId ? (
+            <NoteReader target={target} id={target.noteId} />
+          ) : (
+            <NotesList target={target} onOpen={props.onOpen} />
+          )}
+        </If>
+      </View>
+    </NavPage>
+  );
+}
+
+const pageSize = 40;
+
+function NotesList(props: { target: NotesTarget; onOpen: (id: string) => void }) {
+  const insets = safeAreaInsets();
+  const search = signal('');
+  const request = signal({ query: '', offset: 0 });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(timer));
+  const change = (value: string) => {
+    search.set(value);
+    clearTimeout(timer);
+    const query = value.trim();
+    timer = setTimeout(() => request.set({ query, offset: 0 }), query ? 300 : 0);
+  };
+  const page = resource(request, async (input) => {
+    const result = await queryNotes(props.target, 'search', { ...input, limit: pageSize });
+    return {
+      notes: result.notes.map(({ id, title, updatedAt }) => ({
+        id,
+        title: noteTitle(title),
+        updatedAt,
+      })),
+      more: result.truncated,
+    };
+  });
+  const status = () => (request().query === search().trim() ? page.state() : 'pending');
+  const move = (delta: number) =>
+    request.update(({ query, offset }) => ({ query, offset: offset + delta }));
+
+  return (
+    <View style={{ flex: 1, paddingBottom: insets().bottom }}>
+      <SearchField value={search()} placeholder={tr('Search notes')} onChange={change} />
+      <If when={status() === 'pending' || status() === 'refreshing'}>
+        <ListSkeleton />
+      </If>
+      <If when={status() === 'errored'}>
+        <EmptyState
+          icon="file"
+          title={tr('Could not load notes.')}
+          actionTitle={tr('Retry')}
+          onAction={page.refetch}
+        />
+      </If>
+      <If when={status() === 'ready' ? page() : null}>
+        {(result) => (
+          <View style={{ flex: 1 }}>
+            <If
+              when={result().notes.length > 0}
+              else={
+                <EmptyState
+                  icon="file"
+                  title={request().query ? tr('No matching notes') : tr('No notes')}
+                />
+              }
+            >
+              <List
+                each={result().notes}
+                keyExtractor={(note) => note.id}
+                estimatedItemSize={62}
+                keyboardDismissMode="interactive"
+                keyboardShouldPersistTaps="handled"
+                style={{ flex: 1 }}
+              >
+                {(note) => (
+                  <GroupRow
+                    title={note().title}
+                    subtitle={formatCompactTime(note().updatedAt)}
+                    chevron
+                    divider
+                    onPress={() => props.onOpen(note().id)}
+                  />
+                )}
+              </List>
+            </If>
+            <If when={request().offset > 0 || result().more}>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  paddingHorizontal: spacing.pageX,
+                }}
+              >
+                <View style={{ flex: 1 }}>
+                  <ActionButton
+                    variant="quiet"
+                    title={tr('Previous page')}
+                    disabled={!request().offset}
+                    onPress={() => move(-pageSize)}
+                  />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <ActionButton
+                    variant="quiet"
+                    title={tr('Next page')}
+                    disabled={!result().more}
+                    onPress={() => move(pageSize)}
+                  />
+                </View>
+              </View>
+            </If>
+          </View>
+        )}
+      </If>
+    </View>
+  );
+}
+
+type Picture = { id: string; name: string };
+
+function NoteReader(props: { target: NotesTarget; id: string }) {
+  const insets = safeAreaInsets();
+  const picture = signal<Picture | null>(null);
+  const note = resource(async ({ signal }) => {
+    const { note } = await queryNotes(props.target, 'read', { id: props.id });
+    if (!note || signal.aborted) return null;
+    if (note.id !== props.id) throw new Error('Unexpected note');
+    const document = noteDocument(note.content);
+    const first = document?.blocks[0];
+    const title = noteTitle(note.title);
+    const hasTitle =
+      first &&
+      (first.type === 'heading' || first.type === 'paragraph') &&
+      TextView.plainText({ blocks: [first] }) === title;
+    return { title: hasTitle ? null : title, document };
+  });
+
+  return (
+    <Scroll
+      style={{ flex: 1 }}
+      contentStyle={{
+        paddingHorizontal: spacing.pageX,
+        paddingBottom: insets().bottom + spacing.sectionGap,
+      }}
+    >
+      <If when={note.loading()}>
+        <ListSkeleton />
+      </If>
+      <If when={note.state() === 'errored'}>
+        <EmptyState
+          icon="file"
+          title={tr('Could not load notes.')}
+          actionTitle={tr('Retry')}
+          onAction={note.refetch}
+        />
+      </If>
+      <If when={note.state() === 'ready' && !note()}>
+        <EmptyState icon="file" title={tr('Note not found')} />
+      </If>
+      <If when={note()}>
+        {(entry) => (
+          <View style={{ gap: 16 }}>
+            <If when={entry().title}>
+              <Text style={{ ...type.title2, color: token('foreground') }}>{entry().title}</Text>
+            </If>
+            <If
+              when={entry().document?.blocks.length}
+              else={
+                <Text style={{ ...type.body, color: token('muted-foreground') }}>
+                  {entry().document
+                    ? tr('Empty note')
+                    : tr('This note is too large to display on iPhone.')}
+                </Text>
+              }
+            >
+              <TextView
+                document={entry().document}
+                selectable
+                styles={{
+                  root: { color: token('foreground') },
+                  paragraph: { ...type.body, lineHeight: 24 },
+                }}
+                renderImage={(image) => {
+                  const id = /^note-asset:\/\/([a-f0-9]{64}\.(?:png|jpe?g|gif|webp|avif))$/i.exec(
+                    image.src,
+                  )?.[1];
+                  if (!id)
+                    return (
+                      <Text style={{ ...type.body, color: token('muted-foreground') }}>
+                        {tr('Image not loaded')}
+                      </Text>
+                    );
+                  const name = image.alt || tr('Attachment preview');
+                  return (
+                    <ActionButton
+                      variant="secondary"
+                      title={image.alt ? tr('Preview {name}', { name }) : name}
+                      onPress={() => picture.set({ id, name })}
+                    />
+                  );
+                }}
+              />
+            </If>
+          </View>
+        )}
+      </If>
+      <If when={picture()}>
+        {(item) => (
+          <NotePicture target={props.target} item={item()} close={() => picture.set(null)} />
+        )}
+      </If>
+    </Scroll>
+  );
+}
+
+function NotePicture(props: { target: NotesTarget; item: Picture; close: () => void }) {
+  const image = resource(({ signal }) => noteImage(props.target, props.item.id, signal));
+  const url = signal<string | null>(null);
+  effect(() => {
+    if (image.state() !== 'ready') return;
+    const src = URL.createObjectURL(image()!);
+    url.set(src);
+    cleanup(() => URL.revokeObjectURL(src));
+  });
+  const size = signal({ width: 0, height: 0 });
+  return (
+    <Dialog
+      presentation="fullScreen"
+      animation={reduceMotion() ? 'none' : 'fade'}
+      accessibilityLabel={props.item.name}
+      onOpenChange={({ open }) => {
+        if (!open) props.close();
+      }}
+      style={{ flex: 1, backgroundColor: token('background') }}
+    >
+      <View
+        style={{
+          flex: 1,
+          paddingTop: 'env(safe-area-inset-top)',
+          paddingBottom: 'env(safe-area-inset-bottom)',
+        }}
+      >
+        <View style={{ alignItems: 'flex-end', paddingHorizontal: spacing.pageX }}>
+          <ActionButton title={tr('Close')} variant="quiet" onPress={props.close} />
+        </View>
+        <View style={{ flex: 1 }} onLayout={({ bounds }) => size.set(bounds.size)}>
+          <If when={image.loading()}>
+            <ListSkeleton />
+          </If>
+          <If when={!image.loading() && !url()}>
+            <EmptyState
+              icon="file"
+              title={tr('Could not load attachment')}
+              actionTitle={tr('Retry')}
+              onAction={image.refetch}
+            />
+          </If>
+          <If when={size().width && size().height ? url() : null}>
+            {(src) => (
+              <Scroll
+                minimumZoomScale={1}
+                maximumZoomScale={4}
+                centerContent
+                bounces={false}
+                scrollbar={false}
+                style={{ flex: 1 }}
+              >
+                <Image
+                  testID="note-image-preview"
+                  src={src()}
+                  accessibilityLabel={props.item.name}
+                  style={{ width: size().width, height: size().height, objectFit: 'contain' }}
+                  onError={() => url.set(null)}
+                />
+              </Scroll>
+            )}
+          </If>
+        </View>
+      </View>
+    </Dialog>
+  );
+}

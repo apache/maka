@@ -58,6 +58,7 @@ import {
 export function DeviceDetailScreen(props: {
   rootId: string;
   onBack: () => void;
+  onOpenNotes: (rootId: string, generation: number) => void;
   settings?: JSX.Element;
 }) {
   const insets = safeAreaInsets();
@@ -387,6 +388,19 @@ export function DeviceDetailScreen(props: {
               </If>
             </InsetGroup>
 
+            <If when={conn()?.endpoints.includes('notes')}>
+              <InsetGroup>
+                <GroupRow
+                  title={tr('Notes')}
+                  value={tr('Read-only')}
+                  chevron
+                  onPress={() => {
+                    const current = conn();
+                    if (current) props.onOpenNotes(current.rootId, current.generation);
+                  }}
+                />
+              </InsetGroup>
+            </If>
             {props.settings}
             {/* Diagnostics (collapsed by default on Settings detail) */}
             <InsetGroup header={tr('Diagnostics')}>
