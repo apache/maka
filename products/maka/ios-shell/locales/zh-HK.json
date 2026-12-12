@@ -109,5 +109,9 @@
   "All projects": "所有項目",
   "Clear project filter": "清除項目篩選",
   "No projects in loaded chats": "已載入的聊天中沒有項目",
-  "Projects": "項目"
+  "Projects": "項目",
+  "Allow microphone and speech recognition access in iOS Settings to dictate.": "請在 iOS「設定」允許使用咪高峰和語音識別來聽寫。",
+  "On-device dictation is unavailable. You can still type.": "裝置上的聽寫功能暫時無法使用，仍可打字。",
+  "Use the microphone to dictate a chat message.": "使用咪高峰聽寫聊天訊息。",
+  "Turn speech into editable message text on this device.": "在此裝置上將語音轉換成可編輯的訊息文字。"
 }

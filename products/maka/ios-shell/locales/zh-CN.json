@@ -775,5 +775,17 @@
   "Failed": "失败",
   "All projects": "所有项目",
   "Clear project filter": "清除项目筛选",
-  "No projects in loaded chats": "已加载的聊天中没有项目"
+  "No projects in loaded chats": "已加载的聊天中没有项目",
+  "Dictate message": "听写消息",
+  "Cancel dictation": "取消听写",
+  "Finish dictation": "完成听写",
+  "Starting dictation…": "正在启动听写…",
+  "Listening…": "正在聆听…",
+  "Finishing dictation…": "正在完成听写…",
+  "No speech detected.": "未检测到语音。",
+  "Allow microphone and speech recognition access in iOS Settings to dictate.": "请在 iOS 设置中允许使用麦克风和语音识别来听写。",
+  "Dictation stopped. Try again.": "听写已中断，请重试。",
+  "On-device dictation is unavailable. You can still type.": "设备端听写不可用，仍可打字。",
+  "Use the microphone to dictate a chat message.": "使用麦克风听写聊天消息。",
+  "Turn speech into editable message text on this device.": "在此设备上将语音转为可编辑的消息文本。"
 }

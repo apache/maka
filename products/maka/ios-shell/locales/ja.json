@@ -775,5 +775,17 @@
   "Failed": "失敗",
   "All projects": "すべてのプロジェクト",
   "Clear project filter": "プロジェクトの絞り込みを解除",
-  "No projects in loaded chats": "読み込んだチャットにプロジェクトはありません"
+  "No projects in loaded chats": "読み込んだチャットにプロジェクトはありません",
+  "Dictate message": "メッセージを音声入力",
+  "Cancel dictation": "音声入力をキャンセル",
+  "Finish dictation": "音声入力を完了",
+  "Starting dictation…": "音声入力を開始中…",
+  "Listening…": "聞き取り中…",
+  "Finishing dictation…": "音声入力を終了中…",
+  "No speech detected.": "音声を検出できませんでした。",
+  "Allow microphone and speech recognition access in iOS Settings to dictate.": "音声入力するには、iOSの「設定」でマイクと音声認識へのアクセスを許可してください。",
+  "Dictation stopped. Try again.": "音声入力が停止しました。もう一度お試しください。",
+  "On-device dictation is unavailable. You can still type.": "デバイス上の音声入力を利用できません。キーボードで入力できます。",
+  "Use the microphone to dictate a chat message.": "チャットの音声入力にマイクを使用します。",
+  "Turn speech into editable message text on this device.": "このデバイス上で音声を編集可能なメッセージに変換します。"
 }

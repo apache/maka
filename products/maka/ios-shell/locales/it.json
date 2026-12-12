@@ -775,5 +775,17 @@
   "Failed": "Non riuscito",
   "All projects": "Tutti i progetti",
   "Clear project filter": "Rimuovi filtro progetto",
-  "No projects in loaded chats": "Nessun progetto nelle chat caricate"
+  "No projects in loaded chats": "Nessun progetto nelle chat caricate",
+  "Dictate message": "Detta messaggio",
+  "Cancel dictation": "Annulla dettatura",
+  "Finish dictation": "Termina dettatura",
+  "Starting dictation…": "Avvio dettatura…",
+  "Listening…": "In ascolto…",
+  "Finishing dictation…": "Completamento dettatura…",
+  "No speech detected.": "Nessuna voce rilevata.",
+  "Allow microphone and speech recognition access in iOS Settings to dictate.": "Per dettare, consenti l’accesso al microfono e al riconoscimento vocale nelle impostazioni di iOS.",
+  "Dictation stopped. Try again.": "Dettatura interrotta. Riprova.",
+  "On-device dictation is unavailable. You can still type.": "La dettatura sul dispositivo non è disponibile. Puoi continuare a scrivere.",
+  "Use the microphone to dictate a chat message.": "Usa il microfono per dettare un messaggio in chat.",
+  "Turn speech into editable message text on this device.": "Converti la voce in testo modificabile su questo dispositivo."
 }

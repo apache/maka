@@ -312,7 +312,7 @@ test('ad-hoc simulator signing produces no entitlements', {
   }
 });
 
-test('stages localized network and camera prompts for every Apple bundle localization', {
+test('stages localized privacy prompts for every Apple bundle localization', {
   skip: process.platform !== 'darwin',
 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'maka-localized-plist-'));
@@ -325,7 +325,12 @@ test('stages localized network and camera prompts for every Apple bundle localiz
         ['-extract', field, 'raw', '-o', '-', join(dir, tag + '.lproj', 'InfoPlist.strings')],
         { encoding: 'utf8' },
       ).trim();
-    for (const field of ['NSLocalNetworkUsageDescription', 'NSCameraUsageDescription']) {
+    for (const field of [
+      'NSLocalNetworkUsageDescription',
+      'NSCameraUsageDescription',
+      'NSMicrophoneUsageDescription',
+      'NSSpeechRecognitionUsageDescription',
+    ]) {
       assert.equal(localizedDescription('en', field), info[field]);
       for (const tag of info.CFBundleLocalizations.filter((tag) => tag !== 'en')) {
         const description = localizedDescription(tag, field);

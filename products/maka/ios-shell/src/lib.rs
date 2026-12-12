@@ -31,6 +31,7 @@ pub fn ios_bundle() -> Bundle {
     let mut caps = Capabilities::default();
     caps.clipboard = true;
     caps.picker = true;
+    caps.speech = true;
     caps.status_bar = true;
     let mut open_url = nsh_core::access::OpenUrlGrant::default();
     open_url.schemes.push("https".into());
@@ -51,6 +52,7 @@ fn ui_sets(bridge: Option<&bridge::HostBridge>) -> Vec<nsh_core::element::Regist
     vec![
         nsh_base::registry(),
         nsh_system_controls::registry(),
+        nsh_extra::registry(),
         attachments::registry(bridge.map(bridge::HostBridge::attachment_host)),
     ]
 }

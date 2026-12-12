@@ -47,6 +47,10 @@ const glyphs = {
     { tag: 'path', d: 'M10 13a5 5 0 0 0 7.54.54l2-2a5 5 0 0 0-7.07-7.07l-1.5 1.5' },
     { tag: 'path', d: 'M14 11a5 5 0 0 0-7.54-.54l-2 2a5 5 0 0 0 7.07 7.07l1.5-1.5' },
   ],
+  mic: [
+    { tag: 'rect', x: 9, y: 2, width: 6, height: 13, rx: 3 },
+    { tag: 'path', d: 'M5 11v1a7 7 0 0 0 14 0v-1M12 19v3' },
+  ],
   camera: [
     {
       tag: 'path',

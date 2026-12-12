@@ -775,5 +775,17 @@
   "Failed": "失敗",
   "All projects": "所有專案",
   "Clear project filter": "清除專案篩選",
-  "No projects in loaded chats": "已載入的聊天中沒有專案"
+  "No projects in loaded chats": "已載入的聊天中沒有專案",
+  "Dictate message": "聽寫訊息",
+  "Cancel dictation": "取消聽寫",
+  "Finish dictation": "完成聽寫",
+  "Starting dictation…": "正在啟動聽寫…",
+  "Listening…": "正在聆聽…",
+  "Finishing dictation…": "正在完成聽寫…",
+  "No speech detected.": "未偵測到語音。",
+  "Allow microphone and speech recognition access in iOS Settings to dictate.": "請在 iOS「設定」中允許使用麥克風和語音辨識來聽寫。",
+  "Dictation stopped. Try again.": "聽寫已中斷，請再試一次。",
+  "On-device dictation is unavailable. You can still type.": "裝置端聽寫無法使用，仍可打字。",
+  "Use the microphone to dictate a chat message.": "使用麥克風聽寫聊天訊息。",
+  "Turn speech into editable message text on this device.": "在此裝置上將語音轉為可編輯的訊息文字。"
 }
