@@ -353,11 +353,12 @@ impl Fixture {
             provider,
         };
         let client = fixture.client().await;
-        let roots = client
-            .query("agent", "directories", json!({"kind":"roots"}))
-            .await
-            .unwrap();
-        let created = mutate(&client,"create",json!({"title":"NSH real Agent","labels":[],"workspace":{"kind":"directory","path":roots["roots"][0]["path"]}})).await;
+        let created = mutate(
+            &client,
+            "create",
+            json!({"title":"NSH real Agent","labels":[],"workspace":{"kind":"directory","path":workspace}}),
+        )
+        .await;
         fixture.session = created["session"]["id"].as_str().unwrap().to_owned();
         client.close().await.unwrap();
         fixture
