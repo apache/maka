@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { fontScale, Image, resource, Scroll, Text, View, token } from 'nsh';
+import { fontScale, Image, resource, Scroll, signal, Text, View, token } from 'nsh';
 import { MenuButton, type MenuButtonItem } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
 import type { AgentAttachmentImageSource } from '../../state/attachmentPreview';
@@ -30,6 +30,7 @@ import {
   type PickerKind,
   type ReadyAttachment,
 } from '../../state/attachments';
+import { showToast } from '../../state/hostPool';
 import { spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, Icon } from '../../ui';
 
@@ -49,6 +50,10 @@ export function sizeLabel(bytes: number) {
 }
 
 function status(item: DraftAttachment): string {
+  if (item.kind === 'captureFailed')
+    return item.tooLarge
+      ? tr('{name} exceeds 16 MiB', { name: item.info.name })
+      : tr('Invalid file');
   if ('media' in item)
     return item.kind === 'encodeFailed'
       ? tr('Could not compress video')
@@ -67,6 +72,8 @@ function status(item: DraftAttachment): string {
     }
   }
   switch (item.reason) {
+    case 'too_large':
+      return tr('{name} exceeds 16 MiB', { name: item.info.name });
     case 'unconfirmed':
       return tr('Could not confirm upload');
     case 'invalid_file':
@@ -155,6 +162,28 @@ function AttachmentRow(props: {
   const preview = () =>
     item().video?.thumbnail ??
     (isPreviewableImage(item().info.mimeType) ? item().local?.url : undefined);
+  const sharing = signal(false);
+  const recording = () => {
+    const entry = item();
+    if (
+      (entry.kind === 'captureFailed' || entry.kind === 'encodeFailed') &&
+      entry.picker === 'camera'
+    )
+      return entry.media;
+  };
+  const shareRecording = async () => {
+    const media = recording();
+    if (!media || sharing()) return;
+    sharing.set(true);
+    try {
+      await media.shareOriginal();
+    } catch (cause) {
+      console.warn('Could not share recording', cause);
+      showToast(tr('Could not share attachment'));
+    } finally {
+      sharing.set(false);
+    }
+  };
   const action = () => {
     const entry = item();
     if (entry.kind === 'encodeFailed') return 'retry';
@@ -265,6 +294,17 @@ function AttachmentRow(props: {
           {summary()}
         </Button>
       </If>
+      <If when={recording()}>
+        <Button
+          accessibilityLabel={tr('Share or save')}
+          disabled={sharing()}
+          onPress={() => void shareRecording()}
+          style={buttonStyle}
+          activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+        >
+          <Icon name="share" color={token('glass-foreground')} size={18} />
+        </Button>
+      </If>
       <If when={action()}>
         {(action) => (
           <Button
@@ -343,7 +383,7 @@ export function AttachmentStrip(props: {
 
 export type OnAttachmentPreview = {
   open(info: AttachmentInfo, source: AgentAttachmentImageSource): void;
-  duration(source: AgentAttachmentImageSource): Promise<number | undefined>;
+  duration(source: AgentAttachmentImageSource): Promise<number | undefined> | undefined;
 };
 
 const chipStyle = {
@@ -401,11 +441,11 @@ export function UploadedAttachments(props: {
 function AttachmentChip(props: {
   item: AttachmentInfo;
   onPress?: () => void;
-  duration?: () => Promise<number | undefined>;
+  duration?: () => Promise<number | undefined> | undefined;
 }) {
   const duration = resource(
-    () => (isVideo(props.item.mimeType) && props.duration ? props.item : undefined),
-    async () => props.duration?.(),
+    () => (isVideo(props.item.mimeType) ? props.duration?.() : undefined),
+    (read) => read,
   );
   const detail = () =>
     [

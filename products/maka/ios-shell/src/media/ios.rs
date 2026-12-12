@@ -30,7 +30,7 @@ use objc2::{
 use objc2_av_foundation::{
     AVAsset, AVAssetExportPresetMediumQuality, AVAssetExportSession, AVAssetExportSessionStatus,
     AVAssetImageGenerator, AVAuthorizationStatus, AVCaptureDevice, AVFileTypeMPEG4,
-    AVMediaTypeVideo,
+    AVMediaTypeVideo, AVMetadataItemFilter,
 };
 use objc2_core_foundation::{CGRect, CGSize};
 use objc2_foundation::{
@@ -245,6 +245,8 @@ fn selection(video: bool, name: &str) -> (Selection, LoadReply) {
             name,
             video,
             loaded: Some(loaded),
+            transfer: None,
+            original: None,
         },
         tx,
     )
@@ -268,7 +270,7 @@ fn library_item(provider: &NSItemProvider) -> Selection {
         .suggestedName()
         .map(|s| s.to_string())
         .unwrap_or_default();
-    let (item, tx) = selection(video, &name);
+    let (mut item, tx) = selection(video, &name);
     let tx = Mutex::new(Some((tx, name)));
     let handler = RcBlock::new(move |url: *mut NSURL, err: *mut NSError| {
         let Some((tx, name)) = tx.lock().unwrap().take() else {
@@ -297,7 +299,7 @@ fn library_item(provider: &NSItemProvider) -> Selection {
         prepare(tx, move || {
             let file = result?;
             if video {
-                inspect(file)
+                inspect(Arc::new(file))
             } else {
                 photo(std::fs::read(file.path).map_err(error)?, &name)
             }
@@ -309,9 +311,9 @@ fn library_item(provider: &NSItemProvider) -> Selection {
         NSString::from_str("public.image")
     };
     // SAFETY: the provider copies the block; its captures are Send + Sync.
-    unsafe {
-        provider.loadFileRepresentationForTypeIdentifier_completionHandler(&uti, &handler);
-    }
+    item.transfer = Some(unsafe {
+        provider.loadFileRepresentationForTypeIdentifier_completionHandler(&uti, &handler)
+    });
     item
 }
 
@@ -331,11 +333,12 @@ fn capture(info: &NSDictionary<NSString, AnyObject>) -> Result<Selection, JsErro
             .path()
             .ok_or_else(|| error("Missing recording"))?
             .to_string();
-        let (item, tx) = selection(true, "Video");
+        let (mut item, tx) = selection(true, "Video");
         // Take ownership before dismissing the picker. Both paths are in the
         // app's temporary directory, so this moves a directory entry, not video bytes.
-        let file = StagedFile::new("input.mov")?;
+        let file = Arc::new(StagedFile::new("Video.mov")?);
         std::fs::rename(path, &file.path).map_err(error)?;
+        item.original = Some(file.clone());
         prepare(tx, move || inspect(file));
         Ok(item)
     } else {
@@ -406,7 +409,7 @@ fn file_url(path: &Path) -> Retained<NSURL> {
     NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))
 }
 
-fn inspect(file: StagedFile) -> Result<Loaded, JsError> {
+fn inspect(file: Arc<StagedFile>) -> Result<Loaded, JsError> {
     // SAFETY: the asset stays immutable and the generator is confined to this worker.
     let (duration, image) = unsafe {
         let asset = AVAsset::assetWithURL(&file_url(&file.path));
@@ -445,7 +448,7 @@ fn inspect(file: StagedFile) -> Result<Loaded, JsError> {
         jpeg.base64EncodedStringWithOptions(objc2_foundation::NSDataBase64EncodingOptions::empty())
     );
     Ok(Loaded {
-        source: Source::Video(Arc::new(file)),
+        source: Source::Video(file),
         metadata: json!({ "duration": duration, "thumbnail": thumbnail }),
     })
 }
@@ -453,9 +456,6 @@ fn inspect(file: StagedFile) -> Result<Loaded, JsError> {
 pub(super) fn export(path: &Path, cancel: CancellationToken) -> Result<MediaBlob, JsError> {
     let file = StagedFile::new("clip.mp4")?;
     let (tx, rx) = mpsc::channel();
-    let done = RcBlock::new(move || {
-        let _ = tx.send(());
-    });
     // SAFETY: immutable local asset, fresh output URL, and a copied Send completion.
     // Keep both files alive until AVFoundation acknowledges completion or cancellation.
     autoreleasepool(|_| unsafe {
@@ -472,12 +472,22 @@ pub(super) fn export(path: &Path, cancel: CancellationToken) -> Result<MediaBlob
         session.setOutputFileType(Some(mp4));
         session.setOutputURL(Some(&file_url(&file.path)));
         session.setShouldOptimizeForNetworkUse(true);
-        session.exportAsynchronouslyWithCompletionHandler(&done);
-        while rx.recv_timeout(Duration::from_millis(250)).is_err() {
-            if cancel.is_cancelled() {
-                session.cancelExport();
-                rx.recv().map_err(error)?;
-                break;
+        session.setMetadataItemFilter(Some(&AVMetadataItemFilter::metadataItemFilterForSharing()));
+        session.exportAsynchronouslyWithCompletionHandler(&RcBlock::new(move || {
+            let _ = tx.send(());
+        }));
+        loop {
+            match rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(()) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(error("Export completion lost"));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if cancel.is_cancelled() => {
+                    session.cancelExport();
+                    rx.recv().map_err(error)?;
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
         if session.status() != AVAssetExportSessionStatus::Completed {
@@ -491,7 +501,7 @@ pub(super) fn export(path: &Path, cancel: CancellationToken) -> Result<MediaBlob
     exported_video(&file.path)
 }
 
-pub(super) async fn share(file: StagedFile) -> Result<(), JsError> {
+pub(super) async fn share(file: Arc<StagedFile>) -> Result<(), JsError> {
     let (tx, rx) = oneshot::channel();
     DispatchQueue::main().exec_async(move || {
         let mtm = MainThreadMarker::new().expect("main queue");

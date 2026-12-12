@@ -286,6 +286,7 @@ export function createAttachmentPreview(
       validatedSource: string;
     }
   >();
+  const durations = new Map<string, Promise<number | undefined>>();
   let cachedBytes = 0;
   const state = signal<PreviewState | null>(null);
   let downloading: Download | undefined;
@@ -307,6 +308,7 @@ export function createAttachmentPreview(
     URL.revokeObjectURL(entry.url);
   };
   const clearCache = () => {
+    durations.clear();
     for (const key of cache.keys()) evict(key);
   };
 
@@ -422,11 +424,19 @@ export function createAttachmentPreview(
 
   return {
     state,
-    async duration(source: AgentAttachmentImageSource) {
+    duration(source: AgentAttachmentImageSource) {
       const epoch = generation();
       if (epoch === undefined || !active()) return;
-      const duration = await movieDuration(rootId, sessionId, epoch, source);
-      if (active() && generation() === epoch) return duration;
+      const key = keyFor(source);
+      const cached = durations.get(key);
+      if (cached) return cached;
+      if (durations.size === maxCacheEntries) durations.delete(durations.keys().next().value!);
+      const read = movieDuration(rootId, sessionId, epoch, source).catch((cause) => {
+        if (durations.get(key) === read) durations.delete(key);
+        throw cause;
+      });
+      durations.set(key, read);
+      return read;
     },
     open,
     close,

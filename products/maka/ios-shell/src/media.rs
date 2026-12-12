@@ -106,7 +106,7 @@ pub(crate) async fn playback(blob: ImageData, mime: String) -> Result<Instance<P
 
 #[cfg(target_os = "ios")]
 pub(crate) async fn share(blob: ImageData, name: String) -> Result<(), JsError> {
-    ios::share(StagedFile::write(name, blob).await?).await
+    ios::share(Arc::new(StagedFile::write(name, blob).await?)).await
 }
 
 #[cfg(not(target_os = "ios"))]
@@ -170,9 +170,22 @@ struct Loaded {
 }
 
 struct Selection {
+    #[cfg(target_os = "ios")]
+    original: Option<Arc<StagedFile>>,
+    #[cfg(target_os = "ios")]
+    transfer: Option<objc2::rc::Retained<objc2_foundation::NSProgress>>,
     video: bool,
     name: String,
     loaded: Option<oneshot::Receiver<Result<Loaded, JsError>>>,
+}
+
+#[cfg(target_os = "ios")]
+impl Drop for Selection {
+    fn drop(&mut self) {
+        if let Some(transfer) = &self.transfer {
+            transfer.cancel();
+        }
+    }
 }
 
 #[nsh_core::element::class]
@@ -214,6 +227,18 @@ impl MediaPick {
                 .set(loaded.source)
                 .map_err(|_| error("Already loaded"))?;
             Ok::<_, JsError>(loaded.metadata)
+        })
+    }
+
+    pub fn share_original(&self) -> Later<()> {
+        #[cfg(target_os = "ios")]
+        let original = self.selection.original.clone();
+        Later::new(async move {
+            #[cfg(target_os = "ios")]
+            if let Some(file) = original {
+                return ios::share(file).await;
+            }
+            Err::<(), _>(error("No camera recording"))
         })
     }
 

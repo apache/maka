@@ -65,11 +65,18 @@ type Entry = {
 export type DraftAttachment = Entry &
   (
     | { kind: 'preparing' | 'encodeFailed'; media: MediaPick; picker: PickerKind }
+    | { kind: 'captureFailed'; media: MediaPick; picker: 'camera'; tooLarge: boolean }
     | { kind: 'uploading'; attempt: string; phase: 'waiting' | 'uploading' | 'confirming' }
     | { kind: 'ready'; info: ReadyAttachment }
     | {
         kind: 'failed';
-        reason: 'not_submitted' | 'unconfirmed' | 'invalid_file' | 'closed' | 'archived';
+        reason:
+          | 'too_large'
+          | 'not_submitted'
+          | 'unconfirmed'
+          | 'invalid_file'
+          | 'closed'
+          | 'archived';
         action: 'retry' | 'pick' | 'remove';
         picker: PickerKind;
       }
@@ -222,6 +229,18 @@ async function upload(
       result = { kind: 'unconfirmed' };
     }
     if (result.kind === 'too_large') {
+      if (preview?.picker === 'camera') {
+        return {
+          key,
+          info,
+          local: preview,
+          video: current.video,
+          kind: 'failed',
+          reason: 'too_large',
+          action: 'remove',
+          picker: 'camera',
+        };
+      }
       if (preview) URL.revokeObjectURL(preview.url);
       showToast(tr('{name} exceeds 16 MiB', { name: info.name }));
       return null;
@@ -240,16 +259,17 @@ async function upload(
         : reason === 'invalid_file'
           ? 'pick'
           : 'remove';
-    if (action !== 'retry' && preview) URL.revokeObjectURL(preview.url);
+    const keep = action === 'retry' || local.picker === 'camera';
+    if (!keep && preview) URL.revokeObjectURL(preview.url);
     return {
       key,
       info,
       kind: 'failed',
       reason,
-      action,
+      action: action === 'pick' && local.picker === 'camera' ? 'remove' : action,
       video: current.video,
       picker: local.picker,
-      local: action === 'retry' ? preview : undefined,
+      local: keep ? preview : undefined,
     };
   });
   owners.delete(attempt);
@@ -273,6 +293,9 @@ export function createAttachmentComposer(
         update(owner, (items) =>
           items.map((item) => {
             if ('media' in item) {
+              // A camera capture has no other copy in Photos. Its owner is the
+              // conversation draft, not this screen's connection lease.
+              if (item.picker === 'camera') return item;
               item.media.dispose();
               return {
                 key: item.key,
@@ -284,6 +307,7 @@ export function createAttachmentComposer(
               };
             }
             if (item.kind === 'uploading') iosAttachments.cancelBeforeConfirm(item.attempt);
+            if (item.kind !== 'ready' && item.local?.picker === 'camera') return item;
             if (item.local) URL.revokeObjectURL(item.local.url);
             if (item.kind === 'failed' && item.action === 'retry') {
               return { ...item, action: 'pick', local: undefined };
@@ -308,7 +332,11 @@ export function createAttachmentComposer(
     });
     void upload(owner, rootId, sessionId, bound, item);
   };
-  const prepare = async (entry: Extract<DraftAttachment, { media: MediaPick }>, bound: number) => {
+  const prepare = async (
+    entry: Extract<DraftAttachment, { kind: 'preparing' | 'encodeFailed' }>,
+    bound: number,
+    started: object,
+  ) => {
     const { key, media, picker } = entry;
     const current = () =>
       items().some((item) => item.key === key && 'media' in item && item.media === media);
@@ -326,20 +354,24 @@ export function createAttachmentComposer(
       }
       const file = await media.encode();
       if (!current()) return;
-      begin(
-        {
-          key,
-          video,
-          info: { name: info.name, mimeType: file.type, bytes: file.size },
-          local: { picker, url: URL.createObjectURL(file) },
-        },
-        bound,
+      const prepared = {
         key,
-      );
+        video,
+        info: { name: info.name, mimeType: file.type, bytes: file.size },
+        local: { picker, url: URL.createObjectURL(file) },
+      };
+      if (lease !== started) {
+        replace({ ...prepared, kind: 'failed', reason: 'not_submitted', action: 'retry', picker });
+      } else {
+        begin(prepared, bound, key);
+      }
       media.dispose();
     } catch (cause) {
       if (!current()) return;
-      if ((cause as { code?: string }).code === 'too_large') {
+      const tooLarge = (cause as { code?: string }).code === 'too_large';
+      if (picker === 'camera' && media.video && (tooLarge || !video)) {
+        replace({ key, info, video, media, picker, kind: 'captureFailed', tooLarge });
+      } else if (tooLarge) {
         remove(owner, key);
         showToast(tr('{name} exceeds 16 MiB', { name: info.name }));
       } else if (video) {
@@ -371,15 +403,19 @@ export function createAttachmentComposer(
         const selected = await iosAttachments.pickMedia(picker === 'camera', limit);
         if (selected.length && valid()) animateAttachmentChange();
         for (const media of selected) {
-          if (!valid() || slots() <= 0) {
+          if (picker !== 'camera' && (!valid() || slots() <= 0)) {
             media.dispose();
             continue;
           }
+          const target =
+            replace !== undefined && items().some(({ key }) => key === replace)
+              ? replace
+              : undefined;
           const item = {
             kind: 'preparing' as const,
             media,
             picker,
-            key: replace ?? ++nextKey,
+            key: target ?? ++nextKey,
             info: {
               name: media.name,
               mimeType: media.video ? 'video/mp4' : 'image/jpeg',
@@ -387,11 +423,11 @@ export function createAttachmentComposer(
             },
           };
           update(owner, (items) =>
-            replace === undefined
+            target === undefined
               ? [...items, item]
-              : items.map((previous) => (previous.key === replace ? item : previous)),
+              : items.map((previous) => (previous.key === target ? item : previous)),
           );
-          void prepare(item, bound);
+          void prepare(item, bound, pickingLease);
         }
         return;
       }
@@ -448,10 +484,10 @@ export function createAttachmentComposer(
       const item = items().find((item) => item.key === key);
       if (item?.kind === 'encodeFailed') {
         const bound = generation();
-        if (bound !== undefined && active()) {
+        if (bound !== undefined && active() && lease) {
           const pending = { ...item, kind: 'preparing' as const };
           update(owner, (items) => items.map((it) => (it.key === key ? pending : it)));
-          void prepare(pending, bound);
+          void prepare(pending, bound, lease);
         }
         return;
       }

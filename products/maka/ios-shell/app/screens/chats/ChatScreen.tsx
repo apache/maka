@@ -969,8 +969,12 @@ export function ChatScreen(
   };
   const attachmentCount = () => attachments?.items().length ?? 0;
   const attachmentFailed = () =>
-    attachments?.items().some((item) => item.kind === 'failed' || item.kind === 'encodeFailed') ??
-    false;
+    attachments
+      ?.items()
+      .some(
+        (item) =>
+          item.kind === 'failed' || item.kind === 'encodeFailed' || item.kind === 'captureFailed',
+      ) ?? false;
   const attachmentLabel = () =>
     tr(attachmentFailed() ? 'Attachments ({count}) · Upload failed' : 'Attachments ({count})', {
       count: attachmentCount(),

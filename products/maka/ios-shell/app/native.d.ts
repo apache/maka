@@ -34,6 +34,7 @@ declare module 'maka/host' {
     readonly name: string;
     load(): Promise<{ name: string } | { duration: number; thumbnail: string }>;
     encode(): Promise<Blob>;
+    shareOriginal(): Promise<void>;
     dispose(): void;
   }
   export const iosAttachments: {
