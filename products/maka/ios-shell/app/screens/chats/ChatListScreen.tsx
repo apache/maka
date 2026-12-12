@@ -36,7 +36,7 @@ import type { LogicalProjectGroup } from '../../../../workbench/app/scopedRoots'
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
 import { AlertDialog, ContextMenu, Input, NavPage, Sheet } from 'nsh/base';
 import { hasAgentEndpoint, type OperationRecovery } from '../../bridge';
-import { currentLocale, tr } from '../../locale';
+import { currentLocale, formatCount, tr } from '../../locale';
 import {
   activeHostInfo,
   connectedHosts,
@@ -99,7 +99,7 @@ import {
 import { HostListNotices } from '../../ui/HostListNotices';
 import { ListSkeleton } from '../../ui/Skeleton';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
-import { createChatProjects } from '../../state/chatProjects';
+import { createChatProjects, type ProjectDisclosure } from '../../state/chatProjects';
 import { ProjectFilter } from './ProjectFilter';
 import { NewChatSheet } from './NewChatSheet';
 
@@ -312,57 +312,108 @@ function SessionRow(props: {
   );
 }
 
+function unread(item: ScopedSession) {
+  return !item.session.archived && item.session.hasUnread;
+}
+
 function SessionSection(props: {
   title: string;
   items: readonly ScopedSession[];
-  expanded?: boolean;
-  onToggle?: () => void;
+  project?: ProjectDisclosure;
   onOpen: (item: ScopedSession) => void;
   onRequestRename: (item: ScopedSession) => void;
 }) {
-  const preview = computed(() =>
-    props.onToggle && !sessionSearchQuery().trim() && props.items.length > projectPreviewLimit
-      ? props.items.filter((item, index) => index < projectPreviewLimit || item.session.hasUnread)
-      : props.items,
-  );
-  const canExpand = computed(() => preview().length < props.items.length);
-  const visible = () => (props.expanded ? props.items : preview());
-  const action = () => (props.expanded ? tr('Show less') : tr('Show more'));
+  const project = computed(() => {
+    const state = props.project;
+    return state && !sessionSearchQuery().trim() ? state : undefined;
+  });
+  const closed = computed(() => project()?.collapsed() ?? false);
+  const expanded = computed(() => project()?.expanded() ?? false);
+  const hiddenUnread = computed(() => closed() && props.items.some(unread));
+  const preview = computed(() => {
+    const items = props.items;
+    if (!project()?.limited || items.length <= projectPreviewLimit) return items;
+    return items.filter((item, index) => index < projectPreviewLimit || unread(item));
+  });
+  const visible = () => (expanded() ? props.items : preview());
+  const hidden = () => props.items.length - preview().length;
+  const action = () =>
+    expanded() ? tr('Back to preview') : tr('Show {count} more', { count: formatCount(hidden()) });
   return (
     <If when={props.items.length > 0}>
-      <InsetGroup
-        header={props.title}
-        headerTrailing={
-          canExpand() ? (
-            <Button
-              accessibilityLabel={`${action()} · ${props.title}`}
-              accessibilityState={{ expanded: props.expanded }}
-              onPress={props.onToggle}
+      <If when={project()}>
+        {(state) => (
+          <Button
+            accessibilityLabel={hiddenUnread() ? `${props.title} · ${tr('Unread')}` : props.title}
+            accessibilityState={{ expanded: !closed() }}
+            onPress={() => state().toggleGroup()}
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              minHeight: spacing.rowMinHeight,
+              marginHorizontal: spacing.pageX,
+              paddingHorizontal: 16,
+              marginBottom: closed() ? spacing.sectionGap : 6,
+              borderRadius: spacing.controlRadius,
+            }}
+          >
+            <Text
               style={{
-                minHeight: spacing.rowMinHeight,
-                minWidth: spacing.rowMinHeight,
-                paddingHorizontal: 8,
-                justifyContent: 'center',
-                alignItems: 'center',
-                borderRadius: spacing.controlRadius,
+                ...type.footnote,
+                fontWeight: '500',
+                color: token('muted-foreground'),
+                flex: 1,
+                minWidth: 0,
               }}
             >
-              <Text style={{ ...type.footnote, color: token('primary') }}>{action()}</Text>
-            </Button>
-          ) : undefined
-        }
-      >
-        <Each of={visible()} key={(item) => item.key}>
-          {(item, index) => (
-            <SessionRow
-              item={item()}
-              divider={index() < visible().length - 1}
-              onOpen={props.onOpen}
-              onRequestRename={props.onRequestRename}
+              {props.title}
+            </Text>
+            <If when={hiddenUnread()}>
+              <StatusDot kind="working" size={7} />
+            </If>
+            <Icon
+              name={closed() ? 'chevronRight' : 'chevronDown'}
+              color={token('muted-foreground')}
+              size={16}
             />
-          )}
-        </Each>
-      </InsetGroup>
+          </Button>
+        )}
+      </If>
+      <If when={!closed()}>
+        <InsetGroup header={project() ? undefined : props.title}>
+          <Each of={visible()} key={(item) => item.key}>
+            {(item, index) => (
+              <SessionRow
+                item={item()}
+                divider={index() < visible().length - 1}
+                onOpen={props.onOpen}
+                onRequestRename={props.onRequestRename}
+              />
+            )}
+          </Each>
+          <If when={hidden() > 0 ? project() : undefined}>
+            {(state) => (
+              <>
+                <GroupDivider />
+                <Button
+                  accessibilityLabel={`${action()} · ${props.title}`}
+                  accessibilityState={{ expanded: expanded() }}
+                  onPress={() => state().togglePreview()}
+                  style={{
+                    minHeight: spacing.rowMinHeight,
+                    paddingHorizontal: 16,
+                    justifyContent: 'center',
+                    alignItems: 'center',
+                  }}
+                >
+                  <Text style={{ ...type.footnote, color: token('primary') }}>{action()}</Text>
+                </Button>
+              </>
+            )}
+          </If>
+        </InsetGroup>
+      </If>
     </If>
   );
 }
@@ -921,8 +972,7 @@ export function ChatListScreen(props: {
               <SessionSection
                 title={projects.title(section().group)}
                 items={section().items}
-                expanded={projects.expanded(section().group.key)}
-                onToggle={() => projects.toggle(section().group)}
+                project={projects.disclosure(section().group)}
                 onOpen={openRow}
                 onRequestRename={openRename}
               />
