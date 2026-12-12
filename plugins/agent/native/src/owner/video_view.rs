@@ -52,6 +52,7 @@ mod local;
 pub(in crate::owner) use codex_cloud::CodexVideoUploadCache;
 
 pub(in crate::owner) const NAME: &str = "VideoView";
+const PRESENTATION: &str = "maka.agent.Builtin@1/VideoView";
 
 const DESCRIPTION: &str = "Inspect a local workspace video or session video attachment (attachment:<id> or maka://session/...) by extracting timestamped frames and optional audio. Calling with only `path` returns metadata and an overview window. Specify `start`/`end` (seconds), `fps`, `resolution` (short side px, default 360), `modalities` (`frames`, `audio`, or `[]` for metadata only), or `cursor` (`next_cursor` from a previous call) to zoom into details or paginate.";
 
@@ -320,10 +321,12 @@ impl ToolPreparer for BoundVideoView {
                 serde_json::from_value(input).map_err(|e| invalid(e.to_string()))?;
             let view_req = parse_view_request(&parsed, supports_audio).map_err(invalid)?;
             let path_raw = parsed.path.trim().to_owned();
+            let title =
+                render_video_title(&path_raw, parsed.start, parsed.end, parsed.cursor.is_some());
             let session_id = context.execution.session_id.clone();
             let origin = context.call.origin.clone();
 
-            Ok(PreparedEffect::new(move |cancellation| {
+            let effect = PreparedEffect::new(move |cancellation| {
                 Box::pin(async move {
                     let source = load_video_source(
                         &owner,
@@ -345,9 +348,14 @@ impl ToolPreparer for BoundVideoView {
                     )
                     .await?;
 
-                    Ok(build_tool_success(output))
+                    Ok(build_tool_success(&source.file_name, output))
                 })
-            }))
+            })
+            .presented(PRESENTATION.into());
+            Ok(match title {
+                Some(title) => effect.titled(title),
+                None => effect,
+            })
         })
     }
 }
@@ -409,8 +417,60 @@ async fn inspect_with_routing(
     local::inspect(source, req, &exec_ctx, cancellation).await
 }
 
-fn build_tool_success(output: VideoViewOutput) -> ToolSuccess {
+fn format_title_timecode(seconds: f64) -> String {
+    let total_tenths = (seconds.max(0.0) * 10.0).round() as u64;
+    let tenths = total_tenths % 10;
+    let total_secs = total_tenths / 10;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    let base = if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins}:{secs:02}")
+    };
+    if tenths > 0 {
+        format!("{base}.{tenths}")
+    } else {
+        base
+    }
+}
+
+fn render_video_title(
+    path: &str,
+    start: Option<f64>,
+    end: Option<f64>,
+    continuation: bool,
+) -> Option<maka_agent_facts::display::Text> {
+    let base = maka_agent_facts::display::Text::single_line(path)?.fallback;
+    let target = match (start, end) {
+        (Some(s), Some(e)) => format!(
+            "{base} · {}–{}",
+            format_title_timecode(s),
+            format_title_timecode(e)
+        ),
+        (Some(s), None) => format!("{base} · {}–", format_title_timecode(s)),
+        (None, Some(e)) => format!("{base} · 0:00–{}", format_title_timecode(e)),
+        (None, None) => base,
+    };
+    Some(maka_agent_facts::display::Text::for_locales(|locale| {
+        let action = maka_agent_facts::i18n::tool_title::inspect_video(locale);
+        if continuation {
+            maka_agent_facts::i18n::tool_title::with_target_continued(locale, action, &target)
+        } else {
+            maka_agent_facts::i18n::tool_title::with_target(locale, action, &target)
+        }
+    }))
+}
+
+fn build_tool_success(file_name: &str, output: VideoViewOutput) -> ToolSuccess {
+    let frame_timestamps: Vec<f64> = output
+        .frames
+        .iter()
+        .map(|frame| (frame.timestamp_seconds * 1000.0).round() / 1000.0)
+        .collect();
     let meta = json!({
+        "file_name": file_name,
         "duration_seconds": output.metadata.duration_seconds,
         "width": output.metadata.width,
         "height": output.metadata.height,
@@ -418,10 +478,15 @@ fn build_tool_success(output: VideoViewOutput) -> ToolSuccess {
         "has_audio": output.metadata.has_audio,
         "window_seconds": output.window_seconds,
         "frame_count": output.frames.len(),
+        "frame_timestamps": frame_timestamps,
         "audio_status": output.audio_status,
         "next_cursor": output.next_cursor,
         "backend": output.backend,
     });
+
+    if output.frames.is_empty() && output.audio.is_none() {
+        return meta.into();
+    }
 
     let mut parts = Vec::with_capacity(1 + output.frames.len() * 2 + 2);
     parts.push(ToolContent::Text(meta.to_string()));
@@ -1030,5 +1095,44 @@ mod tests {
         assert_eq!(out2.frames.len(), 1);
         assert_eq!(uploads.load(std::sync::atomic::Ordering::SeqCst), 2);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn build_tool_success_keeps_metadata_only_result_as_json_projection() {
+        let output = VideoViewOutput {
+            metadata: VideoMetadata {
+                duration_seconds: Some(12.5),
+                width: 1920,
+                height: 1080,
+                source_fps: Some(30.0),
+                has_audio: false,
+            },
+            window_seconds: None,
+            frames: Vec::new(),
+            audio: None,
+            audio_status: "not_requested".to_string(),
+            next_cursor: None,
+            backend: "local_ffmpeg",
+        };
+        let execution = maka_agent_facts::durable::ExecutionIdentity {
+            session_id: "sess_1".into(),
+            turn_id: "turn_1".into(),
+            run_id: maka_agent_facts::durable::RunId::new(),
+        };
+        let normalized = build_tool_success("silent.mp4", output)
+            .into_durable(
+                "tu_meta_only",
+                std::time::SystemTime::UNIX_EPOCH,
+                &execution,
+            )
+            .unwrap();
+        match normalized.projection {
+            maka_agent_facts::tool_output::DurableToolProjection::Json { value } => {
+                assert_eq!(value["file_name"], "silent.mp4");
+                assert_eq!(value["duration_seconds"], 12.5);
+                assert_eq!(value["frame_count"], 0);
+            }
+            other => panic!("expected Json projection for metadata-only result, got {other:?}"),
+        }
     }
 }

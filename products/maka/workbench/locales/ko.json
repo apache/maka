@@ -4528,6 +4528,12 @@
   "Type a query to search {name}": "{name}에서 검색할 내용을 입력하세요",
   "Alias cannot contain spaces": "별칭에는 공백을 포함할 수 없습니다",
   "The alias is too long": "별칭이 너무 깁니다",
+  "Inspect video": "동영상 확인",
+  "Frames": "프레임",
+  "Audio": "오디오",
+  "{count} frames": "{count, plural, other {#프레임}}",
+  "Video inspection failed": "동영상 확인 실패",
+  "Local decoder": "로컬 디코더",
   "Ask": "질문",
   "Ask about selection": "선택한 내용에 대해 질문",
   "Ask about this file": "이 파일에 대해 질문"

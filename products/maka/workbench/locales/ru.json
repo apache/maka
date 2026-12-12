@@ -4528,6 +4528,12 @@
   "Type a query to search {name}": "Введите запрос для поиска в {name}",
   "Alias cannot contain spaces": "Псевдоним не может содержать пробелы",
   "The alias is too long": "Псевдоним слишком длинный",
+  "Inspect video": "Просмотреть видео",
+  "Frames": "Кадры",
+  "Audio": "Аудио",
+  "{count} frames": "{count, plural, one {# кадр} few {# кадра} many {# кадров} other {# кадров}}",
+  "Video inspection failed": "Не удалось просмотреть видео",
+  "Local decoder": "Локальный декодер",
   "Ask": "Спросить",
   "Ask about selection": "Спросить о выделении",
   "Ask about this file": "Спросить об этом файле"

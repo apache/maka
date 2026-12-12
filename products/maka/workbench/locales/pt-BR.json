@@ -4528,6 +4528,12 @@
   "Type a query to search {name}": "Digite um termo para pesquisar em {name}",
   "Alias cannot contain spaces": "O alias não pode conter espaços",
   "The alias is too long": "O alias é longo demais",
+  "Inspect video": "Inspecionar vídeo",
+  "Frames": "Quadros",
+  "Audio": "Áudio",
+  "{count} frames": "{count, plural, one {# quadro} other {# quadros}}",
+  "Video inspection failed": "Falha ao inspecionar vídeo",
+  "Local decoder": "Decodificador local",
   "Ask": "Perguntar",
   "Ask about selection": "Perguntar sobre a seleção",
   "Ask about this file": "Perguntar sobre este arquivo"

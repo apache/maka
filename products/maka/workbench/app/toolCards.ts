@@ -21,6 +21,7 @@ import { tr } from './locale';
 import { structuredToolPatch, textToolPatch, type ToolPatchFile } from './toolPatch';
 import { toolPresentation, webPresentation } from '../../../../plugins/shared/tool-presentation';
 export const providerSearchKey = 'provider.web_search';
+export const videoViewKey = 'maka.agent.Builtin@1/VideoView';
 export const cardFamily = (key: string | null | undefined) =>
   key === providerSearchKey ? 'webSearch' : (toolPresentation(key) ?? webPresentation(key));
 export type ToolFamily = ReturnType<typeof cardFamily>;
