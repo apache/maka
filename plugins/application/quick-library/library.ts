@@ -17,45 +17,93 @@
  * under the License.
  */
 
-import type { QuickFallback } from '../../../packages/plugin-sdk/src/workbench-views.js';
+import type {
+  QuickFallback,
+  QuickInlineScope,
+} from '../../../packages/plugin-sdk/src/workbench-views.js';
 import { afterKeyword } from '../../shared/quick-search.ts';
 
 export type LibraryKind = 'snippet' | 'link';
-export type LibraryItem = { id: string; kind: LibraryKind; name: string; value: string };
+export type LibraryItem = {
+  id: string;
+  kind: LibraryKind;
+  name: string;
+  value: string;
+  alias?: string | undefined;
+};
 export type LibraryDraft = {
   searchEngine?: boolean;
   id: string | null;
   kind: LibraryKind;
   name: string;
   value: string;
+  alias?: string | undefined;
 };
 
 export interface SearchEnginePreset {
   readonly name: string;
   readonly url: string;
+  readonly alias: string;
+  readonly keywords?: readonly string[] | undefined;
 }
 
 export const SEARCH_ENGINE_PRESETS: readonly SearchEnginePreset[] = [
-  { name: 'Google', url: 'https://www.google.com/search?q={query}' },
-  { name: 'GitHub', url: 'https://github.com/search?q={query}' },
-  { name: 'Wikipedia', url: 'https://en.wikipedia.org/w/index.php?search={query}' },
-  { name: 'DuckDuckGo', url: 'https://duckduckgo.com/?q={query}' },
+  { name: 'Google', url: 'https://www.google.com/search?q={query}', alias: 'g' },
+  { name: 'Bing', url: 'https://www.bing.com/search?q={query}', alias: 'bing' },
+  {
+    name: 'Baidu',
+    url: 'https://www.baidu.com/s?wd={query}',
+    alias: 'bd',
+    keywords: ['百度'],
+  },
+  { name: 'GitHub', url: 'https://github.com/search?q={query}', alias: 'gh' },
+  {
+    name: 'YouTube',
+    url: 'https://www.youtube.com/results?search_query={query}',
+    alias: 'yt',
+  },
+  {
+    name: 'Wikipedia',
+    url: 'https://en.wikipedia.org/w/index.php?search={query}',
+    alias: 'wiki',
+  },
+  { name: 'DuckDuckGo', url: 'https://duckduckgo.com/?q={query}', alias: 'ddg' },
 ];
 
 const MAX_NAME = 160;
+const MAX_ALIAS = 32;
 const MAX_CONTENT = 100_000;
 const MAX_URL = 4096;
 const MAX_PREVIEW = 120;
 const PLACEHOLDER = '{query}';
+const LINK_SCOPE_PREFIX = 'link-search:';
+
+export function normalizeLinkAlias(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim().toLowerCase().replace(/\s+/g, '').slice(0, MAX_ALIAS);
+  return cleaned || undefined;
+}
 
 /** The stored list, or an error: damaged data must not be overwritten as if it were empty. */
 export function parseLibrary(stored: string | null): LibraryItem[] {
   if (stored === null) return [];
   const value: unknown = JSON.parse(stored);
   if (!Array.isArray(value)) throw new Error('The saved quick library is damaged.');
-  return (value as Array<{ kind?: unknown }>).filter(
-    (entry): entry is LibraryItem => entry?.kind === 'link' || entry?.kind === 'snippet',
-  );
+  return (value as Array<Record<string, unknown>>)
+    .filter(
+      (entry): entry is Record<string, unknown> & { kind: LibraryKind } =>
+        entry?.kind === 'link' || entry?.kind === 'snippet',
+    )
+    .map((entry) => {
+      const alias = normalizeLinkAlias(typeof entry.alias === 'string' ? entry.alias : undefined);
+      return {
+        id: entry.id as string,
+        kind: entry.kind,
+        name: entry.name as string,
+        value: entry.value as string,
+        ...(alias ? { alias } : {}),
+      };
+    });
 }
 
 export type DraftProblem =
@@ -109,13 +157,6 @@ export const compactLinkPreview = (url: string) =>
     .replace(/\s+/g, ' ')
     .slice(0, MAX_PREVIEW);
 
-export function librarySearchTerms(item: LibraryItem): string[] {
-  if (item.kind === 'link') {
-    return [item.name, compactLinkPreview(item.value), item.value];
-  }
-  return [item.name];
-}
-
 export const isTemplate = (item: LibraryItem) =>
   item.kind === 'link' && item.value.includes(PLACEHOLDER);
 
@@ -136,6 +177,86 @@ export function normalizeTemplateUrl(url: string): string | null {
   const port = parsed.port ? ':' + parsed.port : '';
   const pathname = parsed.pathname.replace(/\/+$/, '') || '/';
   return host + port + pathname + parsed.search + parsed.hash;
+}
+
+function presetForLink(url: string): SearchEnginePreset | undefined {
+  const normalized = normalizeTemplateUrl(url);
+  if (normalized === null) return undefined;
+  return SEARCH_ENGINE_PRESETS.find((preset) => normalizeTemplateUrl(preset.url) === normalized);
+}
+
+export const linkScopeId = (itemId: string) => `${LINK_SCOPE_PREFIX}${itemId}`;
+
+export function linkIdFromScopeId(scopeId: string | null): string | null {
+  if (!scopeId || !scopeId.startsWith(LINK_SCOPE_PREFIX)) return null;
+  const id = scopeId.slice(LINK_SCOPE_PREFIX.length);
+  return id || null;
+}
+
+/**
+ * Resolves trigger words for a `{query}` Quicklink scope.
+ * Explicit user alias wins over the preset's default alias; single-word names and
+ * preset localized keywords (such as 百度) remain active triggers.
+ */
+export function linkScopeTriggers(item: LibraryItem): {
+  alias: string | undefined;
+  triggers: string[];
+} {
+  if (!isTemplate(item) || websiteUrl(item.value) === null) {
+    return { alias: undefined, triggers: [] };
+  }
+  const explicitAlias = normalizeLinkAlias(item.alias);
+  const preset = presetForLink(item.value);
+  const triggers: string[] = [];
+  const push = (word: string | undefined) => {
+    if (!word) return;
+    const normalized = word.trim().toLowerCase();
+    if (!normalized || /\s/.test(normalized) || triggers.includes(normalized)) return;
+    triggers.push(normalized);
+  };
+  if (explicitAlias) {
+    push(explicitAlias);
+  } else {
+    push(preset?.alias);
+  }
+  const trimmedName = item.name.trim();
+  if (trimmedName && !/\s/.test(trimmedName)) {
+    push(trimmedName);
+  }
+  if (preset?.keywords) {
+    for (const keyword of preset.keywords) push(keyword);
+  }
+  return { alias: explicitAlias, triggers };
+}
+
+export function linkInlineScopes(items: readonly LibraryItem[]): QuickInlineScope[] {
+  const scopes: QuickInlineScope[] = [];
+  for (const item of items) {
+    if (!isTemplate(item) || websiteUrl(item.value) === null) continue;
+    const { alias, triggers } = linkScopeTriggers(item);
+    scopes.push({
+      id: linkScopeId(item.id),
+      title: item.name,
+      icon: 'link',
+      ...(alias ? { alias } : {}),
+      triggers,
+    });
+  }
+  return scopes;
+}
+
+export function scopedLinkQuery(item: LibraryItem, rawQuery: string): string {
+  const { triggers } = linkScopeTriggers(item);
+  if (triggers.length === 0) return rawQuery.trim();
+  return (afterKeyword(rawQuery, triggers) ?? rawQuery).trim();
+}
+
+export function librarySearchTerms(item: LibraryItem): string[] {
+  if (item.kind === 'link') {
+    const { triggers } = linkScopeTriggers(item);
+    return [...new Set([item.name, ...triggers, compactLinkPreview(item.value), item.value])];
+  }
+  return [item.name];
 }
 
 export function availableSearchPresets(items: readonly LibraryItem[]): SearchEnginePreset[] {
@@ -164,7 +285,8 @@ export function linkFallbacks(
   const fallbacks: QuickFallback[] = [];
   for (const item of items) {
     if (!isTemplate(item)) continue;
-    if (afterKeyword(directQuery, [item.name])) continue;
+    const { triggers } = linkScopeTriggers(item);
+    if (afterKeyword(directQuery, [item.name, ...triggers])) continue;
     const expanded = expandSafeLink(item.value, trimmed);
     if (expanded === null) continue;
     fallbacks.push({

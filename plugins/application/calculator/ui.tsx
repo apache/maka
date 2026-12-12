@@ -23,12 +23,18 @@ import {
   quickToolView,
   type QuickToolInput,
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
-import { tr } from '../../../products/maka/workbench/app/locale';
-import { calculate } from './calculate';
+import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
+import { calculate, calculatorQuery } from './calculate';
+
+const calcKeywords = () =>
+  localizedKeywords(['calc', 'calculator'], 'launcher.keywords.calculator');
 
 function Calculator(props: { input: QuickToolInput }) {
   const { input } = props;
-  const result = computed(() => calculate(input.query()));
+  const expression = computed(() =>
+    calculatorQuery(input.query(), input.activeEntry(), calcKeywords()),
+  );
+  const result = computed(() => calculate(expression()));
   input.attach({
     items() {
       const value = result();
@@ -37,7 +43,7 @@ function Calculator(props: { input: QuickToolInput }) {
         {
           id: 'result',
           title: value,
-          detail: input.query().trim(),
+          detail: expression(),
           icon: 'calculator',
           source: tr('Calculator'),
           action: tr('Copy and close'),
@@ -46,7 +52,17 @@ function Calculator(props: { input: QuickToolInput }) {
         },
       ];
     },
-    entries: () => [],
+    entries: () => [
+      {
+        id: 'calc',
+        title: tr('Calculator'),
+        icon: 'calculator',
+        keywords: calcKeywords(),
+        placeholder: tr('Type an expression, e.g. 24 * 7 or 10 km to mi'),
+      },
+    ],
+    emptyMessage: () =>
+      input.activeEntry() === 'calc' ? tr('Type an expression, e.g. 24 * 7 or 10 km to mi') : '',
   });
   return null;
 }

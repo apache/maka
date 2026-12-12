@@ -171,6 +171,7 @@ export interface QuickItem {
   readonly id: string;
   readonly title: string;
   readonly detail?: string | undefined;
+  readonly badge?: string | undefined;
   readonly icon: QuickIcon | 'maka';
   /** Replaces `icon` once it returns a picture. Read only for rows on screen, so it may load. */
   readonly image?: (() => string | undefined) | undefined;
@@ -204,8 +205,28 @@ export interface QuickEntry {
   readonly keywords: readonly string[];
   /** Maximum ranked results shown while entered into this entry; defaults to the launcher limit. */
   readonly maxItems?: number | 'unlimited' | undefined;
+  /** Optional placeholder shown while entered into this entry's scope. */
+  readonly placeholder?: string | undefined;
+  /** Allows `<alias|keyword> <query>` to enter this entry's scope even when `run` is set. */
+  readonly scopeable?: boolean | undefined;
   /** Runs at once; without it, choosing the entry types the first keyword. */
   run?(): void;
+}
+
+/** An inline scope entered via `<trigger> <query>` without adding a home command row. */
+export interface QuickInlineScope {
+  /** Unique within the tool, passed back through `activeEntry()` and `enter()`. */
+  readonly id: string;
+  readonly title: string;
+  readonly icon: QuickIcon | 'maka';
+  readonly image?: (() => string | undefined) | undefined;
+  /** Explicit alias configured on the item itself; outranks default triggers and built-in keywords. */
+  readonly alias?: string | undefined;
+  /** Trigger words that enter this scope when followed by a space. */
+  readonly triggers: readonly string[];
+  /** Optional placeholder shown while entered into this scope; defaults to `Search {title}`. */
+  readonly placeholder?: string | undefined;
+  readonly maxItems?: number | 'unlimited' | undefined;
 }
 
 /** A free-text fallback offered while a query is typed on the home screen. */
@@ -239,6 +260,8 @@ export interface QuickToolHandle {
   emptyMessage?(): string;
   /** Opts the entered tool into a two-column list and detail view. */
   preview?(itemId: string): QuickPreview | undefined;
+  /** Optional inline scopes entered via `<trigger> <query>` (such as `{query}` Quicklinks). */
+  scopes?(): readonly QuickInlineScope[];
   /** Results for the query; for a blank query, whatever could be recommended. */
   items(): readonly QuickItem[];
   entries(): readonly QuickEntry[];

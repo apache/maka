@@ -4519,5 +4519,10 @@
   "This Word document was truncated for preview.": "Dieses Word-Dokument wurde für die Vorschau gekürzt.",
   "This Word document is password-protected or encrypted and cannot be previewed.": "Dieses Word-Dokument ist passwortgeschützt oder verschlüsselt und kann nicht in der Vorschau angezeigt werden.",
   "This Word document is too large to preview safely.": "Dieses Word-Dokument ist zu groß für eine sichere Vorschau.",
-  "This Word document appears to be corrupted or unreadable.": "Dieses Word-Dokument scheint beschädigt oder unlesbar zu sein."
+  "This Word document appears to be corrupted or unreadable.": "Dieses Word-Dokument scheint beschädigt oder unlesbar zu sein.",
+  "launcher.keywords.calculator": "Rechner,rechnen",
+  "Ask Maka Bot": "Maka Bot fragen",
+  "Send to Maka Bot": "An Maka Bot senden",
+  "Type an expression, e.g. 24 * 7 or 10 km to mi": "Ausdruck eingeben, z. B. 24 * 7 oder 10 km to mi",
+  "Type a query to search {name}": "Suchbegriff für {name} eingeben"
 }

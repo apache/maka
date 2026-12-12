@@ -23,9 +23,17 @@ import {
   availableSearchPresets,
   compactLinkPreview,
   expandSafeLink,
+  librarySearchTerms,
   linkFallbacks,
+  linkIdFromScopeId,
+  linkInlineScopes,
+  linkScopeId,
+  linkScopeTriggers,
+  normalizeLinkAlias,
   normalizeTemplateUrl,
+  parseLibrary,
   SEARCH_ENGINE_PRESETS,
+  scopedLinkQuery,
   websiteUrl,
 } from './library.ts';
 
@@ -123,13 +131,25 @@ test('security boundary rejects non-http(s) schemes and overlong expanded URLs w
 
   const opened = [];
   const items = [
-    ...malicious.map((value, i) => ({ id: 'bad-' + i, kind: 'link', name: 'Bad', value })),
+    ...malicious.map((value, i) => ({
+      id: 'bad-' + i,
+      kind: 'link',
+      name: 'Bad',
+      value,
+      alias: 'bad' + i,
+    })),
     { id: 'ok', kind: 'link', name: 'Safe', value: 'https://example.com/search?q={query}' },
   ];
   const fallbacks = linkFallbacks(items, 'hello', (url) => opened.push(url));
   assert.deepEqual(
     fallbacks.map((fb) => fb.id),
     ['ok'],
+  );
+
+  // Malicious templates must never produce inline scopes either.
+  assert.deepEqual(
+    linkInlineScopes(items).map((scope) => scope.id),
+    [linkScopeId('ok')],
   );
 
   fallbacks[0].run('x'.repeat(5000));
@@ -139,7 +159,7 @@ test('security boundary rejects non-http(s) schemes and overlong expanded URLs w
 test('search engine presets deduplicate by normalized URL and immediately become fallbacks when added', () => {
   assert.deepEqual(
     SEARCH_ENGINE_PRESETS.map((preset) => preset.name),
-    ['Google', 'GitHub', 'Wikipedia', 'DuckDuckGo'],
+    ['Google', 'Bing', 'Baidu', 'GitHub', 'YouTube', 'Wikipedia', 'DuckDuckGo'],
   );
 
   assert.equal(
@@ -149,6 +169,10 @@ test('search engine presets deduplicate by normalized URL and immediately become
   assert.equal(
     normalizeTemplateUrl('https://duckduckgo.com?q={query}'),
     normalizeTemplateUrl('https://duckduckgo.com/?q={query}'),
+  );
+  assert.equal(
+    normalizeTemplateUrl('http://baidu.com/s/?wd={query}'),
+    normalizeTemplateUrl('https://www.baidu.com/s?wd={query}'),
   );
 
   const library = [
@@ -165,11 +189,17 @@ test('search engine presets deduplicate by normalized URL and immediately become
       name: 'G',
       value: 'http://google.com/search?q={query}',
     },
+    {
+      id: 'custom-baidu',
+      kind: 'link',
+      name: '百度',
+      value: 'http://baidu.com/s?wd={query}',
+    },
   ];
 
   assert.deepEqual(
     availableSearchPresets(library).map((preset) => preset.name),
-    ['GitHub', 'Wikipedia', 'DuckDuckGo'],
+    ['Bing', 'GitHub', 'YouTube', 'Wikipedia', 'DuckDuckGo'],
   );
 
   const added = [
@@ -179,6 +209,7 @@ test('search engine presets deduplicate by normalized URL and immediately become
       kind: 'link',
       name: preset.name,
       value: preset.url,
+      alias: preset.alias,
     })),
   ];
 
@@ -188,10 +219,10 @@ test('search engine presets deduplicate by normalized URL and immediately become
   const fallbacks = linkFallbacks(added, 'maka', (url) => opened.push(url));
   assert.deepEqual(
     fallbacks.map((fb) => fb.title),
-    ['G', 'GitHub', 'Wikipedia', 'DuckDuckGo'],
+    ['G', '百度', 'Bing', 'GitHub', 'YouTube', 'Wikipedia', 'DuckDuckGo'],
   );
 
-  fallbacks[1].run('quick-library');
+  fallbacks[3].run('quick-library');
   assert.deepEqual(opened, ['https://github.com/search?q=quick-library']);
 
   const afterDelete = added.filter((item) => item.name !== 'Wikipedia');
@@ -201,24 +232,30 @@ test('search engine presets deduplicate by normalized URL and immediately become
   );
 });
 
-test('linkFallbacks skips templates already matched by direct keyword search', () => {
+test('linkFallbacks skips templates already matched by direct keyword or alias search', () => {
   const items = [
     {
       id: 'tpl-google',
       kind: 'link',
       name: 'Google',
       value: 'https://www.google.com/search?q={query}',
+      alias: 'g',
     },
     {
       id: 'tpl-github',
       kind: 'link',
       name: 'GitHub',
       value: 'https://github.com/search?q={query}',
+      alias: 'gh',
     },
   ];
 
   assert.deepEqual(
     linkFallbacks(items, 'Google rust', () => {}).map((fb) => fb.id),
+    ['tpl-github'],
+  );
+  assert.deepEqual(
+    linkFallbacks(items, 'g rust', () => {}).map((fb) => fb.id),
     ['tpl-github'],
   );
   assert.deepEqual(
@@ -233,6 +270,114 @@ test('linkFallbacks skips templates already matched by direct keyword search', (
     linkFallbacks(items, 'Google', () => {}).map((fb) => fb.id),
     ['tpl-google', 'tpl-github'],
   );
+});
+
+test('linkInlineScopes resolves preset defaults, explicit aliases, localized triggers, and scoped queries', () => {
+  const items = [
+    { id: 'plain', kind: 'link', name: 'Maka', value: 'https://maka.example.com' },
+    {
+      id: 'legacy-google',
+      kind: 'link',
+      name: 'Google',
+      value: 'https://www.google.com/search?q={query}',
+    },
+    {
+      id: 'baidu',
+      kind: 'link',
+      name: 'Baidu',
+      value: 'https://www.baidu.com/s?wd={query}',
+      alias: 'bd',
+    },
+    {
+      id: 'custom-google',
+      kind: 'link',
+      name: 'Google',
+      value: 'https://www.google.com/search?q={query}',
+      alias: 'gg',
+    },
+    {
+      id: 'multi-word-with-alias',
+      kind: 'link',
+      name: 'Stack Overflow',
+      value: 'https://stackoverflow.com/search?q={query}',
+      alias: 'so',
+    },
+    {
+      id: 'multi-word-no-alias',
+      kind: 'link',
+      name: 'Hacker News',
+      value: 'https://hn.algolia.com/?q={query}',
+    },
+  ];
+
+  const scopes = linkInlineScopes(items);
+  assert.equal(scopes.length, 5);
+  assert.equal(linkIdFromScopeId(scopes[0].id), 'legacy-google');
+  assert.equal(linkIdFromScopeId('links'), null);
+
+  assert.deepEqual(linkScopeTriggers(items[1]), {
+    alias: undefined,
+    triggers: ['g', 'google'],
+  });
+  assert.deepEqual(linkScopeTriggers(items[2]), {
+    alias: 'bd',
+    triggers: ['bd', 'baidu', '百度'],
+  });
+  // Overriding a preset alias replaces the preset default alias without dropping its name.
+  assert.deepEqual(linkScopeTriggers(items[3]), {
+    alias: 'gg',
+    triggers: ['gg', 'google'],
+  });
+  assert.deepEqual(linkScopeTriggers(items[4]), {
+    alias: 'so',
+    triggers: ['so'],
+  });
+  assert.deepEqual(linkScopeTriggers(items[5]), {
+    alias: undefined,
+    triggers: [],
+  });
+
+  assert.equal(scopedLinkQuery(items[1], 'g rust async'), 'rust async');
+  assert.equal(scopedLinkQuery(items[1], 'g '), '');
+  assert.equal(scopedLinkQuery(items[2], '百度 今天天气'), '今天天气');
+  assert.equal(scopedLinkQuery(items[5], 'show hn'), 'show hn');
+
+  assert.ok(librarySearchTerms(items[2]).includes('bd'));
+  assert.ok(librarySearchTerms(items[2]).includes('百度'));
+});
+
+test('parseLibrary preserves optional aliases and keeps legacy records backward-compatible', () => {
+  const stored = JSON.stringify([
+    { id: '1', kind: 'link', name: 'Google', value: 'https://www.google.com/search?q={query}' },
+    {
+      id: '2',
+      kind: 'link',
+      name: 'GitHub',
+      value: 'https://github.com/search?q={query}',
+      alias: '  GH  ',
+    },
+    {
+      id: '3',
+      kind: 'snippet',
+      name: 'Greeting',
+      value: 'Hello',
+      alias: '   ',
+    },
+  ]);
+
+  assert.deepEqual(parseLibrary(stored), [
+    { id: '1', kind: 'link', name: 'Google', value: 'https://www.google.com/search?q={query}' },
+    {
+      id: '2',
+      kind: 'link',
+      name: 'GitHub',
+      value: 'https://github.com/search?q={query}',
+      alias: 'gh',
+    },
+    { id: '3', kind: 'snippet', name: 'Greeting', value: 'Hello' },
+  ]);
+  assert.equal(normalizeLinkAlias('  My Alias  '), 'myalias');
+  assert.equal(normalizeLinkAlias('   '), undefined);
 });
 
 test('compactLinkPreview truncates long URL previews to 120 chars without truncating opened URLs', () => {

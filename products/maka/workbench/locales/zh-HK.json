@@ -578,5 +578,6 @@
   "Loading rows…": "正在載入行…",
   "This spreadsheet ({size}) exceeds the {limit} preview limit. Open it in the default app to view.": "此試算表（{size}）超出 {limit} 預覽大小上限，請使用預設應用程式開啟檢視。",
   "This spreadsheet archive exceeded safety decompression limits and was not opened.": "此試算表壓縮檔超出安全解壓上限，已阻止開啟。",
-  "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "無法解析此試算表，檔案可能已損毀或不完整。"
+  "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "無法解析此試算表，檔案可能已損毀或不完整。",
+  "launcher.keywords.calculator": "計數機,計算"
 }

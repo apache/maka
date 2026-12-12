@@ -4519,5 +4519,10 @@
   "This Word document was truncated for preview.": "プレビューのため、この Word ドキュメントは途中で省略されました。",
   "This Word document is password-protected or encrypted and cannot be previewed.": "この Word ドキュメントはパスワード保護または暗号化されているためプレビューできません。",
   "This Word document is too large to preview safely.": "この Word ドキュメントは大きすぎるため安全にプレビューできません。",
-  "This Word document appears to be corrupted or unreadable.": "この Word ドキュメントは破損しているか読み取れないようです。"
+  "This Word document appears to be corrupted or unreadable.": "この Word ドキュメントは破損しているか読み取れないようです。",
+  "launcher.keywords.calculator": "電卓,計算機,計算",
+  "Ask Maka Bot": "Maka Bot に質問",
+  "Send to Maka Bot": "Maka Bot に送信",
+  "Type an expression, e.g. 24 * 7 or 10 km to mi": "計算式を入力（例: 24 * 7 や 10 km to mi）",
+  "Type a query to search {name}": "{name} を検索するキーワードを入力"
 }

@@ -37,6 +37,9 @@ import { errorText, renderText } from '../../../products/maka/workbench/app/text
 import {
   availableSearchPresets,
   draftProblem,
+  isTemplate,
+  linkScopeTriggers,
+  normalizeLinkAlias,
   websiteUrl,
   type LibraryDraft,
   type LibraryItem,
@@ -55,6 +58,13 @@ const sections: readonly { kind: LibraryKind; title(): string; value(): string }
   { kind: 'link', title: () => tr('Links'), value: () => tr('URL') },
 ];
 
+function rowDescription(item: LibraryItem): string {
+  const preview = item.value.replace(/\s+/g, ' ').slice(0, 120);
+  if (item.kind !== 'link' || !isTemplate(item)) return preview;
+  const trigger = linkScopeTriggers(item).triggers[0];
+  return trigger ? `${trigger} · ${preview}` : preview;
+}
+
 function Section(props: {
   section: (typeof sections)[number];
   library: Library;
@@ -66,6 +76,12 @@ function Section(props: {
     (library.items() ?? []).filter((item) => item.kind === section.kind),
   );
   const editing = () => draft()?.kind === section.kind;
+  const showAliasField = () =>
+    section.kind === 'link' &&
+    draft() !== null &&
+    (draft()!.searchEngine === true ||
+      draft()!.value.includes('{query}') ||
+      Boolean(draft()!.alias));
   const edit = (patch: Partial<LibraryDraft>) => draft.set({ ...draft()!, ...patch });
   const remove = (item: LibraryItem) => {
     if (armed() !== item.id) {
@@ -96,6 +112,7 @@ function Section(props: {
                   kind: 'link',
                   name: '',
                   value: '',
+                  alias: '',
                   searchEngine: true,
                 })
               }
@@ -107,7 +124,9 @@ function Section(props: {
             tone="quiet"
             label={tr('Add to {section}', { section: section.title() })}
             disabled={library.items() === null}
-            onPress={() => draft.set({ id: null, kind: section.kind, name: '', value: '' })}
+            onPress={() =>
+              draft.set({ id: null, kind: section.kind, name: '', value: '', alias: '' })
+            }
           />
         </>
       }
@@ -119,7 +138,7 @@ function Section(props: {
         {(item) => (
           <SettingsRow
             label={item().name}
-            description={item().value.replace(/\s+/g, ' ').slice(0, 120)}
+            description={rowDescription(item())}
             trailing={
               <>
                 <SettingsButton
@@ -127,7 +146,7 @@ function Section(props: {
                   iconOnly
                   tone="quiet"
                   label={tr('Edit')}
-                  onPress={() => draft.set({ ...item() })}
+                  onPress={() => draft.set({ ...item(), alias: item().alias ?? '' })}
                 />
                 <SettingsButton
                   icon={armed() === item().id ? undefined : 'trash'}
@@ -161,6 +180,14 @@ function Section(props: {
           value={draft()!.value}
           change={(value) => edit({ value })}
         />
+        <If when={showAliasField()}>
+          <SettingsField
+            label={tr('Alias')}
+            placeholder="g"
+            value={draft()!.alias ?? ''}
+            change={(alias) => edit({ alias })}
+          />
+        </If>
       </If>
     </SettingsSection>
   );
@@ -178,7 +205,11 @@ export function LibrarySettings(props: {
       const form = draft();
       if (!form) return false;
       const saved = library.items()?.find((item) => item.id === form.id);
-      return form.name !== (saved?.name ?? '') || form.value !== (saved?.value ?? '');
+      return (
+        form.name !== (saved?.name ?? '') ||
+        form.value !== (saved?.value ?? '') ||
+        (form.alias ?? '') !== (saved?.alias ?? '')
+      );
     },
     () => draft.set(null),
   );
@@ -213,18 +244,29 @@ export function LibrarySettings(props: {
     if (!availableSearchPresets(existing).some((candidate) => candidate.url === preset.url)) return;
     library.save([
       ...existing,
-      { id: randomUUID(), kind: 'link', name: preset.name, value: preset.url },
+      {
+        id: randomUUID(),
+        kind: 'link',
+        name: preset.name,
+        value: preset.url,
+        alias: preset.alias,
+      },
     ]);
   };
   const save = () => {
     const current = draft()!;
     const value = current.kind === 'link' ? websiteUrl(current.value) : current.value;
     if (value === null) return;
+    const alias =
+      current.kind === 'link' && value.includes('{query}')
+        ? normalizeLinkAlias(current.alias)
+        : undefined;
     const item: LibraryItem = {
       id: current.id ?? randomUUID(),
       kind: current.kind,
       name: current.name.trim(),
       value,
+      ...(alias ? { alias } : {}),
     };
     const existing = library.items() ?? [];
     library.save(
