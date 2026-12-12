@@ -1,0 +1,188 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import type { ServiceMethods } from '../../../../../../packages/plugin-sdk/src/generated/methods';
+import type {
+  DeploymentRef,
+  ManagedInstance,
+  UiText,
+} from '../../../../../../packages/plugin-sdk/src/generated/runtime';
+import type { MessageKey } from '../../locale';
+import { readPlugins } from './plugins';
+import { LocalizedSettingsError, type SettingsRpc } from './rpc';
+
+type Channels = ServiceMethods['settings']['channelQuery']['output'];
+type Account = Channels['channels'][number];
+type Request = Pick<Account, 'id' | 'revision' | 'generation' | 'providerPackage'> &
+  Pick<Account['pairings'][number], 'senderId' | 'conversationId' | 'updatedAt'> & {
+    bot: string;
+  };
+
+export type ChannelRow = { key: string; title: UiText } & (
+  | { request: Request }
+  | { request?: never; status: MessageKey; account?: { id: string; bot?: string; pending: number } }
+);
+
+function accountStatus(account: Account): MessageKey {
+  if (!account.enabled) return 'Disabled';
+  switch (account.status) {
+    case 'connected':
+      return 'Connected';
+    case 'connecting':
+      return 'Connecting…';
+    case 'reconnecting':
+      return 'Reconnecting…';
+    case 'stopped':
+      return 'Offline';
+    case 'error':
+    case 'session_expired':
+      return 'Connection error';
+    default:
+      return 'Unknown';
+  }
+}
+
+function botName(data: Channels, account: Account) {
+  return data.installations.find(
+    ({ id }) => JSON.stringify(id) === JSON.stringify(account.installationId),
+  )?.name;
+}
+
+function channelRows(instances: ManagedInstance[], data: Channels) {
+  const providers = new Map<string, { title: UiText; accounts: Account[] }>();
+  const hosts = new Set<string>();
+  for (const item of instances) {
+    const id = item.package.id;
+    for (const entry of Object.values(item.contributions ?? {})) {
+      if (entry?.kind === 'settings' && entry.section === 'channels')
+        providers.set(id, { title: entry.title, accounts: [] });
+    }
+    if (
+      !item.disabled &&
+      !item.parentDisabled &&
+      (item.usePackage === 'host' || typeof item.usePackage === 'object')
+    )
+      hosts.add(id);
+  }
+  for (const account of data.channels) {
+    const id = account.providerPackage;
+    const provider = providers.get(id);
+    if (provider) provider.accounts.push(account);
+    else providers.set(id, { title: { fallback: id }, accounts: [account] });
+  }
+
+  const rows: ChannelRow[] = [];
+  for (const [providerPackage, { title, accounts }] of providers) {
+    const active = hosts.has(providerPackage);
+    if (!accounts.length)
+      rows.push({
+        key: 'provider:' + providerPackage,
+        title,
+        status: active ? 'No accounts' : 'Disabled',
+      });
+    for (const channel of accounts) {
+      const { id, revision, generation } = channel;
+      const bot = botName(data, channel);
+      const pending = channel.pairings.filter(
+        (p) => p.decision === 'pending' && p.generation === generation,
+      );
+      rows.push({
+        key: id,
+        title,
+        status: active && bot ? accountStatus(channel) : 'Unavailable',
+        account: { id, bot, pending: pending.length },
+      });
+      if (!active || !channel.enabled || !bot) continue;
+      for (const { senderId, conversationId, updatedAt } of pending) {
+        rows.push({
+          key: JSON.stringify([id, conversationId, senderId]),
+          title,
+          request: {
+            id,
+            revision,
+            generation,
+            providerPackage,
+            bot,
+            senderId,
+            conversationId,
+            updatedAt,
+          },
+        });
+      }
+    }
+  }
+  return rows;
+}
+
+export async function readChannels(rpc: SettingsRpc) {
+  const [inventory, data] = await Promise.all([
+    readPlugins(rpc),
+    rpc.query('settings', 'channelQuery', {}),
+  ]);
+  return { source: inventory.source, rows: channelRows(inventory.rows, data) };
+}
+
+// channelPair is an upsert. Only submit the exact pending request the user reviewed,
+// with its original account revision guarding changes after the re-read.
+export async function decidePairing(
+  rpc: SettingsRpc,
+  expected: DeploymentRef,
+  request: Request,
+  decision: 'approved' | 'denied',
+  current: () => boolean,
+) {
+  const [{ source }, data] = await Promise.all([
+    rpc.query('deploymentManager', 'instances', { kind: 'start' }),
+    rpc.query('settings', 'channelQuery', {}),
+  ]);
+  if (!current()) return;
+  const account = data.channels.find(({ id }) => id === request.id);
+  const { senderId, conversationId, generation, revision } = request;
+  if (
+    source.stateDomain !== expected.stateDomain ||
+    source.deployment !== expected.deployment ||
+    source.revision !== expected.revision ||
+    !account?.enabled ||
+    account.revision !== revision ||
+    account.generation !== generation ||
+    account.providerPackage !== request.providerPackage ||
+    botName(data, account) !== request.bot ||
+    !account.pairings.some(
+      (p) =>
+        p.decision === 'pending' &&
+        p.generation === generation &&
+        p.conversationId === conversationId &&
+        p.senderId === senderId &&
+        p.updatedAt === request.updatedAt,
+    )
+  )
+    throw new LocalizedSettingsError('Request is unavailable');
+  const result = await rpc.mutate('settings', 'channelPair', {
+    id: request.id,
+    expectedRevision: revision,
+    senderId,
+    conversationId,
+    decision,
+    proactiveEnabled: false,
+  });
+  if (result.kind !== 'applied')
+    throw new LocalizedSettingsError(
+      result.kind === 'conflict' ? 'Request is unavailable' : 'Rejected',
+    );
+}

@@ -53,6 +53,7 @@ import { AdvancedConnectSheet } from './screens/onboarding/AdvancedConnectSheet'
 import { ConfirmDeviceScreen } from './screens/onboarding/ConfirmDeviceScreen';
 import { ScanScreen } from './screens/onboarding/ScanScreen';
 import { WelcomeScreen } from './screens/onboarding/WelcomeScreen';
+import { ChannelsSettingsScreen } from './screens/settings/ChannelsSettingsScreen';
 import { ComputerSettingsScreen } from './screens/settings/ComputerSettingsScreen';
 import { DeviceDetailScreen } from './screens/settings/DeviceDetailScreen';
 import type { HostSettingDomain } from './screens/settings/hostSettingDomains';
@@ -896,6 +897,15 @@ function MainTabShell() {
                       open={(target) =>
                         settingsNav.push({ name: 'role', rootId: route.rootId, target })
                       }
+                    />
+                  );
+                case 'channels':
+                  return (
+                    <ChannelsSettingsScreen
+                      rootId={route.rootId}
+                      active={active}
+                      onBack={back}
+                      backLabel={backLabel}
                     />
                   );
                 case 'plugins':

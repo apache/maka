@@ -77,6 +77,7 @@ const DOMAIN_ORDER = [
   { domain: 'general', badgeToken: 'offline' },
   { domain: 'models', badgeToken: 'primary' },
   { domain: 'roles', badgeToken: 'indigo' },
+  { domain: 'channels', badgeToken: 'teal' },
   { domain: 'plugins', badgeToken: 'purple' },
   { domain: 'mcp', badgeToken: 'teal' },
   { domain: 'skills', badgeToken: 'success' },
