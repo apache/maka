@@ -540,6 +540,41 @@ impl ArtifactStore {
         )
         .await
     }
+    pub async fn with_reference_published_content<T: Send + 'static>(
+        &self,
+        scope: SessionScope,
+        id: String,
+        read: impl FnOnce(&PublishedArtifact, &mut dyn Read) -> T + Send + 'static,
+    ) -> Result<Option<T>, StoreError> {
+        let owner = scope.owner.clone();
+        let session = scope.session.clone();
+        crate::cold_archive::query_session_or_thaw(
+            &self.data,
+            &owner,
+            &session,
+            false,
+            read::ReferenceWithPublishedContent { scope, id, read },
+        )
+        .await
+    }
+    pub async fn with_published_content<T: Send + 'static>(
+        &self,
+        scope: impl Into<ArtifactReadScope>,
+        id: String,
+        read: impl FnOnce(&PublishedArtifact, &mut dyn Read) -> T + Send + 'static,
+    ) -> Result<Option<T>, StoreError> {
+        let scope = scope.into();
+        let owner = scope.owner().clone();
+        let session = scope.session().to_owned();
+        crate::cold_archive::query_session_or_thaw(
+            &self.data,
+            &owner,
+            &session,
+            false,
+            read::WithPublishedContent { scope, id, read },
+        )
+        .await
+    }
     /// Reads original Produced provenance, including the frozen closure of copies,
     /// never a summary, live source session or current workspace. Uploads and
     /// copies without Produced provenance return `None`.

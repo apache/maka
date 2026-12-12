@@ -109,6 +109,7 @@ export function DocxDocumentView(props: {
   openInDefaultApp?: () => Promise<void>;
   statusBanner?: JSX.Element;
   externalPathLabel?: JSX.Element;
+  askButton?: JSX.Element;
   revealButton?: JSX.Element;
   openExternalButton?: JSX.Element;
 }) {
@@ -217,6 +218,7 @@ export function DocxDocumentView(props: {
             {metaLine()}
           </Text>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            {props.askButton}
             <Button
               accessibilityLabel={isCopied() ? tr('Copied') : tr('Copy document text')}
               tooltip={textTooltip(() => (isCopied() ? tr('Copied') : tr('Copy document text')))}

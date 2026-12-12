@@ -97,6 +97,7 @@ export { parseMarkdownLink };
 
 const TOOL_IMAGE_PREFIX = 'asset:/tool-image/';
 const ATTACHMENT_IMAGE_PREFIX = 'asset:/attachment-image/';
+const REMOTE_IMAGE_PREFIX = 'asset:/remote-image/';
 const IMAGE_PAGE_BYTES = 32 * 1024;
 const ALLOWED_IMAGE_MIMES = new Set([
   'image/png',
@@ -167,9 +168,26 @@ function decodeBase64UrlJson(encoded: string): Record<string, unknown> {
 }
 
 async function resolveHostImageUri(
-  rpc: Pick<MakaWebRpcClient, 'query'>,
+  rpc: Pick<MakaWebRpcClient, 'query' | 'openSubscription'>,
   uri: string,
 ): Promise<string> {
+  if (uri.startsWith(REMOTE_IMAGE_PREFIX)) {
+    const read = decodeBase64UrlJson(uri.slice(REMOTE_IMAGE_PREFIX.length));
+    const sub = await rpc.openSubscription('agent', 'readRemoteImage', read);
+    try {
+      const captured = await collectCapturedFile(sub, {
+        createImageUri: async (mimeType, bytes) =>
+          `data:${mimeType};base64,${bytesToBase64(bytes)}`,
+      });
+      const meta = captured.metadata() as { kind?: string; uri?: string } | null;
+      if (meta?.kind !== 'image' || typeof meta.uri !== 'string') {
+        throw new Error('Remote image preview could not be loaded.');
+      }
+      return meta.uri;
+    } finally {
+      sub.close();
+    }
+  }
   let method: 'toolImage' | 'attachmentImage';
   let read: Record<string, unknown>;
   let expectedKeys: string[];

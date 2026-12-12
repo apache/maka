@@ -22,8 +22,18 @@ import { Button, lineWidth, radius, textTooltip } from './ui';
 import { tr } from './locale';
 import { Image, inputAction, Scroll, signal, Text, View } from 'nsh';
 import type { JSX, ViewRef } from 'nsh';
-import type { AgentHistoryAttachment } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  AgentAttachmentImageRead,
+  AgentHistoryAttachment,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import type { ComposerAttachments } from '../../../../packages/plugin-sdk/src/composer-view.js';
+
+export type AttachmentFilePreview = {
+  readonly sessionId: string;
+  readonly source: AgentAttachmentImageRead['source'];
+  readonly name: string;
+  restoreFocus?(): boolean;
+};
 
 import { ImageThumbnail, type ImagePreview } from './ImageThumbnail';
 import { ImageViewer } from './ImageViewer';
@@ -80,15 +90,33 @@ const removeStyle = () =>
     borderColor: C.line,
   }) as const;
 
-function FileTile(props: { name: string; bytes: number; mimeType?: string; media?: MediaPreview }) {
-  const inner = (
+function FileTile(props: {
+  name: string;
+  bytes: number;
+  mimeType?: string;
+  kind?: string;
+  subtitle?: string;
+  padRight?: boolean;
+  media?: MediaPreview;
+  onOpen?(restoreFocus: () => boolean): void;
+}) {
+  let opener: ViewRef | undefined;
+  const detail = () => props.subtitle ?? size(props.bytes);
+  const content = () => (
     <>
-      <Icon name={mediaIcon(props.mimeType)} color={C.secondary} />
-      <View style={{ flex: 1, minWidth: 0, paddingRight: 24, gap: 4 }}>
+      <Icon name={mediaIcon(props.mimeType, props.kind)} color={C.secondary} />
+      <View
+        style={{
+          flex: 1,
+          minWidth: 0,
+          ...(props.padRight !== false ? { paddingRight: 24 } : {}),
+          gap: 4,
+        }}
+      >
         <Text style={[{ ...captionTextStyle, color: C.text }, { numberOfLines: 1 }]}>
           {props.name}
         </Text>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>{size(props.bytes)}</Text>
+        <Text style={{ ...captionTextStyle, color: C.muted }}>{detail()}</Text>
       </View>
     </>
   );
@@ -97,23 +125,40 @@ function FileTile(props: { name: string; bytes: number; mimeType?: string; media
     return (
       <Button
         accessibilityLabel={tr('Open attachment {name}', { name: props.name })}
-        tooltip={textTooltip(() => `${props.name}\n${size(props.bytes)}`)}
+        tooltip={textTooltip(() => `${props.name}\n${detail()}`)}
         onPress={inputAction(() => {
           openMediaInStage(target);
         }, target)}
         style={fileTileStyle()}
+        hoverStyle={{ borderColor: C.secondary }}
+        activeStyle={{ borderColor: C.text, opacity: 0.9 }}
         focusVisibleStyle={{ borderColor: C.accent }}
       >
-        {inner}
+        {content()}
+      </Button>
+    );
+  }
+  if (props.onOpen) {
+    return (
+      <Button
+        ref={(node) => {
+          opener = node;
+        }}
+        accessibilityLabel={tr('Open attachment {name}', { name: props.name })}
+        tooltip={textTooltip(() => `${props.name}\n${detail()}`)}
+        onPress={inputAction(() => props.onOpen!(() => opener?.focus() ?? false), null)}
+        style={fileTileStyle()}
+        hoverStyle={{ borderColor: C.secondary }}
+        activeStyle={{ borderColor: C.text, opacity: 0.9 }}
+        focusVisibleStyle={{ borderColor: C.accent }}
+      >
+        {content()}
       </Button>
     );
   }
   return (
-    <View
-      tooltip={textTooltip(() => `${props.name}\n${size(props.bytes)}`)}
-      style={fileTileStyle()}
-    >
-      {inner}
+    <View tooltip={textTooltip(() => `${props.name}\n${detail()}`)} style={fileTileStyle()}>
+      {content()}
     </View>
   );
 }
@@ -208,6 +253,7 @@ export function StagedAttachments(props: {
 export function DraftAttachments(props: {
   draft: ComposerAttachments<JSX.Element>;
   preview(image: ImagePreview): void;
+  openAttachment?(attachment: AttachmentFilePreview): void;
 }) {
   const owner = props.draft;
   const Picker = owner.renderPicker;
@@ -265,6 +311,17 @@ export function DraftAttachments(props: {
                                   mimeType: original.mimeType,
                                   bytes: original.bytes,
                                 }
+                              : undefined
+                          }
+                          onOpen={
+                            !playableMedia(original.mimeType) && props.openAttachment
+                              ? (restoreFocus) =>
+                                  props.openAttachment!({
+                                    sessionId: owner.sessionId,
+                                    source: read.source,
+                                    name: original.name,
+                                    restoreFocus,
+                                  })
                               : undefined
                           }
                         />
@@ -362,6 +419,7 @@ export function HistoryAttachments(props: {
   roomMessageId?: string;
   attachments: AgentHistoryAttachment[];
   preview(image: ImagePreview): void;
+  openAttachment?(attachment: AttachmentFilePreview): void;
   userScroll(): void;
 }) {
   const host = useHost();
@@ -379,23 +437,25 @@ export function HistoryAttachments(props: {
         >
           {(attachment) => {
             const original = attachment();
+            const hasSource = props.position !== undefined || props.roomMessageId !== undefined;
+            const attachmentSource = (): AgentAttachmentImageRead['source'] =>
+              props.roomMessageId !== undefined
+                ? {
+                    kind: 'room' as const,
+                    messageId: props.roomMessageId,
+                    attachmentIndex: original.index,
+                  }
+                : {
+                    kind: 'history' as const,
+                    through: props.through,
+                    position: { ...props.position! },
+                    attachmentIndex: original.index,
+                  };
             const HistoryImage = () => {
               const read = {
                 sessionId: props.sessionId,
                 offset: 0,
-                source:
-                  props.roomMessageId !== undefined
-                    ? {
-                        kind: 'room' as const,
-                        messageId: props.roomMessageId,
-                        attachmentIndex: original.index,
-                      }
-                    : {
-                        kind: 'history' as const,
-                        through: props.through,
-                        position: { ...props.position! },
-                        attachmentIndex: original.index,
-                      },
+                source: attachmentSource(),
               };
               return (
                 <ImageThumbnail
@@ -410,79 +470,41 @@ export function HistoryAttachments(props: {
             };
             return (
               <If
-                when={
-                  image(original.mimeType) &&
-                  (props.position !== undefined || props.roomMessageId !== undefined)
-                }
+                when={image(original.mimeType) && hasSource}
                 else={(() => {
-                  const canPlay =
-                    playableMedia(original.mimeType, original.kind) &&
-                    (props.position !== undefined || props.roomMessageId !== undefined);
-                  const tileContent = (
-                    <>
-                      <Icon
-                        name={mediaIcon(original.mimeType, original.kind)}
-                        color={C.secondary}
-                      />
-                      <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-                        <Text
-                          style={[{ ...captionTextStyle, color: C.text }, { numberOfLines: 1 }]}
-                        >
-                          {original.name}
-                        </Text>
-                        <Text style={{ ...captionTextStyle, color: C.muted }}>
-                          {size(original.bytes)} · {original.kind}
-                        </Text>
-                      </View>
-                    </>
-                  );
-                  if (canPlay) {
-                    const source =
-                      props.roomMessageId !== undefined
-                        ? {
-                            kind: 'room' as const,
-                            messageId: props.roomMessageId,
-                            attachmentIndex: original.index,
-                          }
-                        : {
-                            kind: 'history' as const,
-                            through: props.through,
-                            position: { ...props.position! },
-                            attachmentIndex: original.index,
-                          };
-                    const target: MediaPreview = {
-                      kind: 'attachment',
-                      sessionId: props.sessionId,
-                      source,
-                      name: original.name,
-                      mimeType: original.mimeType,
-                      bytes: original.bytes,
-                    };
-                    return (
-                      <Button
-                        accessibilityLabel={tr('Open attachment {name}', { name: original.name })}
-                        tooltip={textTooltip(
-                          () => `${original.name}\n${size(original.bytes)} · ${original.kind}`,
-                        )}
-                        onPress={inputAction(() => {
-                          openMediaInStage(target);
-                        }, target)}
-                        style={fileTileStyle()}
-                        focusVisibleStyle={{ borderColor: C.accent }}
-                      >
-                        {tileContent}
-                      </Button>
-                    );
-                  }
+                  const canPlay = playableMedia(original.mimeType, original.kind) && hasSource;
                   return (
-                    <View
-                      tooltip={textTooltip(
-                        () => `${original.name}\n${size(original.bytes)} · ${original.kind}`,
-                      )}
-                      style={fileTileStyle()}
-                    >
-                      {tileContent}
-                    </View>
+                    <FileTile
+                      name={original.name}
+                      bytes={original.bytes}
+                      mimeType={original.mimeType}
+                      kind={original.kind}
+                      subtitle={`${size(original.bytes)} · ${original.kind}`}
+                      padRight={false}
+                      media={
+                        canPlay
+                          ? {
+                              kind: 'attachment',
+                              sessionId: props.sessionId,
+                              source: attachmentSource(),
+                              name: original.name,
+                              mimeType: original.mimeType,
+                              bytes: original.bytes,
+                            }
+                          : undefined
+                      }
+                      onOpen={
+                        !canPlay && hasSource && props.openAttachment
+                          ? (restoreFocus) =>
+                              props.openAttachment!({
+                                sessionId: props.sessionId,
+                                source: attachmentSource(),
+                                name: original.name,
+                                restoreFocus,
+                              })
+                          : undefined
+                      }
+                    />
                   );
                 })()}
               >

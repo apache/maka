@@ -166,19 +166,15 @@ export function SkillInput(props: Props) {
     if (node && status() && props.autoFocus && !isTouchIdiom()) node.focus();
   });
   const caretMoved = () => {
-    if (frame !== undefined || !alive) return;
+    if (!props.onCaretMove || frame !== undefined || !alive) return;
     frame = requestAnimationFrame(async () => {
       frame = undefined;
       if (!alive) return;
       const node = native();
       if (!node) return;
       try {
-        const [measured, pageBounds] = await Promise.all([
-          node.contentHeight(),
-          node.caretBounds(),
-        ]);
+        const pageBounds = await node.caretBounds();
         if (!alive || native() !== node) return;
-        if (measured !== null && measured > 0) height.set(measured);
         if (pageBounds) props.onCaretMove?.({ bounds: pageBounds, pageBounds });
       } catch (error) {
         if (alive) throw error;
@@ -229,6 +225,10 @@ export function SkillInput(props: Props) {
           },
         }}
         style={{ flexGrow: 1, flexShrink: 1, minHeight: 0 }}
+        onContentSizeChange={({ contentSize }) => {
+          if (contentSize.height > 0) height.set(contentSize.height);
+          caretMoved();
+        }}
         onChange={(event) => {
           valueCount.set(event.count);
           props.onChange?.({ value: event.value });

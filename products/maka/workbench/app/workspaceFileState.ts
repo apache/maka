@@ -26,6 +26,7 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 
 type FileReadPath = ServiceMethods['agent']['readFile']['input']['path'];
+type DiskFileReadPath = ServiceMethods['agent']['resolveRevealTarget']['input']['path'];
 import { basenameLabel, parentPathOf } from './reviewState';
 import type { TreeItem } from 'nsh/base';
 import { pathTree } from './fileTreePaths';
@@ -40,14 +41,26 @@ export type WorkspaceFileAnchor = {
   nonce?: number;
 };
 
-export type { FileReadPath };
+export type { DiskFileReadPath, FileReadPath };
 
 export function isWorkspacePath(path: FileReadPath): path is WorkspacePath {
   return 'bytesBase64' in path;
 }
 
+export function isExternalFilePath(path: FileReadPath): path is { absolute: string } {
+  return 'absolute' in path;
+}
+
+export function isAttachmentFilePath(
+  path: FileReadPath,
+): path is Extract<FileReadPath, { attachment: unknown }> {
+  return 'attachment' in path;
+}
+
 export function filePathKey(path: FileReadPath): string {
-  return isWorkspacePath(path) ? `ws:${path.bytesBase64}` : `ext:${path.absolute}`;
+  if (isWorkspacePath(path)) return `ws:${path.bytesBase64}`;
+  if (isExternalFilePath(path)) return `ext:${path.absolute}`;
+  return `att:${JSON.stringify(path.attachment)}`;
 }
 
 export function externalBasename(absolute: string): string {

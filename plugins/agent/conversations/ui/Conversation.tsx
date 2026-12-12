@@ -361,6 +361,7 @@ import {
 } from '../../../../products/maka/workbench/app/TurnNavigation';
 import type { TurnNavigationItem } from '../../../../products/maka/workbench/app/TurnNavigation';
 import type { ConversationStatus } from '../../../../products/maka/workbench/app/sessionStatus';
+import type { AttachmentFilePreview } from '../../../../products/maka/workbench/app/Attachments';
 import type { ImagePreview } from '../../../../products/maka/workbench/app/ImageThumbnail';
 import { latestToolActivity } from '../../../../products/maka/workbench/app/toolActivity';
 import type { ToolActivity } from '../../../../products/maka/workbench/app/toolActivity';
@@ -524,6 +525,7 @@ type ConversationProps = {
   openPullRequest?(target: Omit<WorkspacePullRequestTarget, 'sessionId'>): void;
   filesOpener(node: ViewRef): void;
   previewImage(image: ImagePreview): void;
+  openAttachment?(attachment: AttachmentFilePreview): void;
   previewTerminal?(ref: string, restoreFocus: () => boolean): void;
   openLink(target: string, restoreFocus: () => boolean, sourceSessionId?: string): Promise<void>;
   openSessionBeside?(sessionId: string): void;
@@ -5920,6 +5922,7 @@ export function Conversation(props: ConversationProps) {
     addDraftQuotes,
     attachments,
     previewImage: props.previewImage,
+    openAttachment: props.openAttachment,
     editable: () => draftReady() && !savingFailed(),
     loading: () => !ready() || !draftReady(),
     sendBlock,
@@ -7026,6 +7029,7 @@ export function Conversation(props: ConversationProps) {
               sessionId={sessionId}
               through={() => latestKnown}
               previewImage={props.previewImage}
+              openAttachment={props.openAttachment}
               previewTerminal={props.previewTerminal}
               openLink={openLink}
               openSession={canOpenWorker() ? openWorker : undefined}

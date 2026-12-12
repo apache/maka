@@ -20,7 +20,7 @@
 import { cleanup, computed, effect, platform, signal, Text, View, type JSX } from 'nsh';
 import { ContextMenu, Input, Menu, MenuItem } from 'nsh/base';
 import type { AgentRoomMessage } from '../../../../packages/plugin-sdk/src/index.js';
-import { HistoryAttachments } from './Attachments';
+import { HistoryAttachments, type AttachmentFilePreview } from './Attachments';
 import { Icon } from './Icon';
 import type { ImagePreview } from './ImageThumbnail';
 import { LoadingIndicator } from './Loading';
@@ -113,6 +113,7 @@ export function RoomMessageRow(props: {
   onOpenAgent(id: string): void;
   onOpenLink(target: string, restoreFocus: () => boolean): Promise<void>;
   onPreviewImage(image: ImagePreview): void;
+  onOpenAttachment?(attachment: AttachmentFilePreview): void;
   onUserScroll(): void;
   /** A message the Host has not posted yet: no actions, and progress in place of the time. */
   sending?: boolean;
@@ -356,6 +357,7 @@ export function RoomMessageRow(props: {
           roomMessageId={props.message().id}
           attachments={props.message().content.attachments}
           preview={props.onPreviewImage}
+          openAttachment={props.onOpenAttachment}
           userScroll={props.onUserScroll}
         />
       </If>
