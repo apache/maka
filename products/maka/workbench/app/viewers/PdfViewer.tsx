@@ -21,6 +21,7 @@ import {
   cleanup,
   effect,
   type InputRef,
+  type JSX,
   keymap,
   platform,
   Scroll,
