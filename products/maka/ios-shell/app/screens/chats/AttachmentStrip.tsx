@@ -94,16 +94,6 @@ export function attachmentPickerItems(disabled: boolean): MenuButtonItem[] {
   ];
 }
 
-export function AttachmentMenuGlyph(props: { compact?: boolean; failed?: boolean }) {
-  return (
-    <Icon
-      name={props.compact ? (props.failed ? 'warning' : 'more') : 'plus'}
-      size={20}
-      color={token(props.failed ? 'glass-destructive' : 'glass-foreground')}
-    />
-  );
-}
-
 function AttachmentGlyph(props: { mimeType: string; failed?: boolean }) {
   return (
     <Icon
