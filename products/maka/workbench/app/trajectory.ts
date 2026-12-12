@@ -826,14 +826,7 @@ export function trajectoryRequestThroughput(
 ): number | null {
   const outTokens = finished?.usage?.output_tokens;
   const modelTimeMs = finished?.modelTimeMs;
-  if (
-    outTokens == null ||
-    outTokens <= 0 ||
-    modelTimeMs == null ||
-    modelTimeMs <= 0 ||
-    !Number.isFinite(outTokens) ||
-    !Number.isFinite(modelTimeMs)
-  ) {
+  if (outTokens == null || outTokens < 0 || modelTimeMs == null || modelTimeMs <= 0) {
     return null;
   }
   return (outTokens * 1000) / modelTimeMs;

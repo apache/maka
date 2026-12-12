@@ -949,6 +949,15 @@ test('trajectoryRequestThroughput matches ContextGauge output_tokens / modelTime
       modelTimeMs: 6144,
       usage: { output_tokens: 0 },
     }),
+    0,
+  );
+  assert.equal(
+    trajectoryRequestThroughput({
+      at: 6144,
+      outcome: 'success',
+      modelTimeMs: 6144,
+      usage: { output_tokens: null },
+    }),
     null,
   );
   assert.equal(trajectoryRequestThroughput(null), null);
