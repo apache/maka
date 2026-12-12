@@ -218,6 +218,9 @@
     "authorization_changed": "Anfrage #{id} ist abgelaufen, da sich die Sitzungsberechtigungen geändert haben.",
     "kind_approval": "Genehmigung",
     "kind_question": "Frage",
-    "kind_desktop": "Desktop"
+    "kind_desktop": "Desktop",
+    "ambiguous_approval_always": "Kein eindeutiger Genehmigungsbefehl für #{id} erkannt. Bitte mit 1 / allow, 2 / deny, 3 / session oder 4 / always antworten.",
+    "need_explicit_short_id": "Um eine Fehlbestätigung zu vermeiden, antworte bitte ausdrücklich mit #{id} allow oder #{id} deny.",
+    "question_footer_background": "Antworte mit #{id} und einer Optionsnummer oder Antwort (z. B. #{id} 1 oder #{id} deine Antwort)."
   }
 }

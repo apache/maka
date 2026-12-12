@@ -218,6 +218,9 @@
     "authorization_changed": "A solicitação #{id} expirou porque as permissões da sessão mudaram.",
     "kind_approval": "Aprovação",
     "kind_question": "Pergunta",
-    "kind_desktop": "Desktop"
+    "kind_desktop": "Desktop",
+    "ambiguous_approval_always": "Não foi possível reconhecer um comando explícito de aprovação para #{id}. Responda com 1 / allow, 2 / deny, 3 / session ou 4 / always.",
+    "need_explicit_short_id": "Para evitar aprovar a solicitação errada, confirme explicitamente com #{id} allow ou #{id} deny.",
+    "question_footer_background": "Responda com #{id} e o número da opção ou sua resposta (ex.: #{id} 1 ou #{id} sua resposta)."
   }
 }

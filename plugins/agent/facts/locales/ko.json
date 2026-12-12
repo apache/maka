@@ -218,6 +218,9 @@
     "authorization_changed": "세션 권한이 변경되어 요청 #{id}이(가) 만료되었습니다.",
     "kind_approval": "승인",
     "kind_question": "질문",
-    "kind_desktop": "데스크톱"
+    "kind_desktop": "데스크톱",
+    "ambiguous_approval_always": "#{id}에 대한 명확한 승인 명령을 인식하지 못했습니다. 1 / allow, 2 / deny, 3 / session 또는 4 / always로 답장하세요.",
+    "need_explicit_short_id": "잘못된 요청 승인을 방지하기 위해 #{id} allow 또는 #{id} deny로 ID를 명시해 답장하세요.",
+    "question_footer_background": "#{id} 접두사와 함께 옵션 번호 또는 답변을 보내주세요(예: #{id} 1 또는 #{id} 답변 내용)."
   }
 }

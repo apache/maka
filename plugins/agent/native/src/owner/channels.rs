@@ -19,7 +19,7 @@
 
 mod interactive;
 
-use self::interactive::{AssignedPrompt, InteractiveTracker, ReplyDecision};
+use self::interactive::{AddressablePrompt, AssignedPrompt, InteractiveTracker, ReplyDecision};
 use super::{BotOutboxRead, Owner};
 use maka_agent_api::contract::{
     BotOpened, BotRejection, InteractionRejection, InteractionResult, SendRejection, SendResult,
@@ -32,7 +32,10 @@ use maka_agent_facts::{
 };
 use maka_agent_state::queue::MessageResolution;
 use maka_capabilities::call::{Attachments, Identity};
-use maka_config::channels::{FeedbackStage, InboxFinalStatus, PendingInbox, WorkerAccount};
+use maka_config::channels::{
+    FeedbackStage, InboxFinalStatus, InteractionDelivery, InteractionEnqueueResult, PendingInbox,
+    WorkerAccount, derive_respond_operation_id,
+};
 use maka_event_log::{CommitTopic, root_store::RootSubscription};
 use maka_plugin_core::{
     contract::ServiceTarget,
@@ -40,9 +43,9 @@ use maka_plugin_core::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -87,6 +90,7 @@ struct ActiveTurn {
 struct ChannelPrompts {
     assigned: Vec<AssignedPrompt>,
     targets_by_dedup_key: BTreeMap<String, BTreeSet<(String, String)>>,
+    active_turn_keys: HashSet<String>,
 }
 
 struct RunningWorker {
@@ -1092,23 +1096,36 @@ impl Owner {
                 if record.outcome.is_some() {
                     continue;
                 }
+                let mut child_summary = None;
                 if !*is_worker
                     && let InteractionRequest::SessionApproval {
                         session_id: child_session,
                         request_id: child_request,
+                        answer,
                         ..
                     } = &record.request
                 {
                     covered_child_requests.insert((child_session.clone(), child_request.clone()));
+                    let child_record = self
+                        .durable
+                        .interactions()
+                        .read(child_session, child_request)
+                        .await
+                        .ok()
+                        .flatten();
+                    child_summary = Some(interactive::summarize_child_approval(
+                        child_record.as_ref(),
+                        answer,
+                    ));
                 }
                 raw_prompts.push((
                     *is_worker,
-                    interactive::build_pending_prompt(record, worker_title.clone()),
+                    interactive::build_pending_prompt(record, worker_title.clone(), child_summary),
                 ));
             }
         }
 
-        let mut filtered: Vec<(bool, interactive::PendingPrompt)> = raw_prompts
+        let mut filtered: Vec<interactive::PendingPrompt> = raw_prompts
             .into_iter()
             .filter(|(is_worker, prompt)| {
                 !(*is_worker
@@ -1117,8 +1134,9 @@ impl Owner {
                         prompt.record.request_id.clone(),
                     )))
             })
+            .map(|(_, prompt)| prompt)
             .collect();
-        filtered.sort_by(|(_, a), (_, b)| {
+        filtered.sort_by(|a, b| {
             (
                 a.record.created_at,
                 &a.record.execution.session_id,
@@ -1131,9 +1149,7 @@ impl Owner {
                 ))
         });
 
-        let worker_flags: Vec<bool> = filtered.iter().map(|(is_worker, _)| *is_worker).collect();
-        let prompts: Vec<_> = filtered.into_iter().map(|(_, prompt)| prompt).collect();
-        let assigned = interactive::assign_short_ids(prompts);
+        let assigned = interactive::assign_short_ids(filtered);
 
         let proactive_recipients = self
             .configuration
@@ -1142,13 +1158,15 @@ impl Owner {
             .map_err(|error| error.to_string())?;
 
         let mut targets_by_dedup_key = BTreeMap::new();
-        for (item, is_worker) in assigned.iter().zip(worker_flags) {
+        let mut active_turn_keys = HashSet::new();
+        for item in &assigned {
             let mut targets = BTreeSet::new();
             let matches_active_turn = active_turn.as_ref().is_some_and(|active| {
                 active.session_id == item.prompt.record.execution.session_id
                     && active.turn_id == item.prompt.record.execution.turn_id
             });
             if matches_active_turn {
+                active_turn_keys.insert(item.prompt.dedup_key.clone());
                 if let Some(active) = &active_turn {
                     targets.insert((active.conversation_id.clone(), active.sender_id.clone()));
                 }
@@ -1159,9 +1177,6 @@ impl Owner {
                         recipient.sender_id.clone(),
                     ));
                 }
-                if is_worker && let Some(active) = &active_turn {
-                    targets.insert((active.conversation_id.clone(), active.sender_id.clone()));
-                }
             }
             targets_by_dedup_key.insert(item.prompt.dedup_key.clone(), targets);
         }
@@ -1169,6 +1184,7 @@ impl Owner {
         Ok(ChannelPrompts {
             assigned,
             targets_by_dedup_key,
+            active_turn_keys,
         })
     }
 
@@ -1183,7 +1199,7 @@ impl Owner {
             .iter()
             .map(|item| item.prompt.dedup_key.clone())
             .collect();
-        tracker.prune_settled(&live_keys);
+        tracker.prune_settled(&live_keys, Instant::now());
 
         if collected.assigned.is_empty() {
             return Ok(DispatchOutcome::Idle);
@@ -1205,6 +1221,7 @@ impl Owner {
             let Some(targets) = collected.targets_by_dedup_key.get(&item.prompt.dedup_key) else {
                 continue;
             };
+            let is_active_turn = collected.active_turn_keys.contains(&item.prompt.dedup_key);
             for (conv, sender) in targets {
                 if tracker.is_notified(conv, sender, &item.prompt.dedup_key) {
                     continue;
@@ -1214,8 +1231,8 @@ impl Owner {
                     .copied()
                     .unwrap_or(0)
                     > 1;
-                let text = interactive::format_prompt(item, has_multiple, language);
-                let inserted = self
+                let text = interactive::format_prompt(item, is_active_turn, has_multiple, language);
+                match self
                     .configuration
                     .channel_interaction_enqueue(
                         deployment,
@@ -1227,10 +1244,16 @@ impl Owner {
                         text,
                     )
                     .await
-                    .map_err(|error| error.to_string())?;
-                tracker.mark_notified(conv, sender, item);
-                if inserted {
-                    progressed = true;
+                    .map_err(|error| error.to_string())?
+                {
+                    InteractionEnqueueResult::Enqueued => {
+                        tracker.mark_notified(conv, sender, item);
+                        progressed = true;
+                    }
+                    InteractionEnqueueResult::AlreadyExists => {
+                        tracker.mark_notified(conv, sender, item);
+                    }
+                    InteractionEnqueueResult::Skipped => {}
                 }
             }
         }
@@ -1246,7 +1269,7 @@ impl Owner {
         session_id: &str,
         request_id: &str,
         answer: &InteractionAnswer,
-        operation: Uuid,
+        inbox_operation_id: Uuid,
         stop: &CancellationToken,
     ) -> Result<RespondOutcome, BackendError> {
         let answer_json = serde_json::to_value(answer).map_err(|error| {
@@ -1257,8 +1280,10 @@ impl Owner {
             "requestId": request_id,
             "answer": answer_json,
         });
+        let respond_operation =
+            derive_respond_operation_id(inbox_operation_id, session_id, request_id);
         let raw = self
-            .channel_mutation("respond", payload, operation, stop)
+            .channel_mutation("respond", payload, respond_operation, stop)
             .await?;
         let parsed: InteractionResult = serde_json::from_value(raw).map_err(|error| {
             BackendError::Terminal(format!("channel_respond_response_invalid: {error}"))
@@ -1346,110 +1371,210 @@ impl Owner {
         stop: &CancellationToken,
         tracker: &mut InteractiveTracker,
     ) -> Result<DispatchOutcome, String> {
+        const PAGE_LIMIT: usize = 64;
         let deployment = self.data_source.deployment;
-        let queued = self
+        let mut after_sequence = 0i64;
+        let first_page = self
             .configuration
-            .channel_queued_inbox(deployment, account.id, account.generation, 32)
+            .channel_queued_inbox(
+                deployment,
+                account.id,
+                account.generation,
+                after_sequence,
+                PAGE_LIMIT,
+            )
             .await
             .map_err(|error| error.to_string())?;
-        if queued.is_empty() {
+        if first_page.is_empty() {
             return Ok(DispatchOutcome::Idle);
         }
-        let collected = self.collect_channel_prompts(account).await?;
-        let language = self.channel_language().await;
 
-        for pending in queued {
-            let key = (pending.conversation_id.clone(), pending.sender_id.clone());
-            let addressable: Vec<AssignedPrompt> = collected
-                .assigned
-                .iter()
-                .filter(|item| {
-                    collected
+        let collected = self.collect_channel_prompts(account).await?;
+        let now = Instant::now();
+        let live_keys: HashSet<String> = collected
+            .assigned
+            .iter()
+            .map(|item| item.prompt.dedup_key.clone())
+            .collect();
+        tracker.prune_settled(&live_keys, now);
+        let language = self.channel_language().await;
+        let mut delivery_cache: HashMap<(String, String, String), Option<InteractionDelivery>> =
+            HashMap::new();
+
+        let mut page = first_page;
+        loop {
+            let page_len = page.len();
+            if let Some(last) = page.last() {
+                after_sequence = last.sequence;
+            }
+            for pending in page {
+                let key = (pending.conversation_id.clone(), pending.sender_id.clone());
+                let mut addressable = Vec::new();
+                for item in &collected.assigned {
+                    let targeted = collected
                         .targets_by_dedup_key
                         .get(&item.prompt.dedup_key)
-                        .is_some_and(|targets| targets.contains(&key))
-                })
-                .cloned()
-                .collect();
-            let recent = tracker.recent_for(&pending.conversation_id, &pending.sender_id);
-            let decision = interactive::parse_inbound_reply(&pending.text, &addressable, &recent);
-            if matches!(decision, ReplyDecision::NotInteractive) {
-                continue;
+                        .is_some_and(|targets| targets.contains(&key));
+                    if !targeted {
+                        continue;
+                    }
+                    let cache_key = (
+                        pending.conversation_id.clone(),
+                        pending.sender_id.clone(),
+                        item.prompt.dedup_key.clone(),
+                    );
+                    let delivery = if let Some(cached) = delivery_cache.get(&cache_key) {
+                        *cached
+                    } else {
+                        let status = self
+                            .configuration
+                            .channel_interaction_delivery_status(
+                                deployment,
+                                account.id,
+                                account.generation,
+                                pending.conversation_id.clone(),
+                                pending.sender_id.clone(),
+                                item.prompt.dedup_key.clone(),
+                            )
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        delivery_cache.insert(cache_key, status);
+                        status
+                    };
+                    let bare_reply_eligible = matches!(
+                        delivery,
+                        Some(InteractionDelivery::Delivered { delivered_at })
+                            if pending.updated_at >= delivered_at
+                                && pending.updated_at >= item.prompt.record.created_at
+                    );
+                    addressable.push(AddressablePrompt {
+                        assigned: item.clone(),
+                        is_active_turn: collected.active_turn_keys.contains(&item.prompt.dedup_key),
+                        bare_reply_eligible,
+                    });
+                }
+                let recent = tracker.recent_for(&pending.conversation_id, &pending.sender_id);
+                let decision =
+                    interactive::parse_inbound_reply(&pending.text, &addressable, &recent, now);
+                if matches!(decision, ReplyDecision::NotInteractive) {
+                    continue;
+                }
+                let authorized = self
+                    .configuration
+                    .channel_authorized(
+                        deployment,
+                        account.id,
+                        account.generation,
+                        pending.conversation_id.clone(),
+                        pending.sender_id.clone(),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if !authorized {
+                    return self
+                        .fail_channel_inbox(
+                            account,
+                            &pending,
+                            InboxFinalStatus::Rejected,
+                            "sender_unauthorized",
+                        )
+                        .await;
+                }
+
+                let reply_text = match decision {
+                    ReplyDecision::Respond {
+                        session_id,
+                        request_id,
+                        short_id,
+                        answer,
+                        confirmation,
+                    } => {
+                        let current = self
+                            .durable
+                            .interactions()
+                            .read(&session_id, &request_id)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        if current.is_none_or(|record| record.outcome.is_some()) {
+                            interactive::format_already_resolved(&short_id, language)
+                        } else {
+                            match self
+                                .channel_respond(
+                                    &session_id,
+                                    &request_id,
+                                    &answer,
+                                    pending.operation_id,
+                                    stop,
+                                )
+                                .await
+                            {
+                                Ok(RespondOutcome::Recorded) => {
+                                    tracker.mark_resolved_by_im(
+                                        &pending.conversation_id,
+                                        &pending.sender_id,
+                                        &session_id,
+                                        &request_id,
+                                        Instant::now(),
+                                    );
+                                    interactive::format_confirmation(
+                                        confirmation,
+                                        &short_id,
+                                        language,
+                                    )
+                                }
+                                Ok(RespondOutcome::AlreadyResolved) => {
+                                    interactive::format_already_resolved(&short_id, language)
+                                }
+                                Ok(RespondOutcome::AuthorizationChanged) => {
+                                    interactive::format_authorization_changed(&short_id, language)
+                                }
+                                Ok(RespondOutcome::Rejected) | Err(BackendError::Terminal(_)) => {
+                                    interactive::format_failed_response(&short_id, language)
+                                }
+                                Err(BackendError::Transient(reason)) => return Err(reason),
+                            }
+                        }
+                    }
+                    ReplyDecision::AlreadyResolved {
+                        ref short_id,
+                        consume_bare_stale,
+                    } => {
+                        if consume_bare_stale {
+                            tracker.mark_bare_stale_consumed(
+                                &pending.conversation_id,
+                                &pending.sender_id,
+                                short_id,
+                            );
+                        }
+                        interactive::format_already_resolved(short_id, language)
+                    }
+                    other => match interactive::format_non_response(&other, language) {
+                        Some(text) => text,
+                        None => continue,
+                    },
+                };
+
+                return self
+                    .complete_interactive_inbox(account, &pending, reply_text)
+                    .await;
             }
-            let authorized = self
+            if page_len < PAGE_LIMIT {
+                break;
+            }
+            page = self
                 .configuration
-                .channel_authorized(
+                .channel_queued_inbox(
                     deployment,
                     account.id,
                     account.generation,
-                    pending.conversation_id.clone(),
-                    pending.sender_id.clone(),
+                    after_sequence,
+                    PAGE_LIMIT,
                 )
                 .await
                 .map_err(|error| error.to_string())?;
-            if !authorized {
-                return self
-                    .fail_channel_inbox(
-                        account,
-                        &pending,
-                        InboxFinalStatus::Rejected,
-                        "sender_unauthorized",
-                    )
-                    .await;
+            if page.is_empty() {
+                break;
             }
-
-            let reply_text = match decision {
-                ReplyDecision::Respond {
-                    session_id,
-                    request_id,
-                    short_id,
-                    answer,
-                    confirmation,
-                } => {
-                    let current = self
-                        .durable
-                        .interactions()
-                        .read(&session_id, &request_id)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    if current.is_none_or(|record| record.outcome.is_some()) {
-                        interactive::format_already_resolved(&short_id, language)
-                    } else {
-                        match self
-                            .channel_respond(
-                                &session_id,
-                                &request_id,
-                                &answer,
-                                pending.operation_id,
-                                stop,
-                            )
-                            .await
-                        {
-                            Ok(RespondOutcome::Recorded) => {
-                                interactive::format_confirmation(confirmation, &short_id, language)
-                            }
-                            Ok(RespondOutcome::AlreadyResolved) => {
-                                interactive::format_already_resolved(&short_id, language)
-                            }
-                            Ok(RespondOutcome::AuthorizationChanged) => {
-                                interactive::format_authorization_changed(&short_id, language)
-                            }
-                            Ok(RespondOutcome::Rejected) | Err(BackendError::Terminal(_)) => {
-                                interactive::format_failed_response(&short_id, language)
-                            }
-                            Err(BackendError::Transient(reason)) => return Err(reason),
-                        }
-                    }
-                }
-                other => match interactive::format_non_response(&other, language) {
-                    Some(text) => text,
-                    None => continue,
-                },
-            };
-
-            return self
-                .complete_interactive_inbox(account, &pending, reply_text)
-                .await;
         }
         Ok(DispatchOutcome::Idle)
     }
@@ -1883,6 +2008,12 @@ mod tests {
             if id.starts_with("confirm-par-") {
                 return send_user(n, "confirm-par-done", &["parallel approvals done"]);
             }
+            if id.starts_with("confirm-chain-a-") {
+                return tool_call(format!("confirm-chain-b-{n}"), "SessionList", json!({}));
+            }
+            if id.starts_with("confirm-chain-b-") {
+                return send_user(n, "confirm-chain-done", &["chained approvals done"]);
+            }
             if id.starts_with("ask-q1-") {
                 return tool_call(
                     format!("ask-q2-{n}"),
@@ -1969,6 +2100,9 @@ mod tests {
                 .push_tool_call(format!("confirm-par-b-{n}"), "SessionList", json!({}))
                 .with_usage(Usage::new(40, 12))
                 .finish(FinishReason::ToolCalls);
+        }
+        if latest.contains("need chained approvals") {
+            return tool_call(format!("confirm-chain-a-{n}"), "SessionList", json!({}));
         }
         if latest.contains("need approval") {
             return tool_call(format!("confirm-single-{n}"), "SessionList", json!({}));
@@ -3175,6 +3309,30 @@ mod tests {
         }
         h.ack_feedback(ch, generation, allow_seq).await;
 
+        for (idx, normal_word) in ["yes", "1", "同意"].into_iter().enumerate() {
+            let chat_seq = h
+                .accepted(
+                    ch,
+                    generation,
+                    "alice",
+                    normal_word,
+                    &format!("tok-chat-{idx}"),
+                )
+                .await;
+            let chat_items = h.wait_completed(ch, generation, &[chat_seq]).await;
+            assert!(
+                chat_items
+                    .iter()
+                    .any(|item| item.inbox_sequence == Some(chat_seq)
+                        && item.text == "fallback reply"),
+                "post-approval normal chat {normal_word:?} must reach Bot without stale hijack: {chat_items:?}"
+            );
+            for item in &chat_items {
+                h.ack(ch, generation, item.id, None).await;
+            }
+            h.ack_feedback(ch, generation, chat_seq).await;
+        }
+
         let seq2 = h
             .accepted(ch, generation, "alice", "need approval deny", "tok-4")
             .await;
@@ -3187,7 +3345,38 @@ mod tests {
         let deny_short_id = extract_short_id(&deny_prompts[0].text);
         h.ack(ch, generation, deny_prompts[0].id, None).await;
 
-        let deny_seq = h.accepted(ch, generation, "alice", "2", "tok-5").await;
+        let bare_deny_seq = h.accepted(ch, generation, "alice", "2", "tok-5a").await;
+        let bare_guard = h.wait_completed(ch, generation, &[bare_deny_seq]).await;
+        assert!(bare_guard.iter().any(|item| {
+            item.inbox_sequence == Some(bare_deny_seq)
+                && item.text.contains(&format!("#{deny_short_id}"))
+        }));
+        for item in &bare_guard {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, bare_deny_seq).await;
+
+        let still_pending = gateway_query(
+            &services_reopened,
+            "pendingInteractions",
+            json!({ "sessionId": bot }),
+        )
+        .await;
+        assert_eq!(
+            still_pending["entries"].as_array().expect("entries").len(),
+            1,
+            "bare reply right after a recent settlement must require explicit #short_id"
+        );
+
+        let deny_seq = h
+            .accepted(
+                ch,
+                generation,
+                "alice",
+                &format!("#{deny_short_id} 2"),
+                "tok-5",
+            )
+            .await;
         let denied_done = h.wait_completed(ch, generation, &[deny_seq, seq2]).await;
         assert!(denied_done.iter().any(|item| {
             item.inbox_sequence == Some(deny_seq)
@@ -3246,6 +3435,29 @@ mod tests {
         assert!(q1[0].text.contains("1. Staging"));
         h.ack(ch, generation, q1[0].id, None).await;
 
+        let optout_inflight = h
+            .accepted(ch, generation, "optout", "inbound inflight", "tok-o-hold")
+            .await;
+        script.wait_held(1).await;
+        h.assert_quiet(
+            ch,
+            generation,
+            "non-proactive active turn must not receive unrelated background worker question",
+        )
+        .await;
+        script.release.notify_one();
+        let opt_done = h.wait_completed(ch, generation, &[optout_inflight]).await;
+        assert!(
+            opt_done
+                .iter()
+                .all(|item| item.inbox_sequence == Some(optout_inflight)),
+            "optout must not receive background worker prompts: {opt_done:?}"
+        );
+        for item in &opt_done {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, optout_inflight).await;
+
         let ans1_seq = h.accepted(ch, generation, "pro", "1", "tok-p1").await;
         let ans1_items = h.wait_completed(ch, generation, &[ans1_seq]).await;
         assert!(
@@ -3269,10 +3481,33 @@ mod tests {
             .find(|item| item.text.contains("Enter cluster name"))
             .expect("q2 prompt");
         assert_eq!(q2_item.sender_id, "user-pro");
+        let q2_id = extract_short_id(&q2_item.text);
         h.ack(ch, generation, q2_item.id, None).await;
 
+        let normal_chat_seq = h
+            .accepted(ch, generation, "pro", "inbound normal chat", "tok-p-chat")
+            .await;
+        let normal_chat_items = h.wait_completed(ch, generation, &[normal_chat_seq]).await;
+        assert!(
+            normal_chat_items
+                .iter()
+                .any(|item| item.inbox_sequence == Some(normal_chat_seq)
+                    && item.text == "inbound reply"),
+            "background worker question must not hijack free-text chat to MakaBot: {normal_chat_items:?}"
+        );
+        for item in &normal_chat_items {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, normal_chat_seq).await;
+
         let ans2_seq = h
-            .accepted(ch, generation, "pro", "canary-eu", "tok-p2")
+            .accepted(
+                ch,
+                generation,
+                "pro",
+                &format!("#{q2_id} canary-eu"),
+                "tok-p2",
+            )
             .await;
         let ans2_items = h.wait_completed(ch, generation, &[ans2_seq]).await;
         for item in &ans2_items {
@@ -3402,6 +3637,184 @@ mod tests {
             item.inbox_sequence == Some(seq1) && item.text == "parallel approvals done"
         }));
 
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_blocks_bare_allow_from_desktop_race_into_undelivered_next_approval()
+     {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script).await;
+        let h = Harness::new_interactive(&mock).await;
+        let (host, services) = h.open_host().await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "race", PairingDecision::Approved, None).await;
+
+        let seq1 = h
+            .accepted(ch, generation, "race", "need chained approvals", "tok-r1")
+            .await;
+        let prompt_a = h
+            .wait_pull(ch, generation, |items, _| {
+                items.iter().any(|item| item.inbox_sequence.is_none())
+            })
+            .await;
+        assert_eq!(prompt_a.len(), 1);
+        let id_a = extract_short_id(&prompt_a[0].text);
+        h.ack(ch, generation, prompt_a[0].id, None).await;
+
+        let bot = open_bot(&services).await;
+        let pending_a = gateway_query(
+            &services,
+            "pendingInteractions",
+            json!({ "sessionId": bot }),
+        )
+        .await;
+        let req_a_id = pending_a["entries"][0]["requestId"]
+            .as_str()
+            .expect("req_a id")
+            .to_owned();
+
+        let desktop_a = gateway_mutate(
+            &services,
+            "respond",
+            json!({
+                "sessionId": bot,
+                "requestId": req_a_id,
+                "answer": { "kind": "service_approval", "decision": "allow" }
+            }),
+        )
+        .await;
+        assert_eq!(desktop_a["kind"], "recorded");
+
+        let prompt_b_pending = h
+            .wait_pull(ch, generation, |items, _| {
+                items.iter().any(|item| item.inbox_sequence.is_none())
+            })
+            .await;
+        let b_item = prompt_b_pending
+            .iter()
+            .find(|item| item.inbox_sequence.is_none())
+            .expect("prompt B enqueued");
+        let id_b = extract_short_id(&b_item.text);
+        assert_ne!(id_a, id_b);
+
+        let late_bare_allow = h.accepted(ch, generation, "race", "allow", "tok-r2").await;
+        let stale_reply = h.wait_completed(ch, generation, &[late_bare_allow]).await;
+        assert!(
+            stale_reply.iter().any(|item| {
+                item.inbox_sequence == Some(late_bare_allow)
+                    && item.text.contains(&format!("#{id_a}"))
+            }),
+            "late bare allow must converge as stale for #A without touching undelivered #B: {stale_reply:?}"
+        );
+        for item in &stale_reply {
+            if item.inbox_sequence.is_some() {
+                h.ack(ch, generation, item.id, None).await;
+            }
+        }
+        h.ack_feedback(ch, generation, late_bare_allow).await;
+
+        let pending_b_still = gateway_query(
+            &services,
+            "pendingInteractions",
+            json!({ "sessionId": bot }),
+        )
+        .await;
+        assert_eq!(
+            pending_b_still["entries"]
+                .as_array()
+                .expect("entries")
+                .len(),
+            1,
+            "undelivered #B must NOT be approved by late bare allow"
+        );
+
+        h.ack(ch, generation, b_item.id, None).await;
+        let bare_after_deliver = h.accepted(ch, generation, "race", "allow", "tok-r3").await;
+        let explicit_guard = h
+            .wait_completed(ch, generation, &[bare_after_deliver])
+            .await;
+        assert!(
+            explicit_guard.iter().any(|item| {
+                item.inbox_sequence == Some(bare_after_deliver)
+                    && item.text.contains(&format!("#{id_b}"))
+                    && !item.text.contains("Approved")
+            }),
+            "bare allow right after #A settled must require explicit #id_b: {explicit_guard:?}"
+        );
+        for item in &explicit_guard {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, bare_after_deliver).await;
+
+        let explicit_b = h
+            .accepted(ch, generation, "race", &format!("#{id_b} allow"), "tok-r4")
+            .await;
+        let finished = h.wait_completed(ch, generation, &[explicit_b, seq1]).await;
+        assert!(finished.iter().any(|item| {
+            item.inbox_sequence == Some(explicit_b) && item.text.contains(&format!("#{id_b}"))
+        }));
+        assert!(finished.iter().any(|item| {
+            item.inbox_sequence == Some(seq1) && item.text == "chained approvals done"
+        }));
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_paginates_queued_replies_past_other_sender_backlog() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script).await;
+        let h = Harness::new_interactive(&mock).await;
+        let (host, _services) = h.open_host().await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "alice", PairingDecision::Approved, None).await;
+        h.pair(ch, "bob", PairingDecision::Approved, None).await;
+
+        let alice_turn = h
+            .accepted(ch, generation, "alice", "need approval", "tok-a1")
+            .await;
+        let prompts = h
+            .wait_pull(ch, generation, |items, _| {
+                items.iter().any(|item| item.inbox_sequence.is_none())
+            })
+            .await;
+        assert_eq!(prompts.len(), 1);
+        let short_id = extract_short_id(&prompts[0].text);
+        h.ack(ch, generation, prompts[0].id, None).await;
+
+        for idx in 0..70 {
+            h.accepted(
+                ch,
+                generation,
+                "bob",
+                &format!("inbound bob msg {idx}"),
+                &format!("tok-bob-{idx}"),
+            )
+            .await;
+        }
+
+        let alice_allow = h.accepted(ch, generation, "alice", "allow", "tok-a2").await;
+        let done = h
+            .wait_pull(ch, generation, |items, _| {
+                items.iter().any(|item| {
+                    item.inbox_sequence == Some(alice_allow)
+                        && item.text.contains(&format!("#{short_id}"))
+                }) && items.iter().any(|item| {
+                    item.inbox_sequence == Some(alice_turn) && item.text == "approval tool ok"
+                })
+            })
+            .await;
+        assert!(done.iter().any(|item| {
+            item.inbox_sequence == Some(alice_allow) && item.text.contains(&format!("#{short_id}"))
+        }));
+        assert!(done.iter().any(|item| {
+            item.inbox_sequence == Some(alice_turn) && item.text == "approval tool ok"
+        }));
+
+        h.pair(ch, "bob", PairingDecision::Denied, None).await;
         retire(&host).await;
         h.finish(mock).await;
     }

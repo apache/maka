@@ -218,6 +218,9 @@
     "authorization_changed": "该请求（#{id}）已失效，因为会话权限已变更。",
     "kind_approval": "审批",
     "kind_question": "提问",
-    "kind_desktop": "桌面端"
+    "kind_desktop": "桌面端",
+    "ambiguous_approval_always": "未识别到明确的审批指令（#{id}）。请仅回复 1 / allow（允许）、2 / deny（拒绝）、3 / session（本次会话允许）或 4 / always（总是允许）。",
+    "need_explicit_short_id": "为避免误操作到其他请求，请携带编号明确回复：#{id} allow 或 #{id} deny。",
+    "question_footer_background": "请加编号前缀回复选项编号或自定义答案（如：#{id} 1 或 #{id} 你的答案）。"
   }
 }

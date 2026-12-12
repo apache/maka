@@ -218,6 +218,9 @@
     "authorization_changed": "Запрос #{id} истёк, так как права сессии изменились.",
     "kind_approval": "Подтверждение",
     "kind_question": "Вопрос",
-    "kind_desktop": "Компьютер"
+    "kind_desktop": "Компьютер",
+    "ambiguous_approval_always": "Не удалось распознать явную команду подтверждения для #{id}. Ответьте 1 / allow, 2 / deny, 3 / session или 4 / always.",
+    "need_explicit_short_id": "Чтобы не подтвердить неверный запрос, ответьте явно: #{id} allow или #{id} deny.",
+    "question_footer_background": "Ответьте с префиксом #{id} и номером варианта или ответом (например: #{id} 1 или #{id} ваш ответ)."
   }
 }

@@ -218,6 +218,9 @@
     "authorization_changed": "此請求（#{id}）已失效，因為工作階段權限已變更。",
     "kind_approval": "核准",
     "kind_question": "提問",
-    "kind_desktop": "桌面端"
+    "kind_desktop": "桌面端",
+    "ambiguous_approval_always": "未識別到明確的核准指令（#{id}）。請僅回覆 1 / allow（允許）、2 / deny（拒絕）、3 / session（本次工作階段允許）或 4 / always（一律允許）。",
+    "need_explicit_short_id": "為避免誤操作到其他請求，請加上編號明確回覆：#{id} allow 或 #{id} deny。",
+    "question_footer_background": "請加上編號前綴回覆選項編號或自訂答案（如：#{id} 1 或 #{id} 你的答案）。"
   }
 }

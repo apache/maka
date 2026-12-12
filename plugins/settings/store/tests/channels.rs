@@ -2640,15 +2640,50 @@ async fn channel_inbox_contains_operation_identifies_admitted_messages() {
             .await
             .unwrap()
     );
+    let respond_op =
+        maka_config::channels::derive_respond_operation_id(pending.operation_id, "bot-1", "req-1");
+    assert_ne!(respond_op, pending.operation_id);
     assert!(
         store
-            .channel_inbox_authorized_operation(dep, pending.operation_id)
+            .channel_inbox_authorized_respond_operation(
+                dep,
+                "bot-1".into(),
+                "req-1".into(),
+                respond_op,
+            )
             .await
             .unwrap()
     );
     assert!(
         !store
-            .channel_inbox_authorized_operation(Uuid::new_v4(), pending.operation_id)
+            .channel_inbox_authorized_respond_operation(
+                dep,
+                "bot-1".into(),
+                "req-other".into(),
+                respond_op,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .channel_inbox_authorized_respond_operation(
+                dep,
+                "bot-1".into(),
+                "req-1".into(),
+                pending.operation_id,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .channel_inbox_authorized_respond_operation(
+                Uuid::new_v4(),
+                "bot-1".into(),
+                "req-1".into(),
+                respond_op,
+            )
             .await
             .unwrap()
     );
@@ -2658,14 +2693,24 @@ async fn channel_inbox_contains_operation_identifies_admitted_messages() {
         .unwrap();
     assert!(
         !store
-            .channel_inbox_authorized_operation(dep, pending.operation_id)
+            .channel_inbox_authorized_respond_operation(
+                dep,
+                "bot-1".into(),
+                "req-1".into(),
+                respond_op,
+            )
             .await
             .unwrap()
     );
 }
 
 #[tokio::test]
-async fn channel_interaction_enqueue_dedups_and_queued_inbox_bypasses_dispatched_head() {
+async fn channel_interaction_enqueue_dedups_evicts_preserves_across_proactive_toggle_and_paginates()
+{
+    use maka_config::channels::{
+        InteractionDelivery, InteractionEnqueueResult, MAX_PENDING_INTERACTION_MESSAGES,
+    };
+
     let dir = tempfile::tempdir().unwrap();
     let store = ConfigurationStore::for_root(support::root(dir.path()))
         .await
@@ -2678,7 +2723,7 @@ async fn channel_interaction_enqueue_dedups_and_queued_inbox_bypasses_dispatched
         .await
         .unwrap();
     let mut pair = pair_req(ch, 1, PairingDecision::Approved);
-    pair.proactive_enabled = Some(true);
+    pair.proactive_enabled = Some(false);
     store.pair_channel(dep, pair).await.unwrap();
 
     assert!(
@@ -2688,19 +2733,20 @@ async fn channel_interaction_enqueue_dedups_and_queued_inbox_bypasses_dispatched
             .unwrap()
             .is_empty()
     );
-    assert!(
-        !store
+    assert_eq!(
+        store
             .channel_interaction_enqueue(
                 dep,
                 ch,
                 1,
                 "conv-1".into(),
-                "user-1".into(),
+                "sender-1".into(),
                 "interaction:abc123".into(),
                 "approve?".into(),
             )
             .await
-            .unwrap()
+            .unwrap(),
+        InteractionEnqueueResult::Skipped
     );
 
     let first_seq = match store
@@ -2725,6 +2771,14 @@ async fn channel_interaction_enqueue_dedups_and_queued_inbox_bypasses_dispatched
         Admission::Accepted { sequence, .. } => sequence,
         other => panic!("expected accepted: {other:?}"),
     };
+    let third_seq = match store
+        .channel_admit(dep, PROVIDER_A.into(), ch, 1, msg("ext-3", "later"))
+        .await
+        .unwrap()
+    {
+        Admission::Accepted { sequence, .. } => sequence,
+        other => panic!("expected accepted: {other:?}"),
+    };
 
     let head = store
         .channel_pending_inbox(dep, ch, 1)
@@ -2732,17 +2786,18 @@ async fn channel_interaction_enqueue_dedups_and_queued_inbox_bypasses_dispatched
         .unwrap()
         .unwrap();
     assert_eq!(head.sequence, first_seq);
-    let queued = store.channel_queued_inbox(dep, ch, 1, 10).await.unwrap();
-    assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0].sequence, second_seq);
-    assert_eq!(queued[0].text, "allow");
+    let page1 = store.channel_queued_inbox(dep, ch, 1, 0, 1).await.unwrap();
+    assert_eq!(page1.len(), 1);
+    assert_eq!(page1[0].sequence, second_seq);
+    assert_eq!(page1[0].text, "allow");
+    let page2 = store
+        .channel_queued_inbox(dep, ch, 1, page1[0].sequence, 10)
+        .await
+        .unwrap();
+    assert_eq!(page2.len(), 1);
+    assert_eq!(page2[0].sequence, third_seq);
 
-    let targets = store.channel_interaction_targets(dep, ch, 1).await.unwrap();
-    assert_eq!(targets.len(), 1);
-    assert_eq!(targets[0].conversation_id, "conv-1");
-    assert_eq!(targets[0].sender_id, "sender-1");
-
-    assert!(
+    assert_eq!(
         store
             .channel_interaction_enqueue(
                 dep,
@@ -2754,10 +2809,11 @@ async fn channel_interaction_enqueue_dedups_and_queued_inbox_bypasses_dispatched
                 "approve?".into(),
             )
             .await
-            .unwrap()
+            .unwrap(),
+        InteractionEnqueueResult::Enqueued
     );
-    assert!(
-        !store
+    assert_eq!(
+        store
             .channel_interaction_enqueue(
                 dep,
                 ch,
@@ -2768,8 +2824,27 @@ async fn channel_interaction_enqueue_dedups_and_queued_inbox_bypasses_dispatched
                 "approve?".into(),
             )
             .await
-            .unwrap()
+            .unwrap(),
+        InteractionEnqueueResult::AlreadyExists
     );
+    assert!(matches!(
+        store
+            .channel_interaction_delivery_status(
+                dep,
+                ch,
+                1,
+                "conv-1".into(),
+                "sender-1".into(),
+                "interaction:abc123".into(),
+            )
+            .await
+            .unwrap(),
+        Some(InteractionDelivery::Pending { .. })
+    ));
+
+    let mut toggle_on = pair_req(ch, 2, PairingDecision::Approved);
+    toggle_on.proactive_enabled = Some(true);
+    store.pair_channel(dep, toggle_on).await.unwrap();
 
     let pulled = store
         .channel_outbox_pull(dep, PROVIDER_A.into(), ch, 1, 10)
@@ -2778,9 +2853,73 @@ async fn channel_interaction_enqueue_dedups_and_queued_inbox_bypasses_dispatched
     let OutboxPullResult::Ready { items, .. } = pulled else {
         panic!("expected ready outbox");
     };
-    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items.len(),
+        1,
+        "toggling proactive_enabled must not kill pending interaction prompts"
+    );
     assert_eq!(items[0].inbox_sequence, None);
     assert_eq!(items[0].text, "approve?");
+
+    store
+        .channel_outbox_ack(
+            dep,
+            PROVIDER_A.into(),
+            ch,
+            1,
+            items[0].id,
+            OutboxAckOutcome::Delivered,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .channel_interaction_delivery_status(
+                dep,
+                ch,
+                1,
+                "conv-1".into(),
+                "sender-1".into(),
+                "interaction:abc123".into(),
+            )
+            .await
+            .unwrap(),
+        Some(InteractionDelivery::Delivered { .. })
+    ));
+
+    let targets = store.channel_interaction_targets(dep, ch, 1).await.unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].conversation_id, "conv-1");
+    assert_eq!(targets[0].sender_id, "sender-1");
+
+    for idx in 0..(MAX_PENDING_INTERACTION_MESSAGES + 5) {
+        assert_eq!(
+            store
+                .channel_interaction_enqueue(
+                    dep,
+                    ch,
+                    1,
+                    "conv-1".into(),
+                    "sender-1".into(),
+                    format!("interaction:burst-{idx}"),
+                    format!("burst prompt {idx}"),
+                )
+                .await
+                .unwrap(),
+            InteractionEnqueueResult::Enqueued
+        );
+    }
+    let OutboxPullResult::Ready { items: burst, .. } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, 1, 100)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready outbox after burst");
+    };
+    assert_eq!(burst.len() as i64, MAX_PENDING_INTERACTION_MESSAGES);
+    assert_eq!(burst[0].text, "burst prompt 5");
 
     store.close().await.unwrap();
 }

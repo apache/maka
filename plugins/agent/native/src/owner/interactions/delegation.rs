@@ -48,7 +48,10 @@ impl Owner {
         scope: &Scope,
         target: &str,
     ) -> Result<(), String> {
-        match self.interaction_rejection(scope, target, None).await? {
+        match self
+            .interaction_rejection(scope, target, None, None)
+            .await?
+        {
             None => Ok(()),
             Some(reason) => Err(format!(
                 "Interaction access rejected: {}",
@@ -61,6 +64,7 @@ impl Owner {
         &self,
         scope: &Scope,
         target: &str,
+        request_id: Option<&str>,
         operation: Option<&RecoveryRef>,
     ) -> Result<Option<InteractionRejection>, String> {
         if !self.owns(target) {
@@ -80,13 +84,15 @@ impl Owner {
         match &scope.identity {
             Identity::Remote { .. } => Ok(None),
             Identity::Native if self.settings.bot => {
-                let Some(operation) = operation else {
+                let (Some(request_id), Some(operation)) = (request_id, operation) else {
                     return Ok(Some(InteractionRejection::NotYourChild));
                 };
                 let authorized = self
                     .configuration
-                    .channel_inbox_authorized_operation(
+                    .channel_inbox_authorized_respond_operation(
                         self.data_source.deployment,
+                        target.to_owned(),
+                        request_id.to_owned(),
                         operation.operation,
                     )
                     .await
@@ -174,7 +180,12 @@ impl Owner {
         native_access: Option<&dyn NativeCallAccess>,
     ) -> Result<NativeMutation<InteractionResult>, String> {
         if let Some(reason) = self
-            .interaction_rejection(scope, &input.session_id, Some(operation))
+            .interaction_rejection(
+                scope,
+                &input.session_id,
+                Some(&input.request_id),
+                Some(operation),
+            )
             .await?
         {
             return Ok(NativeMutation::Returned(InteractionResult::Rejected {

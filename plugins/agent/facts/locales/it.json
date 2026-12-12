@@ -218,6 +218,9 @@
     "authorization_changed": "La richiesta #{id} è scaduta perché i permessi della sessione sono cambiati.",
     "kind_approval": "Approvazione",
     "kind_question": "Domanda",
-    "kind_desktop": "Desktop"
+    "kind_desktop": "Desktop",
+    "ambiguous_approval_always": "Comando di approvazione esplicito non riconosciuto per #{id}. Rispondi con 1 / allow, 2 / deny, 3 / session o 4 / always.",
+    "need_explicit_short_id": "Per evitare di approvare la richiesta sbagliata, conferma esplicitamente con #{id} allow o #{id} deny.",
+    "question_footer_background": "Rispondi con #{id} seguito da un numero di opzione o risposta (es. #{id} 1 o #{id} la tua risposta)."
   }
 }

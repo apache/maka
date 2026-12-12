@@ -218,6 +218,9 @@
     "authorization_changed": "Request #{id} expired because session permissions changed.",
     "kind_approval": "Approval",
     "kind_question": "Question",
-    "kind_desktop": "Desktop"
+    "kind_desktop": "Desktop",
+    "ambiguous_approval_always": "Could not recognize an explicit approval command for #{id}. Reply with 1 / allow, 2 / deny, 3 / session, or 4 / always.",
+    "need_explicit_short_id": "To avoid approving the wrong request, please confirm explicitly with #{id} allow or #{id} deny.",
+    "question_footer_background": "Reply with #{id} and an option number or answer (e.g. #{id} 1 or #{id} your answer)."
   }
 }

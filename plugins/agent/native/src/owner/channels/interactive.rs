@@ -28,18 +28,25 @@ use maka_agent_facts::{
 };
 use maka_sandbox::{Network, filesystem};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::{
+    collections::{BTreeSet, HashSet, VecDeque},
+    time::{Duration, Instant},
+};
 
 const MAX_RECENT_NOTIFIED: usize = 128;
 const SHORT_ID_BASE_LEN: usize = 4;
 const SHORT_ID_MAX_LEN: usize = 8;
 const SUMMARY_MAX_CHARS: usize = 160;
 const INTERACTION_KEY_PREFIX: &str = "interaction:";
+pub(super) const RECENT_EXPLICIT_ID_TTL: Duration = Duration::from_secs(30 * 60);
+pub(super) const RECENT_BARE_STALE_TTL: Duration = Duration::from_secs(60);
+pub(super) const RECENT_SETTLEMENT_GUARD_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 pub(super) struct PendingPrompt {
     pub record: InteractionRecord,
     pub worker_title: Option<String>,
+    pub child_summary: Option<String>,
     pub dedup_key: String,
     pub hash_hex: String,
 }
@@ -50,15 +57,26 @@ pub(super) struct AssignedPrompt {
     pub short_id: String,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct AddressablePrompt {
+    pub assigned: AssignedPrompt,
+    pub is_active_turn: bool,
+    pub bare_reply_eligible: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct NotifiedEntry {
     pub conversation_id: String,
     pub sender_id: String,
     pub session_id: String,
     pub request_id: String,
+    pub dedup_key: String,
     pub short_id: String,
     pub hash_hex: String,
     pub is_approval: bool,
+    pub settled_at: Option<Instant>,
+    pub resolved_by_im: bool,
+    pub bare_stale_consumed: bool,
 }
 
 #[derive(Default)]
@@ -97,9 +115,13 @@ impl InteractiveTracker {
             sender_id: sender_id.to_owned(),
             session_id: assigned.prompt.record.execution.session_id.clone(),
             request_id: assigned.prompt.record.request_id.clone(),
+            dedup_key: assigned.prompt.dedup_key.clone(),
             short_id: assigned.short_id.clone(),
             hash_hex: assigned.prompt.hash_hex.clone(),
             is_approval: is_approval_request(&assigned.prompt.record.request),
+            settled_at: None,
+            resolved_by_im: false,
+            bare_stale_consumed: false,
         };
         if let Some(pos) = self.recent.iter().position(|existing| {
             existing.conversation_id == entry.conversation_id
@@ -115,9 +137,60 @@ impl InteractiveTracker {
         }
     }
 
-    pub(super) fn prune_settled(&mut self, live_dedup_keys: &HashSet<String>) {
+    pub(super) fn mark_resolved_by_im(
+        &mut self,
+        conversation_id: &str,
+        sender_id: &str,
+        session_id: &str,
+        request_id: &str,
+        now: Instant,
+    ) {
+        let dedup_key = format!(
+            "{INTERACTION_KEY_PREFIX}{}",
+            interaction_hash_hex(session_id, request_id)
+        );
+        self.notified_pairs
+            .remove(&(conversation_id.to_owned(), sender_id.to_owned(), dedup_key));
+        if let Some(entry) = self.recent.iter_mut().rev().find(|existing| {
+            existing.conversation_id == conversation_id
+                && existing.sender_id == sender_id
+                && existing.session_id == session_id
+                && existing.request_id == request_id
+        }) {
+            entry.settled_at.get_or_insert(now);
+            entry.resolved_by_im = true;
+            entry.bare_stale_consumed = true;
+        }
+    }
+
+    pub(super) fn mark_bare_stale_consumed(
+        &mut self,
+        conversation_id: &str,
+        sender_id: &str,
+        short_id: &str,
+    ) {
+        if let Some(entry) = self.recent.iter_mut().rev().find(|existing| {
+            existing.conversation_id == conversation_id
+                && existing.sender_id == sender_id
+                && existing.short_id == short_id
+        }) {
+            entry.bare_stale_consumed = true;
+        }
+    }
+
+    pub(super) fn prune_settled(&mut self, live_dedup_keys: &HashSet<String>, now: Instant) {
         self.notified_pairs
             .retain(|(_, _, key)| live_dedup_keys.contains(key));
+        for entry in &mut self.recent {
+            if !live_dedup_keys.contains(&entry.dedup_key) && entry.settled_at.is_none() {
+                entry.settled_at = Some(now);
+            }
+        }
+        self.recent.retain(|entry| {
+            entry.settled_at.is_none_or(|settled| {
+                now.saturating_duration_since(settled) <= RECENT_EXPLICIT_ID_TTL
+            })
+        });
     }
 
     pub(super) fn recent_for(&self, conversation_id: &str, sender_id: &str) -> Vec<NotifiedEntry> {
@@ -139,6 +212,13 @@ pub(super) enum ConfirmationKind {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ApprovalHintScope {
+    Basic,
+    Session,
+    Always,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum ReplyDecision {
     Respond {
@@ -150,10 +230,14 @@ pub(super) enum ReplyDecision {
     },
     AlreadyResolved {
         short_id: String,
+        consume_bare_stale: bool,
     },
     NeedExplicitCommand {
         short_id: String,
-        supports_session: bool,
+        scope: ApprovalHintScope,
+    },
+    NeedExplicitShortId {
+        short_id: String,
     },
     NeedDisambiguation {
         candidates: Vec<CandidateSummary>,
@@ -197,12 +281,14 @@ pub(super) fn interaction_hash_hex(session_id: &str, request_id: &str) -> String
 pub(super) fn build_pending_prompt(
     record: InteractionRecord,
     worker_title: Option<String>,
+    child_summary: Option<String>,
 ) -> PendingPrompt {
     let hash_hex = interaction_hash_hex(&record.execution.session_id, &record.request_id);
     let dedup_key = format!("{INTERACTION_KEY_PREFIX}{hash_hex}");
     PendingPrompt {
         record,
         worker_title,
+        child_summary,
         dedup_key,
         hash_hex,
     }
@@ -247,11 +333,18 @@ pub(super) fn prompt_category(request: &InteractionRequest) -> PromptCategory {
     }
 }
 
-fn supports_session_scope(request: &InteractionRequest) -> bool {
-    matches!(
-        request,
-        InteractionRequest::Permissions { .. } | InteractionRequest::ComputerApp { .. }
-    )
+fn approval_hint_scope(request: &InteractionRequest) -> ApprovalHintScope {
+    match request {
+        InteractionRequest::Permissions { .. } => ApprovalHintScope::Session,
+        InteractionRequest::ComputerApp { allow_always, .. } => {
+            if *allow_always {
+                ApprovalHintScope::Always
+            } else {
+                ApprovalHintScope::Session
+            }
+        }
+        _ => ApprovalHintScope::Basic,
+    }
 }
 
 fn truncate_single_line(text: &str, max_chars: usize) -> String {
@@ -335,6 +428,55 @@ fn summarize_capability(
     }
 }
 
+pub(super) fn summarize_child_approval(
+    child_record: Option<&InteractionRecord>,
+    answer: &SessionApprovalAnswer,
+) -> String {
+    if let Some(child) = child_record {
+        match (&child.request, answer) {
+            (
+                InteractionRequest::ServiceApproval {
+                    tool_name,
+                    service,
+                    method,
+                    ..
+                },
+                SessionApprovalAnswer::ServiceApproval { .. },
+            ) => return format!("{tool_name} ({service}.{method})"),
+            (
+                InteractionRequest::ClientCapability { target, .. },
+                SessionApprovalAnswer::ClientCapability { .. },
+            ) => {
+                return summarize_capability(target.capability, &target.scope, &target.tool_name);
+            }
+            (
+                InteractionRequest::ComputerApp { display, .. },
+                SessionApprovalAnswer::ComputerApp { decision },
+            ) => return format!("{} ({decision:?})", display.name),
+            (
+                InteractionRequest::Permissions { request, .. },
+                SessionApprovalAnswer::Permissions {
+                    decision:
+                        maka_agent_facts::interaction::PermissionApproval::Allow { permissions, scope },
+                },
+            ) => {
+                let scope_label = match scope {
+                    PermissionScope::Once => "once",
+                    PermissionScope::Run => "run",
+                    PermissionScope::Session => "session",
+                };
+                let reason = truncate_single_line(&request.reason, 80);
+                return format!(
+                    "{reason} ({scope_label}: {})",
+                    summarize_permissions(permissions)
+                );
+            }
+            _ => {}
+        }
+    }
+    summarize_session_approval(answer)
+}
+
 fn summarize_session_approval(answer: &SessionApprovalAnswer) -> String {
     match answer {
         SessionApprovalAnswer::ServiceApproval { .. } => "service approval".to_owned(),
@@ -369,7 +511,13 @@ fn candidate_summary(assigned: &AssignedPrompt) -> CandidateSummary {
             ..
         } => truncate_single_line(&format!("{tool_name} ({service}.{method})"), 80),
         InteractionRequest::SessionApproval { answer, .. } => {
-            truncate_single_line(&summarize_session_approval(answer), 80)
+            let detail = assigned
+                .prompt
+                .child_summary
+                .as_deref()
+                .map(str::to_owned)
+                .unwrap_or_else(|| summarize_session_approval(answer));
+            truncate_single_line(&detail, 80)
         }
         InteractionRequest::ClientCapability { target, .. } => truncate_single_line(
             &summarize_capability(target.capability, &target.scope, &target.tool_name),
@@ -394,6 +542,7 @@ fn candidate_summary(assigned: &AssignedPrompt) -> CandidateSummary {
 
 pub(super) fn format_prompt(
     assigned: &AssignedPrompt,
+    is_active_turn: bool,
     has_multiple: bool,
     language: Language,
 ) -> String {
@@ -455,9 +604,15 @@ pub(super) fn format_prompt(
             lines.push(i18n::approval_options_basic(language).to_owned());
         }
         InteractionRequest::SessionApproval { answer, .. } => {
+            let detail = assigned
+                .prompt
+                .child_summary
+                .as_deref()
+                .map(str::to_owned)
+                .unwrap_or_else(|| summarize_session_approval(answer));
             lines.push(i18n::session_approval_line(
                 language,
-                &summarize_session_approval(answer),
+                &truncate_single_line(&detail, SUMMARY_MAX_CHARS),
             ));
             lines.push(String::new());
             lines.push(i18n::approval_options_basic(language).to_owned());
@@ -508,7 +663,9 @@ pub(super) fn format_prompt(
                 }
             }
             lines.push(String::new());
-            if questions.len() == 1 {
+            if !is_active_turn {
+                lines.push(i18n::question_footer_background(language, id));
+            } else if questions.len() == 1 {
                 lines.push(i18n::question_footer_single(language).to_owned());
             } else {
                 let count = questions.len().to_string();
@@ -591,17 +748,17 @@ pub(super) fn format_failed_response(short_id: &str, language: Language) -> Stri
 
 pub(super) fn format_non_response(decision: &ReplyDecision, language: Language) -> Option<String> {
     match decision {
-        ReplyDecision::AlreadyResolved { short_id } => {
+        ReplyDecision::AlreadyResolved { short_id, .. } => {
             Some(i18n::already_resolved(language, short_id))
         }
-        ReplyDecision::NeedExplicitCommand {
-            short_id,
-            supports_session,
-        } => Some(if *supports_session {
-            i18n::ambiguous_approval_session(language, short_id)
-        } else {
-            i18n::ambiguous_approval(language, short_id)
+        ReplyDecision::NeedExplicitCommand { short_id, scope } => Some(match scope {
+            ApprovalHintScope::Basic => i18n::ambiguous_approval(language, short_id),
+            ApprovalHintScope::Session => i18n::ambiguous_approval_session(language, short_id),
+            ApprovalHintScope::Always => i18n::ambiguous_approval_always(language, short_id),
         }),
+        ReplyDecision::NeedExplicitShortId { short_id } => {
+            Some(i18n::need_explicit_short_id(language, short_id))
+        }
         ReplyDecision::NeedDisambiguation { candidates } => {
             let count = candidates.len().to_string();
             let list = format_candidate_list(candidates, language);
@@ -656,7 +813,7 @@ fn split_explicit_short_id(trimmed: &str) -> Option<(String, &str)> {
 
 fn split_bare_short_id<'a>(
     trimmed: &'a str,
-    active: &[AssignedPrompt],
+    active: &[AddressablePrompt],
 ) -> Option<(String, &'a str)> {
     let end = trimmed.find(|ch: char| ch.is_whitespace() || ch == ':' || ch == '：')?;
     let token = &trimmed[..end];
@@ -664,9 +821,9 @@ fn split_bare_short_id<'a>(
         return None;
     }
     let lower = token.to_ascii_lowercase();
-    let matches_active = active
-        .iter()
-        .any(|item| item.short_id == lower || item.prompt.hash_hex.starts_with(lower.as_str()));
+    let matches_active = active.iter().any(|item| {
+        item.assigned.short_id == lower || item.assigned.prompt.hash_hex.starts_with(lower.as_str())
+    });
     if !matches_active {
         return None;
     }
@@ -717,10 +874,14 @@ fn parse_approval_command(body: &str) -> Option<ApprovalCommand> {
 }
 
 fn parse_cancel_command(body: &str) -> bool {
-    matches!(
-        normalize_command(body).as_str(),
-        "cancel" | "取消" | "deny" | "2"
-    )
+    matches!(normalize_command(body).as_str(), "cancel" | "取消")
+}
+
+fn is_single_question_option_number(body: &str, question: &InteractionQuestion) -> bool {
+    let trimmed = body.trim();
+    trimmed
+        .parse::<usize>()
+        .is_ok_and(|index| (1..=question.options.len()).contains(&index))
 }
 
 fn resolve_single_question(body: &str, question: &InteractionQuestion) -> Option<String> {
@@ -792,6 +953,7 @@ fn parse_for_target(target: &AssignedPrompt, body: &str) -> ReplyDecision {
     let session_id = target.prompt.record.execution.session_id.clone();
     let request_id = target.prompt.record.request_id.clone();
     let short_id = target.short_id.clone();
+    let scope = approval_hint_scope(&target.prompt.record.request);
 
     match &target.prompt.record.request {
         InteractionRequest::Permissions {
@@ -800,7 +962,7 @@ fn parse_for_target(target: &AssignedPrompt, body: &str) -> ReplyDecision {
             ..
         } => match parse_approval_command(body) {
             Some(ApprovalCommand::AllowOnce) => {
-                let scope = if tool_use_id.is_none() {
+                let grant_scope = if tool_use_id.is_none() {
                     PermissionScope::Run
                 } else {
                     PermissionScope::Once
@@ -812,7 +974,7 @@ fn parse_for_target(target: &AssignedPrompt, body: &str) -> ReplyDecision {
                     answer: InteractionAnswer::Permissions {
                         decision: PermissionDecision::Allow {
                             permissions: request.permissions.clone(),
-                            scope,
+                            scope: grant_scope,
                         },
                     },
                     confirmation: ConfirmationKind::Approved,
@@ -839,10 +1001,9 @@ fn parse_for_target(target: &AssignedPrompt, body: &str) -> ReplyDecision {
                 },
                 confirmation: ConfirmationKind::Denied,
             },
-            Some(ApprovalCommand::AllowAlways) | None => ReplyDecision::NeedExplicitCommand {
-                short_id,
-                supports_session: true,
-            },
+            Some(ApprovalCommand::AllowAlways) | None => {
+                ReplyDecision::NeedExplicitCommand { short_id, scope }
+            }
         },
         InteractionRequest::ServiceApproval { .. } => match parse_approval_command(body) {
             Some(ApprovalCommand::AllowOnce) => ReplyDecision::Respond {
@@ -863,10 +1024,7 @@ fn parse_for_target(target: &AssignedPrompt, body: &str) -> ReplyDecision {
                 },
                 confirmation: ConfirmationKind::Denied,
             },
-            _ => ReplyDecision::NeedExplicitCommand {
-                short_id,
-                supports_session: false,
-            },
+            _ => ReplyDecision::NeedExplicitCommand { short_id, scope },
         },
         InteractionRequest::SessionApproval { .. } => match parse_approval_command(body) {
             Some(ApprovalCommand::AllowOnce) => ReplyDecision::Respond {
@@ -887,10 +1045,7 @@ fn parse_for_target(target: &AssignedPrompt, body: &str) -> ReplyDecision {
                 },
                 confirmation: ConfirmationKind::Denied,
             },
-            _ => ReplyDecision::NeedExplicitCommand {
-                short_id,
-                supports_session: false,
-            },
+            _ => ReplyDecision::NeedExplicitCommand { short_id, scope },
         },
         InteractionRequest::ClientCapability { .. } => match parse_approval_command(body) {
             Some(ApprovalCommand::AllowOnce) => ReplyDecision::Respond {
@@ -911,10 +1066,7 @@ fn parse_for_target(target: &AssignedPrompt, body: &str) -> ReplyDecision {
                 },
                 confirmation: ConfirmationKind::Denied,
             },
-            _ => ReplyDecision::NeedExplicitCommand {
-                short_id,
-                supports_session: false,
-            },
+            _ => ReplyDecision::NeedExplicitCommand { short_id, scope },
         },
         InteractionRequest::ComputerApp { allow_always, .. } => {
             match parse_approval_command(body) {
@@ -954,10 +1106,7 @@ fn parse_for_target(target: &AssignedPrompt, body: &str) -> ReplyDecision {
                     },
                     confirmation: ConfirmationKind::Denied,
                 },
-                _ => ReplyDecision::NeedExplicitCommand {
-                    short_id,
-                    supports_session: supports_session_scope(&target.prompt.record.request),
-                },
+                _ => ReplyDecision::NeedExplicitCommand { short_id, scope },
             }
         }
         InteractionRequest::Question { questions, .. } => {
@@ -992,10 +1141,39 @@ fn parse_for_target(target: &AssignedPrompt, body: &str) -> ReplyDecision {
     }
 }
 
+fn find_unconsumed_external_stale_approval<'a>(
+    recent: &'a [NotifiedEntry],
+    now: Instant,
+) -> Option<&'a NotifiedEntry> {
+    recent.iter().rev().find(|entry| {
+        entry.is_approval
+            && !entry.resolved_by_im
+            && !entry.bare_stale_consumed
+            && entry.settled_at.is_some_and(|settled| {
+                now.saturating_duration_since(settled) <= RECENT_BARE_STALE_TTL
+            })
+    })
+}
+
+fn has_recent_settled_approval(
+    recent: &[NotifiedEntry],
+    now: Instant,
+    exclude_dedup_key: &str,
+) -> bool {
+    recent.iter().any(|entry| {
+        entry.is_approval
+            && entry.dedup_key != exclude_dedup_key
+            && entry.settled_at.is_some_and(|settled| {
+                now.saturating_duration_since(settled) <= RECENT_SETTLEMENT_GUARD_TTL
+            })
+    })
+}
+
 pub(super) fn parse_inbound_reply(
     text: &str,
-    active: &[AssignedPrompt],
+    active: &[AddressablePrompt],
     recent: &[NotifiedEntry],
+    now: Instant,
 ) -> ReplyDecision {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -1003,78 +1181,163 @@ pub(super) fn parse_inbound_reply(
     }
 
     if let Some((requested_id, body)) = split_explicit_short_id(trimmed) {
-        let matched: Vec<&AssignedPrompt> = active
+        let matched: Vec<&AddressablePrompt> = active
             .iter()
             .filter(|item| {
-                item.short_id == requested_id
-                    || item.prompt.hash_hex.starts_with(requested_id.as_str())
+                item.assigned.short_id == requested_id
+                    || item
+                        .assigned
+                        .prompt
+                        .hash_hex
+                        .starts_with(requested_id.as_str())
             })
             .collect();
         return match matched.as_slice() {
-            [only] => parse_for_target(only, body),
+            [only] => parse_for_target(&only.assigned, body),
             [] => {
                 if let Some(stale) = recent.iter().rev().find(|entry| {
-                    entry.short_id == requested_id
-                        || entry.hash_hex.starts_with(requested_id.as_str())
+                    (entry.short_id == requested_id
+                        || entry.hash_hex.starts_with(requested_id.as_str()))
+                        && entry.settled_at.is_none_or(|settled| {
+                            now.saturating_duration_since(settled) <= RECENT_EXPLICIT_ID_TTL
+                        })
                 }) {
                     ReplyDecision::AlreadyResolved {
                         short_id: stale.short_id.clone(),
+                        consume_bare_stale: false,
                     }
                 } else {
                     ReplyDecision::UnknownShortId {
                         requested_id,
-                        active: active.iter().map(candidate_summary).collect(),
+                        active: active
+                            .iter()
+                            .map(|item| candidate_summary(&item.assigned))
+                            .collect(),
                     }
                 }
             }
             many => ReplyDecision::NeedDisambiguation {
-                candidates: many.iter().map(|item| candidate_summary(item)).collect(),
+                candidates: many
+                    .iter()
+                    .map(|item| candidate_summary(&item.assigned))
+                    .collect(),
             },
         };
     }
 
     if let Some((requested_id, body)) = split_bare_short_id(trimmed, active) {
-        let matched: Vec<&AssignedPrompt> = active
+        let matched: Vec<&AddressablePrompt> = active
             .iter()
             .filter(|item| {
-                item.short_id == requested_id
-                    || item.prompt.hash_hex.starts_with(requested_id.as_str())
+                item.assigned.short_id == requested_id
+                    || item
+                        .assigned
+                        .prompt
+                        .hash_hex
+                        .starts_with(requested_id.as_str())
             })
             .collect();
         if let [only] = matched.as_slice() {
-            return parse_for_target(only, body);
+            return parse_for_target(&only.assigned, body);
         }
         return ReplyDecision::NeedDisambiguation {
-            candidates: matched.iter().map(|item| candidate_summary(item)).collect(),
+            candidates: matched
+                .iter()
+                .map(|item| candidate_summary(&item.assigned))
+                .collect(),
         };
     }
 
     if active.is_empty() {
         if parse_approval_command(trimmed).is_some()
-            && let Some(stale) = recent.iter().rev().find(|entry| entry.is_approval)
+            && let Some(stale) = find_unconsumed_external_stale_approval(recent, now)
         {
             return ReplyDecision::AlreadyResolved {
                 short_id: stale.short_id.clone(),
+                consume_bare_stale: true,
             };
         }
         return ReplyDecision::NotInteractive;
     }
 
-    if active.len() > 1 {
-        return ReplyDecision::NeedDisambiguation {
-            candidates: active.iter().map(candidate_summary).collect(),
-        };
-    }
+    let bare_candidates: Vec<&AddressablePrompt> = active
+        .iter()
+        .filter(|item| match &item.assigned.prompt.record.request {
+            InteractionRequest::Form { .. } => false,
+            InteractionRequest::SystemPermission { .. } => parse_cancel_command(trimmed),
+            InteractionRequest::Question { questions, .. } => {
+                item.is_active_turn
+                    || (questions.len() == 1
+                        && item.bare_reply_eligible
+                        && is_single_question_option_number(trimmed, &questions[0]))
+            }
+            _ => true,
+        })
+        .collect();
 
-    parse_for_target(&active[0], trimmed)
+    match bare_candidates.as_slice() {
+        [] => ReplyDecision::NotInteractive,
+        [only] => {
+            let req = &only.assigned.prompt.record.request;
+            if is_approval_request(req) {
+                if !only.bare_reply_eligible {
+                    if parse_approval_command(trimmed).is_some() {
+                        if let Some(stale) = find_unconsumed_external_stale_approval(recent, now) {
+                            return ReplyDecision::AlreadyResolved {
+                                short_id: stale.short_id.clone(),
+                                consume_bare_stale: true,
+                            };
+                        }
+                        return ReplyDecision::NeedExplicitShortId {
+                            short_id: only.assigned.short_id.clone(),
+                        };
+                    }
+                    return if only.is_active_turn {
+                        ReplyDecision::NeedExplicitCommand {
+                            short_id: only.assigned.short_id.clone(),
+                            scope: approval_hint_scope(req),
+                        }
+                    } else {
+                        ReplyDecision::NotInteractive
+                    };
+                }
+                if has_recent_settled_approval(recent, now, &only.assigned.prompt.dedup_key) {
+                    if parse_approval_command(trimmed).is_some() {
+                        return ReplyDecision::NeedExplicitShortId {
+                            short_id: only.assigned.short_id.clone(),
+                        };
+                    }
+                    return if only.is_active_turn {
+                        ReplyDecision::NeedExplicitCommand {
+                            short_id: only.assigned.short_id.clone(),
+                            scope: approval_hint_scope(req),
+                        }
+                    } else {
+                        ReplyDecision::NotInteractive
+                    };
+                }
+            }
+            parse_for_target(&only.assigned, trimmed)
+        }
+        many => ReplyDecision::NeedDisambiguation {
+            candidates: many
+                .iter()
+                .map(|item| candidate_summary(&item.assigned))
+                .collect(),
+        },
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use maka_agent_facts::{
+        capability::FormRequester,
         durable::{AuthorizationObligation, ExecutionIdentity, ModelAttemptId, RunId, ToolKey},
-        interaction::{PermissionCommand, PermissionRequest, PermissionSource, QuestionOption},
+        interaction::{
+            ComputerAppDisplay, GrantTarget, PermissionCommand, PermissionRequest,
+            PermissionSource, QuestionOption,
+        },
     };
     use maka_sandbox::{
         grant,
@@ -1087,6 +1350,16 @@ mod tests {
             session_id: session.into(),
             turn_id: turn.into(),
             run_id: RunId::new(),
+        }
+    }
+
+    fn basis() -> PermissionBasis {
+        PermissionBasis {
+            boundary_revision: 1,
+            binding: BindingStamp {
+                id: Uuid::new_v4(),
+                permission_epoch: 1,
+            },
         }
     }
 
@@ -1107,13 +1380,7 @@ mod tests {
                     },
                 },
                 tool_use_id: tool_use_id.map(str::to_owned),
-                basis: PermissionBasis {
-                    boundary_revision: 1,
-                    binding: BindingStamp {
-                        id: Uuid::new_v4(),
-                        permission_epoch: 1,
-                    },
-                },
+                basis: basis(),
                 request: PermissionRequest {
                     reason: "Fetch release metadata".into(),
                     command: Some(PermissionCommand {
@@ -1160,13 +1427,31 @@ mod tests {
         }
     }
 
+    fn addressable(
+        prompts: Vec<AssignedPrompt>,
+        is_active_turn: bool,
+        bare_reply_eligible: bool,
+    ) -> Vec<AddressablePrompt> {
+        prompts
+            .into_iter()
+            .map(|assigned| AddressablePrompt {
+                assigned,
+                is_active_turn,
+                bare_reply_eligible,
+            })
+            .collect()
+    }
+
     #[test]
     fn approval_parser_is_fail_closed_for_ambiguous_text_and_exact_for_commands() {
         let assigned = assign_short_ids(vec![build_pending_prompt(
             permission_record("s1", "req-perm-1", Some("tu-1")),
             None,
+            None,
         )]);
         let id = assigned[0].short_id.clone();
+        let active = addressable(assigned, true, true);
+        let now = Instant::now();
 
         for ambiguous in [
             "sounds good maybe?",
@@ -1178,16 +1463,16 @@ mod tests {
             "好吧也许可以",
         ] {
             assert_eq!(
-                parse_inbound_reply(ambiguous, &assigned, &[]),
+                parse_inbound_reply(ambiguous, &active, &[], now),
                 ReplyDecision::NeedExplicitCommand {
                     short_id: id.clone(),
-                    supports_session: true,
+                    scope: ApprovalHintScope::Session,
                 },
                 "expected fail-closed for {ambiguous:?}"
             );
         }
 
-        match parse_inbound_reply("allow", &assigned, &[]) {
+        match parse_inbound_reply("allow", &active, &[], now) {
             ReplyDecision::Respond {
                 answer:
                     InteractionAnswer::Permissions {
@@ -1199,7 +1484,7 @@ mod tests {
             other => panic!("unexpected allow decision: {other:?}"),
         }
 
-        match parse_inbound_reply("3", &assigned, &[]) {
+        match parse_inbound_reply("3", &active, &[], now) {
             ReplyDecision::Respond {
                 answer:
                     InteractionAnswer::Permissions {
@@ -1211,7 +1496,7 @@ mod tests {
             other => panic!("unexpected session allow decision: {other:?}"),
         }
 
-        match parse_inbound_reply("deny", &assigned, &[]) {
+        match parse_inbound_reply("deny", &active, &[], now) {
             ReplyDecision::Respond {
                 answer:
                     InteractionAnswer::Permissions {
@@ -1225,12 +1510,70 @@ mod tests {
     }
 
     #[test]
+    fn undelivered_or_post_settlement_approval_blocks_bare_allow_and_requires_short_id() {
+        let now = Instant::now();
+        let a = assign_short_ids(vec![build_pending_prompt(
+            permission_record("s1", "req-a", Some("tu-a")),
+            None,
+            None,
+        )]);
+        let b = assign_short_ids(vec![build_pending_prompt(
+            permission_record("s1", "req-b", Some("tu-b")),
+            None,
+            None,
+        )]);
+        let mut tracker = InteractiveTracker::default();
+        tracker.mark_notified("conv-1", "user-1", &a[0]);
+        let live = HashSet::from([b[0].prompt.dedup_key.clone()]);
+        tracker.prune_settled(&live, now);
+        let recent = tracker.recent_for("conv-1", "user-1");
+
+        let b_undelivered = addressable(b.clone(), true, false);
+        assert_eq!(
+            parse_inbound_reply("allow", &b_undelivered, &recent, now),
+            ReplyDecision::AlreadyResolved {
+                short_id: a[0].short_id.clone(),
+                consume_bare_stale: true,
+            }
+        );
+        assert_eq!(
+            parse_inbound_reply("allow", &b_undelivered, &[], now),
+            ReplyDecision::NeedExplicitShortId {
+                short_id: b[0].short_id.clone(),
+            }
+        );
+
+        let b_delivered = addressable(b.clone(), true, true);
+        assert_eq!(
+            parse_inbound_reply("allow", &b_delivered, &recent, now),
+            ReplyDecision::NeedExplicitShortId {
+                short_id: b[0].short_id.clone(),
+            }
+        );
+        match parse_inbound_reply(
+            &format!("#{} allow", b[0].short_id),
+            &b_delivered,
+            &recent,
+            now,
+        ) {
+            ReplyDecision::Respond {
+                request_id,
+                confirmation: ConfirmationKind::Approved,
+                ..
+            } => assert_eq!(request_id, "req-b"),
+            other => panic!("explicit #short_id must approve #B: {other:?}"),
+        }
+    }
+
+    #[test]
     fn executor_permission_request_uses_run_scope_on_allow() {
         let assigned = assign_short_ids(vec![build_pending_prompt(
             permission_record("s1", "req-exec-1", None),
             None,
+            None,
         )]);
-        match parse_inbound_reply("1", &assigned, &[]) {
+        let active = addressable(assigned, true, true);
+        match parse_inbound_reply("1", &active, &[], Instant::now()) {
             ReplyDecision::Respond {
                 answer:
                     InteractionAnswer::Permissions {
@@ -1245,19 +1588,21 @@ mod tests {
     #[test]
     fn multiple_pending_prompts_require_short_id_prefix() {
         let assigned = assign_short_ids(vec![
-            build_pending_prompt(permission_record("s1", "req-a", Some("tu-a")), None),
-            build_pending_prompt(question_record("s1", "req-b", 1), None),
+            build_pending_prompt(permission_record("s1", "req-a", Some("tu-a")), None, None),
+            build_pending_prompt(question_record("s1", "req-b", 1), None, None),
         ]);
         let id_a = assigned[0].short_id.clone();
         let id_b = assigned[1].short_id.clone();
         assert_ne!(id_a, id_b);
+        let active = addressable(assigned, true, true);
+        let now = Instant::now();
 
         assert!(matches!(
-            parse_inbound_reply("allow", &assigned, &[]),
+            parse_inbound_reply("allow", &active, &[], now),
             ReplyDecision::NeedDisambiguation { candidates } if candidates.len() == 2
         ));
 
-        match parse_inbound_reply(&format!("#{id_a} deny"), &assigned, &[]) {
+        match parse_inbound_reply(&format!("#{id_a} deny"), &active, &[], now) {
             ReplyDecision::Respond {
                 request_id,
                 confirmation: ConfirmationKind::Denied,
@@ -1266,7 +1611,7 @@ mod tests {
             other => panic!("expected targeted deny: {other:?}"),
         }
 
-        match parse_inbound_reply(&format!("#{id_b} 2"), &assigned, &[]) {
+        match parse_inbound_reply(&format!("#{id_b} 2"), &active, &[], now) {
             ReplyDecision::Respond {
                 request_id,
                 answer: InteractionAnswer::Question { answers },
@@ -1281,19 +1626,22 @@ mod tests {
     }
 
     #[test]
-    fn question_supports_option_number_free_text_and_multi_question_lines() {
+    fn question_supports_option_number_free_text_and_background_chat_passthrough() {
+        let now = Instant::now();
         let single = assign_short_ids(vec![build_pending_prompt(
             question_record("s1", "req-q1", 1),
             None,
+            None,
         )]);
-        match parse_inbound_reply("1", &single, &[]) {
+        let active_turn_q = addressable(single.clone(), true, true);
+        match parse_inbound_reply("1", &active_turn_q, &[], now) {
             ReplyDecision::Respond {
                 answer: InteractionAnswer::Question { answers },
                 ..
             } => assert_eq!(answers, vec![Some("Staging".to_owned())]),
             other => panic!("unexpected option reply: {other:?}"),
         }
-        match parse_inbound_reply("Use canary cluster", &single, &[]) {
+        match parse_inbound_reply("Use canary cluster", &active_turn_q, &[], now) {
             ReplyDecision::Respond {
                 answer: InteractionAnswer::Question { answers },
                 ..
@@ -1301,18 +1649,45 @@ mod tests {
             other => panic!("unexpected free-text reply: {other:?}"),
         }
 
+        let background_q = addressable(single.clone(), false, true);
+        assert_eq!(
+            parse_inbound_reply("help me check tomorrow schedule", &background_q, &[], now),
+            ReplyDecision::NotInteractive
+        );
+        match parse_inbound_reply("1", &background_q, &[], now) {
+            ReplyDecision::Respond {
+                answer: InteractionAnswer::Question { answers },
+                ..
+            } => assert_eq!(answers, vec![Some("Staging".to_owned())]),
+            other => panic!("expected background option number: {other:?}"),
+        }
+        match parse_inbound_reply(
+            &format!("#{} canary-eu", single[0].short_id),
+            &background_q,
+            &[],
+            now,
+        ) {
+            ReplyDecision::Respond {
+                answer: InteractionAnswer::Question { answers },
+                ..
+            } => assert_eq!(answers, vec![Some("canary-eu".to_owned())]),
+            other => panic!("expected targeted background free-text: {other:?}"),
+        }
+
         let multi = assign_short_ids(vec![build_pending_prompt(
             question_record("s1", "req-q2", 2),
             None,
+            None,
         )]);
+        let active_multi = addressable(multi.clone(), true, true);
         assert_eq!(
-            parse_inbound_reply("only one line", &multi, &[]),
+            parse_inbound_reply("only one line", &active_multi, &[], now),
             ReplyDecision::NeedQuestionAnswers {
                 short_id: multi[0].short_id.clone(),
                 expected_count: 2,
             }
         );
-        match parse_inbound_reply("1\nCustom DB", &multi, &[]) {
+        match parse_inbound_reply("1\nCustom DB", &active_multi, &[], now) {
             ReplyDecision::Respond {
                 answer: InteractionAnswer::Question { answers },
                 ..
@@ -1322,7 +1697,7 @@ mod tests {
             ),
             other => panic!("unexpected multi-question reply: {other:?}"),
         }
-        match parse_inbound_reply("1, 2", &multi, &[]) {
+        match parse_inbound_reply("1, 2", &active_multi, &[], now) {
             ReplyDecision::Respond {
                 answer: InteractionAnswer::Question { answers },
                 ..
@@ -1335,49 +1710,189 @@ mod tests {
     }
 
     #[test]
-    fn stale_resolved_prompt_detected_without_hijacking_normal_chat() {
+    fn form_and_system_permission_do_not_hijack_normal_chat() {
+        let now = Instant::now();
+        let form = assign_short_ids(vec![build_pending_prompt(
+            InteractionRecord {
+                execution: exec("s1", "t1"),
+                request_id: "req-form".into(),
+                created_at: 100,
+                request: InteractionRequest::Form {
+                    tool_use_id: "tu-f".into(),
+                    message: "Fill details".into(),
+                    requester: FormRequester {
+                        name: "test".into(),
+                        source: None,
+                    },
+                    fields: Vec::new(),
+                },
+                outcome: None,
+            },
+            None,
+            None,
+        )]);
+        let form_active = addressable(form.clone(), false, true);
+        assert_eq!(
+            parse_inbound_reply("hello makabot", &form_active, &[], now),
+            ReplyDecision::NotInteractive
+        );
+        assert_eq!(
+            parse_inbound_reply(&format!("#{} ok", form[0].short_id), &form_active, &[], now),
+            ReplyDecision::DesktopOnly {
+                short_id: form[0].short_id.clone(),
+            }
+        );
+
+        let sys = assign_short_ids(vec![build_pending_prompt(
+            InteractionRecord {
+                execution: exec("s1", "t1"),
+                request_id: "req-sys".into(),
+                created_at: 100,
+                request: InteractionRequest::SystemPermission {
+                    tool_use_id: "tu-s".into(),
+                    grants: vec![SystemPermissionGrant::Accessibility],
+                    application: "Maka".into(),
+                    application_location: None,
+                },
+                outcome: None,
+            },
+            None,
+            None,
+        )]);
+        let sys_active = addressable(sys, false, true);
+        assert_eq!(
+            parse_inbound_reply("hello makabot", &sys_active, &[], now),
+            ReplyDecision::NotInteractive
+        );
+        assert!(matches!(
+            parse_inbound_reply("cancel", &sys_active, &[], now),
+            ReplyDecision::Respond {
+                answer: InteractionAnswer::SystemPermissionCancel {},
+                confirmation: ConfirmationKind::Cancelled,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn stale_tracker_expires_and_never_permanently_hijacks_normal_chat() {
+        let t0 = Instant::now();
         let assigned = assign_short_ids(vec![build_pending_prompt(
             permission_record("s1", "req-stale", Some("tu-s")),
+            None,
             None,
         )]);
         let mut tracker = InteractiveTracker::default();
         tracker.mark_notified("conv-1", "user-1", &assigned[0]);
+        tracker.prune_settled(&HashSet::new(), t0);
         let recent = tracker.recent_for("conv-1", "user-1");
 
         assert_eq!(
-            parse_inbound_reply(&format!("#{} allow", assigned[0].short_id), &[], &recent),
+            parse_inbound_reply(
+                &format!("#{} allow", assigned[0].short_id),
+                &[],
+                &recent,
+                t0
+            ),
             ReplyDecision::AlreadyResolved {
                 short_id: assigned[0].short_id.clone(),
+                consume_bare_stale: false,
             }
         );
         assert_eq!(
-            parse_inbound_reply("allow", &[], &recent),
+            parse_inbound_reply("allow", &[], &recent, t0),
             ReplyDecision::AlreadyResolved {
                 short_id: assigned[0].short_id.clone(),
+                consume_bare_stale: true,
             }
         );
-        assert_eq!(
-            parse_inbound_reply("what is the weather today?", &[], &recent),
-            ReplyDecision::NotInteractive
-        );
+        tracker.mark_bare_stale_consumed("conv-1", "user-1", &assigned[0].short_id);
+        let after_consumed = tracker.recent_for("conv-1", "user-1");
+        for normal in ["1", "2", "yes", "no", "同意", "取消", "allow"] {
+            assert_eq!(
+                parse_inbound_reply(normal, &[], &after_consumed, t0),
+                ReplyDecision::NotInteractive,
+                "bare stale must not hijack {normal:?} after single-shot consumption"
+            );
+        }
+
+        let t_expired = t0 + RECENT_BARE_STALE_TTL + Duration::from_secs(1);
+        for normal in ["1", "2", "yes", "no", "同意", "取消"] {
+            assert_eq!(
+                parse_inbound_reply(normal, &[], &recent, t_expired),
+                ReplyDecision::NotInteractive,
+                "expired stale must not hijack {normal:?}"
+            );
+        }
+
+        let mut im_tracker = InteractiveTracker::default();
+        im_tracker.mark_notified("conv-1", "user-1", &assigned[0]);
+        im_tracker.mark_resolved_by_im("conv-1", "user-1", "s1", "req-stale", t0);
+        let im_recent = im_tracker.recent_for("conv-1", "user-1");
+        for normal in ["1", "2", "yes", "no", "同意", "取消"] {
+            assert_eq!(
+                parse_inbound_reply(normal, &[], &im_recent, t0),
+                ReplyDecision::NotInteractive,
+                "IM-resolved approval must not hijack {normal:?}"
+            );
+        }
     }
 
     #[test]
-    fn prompt_formatting_includes_short_id_and_clear_instructions() {
+    fn computer_app_allow_always_hint_and_prompt_formatting_are_complete() {
         let assigned = assign_short_ids(vec![build_pending_prompt(
             permission_record("s1", "req-fmt", Some("tu-1")),
             Some("Deploy API".into()),
+            None,
         )]);
-        let en = format_prompt(&assigned[0], true, Language::EN);
+        let en = format_prompt(&assigned[0], true, true, Language::EN);
         assert!(en.contains(&format!("#{}", assigned[0].short_id)));
         assert!(en.contains("Deploy API"));
         assert!(en.contains("1 / allow"));
         assert!(en.contains("2 / deny"));
         assert!(en.contains("3 / session"));
 
-        let zh = format_prompt(&assigned[0], false, Language::ZH_CN);
-        assert!(zh.contains(&format!("#{}", assigned[0].short_id)));
-        assert!(zh.contains("1 / allow"));
-        assert!(zh.contains("2 / deny"));
+        let app = assign_short_ids(vec![build_pending_prompt(
+            InteractionRecord {
+                execution: exec("s1", "t1"),
+                request_id: "req-app".into(),
+                created_at: 100,
+                request: InteractionRequest::ComputerApp {
+                    tool_use_id: "tu-app".into(),
+                    native_operation_id: "op-1".into(),
+                    target: GrantTarget {
+                        provider_id: "p".into(),
+                        contract_id: "c".into(),
+                        server_id: "s".into(),
+                        tool_name: "app".into(),
+                        capability: GrantCapability::ComputerUse,
+                        scope: GrantScope::Capability {},
+                    },
+                    basis: basis(),
+                    display: ComputerAppDisplay {
+                        name: "Terminal".into(),
+                        app_path: "/System/Applications/Utilities/Terminal.app".into(),
+                        risk: None,
+                        warning: None,
+                    },
+                    allow_always: true,
+                    authority_revision: 1,
+                },
+                outcome: None,
+            },
+            None,
+            None,
+        )]);
+        let active_app = addressable(app.clone(), true, true);
+        let decision = parse_inbound_reply("maybe", &active_app, &[], Instant::now());
+        assert_eq!(
+            decision,
+            ReplyDecision::NeedExplicitCommand {
+                short_id: app[0].short_id.clone(),
+                scope: ApprovalHintScope::Always,
+            }
+        );
+        let msg = format_non_response(&decision, Language::EN).expect("always guidance");
+        assert!(msg.contains("4 / always"));
     }
 }

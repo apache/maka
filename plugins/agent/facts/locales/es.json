@@ -218,6 +218,9 @@
     "authorization_changed": "La solicitud #{id} expiró porque cambiaron los permisos de la sesión.",
     "kind_approval": "Aprobación",
     "kind_question": "Pregunta",
-    "kind_desktop": "Escritorio"
+    "kind_desktop": "Escritorio",
+    "ambiguous_approval_always": "No se reconoció un comando de aprobación explícito para #{id}. Responde con 1 / allow, 2 / deny, 3 / session o 4 / always.",
+    "need_explicit_short_id": "Para evitar aprobar la solicitud equivocada, confirma explícitamente con #{id} allow o #{id} deny.",
+    "question_footer_background": "Responde con #{id} y un número de opción o respuesta (p. ej. #{id} 1 o #{id} tu respuesta)."
   }
 }

@@ -218,6 +218,9 @@
     "authorization_changed": "セッション権限が変更されたため、リクエスト #{id} は失効しました。",
     "kind_approval": "承認",
     "kind_question": "質問",
-    "kind_desktop": "デスクトップ"
+    "kind_desktop": "デスクトップ",
+    "ambiguous_approval_always": "#{id} の明確な承認コマンドを認識できませんでした。1 / allow、2 / deny、3 / session、または 4 / always で返信してください。",
+    "need_explicit_short_id": "誤承認を防ぐため、ID を明示して #{id} allow または #{id} deny と返信してください。",
+    "question_footer_background": "#{id} を先頭に付けて番号または回答を返信してください（例: #{id} 1 または #{id} 回答内容）。"
   }
 }
