@@ -2640,4 +2640,147 @@ async fn channel_inbox_contains_operation_identifies_admitted_messages() {
             .await
             .unwrap()
     );
+    assert!(
+        store
+            .channel_inbox_authorized_operation(dep, pending.operation_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .channel_inbox_authorized_operation(Uuid::new_v4(), pending.operation_id)
+            .await
+            .unwrap()
+    );
+    store
+        .pair_channel(dep, pair_req(ch, 2, PairingDecision::Denied))
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .channel_inbox_authorized_operation(dep, pending.operation_id)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn channel_interaction_enqueue_dedups_and_queued_inbox_bypasses_dispatched_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigurationStore::for_root(support::root(dir.path()))
+        .await
+        .unwrap();
+    let dep = Uuid::new_v4();
+    let ch = Uuid::new_v4();
+    let inst = InstanceId(vec![Uuid::new_v4()]);
+    store
+        .save_channel(dep, save_req(ch, inst, 0, CredentialAction::Keep), None)
+        .await
+        .unwrap();
+    let mut pair = pair_req(ch, 1, PairingDecision::Approved);
+    pair.proactive_enabled = Some(true);
+    store.pair_channel(dep, pair).await.unwrap();
+
+    assert!(
+        store
+            .channel_interaction_targets(dep, ch, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !store
+            .channel_interaction_enqueue(
+                dep,
+                ch,
+                1,
+                "conv-1".into(),
+                "user-1".into(),
+                "interaction:abc123".into(),
+                "approve?".into(),
+            )
+            .await
+            .unwrap()
+    );
+
+    let first_seq = match store
+        .channel_admit(dep, PROVIDER_A.into(), ch, 1, msg("ext-1", "run command"))
+        .await
+        .unwrap()
+    {
+        Admission::Accepted { sequence, .. } => sequence,
+        other => panic!("expected accepted: {other:?}"),
+    };
+    assert!(
+        store
+            .channel_inbox_submitted(dep, ch, 1, first_seq, "bot-1".into(), "msg-1".into(), 0)
+            .await
+            .unwrap()
+    );
+    let second_seq = match store
+        .channel_admit(dep, PROVIDER_A.into(), ch, 1, msg("ext-2", "allow"))
+        .await
+        .unwrap()
+    {
+        Admission::Accepted { sequence, .. } => sequence,
+        other => panic!("expected accepted: {other:?}"),
+    };
+
+    let head = store
+        .channel_pending_inbox(dep, ch, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(head.sequence, first_seq);
+    let queued = store.channel_queued_inbox(dep, ch, 1, 10).await.unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].sequence, second_seq);
+    assert_eq!(queued[0].text, "allow");
+
+    let targets = store.channel_interaction_targets(dep, ch, 1).await.unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].conversation_id, "conv-1");
+    assert_eq!(targets[0].sender_id, "sender-1");
+
+    assert!(
+        store
+            .channel_interaction_enqueue(
+                dep,
+                ch,
+                1,
+                "conv-1".into(),
+                "sender-1".into(),
+                "interaction:abc123".into(),
+                "approve?".into(),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .channel_interaction_enqueue(
+                dep,
+                ch,
+                1,
+                "conv-1".into(),
+                "sender-1".into(),
+                "interaction:abc123".into(),
+                "approve?".into(),
+            )
+            .await
+            .unwrap()
+    );
+
+    let pulled = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, 1, 10)
+        .await
+        .unwrap();
+    let OutboxPullResult::Ready { items, .. } = pulled else {
+        panic!("expected ready outbox");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].inbox_sequence, None);
+    assert_eq!(items[0].text, "approve?");
+
+    store.close().await.unwrap();
 }

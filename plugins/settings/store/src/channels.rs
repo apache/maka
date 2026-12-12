@@ -300,6 +300,12 @@ pub struct ProactiveTargets {
     pub min_cursor: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProactiveRecipient {
+    pub conversation_id: String,
+    pub sender_id: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "ChannelOutboxItem")]
@@ -764,6 +770,8 @@ fn reset_proactive(
     Ok(())
 }
 
+const INTERACTION_OUTBOX_PREFIX: &str = "interaction:";
+
 fn evict_excess_proactive(
     tx: &Connection,
     id_str: &str,
@@ -776,11 +784,13 @@ fn evict_excess_proactive(
          last_error = COALESCE(last_error, 'proactive_superseded'), next_attempt_at = ?1, updated_at = ?1
          WHERE account_id = ?2 AND conversation_id = ?3 AND sender_id = ?4
            AND inbox_sequence IS NULL AND status = 'pending'
+           AND bot_session_id NOT LIKE 'interaction:%'
            AND id < (
                SELECT MIN(first_id) FROM (
                    SELECT MIN(id) AS first_id FROM channel_outbox
                    WHERE account_id = ?2 AND conversation_id = ?3 AND sender_id = ?4
                      AND inbox_sequence IS NULL AND status = 'pending'
+                     AND bot_session_id NOT LIKE 'interaction:%'
                    GROUP BY bot_session_id, bot_outbox_sequence
                    ORDER BY first_id DESC LIMIT ?5
                )
@@ -1592,12 +1602,90 @@ impl ConfigurationStore {
         .await
     }
 
+    pub async fn channel_queued_inbox(
+        &self,
+        deployment: Uuid,
+        id: Uuid,
+        generation: u64,
+        limit: usize,
+    ) -> Result<Vec<PendingInbox>> {
+        let limit = limit.clamp(1, 64) as i64;
+        self.transaction(TransactionMode::Deferred, move |tx| {
+            if !is_active(tx, deployment, id, generation)? {
+                return Ok(Vec::new());
+            }
+            let mut stmt = tx.prepare_cached(
+                "SELECT sequence, conversation_id, sender_id, text, reply_target, operation_id,
+                        session_id, agent_message_id, outbox_cursor, feedback_stage
+                 FROM channel_inbox
+                 WHERE account_id = ? AND status = 'queued'
+                 ORDER BY sequence ASC LIMIT ?",
+            )?;
+            let mut rows = stmt.query(params![id.to_string(), limit])?;
+            let mut items = Vec::new();
+            while let Some(r) = rows.next()? {
+                let session_id: Option<String> = r.get(6)?;
+                let agent_message_id: Option<String> = r.get(7)?;
+                items.push(PendingInbox {
+                    sequence: r.get(0)?,
+                    account_id: id,
+                    generation,
+                    conversation_id: r.get(1)?,
+                    sender_id: r.get(2)?,
+                    text: r.get(3)?,
+                    reply_target: serde_json::from_str(&r.get::<_, String>(4)?)?,
+                    operation_id: Uuid::parse_str(&r.get::<_, String>(5)?)
+                        .map_err(|_| invalid())?,
+                    submitted: session_id.clone().zip(agent_message_id),
+                    session_id,
+                    outbox_cursor: crate::database::unsigned(r.get::<_, i64>(8)?)?,
+                    feedback_stage: FeedbackStage::parse(&r.get::<_, String>(9)?)?,
+                });
+            }
+            Ok(items)
+        })
+        .await
+    }
+
     pub async fn channel_inbox_contains_operation(&self, operation_id: Uuid) -> Result<bool> {
         let operation_id = operation_id.to_string();
         self.transaction(TransactionMode::Deferred, move |tx| {
             Ok(tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM channel_inbox WHERE operation_id = ?)",
                 [operation_id],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+    }
+
+    pub async fn channel_inbox_authorized_operation(
+        &self,
+        deployment: Uuid,
+        operation_id: Uuid,
+    ) -> Result<bool> {
+        let deployment_str = deployment.to_string();
+        let operation_str = operation_id.to_string();
+        self.transaction(TransactionMode::Deferred, move |tx| {
+            Ok(tx.query_row(
+                "SELECT EXISTS(
+                     SELECT 1
+                     FROM channel_inbox i
+                     JOIN channel_accounts a
+                       ON a.id = i.account_id
+                      AND a.deployment = ?1
+                      AND a.deleted = 0
+                      AND a.enabled = 1
+                      AND a.generation = i.generation
+                     JOIN channel_pairings p
+                       ON p.account_id = i.account_id
+                      AND p.conversation_id = i.conversation_id
+                      AND p.sender_id = i.sender_id
+                      AND p.decision = 'approved'
+                     WHERE i.operation_id = ?2
+                       AND i.status IN ('queued', 'dispatched')
+                 )",
+                params![deployment_str, operation_str],
                 |r| r.get(0),
             )?)
         })
@@ -2171,6 +2259,116 @@ impl ConfigurationStore {
                 prune_terminal_outbox(tx, id)?;
             }
             Ok(true)
+        })
+        .await
+    }
+
+    pub async fn channel_interaction_targets(
+        &self,
+        deployment: Uuid,
+        id: Uuid,
+        generation: u64,
+    ) -> Result<Vec<ProactiveRecipient>> {
+        self.transaction(TransactionMode::Deferred, move |tx| {
+            if !is_active(tx, deployment, id, generation)? {
+                return Ok(Vec::new());
+            }
+            let mut stmt = tx.prepare_cached(
+                "SELECT conversation_id, sender_id
+                 FROM channel_pairings
+                 WHERE account_id = ?
+                   AND decision = 'approved'
+                   AND proactive_enabled = 1
+                   AND reply_target IS NOT NULL
+                   AND reply_target <> '{}'
+                 ORDER BY conversation_id, sender_id",
+            )?;
+            let mut rows = stmt.query([id.to_string()])?;
+            let mut targets = Vec::new();
+            while let Some(r) = rows.next()? {
+                targets.push(ProactiveRecipient {
+                    conversation_id: r.get(0)?,
+                    sender_id: r.get(1)?,
+                });
+            }
+            Ok(targets)
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn channel_interaction_enqueue(
+        &self,
+        deployment: Uuid,
+        id: Uuid,
+        generation: u64,
+        conversation_id: String,
+        sender_id: String,
+        interaction_key: String,
+        text: String,
+    ) -> Result<bool> {
+        if !identifier(&conversation_id)
+            || !identifier(&sender_id)
+            || !interaction_key.starts_with(INTERACTION_OUTBOX_PREFIX)
+            || interaction_key.len() <= INTERACTION_OUTBOX_PREFIX.len()
+            || !identifier(&interaction_key)
+            || text.is_empty()
+        {
+            return Err(invalid());
+        }
+        let chunks = split_utf8_chunks(&text, PAYLOAD_LIMIT_BYTES, MAX_OUTBOX_CHUNKS);
+        if chunks.is_empty() {
+            return Err(invalid());
+        }
+        let now = now_millis();
+        self.transaction(TransactionMode::Immediate, move |tx| {
+            if !is_active(tx, deployment, id, generation)? {
+                return Ok(false);
+            }
+            let id_str = id.to_string();
+            let Some(target): Option<String> = tx
+                .query_row(
+                    "SELECT reply_target
+                     FROM channel_pairings
+                     WHERE account_id = ?
+                       AND conversation_id = ?
+                       AND sender_id = ?
+                       AND decision = 'approved'
+                       AND reply_target IS NOT NULL
+                       AND reply_target <> '{}'",
+                    params![&id_str, &conversation_id, &sender_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+            else {
+                return Ok(false);
+            };
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO channel_outbox(
+                     account_id, generation, inbox_sequence, bot_session_id, bot_outbox_sequence,
+                     chunk_index, conversation_id, sender_id, reply_target, text,
+                     status, attempts, next_attempt_at, updated_at
+                 )
+                 VALUES(?, ?, NULL, ?, 1, ?, ?, ?, ?, ?, 'pending', 0, 0, ?)",
+            )?;
+            let mut inserted = false;
+            for (index, chunk) in chunks.into_iter().enumerate() {
+                let changed = stmt.execute(params![
+                    &id_str,
+                    generation as i64,
+                    &interaction_key,
+                    index as i64,
+                    &conversation_id,
+                    &sender_id,
+                    &target,
+                    chunk,
+                    now,
+                ])?;
+                if index == 0 && changed == 1 {
+                    inserted = true;
+                }
+            }
+            Ok(inserted)
         })
         .await
     }
