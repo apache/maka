@@ -56,7 +56,7 @@ fn Fields() -> impl IntoElement {
                 record(format!("{name} composition {} {}", c.composing, c.text));
             })
     };
-    view()
+    let fields = view()
         .flex_1()
         .p(px(16.0))
         .gap(px(8.0))
@@ -95,7 +95,37 @@ fn Fields() -> impl IntoElement {
         .child(field("limited").max_length(3u32))
         .child(field("limited_area").multiline(true).max_length(3u32))
         .child(field("accepted").max_length(3u32))
-        .child(field("accepted_area").multiline(true).max_length(3u32))
+        .child(field("accepted_area").multiline(true).max_length(3u32));
+    #[cfg(feature = "rich-editor")]
+    let fields = fields.child(rich_field());
+    fields
+}
+
+#[cfg(feature = "rich-editor")]
+fn rich_field() -> impl IntoElement {
+    use nsh_base::rich_editor::{
+        extensions::starter,
+        state::{EditorState, EditorStateConfig},
+        view::{EditorSession, NodeViews, RichEditorChange, rich_editor},
+    };
+
+    let schema = starter::schema();
+    let plugins = starter::plugins(&schema);
+    let state = EditorState::create(EditorStateConfig::new(schema).plugins(plugins)).unwrap();
+    let session = EditorSession::new(state, NodeViews::new());
+    view().test_id("rich").h(px(60.0)).child(
+        rich_editor()
+            .editor(session.clone())
+            .size_full()
+            .on_change(move |_: &RichEditorChange| {
+                let state = session.state();
+                let doc = state.doc();
+                record(format!(
+                    "rich {}",
+                    doc.text_between(0, doc.content().size(), None, None)
+                ));
+            }),
+    )
 }
 
 fn pump(ms: u64) {
@@ -393,6 +423,25 @@ pub(super) fn run() {
     assert_eq!(editor.string().characterAtIndex(1), 0xd800);
     window.makeFirstResponder(Some(&field));
     assert_committed("incomplete", "に�ほ");
+
+    #[cfg(feature = "rich-editor")]
+    {
+        let app = NSApplication::sharedApplication(mtm);
+        compose(&window, &root, "rich", &NSString::from_str("a's'd"));
+        commit(&window, "阿斯顿");
+        until("the first candidate", || reported("rich", "阿斯顿") == 1);
+        for _ in 0..3 {
+            super::keymap_ime::press(&app, &window, 51, "\u{7f}");
+        }
+        until("the deleted candidate", || {
+            reported("rich", "") == 1 && editor_text(&window).is_empty()
+        });
+        mark(&window, &NSString::from_str("a's'd"));
+        commit(&window, "阿斯顿");
+        until("the full retyped candidate", || {
+            reported("rich", "阿斯顿") == 2
+        });
+    }
 
     // `maxLength` limits what is committed, not what an input method
     // composes, in a single line and in a multiline input.

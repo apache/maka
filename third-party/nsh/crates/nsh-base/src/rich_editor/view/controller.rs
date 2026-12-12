@@ -1768,9 +1768,15 @@ impl Rv {
     /// An input method's composition started, changed or ended: its text
     /// shows at the caret, the document waits for the commit (one
     /// transaction, grouped in the history with the composition's).
-    pub(crate) fn composition_changed(&self, composing: bool, text: &str) {
+    pub(crate) fn composition_changed(&self, composing: bool, text: &str, start: Option<usize>) {
         let (held, changed) = {
             let mut sink = self.sink.borrow_mut();
+            if composing
+                && !sink.composing
+                && let Some(start) = start
+            {
+                sink.emptied.retain(|old| utf16_len(old) == start);
+            }
             let changed = sink.composing != composing;
             if composing && sink.composition.is_none() {
                 let id = self.next_composition.get();
