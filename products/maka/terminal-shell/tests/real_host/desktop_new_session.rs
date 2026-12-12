@@ -1490,7 +1490,10 @@ async fn desktop_edits_a_message_in_place_and_forks_only_when_sent() {
     fixture.idle(&desktop.client, &session).await;
 
     // Editing stays in this conversation until the user sends the fork.
+    let composer = desktop.platform.text_input_target();
     desktop.press("Edit and resend in a fork").await;
+    // Don't let copy_input refocus the composer while the inline editor loads.
+    desktop.target_after(composer).await;
     desktop.expect_text("ORIGINAL_EDIT_MESSAGE").await;
     desktop.artifact("message-editor");
     assert_eq!(desktop.sessions().await.len(), 2);
