@@ -67,6 +67,7 @@ import {
   quickToolView,
   type QuickFallback,
   type QuickIcon,
+  type QuickInlineScope,
   type QuickAction,
   type QuickOpenSessionOptions,
   type QuickPanelOptions,
@@ -93,6 +94,7 @@ import { tr } from './locale';
 import { SettingsButton } from './SettingsPage';
 import { toolStoragePath, type ToolEntry } from './QuickCommands';
 import { entryMatch } from './quick-commands';
+import { inlineScopeKeywords, isEntryScopeable, matchScopePrefix } from './quick-scope';
 import {
   applyFallbackPrefs,
   buildSearchSections,
@@ -498,6 +500,41 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
 
 type VoiceRequest = 'automatic' | 'manual' | null;
 
+type InlineToolScope = {
+  readonly key: string;
+  readonly alias?: string | undefined;
+  readonly triggers?: readonly string[] | undefined;
+  readonly item: ToolEntry;
+};
+
+function toInlineToolScope(tool: UiContributionRef, scope: QuickInlineScope): InlineToolScope {
+  const key = `${toolStoragePath(tool)}/${scope.id}`;
+  const keywords = inlineScopeKeywords(scope);
+  return {
+    key,
+    alias: scope.alias,
+    triggers: scope.triggers,
+    item: {
+      key,
+      tool,
+      entry: {
+        id: scope.id,
+        title: scope.title,
+        icon: scope.icon,
+        keywords,
+      },
+    },
+  };
+}
+
+function collectInlineScopes(quick: QuickTools): InlineToolScope[] {
+  return quick
+    .attached()
+    .flatMap(({ tool, handle }) =>
+      (handle.scopes?.() ?? []).map((scope) => toInlineToolScope(tool, scope)),
+    );
+}
+
 function scopeLimit(entry: ToolEntry | null, total: number): number | undefined {
   const maxItems = entry?.entry.maxItems;
   if (maxItems === 'unlimited') return total;
@@ -522,6 +559,7 @@ export function Launcher(props: {
   page: Signal<UiContributionRef | null>;
   /** The tool entered by choosing its entry, searched with what is typed. */
   scope(): ToolEntry | null;
+  inlineScopes?: (() => readonly InlineToolScope[]) | undefined;
   selection: Signal<RowSelection>;
   enter(item: ToolEntry, text: string): void;
   leave(): void;
@@ -552,7 +590,8 @@ export function Launcher(props: {
             title: item.title,
             pluginName,
             detail: item.detail,
-            trailing: item.source === pluginName ? undefined : item.source,
+            badge: item.badge,
+            trailing: !item.source || item.source === pluginName ? undefined : item.source,
             action: item.action,
             tool: quick.configurable(tool) ? tool : undefined,
             match: item.match,
@@ -607,6 +646,10 @@ export function Launcher(props: {
       };
     }),
   );
+  const fallbackInlineScopes = props.inlineScopes
+    ? null
+    : computed(() => collectInlineScopes(quick));
+  const inlineScopes = () => (props.inlineScopes ? props.inlineScopes() : fallbackInlineScopes!());
   const home = computed(() => query().trim() === '' && props.scope() === null);
   const collectedFallbacks = computed(
     (): CollectedFallbacks<{ tool: UiContributionRef; handle: QuickToolHandle }> => {
@@ -1055,10 +1098,11 @@ export function Launcher(props: {
         ),
       );
   });
-  const placeholder = () =>
-    props.scope() !== null
-      ? tr('Search {tool}', { tool: props.scope()!.entry.title })
-      : tr('Search tools or ask Maka');
+  const placeholder = () => {
+    const current = props.scope();
+    if (current === null) return tr('Search tools or ask Maka');
+    return current.entry.placeholder ?? tr('Search {tool}', { tool: current.entry.title });
+  };
   const openSettings = (tool: UiContributionRef) => {
     cancelVoice();
     failure.set(null);
@@ -1167,27 +1211,29 @@ export function Launcher(props: {
               if (menuOpen()) setMenu(false);
               cursor = { index: -1, draft: '', text: '' };
               failure.set(null);
-              if (!props.scope()) {
-                const prefix = /^\s*(\S+)\s([\s\S]*)$/u.exec(value);
-                if (prefix) {
-                  const word = prefix[1]!.toLowerCase();
-                  const searchable = entries().filter(({ entry }) => !entry.run);
-                  const row =
-                    searchable.find((row) => row.alias === word) ??
-                    searchable.find(
-                      (row) => entryMatch(word, undefined, row.entry.keywords) !== null,
-                    );
-                  if (row) {
-                    const rest = prefix[2]!;
-                    if (rest === query()) {
-                      // Reusing the native field leaves `value` on screen if `query` stays equal.
-                      syncedValue.set(value);
-                      syncedValue.set(null);
-                    }
-                    props.usage.record(row.key, props.context?.());
-                    props.enter(row.item, rest);
-                    return;
+              if (!props.scope() && !composing()) {
+                const matched = matchScopePrefix(
+                  value,
+                  entries().map((row) => ({
+                    key: row.key,
+                    alias: row.alias,
+                    keywords: row.entry.keywords,
+                    scopeable: isEntryScopeable(row.entry),
+                    item: row.item,
+                  })),
+                  inlineScopes(),
+                );
+                if (matched) {
+                  if (matched.rest === query()) {
+                    // Reusing the native field leaves `value` on screen if `query` stays equal.
+                    syncedValue.set(value);
+                    syncedValue.set(null);
                   }
+                  if (matched.kind === 'entry') {
+                    props.usage.record(matched.candidate.key, props.context?.());
+                  }
+                  props.enter(matched.candidate.item, matched.rest);
+                  return;
                 }
               }
               selection.set(null);
@@ -1652,18 +1698,25 @@ export function QuickLauncher(
       id,
       quickPanelView.id,
     );
+  const inlineScopes = computed(() => collectInlineScopes(quick));
   const tool = signal<ToolScope | null>(null);
   const scope = computed<ToolEntry | null>(() => {
     const current = tool();
     if (!current) return null;
     const targetId = toolIdentity(current.entry.tool);
-    const live = quick
-      .entries()
-      .find(
+    const live =
+      quick
+        .entries()
+        .find(
+          (candidate) =>
+            toolIdentity(candidate.tool) === targetId &&
+            candidate.entry.id === current.entry.entry.id,
+        ) ??
+      inlineScopes().find(
         (candidate) =>
-          toolIdentity(candidate.tool) === targetId &&
-          candidate.entry.id === current.entry.entry.id,
-      );
+          toolIdentity(candidate.item.tool) === targetId &&
+          candidate.item.entry.id === current.entry.entry.id,
+      )?.item;
     if (live) return live;
     const liveTool = tools().find((item) => toolIdentity(item) === targetId);
     if (liveTool && !quick.handles().has(liveTool.key)) {
@@ -1746,9 +1799,13 @@ export function QuickLauncher(
     batch,
   };
   const enterToolEntry = (target: UiContributionRef, id: string, text = '') => {
-    const entry = quick
-      .entries()
-      .find((row) => toolIdentity(row.tool) === toolIdentity(target) && row.entry.id === id);
+    const entry =
+      quick
+        .entries()
+        .find((row) => toolIdentity(row.tool) === toolIdentity(target) && row.entry.id === id) ??
+      inlineScopes().find(
+        (row) => toolIdentity(row.item.tool) === toolIdentity(target) && row.item.entry.id === id,
+      )?.item;
     if (entry) enter(entry, text);
   };
   const openTool = (target: UiContributionRef) => {
@@ -1878,9 +1935,9 @@ export function QuickLauncher(
         query: () => {
           const entered = scope();
           if (!entered) return query();
-          return toolIdentity(entered.tool) === toolIdentity(tool)
-            ? `${entered.entry.keywords[0]} ${query()}`
-            : '';
+          if (toolIdentity(entered.tool) !== toolIdentity(tool)) return '';
+          const lead = entered.entry.keywords[0];
+          return lead ? `${lead} ${query()}` : query();
         },
         startDictation: async () => {
           if (!supportsDictation()) return;
@@ -2109,6 +2166,7 @@ export function QuickLauncher(
                     failure={failure}
                     page={page}
                     scope={scope}
+                    inlineScopes={inlineScopes}
                     selection={selection}
                     enter={enter}
                     leave={leave}

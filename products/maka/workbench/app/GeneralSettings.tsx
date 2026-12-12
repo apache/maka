@@ -55,12 +55,14 @@ import { uiScale } from './uiScale';
 import {
   appearance,
   colorThemes,
+  exportImageThemes,
   maxFontWeight,
   maxTextSize,
   minFontWeight,
   minTextSize,
   trayIcons,
   type ChatLineSpacing,
+  type ExportImageTheme,
   type TrayIcon,
 } from './appearance';
 import { trayIconArtwork } from './trayIcon';
@@ -1010,6 +1012,17 @@ function AppearanceRows(props: { openTheme(): void; openAppIcon(): void }) {
           change={(value) => appearance.chooseChatLineSpacing(value as ChatLineSpacing)}
         />
       </SettingsAnchor>
+      <SettingsAnchor id="export-image-theme">
+        <SettingsSelect
+          label={tr('Message image export theme')}
+          value={appearance.exportImageTheme()}
+          choices={exportImageThemes.map((theme) => ({
+            value: theme,
+            title: exportImageThemeLabel(theme),
+          }))}
+          change={(value) => appearance.chooseExportImageTheme(value as ExportImageTheme)}
+        />
+      </SettingsAnchor>
       <SettingsSelect
         label={trayIconRowLabel()}
         value={appearance.trayIcon()}
@@ -1044,6 +1057,12 @@ function TrayArtwork(props: { icon: ShownTrayIcon }) {
 
 function trayIconRowLabel() {
   return platform.os === 'macos' ? tr('Menu bar icon') : tr('System tray icon');
+}
+
+function exportImageThemeLabel(theme: ExportImageTheme) {
+  if (theme === 'light') return tr('Light');
+  if (theme === 'dark') return tr('Dark');
+  return tr('Follow app');
 }
 
 function trayIconLabel(icon: TrayIcon) {

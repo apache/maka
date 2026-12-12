@@ -20,7 +20,13 @@
 import { cleanup, platform, signal, Text, View } from 'nsh';
 import { Menu, MenuItem, MenuSeparator, Submenu, TextView } from 'nsh/base';
 import type { AgentRoomMessage } from '../../../../packages/plugin-sdk/src/index.js';
+import { appearance } from './appearance';
 import type { BotTranscriptMessage } from './botTranscript';
+import {
+  exportMermaidTheme,
+  resolveExportImageTheme,
+  type ResolvedExportImageTheme,
+} from './exportImageTheme';
 import type { Row } from './history';
 import { useHost, type Host } from './host';
 import { Icon } from './Icon';
@@ -90,7 +96,7 @@ function triggerWebDownload(filename: string, content: string, mimeType: string)
 
 async function prepareExportRenderers(
   messages: readonly ExportMessage[],
-  dark: boolean,
+  exportTheme: ResolvedExportImageTheme,
 ): Promise<{
   renderMermaidSvg?: (source: string) => string | null;
   renderMathSvg?: (tex: string, display: boolean) => string | null;
@@ -100,29 +106,7 @@ async function prepareExportRenderers(
   if (/^[ \t>]*(`{3,}|~{3,})\s*mermaid\b/im.test(combined)) {
     try {
       const mod = await loadDiagramSvg();
-      const theme = dark
-        ? {
-            background: '#161920',
-            text: '#eceef2',
-            muted: '#8f96a6',
-            secondary: '#8f96a6',
-            surface: '#1b2029',
-            raised: '#20242e',
-            line: '#3b4354',
-            accent: '#6ea8fe',
-            danger: '#f87171',
-          }
-        : {
-            background: '#ffffff',
-            text: '#18181b',
-            muted: '#6b7280',
-            secondary: '#6b7280',
-            surface: '#f8fafc',
-            raised: '#ffffff',
-            line: '#cbd5e1',
-            accent: '#1d4ed8',
-            danger: '#dc2626',
-          };
+      const theme = exportMermaidTheme(exportTheme);
       renderMermaidSvg = (source: string) => {
         try {
           return mod.diagramSvg(source, theme, 624).svg;
@@ -307,12 +291,15 @@ export function createMessageExporter(
         return outcome;
       }
 
-      const dark = isDark();
-      const { renderMermaidSvg, renderMathSvg } = await prepareExportRenderers(messages, dark);
+      const exportTheme = resolveExportImageTheme(appearance.exportImageTheme(), isDark());
+      const { renderMermaidSvg, renderMathSvg } = await prepareExportRenderers(
+        messages,
+        exportTheme,
+      );
       if (!alive) return 'cancelled';
 
       const html = buildMessageExportHtml(messages, {
-        theme: dark ? 'dark' : 'light',
+        theme: exportTheme,
         conversationTitle: title,
         messageCountLabel:
           messages.length > 1
