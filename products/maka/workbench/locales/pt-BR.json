@@ -4548,5 +4548,10 @@
   "See what changed in {version}.": "Veja o que mudou na {version}.",
   "Loading release notes…": "Carregando notas da versão…",
   "Full release notes": "Notas completas da versão",
-  "Updated to {version}. Open the full release notes on GitHub to view every change.": "Atualizado para {version}. Abra as notas completas no GitHub para ver todas as mudanças."
+  "Updated to {version}. Open the full release notes on GitHub to view every change.": "Atualizado para {version}. Abra as notas completas no GitHub para ver todas as mudanças.",
+  "Move to Trash": "Mover para o Lixo",
+  "Moving to Trash…": "Movendo para o Lixo…",
+  "Move {app} to the Trash?": "Mover {app} para o Lixo?",
+  "Quit {app} and move it to the Trash?": "Encerrar {app} e movê-lo para o Lixo?",
+  "Move {name} ({path}) to the Trash?": "Mover {name} ({path}) para o Lixo?"
 }

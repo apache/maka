@@ -61,6 +61,7 @@ pub struct StartMenuApplication {
 pub struct InstalledApplication {
     pub path: String,
     pub localized_name: Option<String>,
+    pub removable: bool,
 }
 
 #[derive(Clone, JsObject)]
@@ -95,6 +96,9 @@ pub async fn start_menu_action(
 
 #[cfg(windows)]
 mod start_menu;
+mod trash;
+
+pub use trash::trash_local_path;
 
 pub async fn start_menu_applications() -> Result<Vec<StartMenuApplication>, String> {
     #[cfg(windows)]
@@ -569,6 +573,7 @@ fn default_standalone_applications() -> Vec<PathBuf> {
 fn installed_applications_in_roots_cached(
     roots: &[(PathBuf, u8)],
     standalone_apps: &[PathBuf],
+    removable_policy: &trash::RemovableAppPolicy,
     preferred_languages: &objc2_foundation::NSArray<objc2_foundation::NSString>,
     cache: &std::sync::Mutex<LocalizedNameCache>,
 ) -> Vec<InstalledApplication> {
@@ -609,6 +614,7 @@ fn installed_applications_in_roots_cached(
                     raw
                 }
             };
+            let removable = removable_policy.is_removable_collected(&path, &canonical);
             active_canonical.insert(canonical);
             let file_name = path
                 .file_stem()
@@ -621,6 +627,7 @@ fn installed_applications_in_roots_cached(
                 results.push(InstalledApplication {
                     path,
                     localized_name,
+                    removable,
                 });
             }
         }
@@ -648,9 +655,11 @@ pub async fn installed_applications() -> Result<Vec<InstalledApplication>, Strin
         {
             objc2::rc::autoreleasepool(|_| {
                 let preferred_languages = objc2_foundation::NSLocale::preferredLanguages();
+                let removable_policy = trash::RemovableAppPolicy::default_system();
                 installed_applications_in_roots_cached(
                     &default_application_roots(),
                     &default_standalone_applications(),
+                    &removable_policy,
                     &preferred_languages,
                     &LOCALIZED_NAME_CACHE,
                 )
@@ -668,6 +677,7 @@ pub async fn installed_applications() -> Result<Vec<InstalledApplication>, Strin
                 Some(InstalledApplication {
                     path,
                     localized_name: None,
+                    removable: false,
                 })
             })
             .collect();
@@ -1216,6 +1226,9 @@ pub async fn application_instance(path: String) -> Result<Option<i32>, String> {
 pub async fn application_action(path: String, pid: i32, action: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
+        if action == "trash" {
+            return trash::trash_application(path).await;
+        }
         let target = std::fs::canonicalize(&path).map_err(|e| e.to_string())?;
         if target.extension().is_none_or(|ext| ext != "app") {
             return Err("Invalid application path".into());
@@ -1642,14 +1655,17 @@ mod tests {
         let zh = NSArray::from_retained_slice(&[NSString::from_str("zh-Hans-CN")]);
         let cache = std::sync::Mutex::new(LocalizedNameCache::default());
 
+        let policy = trash::RemovableAppPolicy::new(std::slice::from_ref(&root), None);
+
         // Initial scan has no localization.
         let initial =
-            installed_applications_in_roots_cached(&[(root.clone(), 1)], &[], &zh, &cache);
+            installed_applications_in_roots_cached(&[(root.clone(), 1)], &[], &policy, &zh, &cache);
         assert_eq!(
             initial,
             vec![InstalledApplication {
                 path: app.to_string_lossy().into_owned(),
                 localized_name: None,
+                removable: true,
             }]
         );
         assert_eq!(cache.lock().unwrap().entries.len(), 1);
@@ -1662,7 +1678,7 @@ mod tests {
         )
         .unwrap();
         let after_strings =
-            installed_applications_in_roots_cached(&[(root.clone(), 1)], &[], &zh, &cache);
+            installed_applications_in_roots_cached(&[(root.clone(), 1)], &[], &policy, &zh, &cache);
         assert_eq!(after_strings[0].localized_name.as_deref(), Some("动态应用"));
 
         // Adding InfoPlist.loctable in place must also be observed immediately.
@@ -1676,7 +1692,7 @@ mod tests {
         )
         .unwrap();
         let after_loctable =
-            installed_applications_in_roots_cached(&[(root.clone(), 1)], &[], &zh, &cache);
+            installed_applications_in_roots_cached(&[(root.clone(), 1)], &[], &policy, &zh, &cache);
         assert_eq!(
             after_loctable[0].localized_name.as_deref(),
             Some("动态应用新版")
@@ -1684,7 +1700,8 @@ mod tests {
 
         // Uninstalling the app must evict its stale entry from the cache.
         fs::remove_dir_all(&app).unwrap();
-        let after_remove = installed_applications_in_roots_cached(&[(root, 1)], &[], &zh, &cache);
+        let after_remove =
+            installed_applications_in_roots_cached(&[(root, 1)], &[], &policy, &zh, &cache);
         assert!(after_remove.is_empty());
         assert!(cache.lock().unwrap().entries.is_empty());
     }

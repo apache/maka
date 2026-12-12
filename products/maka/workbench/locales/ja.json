@@ -4548,5 +4548,10 @@
   "See what changed in {version}.": "{version} の変更点を確認します。",
   "Loading release notes…": "リリースノートを読み込み中…",
   "Full release notes": "すべてのリリースノート",
-  "Updated to {version}. Open the full release notes on GitHub to view every change.": "{version} に更新しました。すべての変更点は GitHub のリリースノートで確認できます。"
+  "Updated to {version}. Open the full release notes on GitHub to view every change.": "{version} に更新しました。すべての変更点は GitHub のリリースノートで確認できます。",
+  "Move to Trash": "ゴミ箱に入れる",
+  "Moving to Trash…": "ゴミ箱に入れています…",
+  "Move {app} to the Trash?": "「{app}」をゴミ箱に入れますか？",
+  "Quit {app} and move it to the Trash?": "「{app}」を終了してゴミ箱に入れますか？",
+  "Move {name} ({path}) to the Trash?": "「{name}」（{path}）をゴミ箱に入れますか？"
 }

@@ -156,6 +156,7 @@ export interface QuickAction {
     | 'refresh'
     | 'close'
     | 'stop'
+    | 'trash'
     | 'settings'
     | 'command';
   startsGroup?: boolean;

@@ -420,6 +420,42 @@ fn collect(query: String, roots: Vec<String>) -> Result<SearchResult, String> {
     })
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn forget_path(path: &Path) {
+    let scopes: Vec<Arc<Scope>> = {
+        let active = SCOPES.lock().unwrap();
+        active.values().cloned().collect()
+    };
+    let parent = path.parent();
+    let file_name = path.file_name().and_then(|name| name.to_str());
+    for scope in scopes {
+        let mut catalog = scope.catalog.lock().unwrap();
+        catalog
+            .dirs
+            .retain(|dir, _| dir != path && !dir.starts_with(path));
+        if let (Some(parent), Some(file_name)) = (parent, file_name)
+            && let Some(listing) = catalog.dirs.get_mut(parent)
+            && listing.entries.iter().any(|entry| entry.name == file_name)
+        {
+            let entries = listing
+                .entries
+                .iter()
+                .filter(|entry| entry.name != file_name)
+                .map(|entry| Entry {
+                    name: entry.name.clone(),
+                    lower: entry.lower.clone(),
+                    directory: entry.directory,
+                })
+                .collect();
+            *listing = Arc::new(Listing {
+                modified: listing.modified,
+                entries,
+                partial: listing.partial,
+            });
+        }
+    }
+}
+
 pub async fn search(query: String, roots: Vec<String>) -> Result<SearchResult, String> {
     tokio::task::spawn_blocking(move || collect(query, roots))
         .await
@@ -476,7 +512,18 @@ mod tests {
         fs::rename(away, &root).unwrap();
         assert_eq!(settled("周", std::slice::from_ref(&key)).paths.len(), 2);
         fs::write(root.join("Report.PDF"), []).unwrap();
-        assert_eq!(settled("port", &[key]).paths.len(), 1);
+        assert_eq!(settled("port", std::slice::from_ref(&key)).paths.len(), 1);
+
+        let trashed_file = nested.join("周报.pdf");
+        fs::remove_file(&trashed_file).unwrap();
+        forget_path(&trashed_file);
+        assert_eq!(
+            settled("周", std::slice::from_ref(&key)).paths,
+            vec![nested.join("旧周报.txt").to_string_lossy().into_owned()]
+        );
+        fs::remove_dir_all(&nested).unwrap();
+        forget_path(&nested);
+        assert!(settled("周", &[key]).paths.is_empty());
     }
 
     #[cfg(windows)]

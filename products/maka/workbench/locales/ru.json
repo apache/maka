@@ -4548,5 +4548,10 @@
   "See what changed in {version}.": "Посмотрите изменения в {version}.",
   "Loading release notes…": "Загрузка описания обновления…",
   "Full release notes": "Полное описание выпуска",
-  "Updated to {version}. Open the full release notes on GitHub to view every change.": "Обновлено до {version}. Откройте полное описание выпуска на GitHub, чтобы увидеть все изменения."
+  "Updated to {version}. Open the full release notes on GitHub to view every change.": "Обновлено до {version}. Откройте полное описание выпуска на GitHub, чтобы увидеть все изменения.",
+  "Move to Trash": "Переместить в Корзину",
+  "Moving to Trash…": "Перемещение в Корзину…",
+  "Move {app} to the Trash?": "Переместить «{app}» в Корзину?",
+  "Quit {app} and move it to the Trash?": "Завершить «{app}» и переместить в Корзину?",
+  "Move {name} ({path}) to the Trash?": "Переместить «{name}» ({path}) в Корзину?"
 }

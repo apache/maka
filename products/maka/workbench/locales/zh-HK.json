@@ -582,5 +582,10 @@
   "launcher.keywords.calculator": "計數機,計算",
   "Ask about selection": "就所選內容提問",
   "Ask about this file": "就呢個檔案提問",
-  "Updated from {version}": "由 {version} 升級而來"
+  "Updated from {version}": "由 {version} 升級而來",
+  "Move to Trash": "移至垃圾桶",
+  "Moving to Trash…": "正在移至垃圾桶…",
+  "Move {app} to the Trash?": "將「{app}」移至垃圾桶？",
+  "Quit {app} and move it to the Trash?": "結束「{app}」並將其移至垃圾桶？",
+  "Move {name} ({path}) to the Trash?": "將「{name}」（{path}）移至垃圾桶？"
 }

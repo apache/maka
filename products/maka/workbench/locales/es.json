@@ -4548,5 +4548,10 @@
   "See what changed in {version}.": "Consulta los cambios de {version}.",
   "Loading release notes…": "Cargando notas de la versión…",
   "Full release notes": "Notas completas de la versión",
-  "Updated to {version}. Open the full release notes on GitHub to view every change.": "Actualizado a {version}. Abre las notas completas en GitHub para ver todos los cambios."
+  "Updated to {version}. Open the full release notes on GitHub to view every change.": "Actualizado a {version}. Abre las notas completas en GitHub para ver todos los cambios.",
+  "Move to Trash": "Trasladar a la Papelera",
+  "Moving to Trash…": "Trasladando a la Papelera…",
+  "Move {app} to the Trash?": "¿Trasladar {app} a la Papelera?",
+  "Quit {app} and move it to the Trash?": "¿Salir de {app} y trasladarla a la Papelera?",
+  "Move {name} ({path}) to the Trash?": "¿Trasladar {name} ({path}) a la Papelera?"
 }

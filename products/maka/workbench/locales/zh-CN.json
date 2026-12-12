@@ -4548,5 +4548,10 @@
   "See what changed in {version}.": "查看 {version} 的更新内容。",
   "Loading release notes…": "正在加载更新说明…",
   "Full release notes": "完整更新日志",
-  "Updated to {version}. Open the full release notes on GitHub to view every change.": "已更新至 {version}。可前往 GitHub 查看完整更新日志。"
+  "Updated to {version}. Open the full release notes on GitHub to view every change.": "已更新至 {version}。可前往 GitHub 查看完整更新日志。",
+  "Move to Trash": "移到废纸篓",
+  "Moving to Trash…": "正在移到废纸篓…",
+  "Move {app} to the Trash?": "将「{app}」移到废纸篓？",
+  "Quit {app} and move it to the Trash?": "退出「{app}」并将其移到废纸篓？",
+  "Move {name} ({path}) to the Trash?": "将「{name}」（{path}）移到废纸篓？"
 }
