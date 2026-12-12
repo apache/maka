@@ -702,6 +702,8 @@
   "“{title}” on {computer} will be permanently deleted.": "将永久删除 {computer} 上的「{title}」。",
   "Computer preview": "电脑操作预览",
   "Computer preview ended": "电脑操作预览已结束",
+  "Follow agent": "跟随助手",
+  "Hide computer preview": "隐藏电脑操作预览",
   "Preview {name}": "预览{name}",
   "Adjust sheet height": "调整面板高度",
   "Add attachments": "添加附件",

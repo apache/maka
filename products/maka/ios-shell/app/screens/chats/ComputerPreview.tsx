@@ -20,24 +20,32 @@
 import {
   cleanup,
   computed,
-  effect,
-  lifecycle,
+  createAnimatedValue,
   nativeComponent,
-  network,
+  reduceMotion,
   signal,
   Text,
   token,
   View,
-  windowSize,
-  type ViewRef,
 } from 'nsh';
-import type { ComputerStageSnapshot } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
+import { MenuButton, type MenuButtonItem } from 'nsh/base';
+import type {
+  ComputerStageSnapshot,
+  ComputerStageTarget,
+} from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import { watchHost } from '../../bridge';
 import { tr } from '../../locale';
 import type { RunTarget } from '../../state/chat';
 import { spacing, type } from '../../theme/tokens';
 import { Button, Icon } from '../../ui';
 
+type Size = { width: number; height: number };
+type Preview = { run: RunTarget; close(): void };
+type Live = {
+  stage: ComputerStageSnapshot;
+  target: ComputerStageTarget;
+  mode: 'follow' | 'selected' | 'pinned';
+};
 type Source = Omit<RunTarget, 'runId'> & {
   bindingId: string;
   targetId: string;
@@ -51,97 +59,30 @@ const LiveFrame = nativeComponent<{ source: Source }, { ready: {}; unavailable: 
 
 let watchId = 0;
 
-// List keeps its footer mounted. A long reply can push the frame above the
-// viewport even while the list is following the bottom.
-export function createPreviewViewport(
-  list: () => ViewRef | undefined,
-  insets: () => { top: number; bottom: number },
-) {
-  const changed = signal<(() => void) | undefined>(undefined);
-  return {
-    changed,
-    observe(panel: () => ViewRef, close: () => void) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const schedule = () => {
-        if (timer !== undefined) return;
-        timer = setTimeout(async () => {
-          timer = undefined;
-          const [area, frame] = await Promise.all([list()?.measure(), panel().measure()]);
-          if (changed() !== schedule) return;
-          if (!area || !frame) return close();
-          const y = frame.pagePosition.y - area.pagePosition.y;
-          const { top, bottom } = insets();
-          const end = area.bounds.size.height - bottom;
-          if (end <= top || y + frame.bounds.size.height <= top || y >= end) close();
-        }, 120);
-      };
-      changed.set(schedule);
-      effect(() => {
-        insets();
-        schedule();
-      });
-      cleanup(() => {
-        if (changed() === schedule) changed.set(undefined);
-        clearTimeout(timer);
-      });
-    },
-  };
-}
-
-export type PreviewScope = { run: RunTarget; viewport: ReturnType<typeof createPreviewViewport> };
-
-export function ComputerPreview(props: PreviewScope) {
-  const runs = computed(() => (lifecycle() === 'active' && network().online ? [props.run] : []));
+export function ComputerPreview(props: Preview) {
+  const space = signal<Size | null>(null);
   return (
-    <Each
-      of={runs()}
-      key={(run) => JSON.stringify([run.rootId, run.generation, run.sessionId, run.runId])}
+    <View
+      style={{ flex: 1, pointerEvents: 'box-none' }}
+      onLayout={({ bounds: { size } }) => {
+        if (size.width < 132 || size.height < 88) return props.close();
+        space.set(size);
+      }}
     >
-      {(run) => <PreviewAction run={run()} viewport={props.viewport} />}
-    </Each>
-  );
-}
-
-function PreviewAction(props: PreviewScope) {
-  const open = signal(false);
-  return (
-    <>
-      <Button
-        accessibilityLabel={
-          open() ? tr('Computer preview') + ' · ' + tr('Close') : tr('Computer preview')
-        }
-        hitSlop={{ top: 6, bottom: 6 }}
-        onPress={() => open.update((value) => !value)}
-        style={{
-          position: 'absolute',
-          right: 0,
-          top: 0,
-          height: 32,
-          width: spacing.rowMinHeight,
-          alignItems: 'center',
-          justifyContent: 'center',
-          borderRadius: spacing.controlRadius,
-        }}
-      >
-        <Icon name={open() ? 'close' : 'laptop'} size={18} color={token('muted-foreground')} />
-      </Button>
-      <If when={open()}>
-        <Stage run={props.run} viewport={props.viewport} close={() => open.set(false)} />
+      <If when={space()}>
+        {(size) => <Stage run={props.run} close={props.close} space={size()} />}
       </If>
-    </>
+    </View>
   );
 }
 
-function Stage(props: PreviewScope & { close(): void }) {
-  let panel!: ViewRef;
-  props.viewport.observe(() => panel, props.close);
+function Stage(props: Preview & { space: Size }) {
   const { rootId, generation, sessionId } = props.run;
-  const state = signal<'waiting' | 'unavailable' | 'ended' | Source>('waiting');
-  const source = () => {
+  const state = signal<'waiting' | 'unavailable' | 'ended' | Live>('waiting');
+  const live = () => {
     const value = state();
     return typeof value === 'object' ? value : null;
   };
-  // A wake must not re-arm a preview. Only a new tap may create another watch.
   const stop = watchHost<ComputerStageSnapshot>(
     rootId,
     generation,
@@ -149,34 +90,24 @@ function Stage(props: PreviewScope & { close(): void }) {
     'watchStage',
     { sessionId },
     (stage) => {
-      const target = stage.targets.find((t) => t.id === stage.activeTargetId);
+      const prev = live();
       if (
         stage.sessionId !== sessionId ||
         !stage.bindingId ||
-        !target?.id ||
-        !Number.isSafeInteger(target.revision)
+        (prev && prev.stage.bindingId !== stage.bindingId)
       ) {
         finish();
         return;
       }
-
-      const current = source();
-      if (!current) {
-        state.set({
-          rootId,
-          generation,
-          sessionId,
-          bindingId: stage.bindingId,
-          targetId: target.id,
-          revision: target.revision,
-        });
-      } else if (
-        current.bindingId !== stage.bindingId ||
-        current.targetId !== target.id ||
-        current.revision !== target.revision
-      ) {
-        finish();
-      }
+      if (prev && stage.revision < prev.stage.revision) return;
+      const keep =
+        prev &&
+        (prev.mode === 'pinned' ||
+          (prev.mode === 'selected' && prev.stage.activeTargetId === stage.activeTargetId));
+      const id = keep ? prev.target.id : stage.activeTargetId;
+      const target = stage.targets.find((t) => t.id === id);
+      if (!target?.id || !Number.isSafeInteger(target.revision)) return finish();
+      state.set({ stage, target, mode: keep ? prev.mode : 'follow' });
     },
     finish,
     undefined,
@@ -184,58 +115,214 @@ function Stage(props: PreviewScope & { close(): void }) {
   );
   function finish() {
     stop();
-    state.set(source() ? 'ended' : 'unavailable');
+    state.set(live() ? 'ended' : 'unavailable');
   }
   cleanup(stop);
 
-  const placeholder = signal(false);
-  const timer = setTimeout(() => placeholder.set(true), 150);
-  cleanup(() => clearTimeout(timer));
+  const targetKey = (target: ComputerStageTarget) => JSON.stringify([target.id, target.revision]);
+  const menu = computed((): MenuButtonItem[] => {
+    const current = live();
+    if (!current) return [];
+    const { stage, target, mode } = current;
+    return [
+      ...stage.targets.map((t) => ({
+        id: targetKey(t),
+        icon: t.kind === 'browser' ? 'globe' : 'macwindow',
+        label: t.title,
+        checked: t.id === target.id,
+      })),
+      ...(mode !== 'pinned'
+        ? [{ id: 'pin:' + targetKey(target), label: tr('Pin'), icon: 'pin' }]
+        : []),
+      ...(mode !== 'follow' ? [{ id: 'follow', label: tr('Follow agent'), icon: 'play' }] : []),
+      { id: 'hide', label: tr('Hide computer preview'), icon: 'eye.slash' },
+    ];
+  });
+  const select = (id: string) => {
+    const current = live();
+    if (!current) return;
+    if (id === 'hide') return props.close();
+    if (id === 'pin:' + targetKey(current.target)) {
+      state.set({ ...current, mode: 'pinned' });
+      return;
+    }
+    const { stage } = current;
+    const target = stage.targets.find((t) =>
+      id === 'follow' ? t.id === stage.activeTargetId : targetKey(t) === id,
+    );
+    if (!target) return;
+    const mode = id === 'follow' ? 'follow' : current.mode === 'pinned' ? 'pinned' : 'selected';
+    state.set({ stage, target, mode });
+  };
+
+  const large = signal(false);
+  const corner = signal({ right: true, bottom: false });
+  const x = createAnimatedValue(0);
+  const y = createAnimatedValue(0);
+  const layout = computed(() => {
+    const space = props.space;
+    const small = Math.max(156, Math.min(210, space.width * 0.51));
+    const width = large() ? space.width : Math.min(space.width, small);
+    const height = Math.min(space.height, width * (large() ? 0.75 : 0.625));
+    const dx = space.width - width;
+    const dy = space.height - height;
+    const left = corner().right ? dx : 0;
+    const top = corner().bottom ? dy : 0;
+    const clamp = (value: typeof x, origin: number, range: number) => {
+      const limits = [-origin, range - origin];
+      return range > 0 ? value.interpolate({ inputRange: limits, outputRange: limits }) : 0;
+    };
+    return { width, height, dx, dy, left, top, tx: clamp(x, left, dx), ty: clamp(y, top, dy) };
+  });
+  cleanup(() => {
+    void x.stop();
+    void y.stop();
+  });
   return (
     <View
-      ref={(view) => {
-        panel = view;
+      testID="computer-preview"
+      pan={{ x, y }}
+      onPanEnd={({ cancelled, value, velocity }) => {
+        const before = layout();
+        const left = Math.max(0, Math.min(before.dx, before.left + (value?.x ?? 0)));
+        const top = Math.max(0, Math.min(before.dy, before.top + (value?.y ?? 0)));
+        if (!cancelled) {
+          corner.set({
+            right: before.dx ? left >= before.dx / 2 : corner().right,
+            bottom: before.dy ? top >= before.dy / 2 : corner().bottom,
+          });
+        }
+        if (reduceMotion()) {
+          x.set(0);
+          y.set(0);
+        } else {
+          x.set(left - layout().left);
+          y.set(top - layout().top);
+          void x.spring(0, { velocity: velocity.x });
+          void y.spring(0, { velocity: velocity.y });
+        }
       }}
-      onLayout={props.viewport.changed()}
-      style={{ marginTop: 6, alignItems: 'flex-start' }}
+      style={{
+        position: 'absolute',
+        left: layout().left,
+        top: layout().top,
+        width: layout().width,
+        height: layout().height,
+        translate: [layout().tx, layout().ty],
+        borderRadius: spacing.controlRadius,
+        backgroundColor: token('surface-elevated'),
+        borderWidth: spacing.hairline,
+        borderColor: token('separator'),
+        overflow: 'hidden',
+      }}
     >
-      <If when={state() === 'waiting' && placeholder()}>
-        <Text style={{ ...type.footnote, color: token('muted-foreground') }}>{tr('Loading…')}</Text>
+      <Each of={live() ? [live()!] : []} key={(item) => targetKey(item.target)}>
+        {(item) => {
+          const { stage, target } = item();
+          const source = {
+            rootId,
+            generation,
+            sessionId,
+            bindingId: stage.bindingId!,
+            targetId: target.id,
+            revision: target.revision,
+          };
+          return (
+            <Viewer
+              source={source}
+              large={large()}
+              resize={() => large.update((v) => !v)}
+              finish={finish}
+            />
+          );
+        }}
+      </Each>
+      <If when={!live()}>
+        <View style={{ flex: 1, justifyContent: 'center', paddingLeft: 10, paddingRight: 44 }}>
+          <If
+            when={state() === 'waiting'}
+            else={
+              <Text style={{ ...type.footnote, color: token('foreground') }}>
+                {state() === 'ended' ? tr('Computer preview ended') : tr('Unavailable')}
+              </Text>
+            }
+          >
+            <Loading />
+          </If>
+        </View>
       </If>
-      <If when={state() === 'ended' || state() === 'unavailable'}>
-        <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
-          {state() === 'ended'
-            ? tr('Computer preview ended')
-            : tr('Computer preview') + ' · ' + tr('Unavailable')}
-        </Text>
-      </If>
-      <If when={source()}>
-        {(frame) => <Viewer source={frame()} placeholder={placeholder()} onUnavailable={finish} />}
-      </If>
+      <View style={{ position: 'absolute', right: 0, top: 0 }}>
+        <If
+          when={live()}
+          else={
+            <Button accessibilityLabel={tr('Close')} onPress={props.close} style={control}>
+              <Icon name="close" size={18} color={token('foreground')} />
+            </Button>
+          }
+        >
+          <MenuButton
+            accessibilityLabel={tr('Computer preview') + ' · ' + tr('More')}
+            items={menu()}
+            onSelect={({ id }) => select(id)}
+            style={control}
+          >
+            <View
+              style={{
+                width: 28,
+                height: 28,
+                alignItems: 'center',
+                justifyContent: 'center',
+                backgroundColor: token('surface-elevated'),
+                borderRadius: 14,
+                borderWidth: spacing.hairline,
+                borderColor: token('separator'),
+              }}
+            >
+              <Icon
+                name={live()?.mode === 'pinned' ? 'pin' : 'more'}
+                size={16}
+                color={token('foreground')}
+              />
+            </View>
+          </MenuButton>
+        </If>
+      </View>
     </View>
   );
 }
 
-function Viewer(props: { source: Source; placeholder: boolean; onUnavailable(): void }) {
-  const state = signal<'loading' | 'small' | 'large'>('loading');
-  const large = () => state() === 'large';
+const control = {
+  width: spacing.rowMinHeight,
+  height: spacing.rowMinHeight,
+  alignItems: 'center',
+  justifyContent: 'center',
+} as const;
+
+function Loading() {
+  const show = signal(false);
+  const timer = setTimeout(() => show.set(true), 150);
+  cleanup(() => clearTimeout(timer));
+  return (
+    <If when={show()}>
+      <Text style={{ ...type.footnote, color: token('muted-foreground') }}>{tr('Loading…')}</Text>
+    </If>
+  );
+}
+
+function Viewer(props: { source: Source; large: boolean; resize(): void; finish(): void }) {
+  const ready = signal(false);
+  let current = true;
+  cleanup(() => {
+    current = false;
+  });
   return (
     <Button
       accessibilityLabel={
-        tr('Computer preview') + ' · ' + (large() ? tr('Show less') : tr('Show more'))
+        tr('Computer preview') + ' · ' + (props.large ? tr('Show less') : tr('Show more'))
       }
-      disabled={state() === 'loading'}
-      onPress={() => state.set(large() ? 'small' : 'large')}
-      style={{
-        width: large() ? '100%' : 180,
-        maxWidth: '100%',
-        height: large() ? Math.min(360, windowSize().height * 0.4) : 112,
-        borderRadius: spacing.controlRadius,
-        overflow: 'hidden',
-        backgroundColor: token('inline-card'),
-        alignItems: 'center',
-        justifyContent: 'center',
-      }}
+      disabled={!ready()}
+      onPress={props.resize}
+      style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}
     >
       <LiveFrame
         source={props.source}
@@ -247,11 +334,15 @@ function Viewer(props: { source: Source; placeholder: boolean; onUnavailable(): 
           right: 0,
           pointerEvents: 'none',
         }}
-        onReady={() => state.set('small')}
-        onUnavailable={props.onUnavailable}
+        onReady={() => {
+          if (current) ready.set(true);
+        }}
+        onUnavailable={() => {
+          if (current) props.finish();
+        }}
       />
-      <If when={state() === 'loading' && props.placeholder}>
-        <Text style={{ ...type.footnote, color: token('foreground') }}>{tr('Loading…')}</Text>
+      <If when={!ready()}>
+        <Loading />
       </If>
     </Button>
   );

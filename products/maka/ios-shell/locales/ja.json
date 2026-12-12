@@ -702,6 +702,8 @@
   "“{title}” on {computer} will be permanently deleted.": "{computer} 上の「{title}」を完全に削除します。",
   "Computer preview": "コンピュータのプレビュー",
   "Computer preview ended": "コンピュータのプレビューが終了しました",
+  "Follow agent": "エージェントをフォロー",
+  "Hide computer preview": "コンピュータのプレビューを非表示",
   "Preview {name}": "{name}をプレビュー",
   "Adjust sheet height": "シートの高さを調整",
   "Add attachments": "添付ファイルを追加",

@@ -702,6 +702,8 @@
   "“{title}” on {computer} will be permanently deleted.": "«{title}» на {computer} будет удалён безвозвратно.",
   "Computer preview": "Предпросмотр компьютера",
   "Computer preview ended": "Предпросмотр компьютера завершён",
+  "Follow agent": "Следовать за агентом",
+  "Hide computer preview": "Скрыть предпросмотр компьютера",
   "Preview {name}": "Просмотреть {name}",
   "Adjust sheet height": "Изменить высоту панели",
   "Add attachments": "Добавить вложения",

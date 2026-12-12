@@ -24,7 +24,9 @@ import {
   fontScale,
   keyboardFrame,
   keymap,
+  lifecycle,
   List,
+  network,
   platform,
   reduceMotion,
   safeAreaInsets,
@@ -83,6 +85,7 @@ import {
   removeDraftQuote,
   setDraft,
   type DraftQuote,
+  type RunTarget,
   type SideAnchor,
   type HistoryRow,
   type HistoryFence,
@@ -139,7 +142,7 @@ import {
 import { ChatDetails } from './ChatDetails';
 import { UserMessageBody } from './UserMessageBody';
 import { PredictionRow } from './PredictionRow';
-import { ComputerPreview, createPreviewViewport, type PreviewScope } from './ComputerPreview';
+import { ComputerPreview } from './ComputerPreview';
 import { ThinkingSlider } from './ThinkingSlider';
 import { navigationTriggers } from '../../../../../../plugins/agent/conversations/navigationTriggers';
 import {
@@ -364,7 +367,6 @@ type ActivityRead = {
 function CollapsibleActivity(props: {
   activity: readonly ActivityEntry[];
   live?: boolean;
-  preview?: PreviewScope | null;
   history?: {
     summary?: ActivitySummary;
     expanded: boolean;
@@ -375,8 +377,18 @@ function CollapsibleActivity(props: {
   renderBody?: (entry: Accessor<ActivityBody>) => JSX.Element;
 }) {
   const localExpanded = signal(false);
-  const expanded = () => props.history?.expanded ?? localExpanded();
-  const preview = () => (expanded() ? props.preview : null);
+  const canExpand = () => !!props.history || props.activity.length > 0;
+  const expanded = () => canExpand() && (props.history?.expanded ?? localExpanded());
+  const toggle = () => {
+    hapticSelection();
+    if (props.history) props.history.onToggle();
+    else localExpanded.update((value) => !value);
+  };
+  if (props.live) {
+    effect(() => {
+      if (!canExpand()) localExpanded.set(false);
+    });
+  }
   const summary = computed(() =>
     props.history ? props.history.summary : summarizeActivity(props.activity),
   );
@@ -406,17 +418,13 @@ function CollapsibleActivity(props: {
     <If when={props.live || summary()}>
       <View style={{ marginBottom: 8 }}>
         <View
-          role="button"
+          role={canExpand() ? 'button' : undefined}
           accessibilityLabel={summaryText()}
-          onPress={() => {
-            hapticSelection();
-            if (props.history) props.history.onToggle();
-            else localExpanded.update((value) => !value);
-          }}
-          class="active:opacity-70"
+          accessibilityState={canExpand() ? { expanded: expanded() } : undefined}
+          onPress={canExpand() ? toggle : undefined}
+          class={canExpand() ? 'active:opacity-70' : undefined}
           style={{
             alignSelf: 'flex-start',
-            marginRight: preview() ? spacing.rowMinHeight : 0,
             minHeight: 32,
             paddingHorizontal: 10,
             paddingVertical: 5,
@@ -439,17 +447,16 @@ function CollapsibleActivity(props: {
             <ThinkingMark size={14} />
             <ShimmerText text={summaryText()} style={type.footnote} surface="inline-card" />
           </If>
-          <Icon
-            name={expanded() ? 'chevronDown' : 'chevronRight'}
-            color={token('tertiary-foreground')}
-            size={13}
-          />
+          <If when={canExpand()}>
+            <Icon
+              name={expanded() ? 'chevronDown' : 'chevronRight'}
+              color={token('tertiary-foreground')}
+              size={13}
+            />
+          </If>
         </View>
 
-        <If when={preview()}>
-          {(scope) => <ComputerPreview run={scope().run} viewport={scope().viewport} />}
-        </If>
-        <If when={expanded() && (props.history || props.activity.length > 0)}>
+        <If when={expanded()}>
           <View
             style={{
               marginTop: 6,
@@ -1409,8 +1416,12 @@ export function ChatScreen(
   };
 
   const detailsOpen = signal(false);
+  const computer = signal<RunTarget | null>(null);
+  const closeComputer = () => computer.set(null);
   const previewRun = () =>
     !pending &&
+    lifecycle() === 'active' &&
+    network().online &&
     composerAvailable() &&
     !attachmentPreview.state() &&
     !detailsOpen() &&
@@ -1422,6 +1433,22 @@ export function ChatScreen(
     activeHostInfo(rootId)?.endpoints.includes('computer')
       ? ctrl.runTarget()
       : null;
+  effect(() => {
+    const open = computer();
+    if (!open) return;
+    const current = previewRun();
+    if (current?.runId !== open.runId || current.generation !== open.generation) closeComputer();
+  });
+  const computerAction = () => {
+    const run = previewRun();
+    if (!run) return null;
+    const hide = computer() !== null;
+    return {
+      id: (hide ? 'hide:' : 'preview:') + JSON.stringify(run),
+      label: hide ? tr('Hide computer preview') : tr('Computer preview'),
+      icon: 'laptopcomputer',
+    };
+  };
   const openDetails = () => {
     if (!props.active() || ctrl.isRoom()) return;
     closeThinking();
@@ -1799,8 +1826,10 @@ export function ChatScreen(
     (): MenuButtonItem[] => {
       const count = ctrl.queuedMessages().length;
       const actions = runActions();
+      const previewAction = computerAction();
       return [
         { id: 'files', label: tr('Files & Changes'), icon: 'folder' },
+        ...(previewAction ? [previewAction] : []),
         ...(familyAvailable()
           ? [
               {
@@ -1864,6 +1893,9 @@ export function ChatScreen(
     switch (id) {
       case 'files':
         return openFiles();
+      case computerAction()?.id:
+        computer.set(computer() ? null : previewRun());
+        return;
       case 'family':
         if (familyAvailable()) familyOpen.set(true);
         return;
@@ -2030,14 +2062,6 @@ export function ChatScreen(
       const measured = composerLayout();
       if (measured?.compact === compact()) return measured.height;
       return compact() ? composerMinHeight() + bottomGap() : 92;
-    };
-    const viewport = createPreviewViewport(transcriptRef, () => ({
-      top: insets().top,
-      bottom: composerHeight() + bottomInset(),
-    }));
-    const previewScope = () => {
-      const run = previewRun();
-      return run && { run, viewport };
     };
     // List keeps a gap even before its empty footer slot. Reuse that space on short pages.
     const tailGap = () =>
@@ -2418,10 +2442,7 @@ export function ChatScreen(
 
     return (
       <View
-        onLayout={({ bounds }) => {
-          pageHeight.set(bounds.size.height);
-          viewport.changed()?.();
-        }}
+        onLayout={({ bounds }) => pageHeight.set(bounds.size.height)}
         style={{ flex: 1, backgroundColor: token('canvas') }}
       >
         <List
@@ -2444,7 +2465,6 @@ export function ChatScreen(
             if (offset.y <= 1 && !transcriptCanScroll) loadEarlierFromDrag();
           }}
           onScroll={({ offset, delta, size, contentSize }) => {
-            viewport.changed()?.();
             transcriptCanScroll = contentSize.height - size.height > 1;
             const nearEnd = contentSize.height - offset.y - size.height <= 64;
             atBottom.set(nearEnd);
@@ -2515,7 +2535,7 @@ export function ChatScreen(
             </View>
           }
           footer={
-            <View onLayout={viewport.changed()} style={{ gap: 16 }}>
+            <View style={{ gap: 16 }}>
               <Each of={ctrl.optimisticSends()} key={(send) => send.id}>
                 {(send) => {
                   const expanded = signal(false);
@@ -2556,7 +2576,7 @@ export function ChatScreen(
               {/* Live Streaming Preview */}
               <If when={hasLivePreview()}>
                 <View style={{ width: '100%', gap: 4 }}>
-                  <CollapsibleActivity activity={liveActivity()} live preview={previewScope()} />
+                  <CollapsibleActivity activity={liveActivity()} live />
                   <If when={ctrl.livePreview().body.trim().length > 0}>
                     <TextView
                       markdown={ctrl.livePreview().body}
@@ -2625,6 +2645,23 @@ export function ChatScreen(
           )}
         </List>
 
+        <If when={computer()}>
+          {(run) => (
+            <View
+              style={{
+                position: 'absolute',
+                top: insets().top + contextGap * 2 + (showContext() ? contextHeight() : 0),
+                bottom: composerHeight() + 8,
+                marginBottom: keyboardHeight() > 0 ? 'env(keyboard-inset-height)' : insets().bottom,
+                left: left(),
+                right: right(),
+                pointerEvents: 'box-none',
+              }}
+            >
+              <ComputerPreview run={run()} close={closeComputer} />
+            </View>
+          )}
+        </If>
         <If when={showContext()}>
           <View
             style={{

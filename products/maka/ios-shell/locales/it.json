@@ -702,6 +702,8 @@
   "“{title}” on {computer} will be permanently deleted.": "“{title}” su {computer} verrà eliminata definitivamente.",
   "Computer preview": "Anteprima del computer",
   "Computer preview ended": "Anteprima del computer terminata",
+  "Follow agent": "Segui agente",
+  "Hide computer preview": "Nascondi anteprima del computer",
   "Preview {name}": "Mostra anteprima di {name}",
   "Adjust sheet height": "Regola l’altezza del pannello",
   "Add attachments": "Aggiungi allegati",

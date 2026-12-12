@@ -702,6 +702,8 @@
   "“{title}” on {computer} will be permanently deleted.": "“{title}” on {computer} will be permanently deleted.",
   "Computer preview": "Computer preview",
   "Computer preview ended": "Computer preview ended",
+  "Follow agent": "Follow agent",
+  "Hide computer preview": "Hide computer preview",
   "Preview {name}": "Preview {name}",
   "Adjust sheet height": "Adjust sheet height",
   "Add attachments": "Add attachments",
