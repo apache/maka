@@ -158,9 +158,7 @@ async fn authorize_codex(
     };
     let row = &material.connection;
     if row.provider.package_id != maka_providers::codex::ID {
-        return Err(CloudInspectError::Fallback(
-            "connection is not a Codex OAuth provider".into(),
-        ));
+        return Err(CloudInspectError::NotApplicable);
     }
     let snapshot = owner
         .catalog
@@ -199,8 +197,10 @@ async fn authorize_codex(
                 .map_err(|_| {
                     CloudInspectError::Fallback("Codex OAuth refresh unavailable".into())
                 })?;
-            let resolved = binding
-                .resolve_native(
+            let resolved = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(CloudInspectError::Cancelled),
+                res = binding.resolve_native(
                     row.provider.clone(),
                     definition.clone(),
                     ProviderContext {
@@ -208,15 +208,8 @@ async fn authorize_codex(
                         cancellation: cancellation.clone(),
                         interaction: None,
                     },
-                )
-                .await
-                .map_err(|_| {
-                    if cancellation.is_cancelled() {
-                        CloudInspectError::Cancelled
-                    } else {
-                        CloudInspectError::Fallback("Codex OAuth token refresh failed".into())
-                    }
-                })?;
+                ) => res.map_err(|_| CloudInspectError::Fallback("Codex OAuth token refresh failed".into()))?,
+            };
             let retry = OAuthRetry {
                 binding,
                 rejected_basis: resolved.basis().clone(),
@@ -235,16 +228,13 @@ async fn authorize_codex(
         }
     };
 
-    let credentials = definition
-        .authorize(connection, credential, session_id.to_owned())
-        .await
-        .map_err(|e| {
-            if cancellation.is_cancelled() {
-                CloudInspectError::Cancelled
-            } else {
-                CloudInspectError::Fallback(format!("Codex authorization failed: {e}"))
-            }
-        })?;
+    let credentials = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Err(CloudInspectError::Cancelled),
+        res = definition.authorize(connection, credential, session_id.to_owned()) => {
+            res.map_err(|e| CloudInspectError::Fallback(format!("Codex authorization failed: {e}")))?
+        }
+    };
     let headers = extract_headers(credentials)?;
     let account_scope = headers
         .get("chatgpt-account-id")
@@ -313,9 +303,10 @@ pub(super) async fn inspect(
                 .executor
                 .transport(&retry.network)
                 .map_err(|e| CloudInspectError::Fallback(e.to_string()))?;
-            let refreshed = retry
-                .binding
-                .force_refresh_native(
+            let refreshed = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(CloudInspectError::Cancelled),
+                res = retry.binding.force_refresh_native(
                     retry.rejected_basis,
                     retry.provider,
                     retry.definition.clone(),
@@ -324,24 +315,17 @@ pub(super) async fn inspect(
                         cancellation: cancellation.clone(),
                         interaction: None,
                     },
-                )
-                .await
-                .map_err(|_| {
-                    if cancellation.is_cancelled() {
-                        CloudInspectError::Cancelled
-                    } else {
-                        CloudInspectError::Fallback("Codex OAuth force refresh failed".into())
-                    }
-                })?;
-            let credentials = retry
-                .definition
-                .authorize(
+                ) => res.map_err(|_| CloudInspectError::Fallback("Codex OAuth force refresh failed".into()))?,
+            };
+            let credentials = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(CloudInspectError::Cancelled),
+                res = retry.definition.authorize(
                     retry.connection,
                     Some(refreshed.credential().clone()),
                     session_id.to_owned(),
-                )
-                .await
-                .map_err(|e| CloudInspectError::Fallback(format!("Codex re-auth failed: {e}")))?;
+                ) => res.map_err(|e| CloudInspectError::Fallback(format!("Codex re-auth failed: {e}")))?,
+            };
             auth.headers = extract_headers(credentials)?;
             inspect_with_client(
                 &auth.client,

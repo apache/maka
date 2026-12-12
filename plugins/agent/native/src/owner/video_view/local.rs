@@ -22,6 +22,7 @@ use super::{
     VideoViewRequest,
 };
 use maka_agent_facts::tools::ToolError;
+use maka_process::{ProcessOutcome, Termination};
 use maka_sandbox::{
     Network, Sandbox,
     filesystem::{Access, Policy, Rule},
@@ -29,7 +30,6 @@ use maka_sandbox::{
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 const MAX_FRAMES_PER_PAGE: usize = 12;
@@ -38,6 +38,8 @@ const MAX_AUDIO_WINDOW_SECS: f64 = 60.0;
 const AUDIO_SAMPLE_RATE_HZ: u32 = 24_000;
 const LOCAL_CURSOR_PREFIX: &str = "local:v1:";
 const TIME_EPSILON_SECS: f64 = 1e-6;
+const DECODER_TIMEOUT_MS: u64 = 120_000;
+const DECODER_STDOUT_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct LocalExecContext {
@@ -82,6 +84,25 @@ fn parse_fraction(raw: &str) -> Option<f64> {
     }
     let val: f64 = trimmed.parse().ok()?;
     (val > 0.0 && val.is_finite()).then_some(val)
+}
+
+fn wav_data_byte_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        pos += 8;
+        let available = bytes.len().saturating_sub(pos);
+        if id == b"data" {
+            return Some(size.min(available));
+        }
+        let step = size.checked_add(size & 1)?;
+        pos = pos.checked_add(step)?;
+    }
+    None
 }
 
 pub(super) fn is_local_cursor(raw: &str) -> bool {
@@ -174,16 +195,19 @@ fn build_decoder_sandbox(
         }
     }
 
-    // Allow dynamically linked libraries shipped alongside a non-standard ffmpeg prefix (e.g. Homebrew/Nix/mise).
-    if let Some(bin_dir) = executable.parent() {
-        let prefix = bin_dir
-            .file_name()
-            .is_some_and(|n| n == "bin")
-            .then(|| bin_dir.parent())
-            .flatten()
-            .unwrap_or(bin_dir);
-        if prefix.parent().is_some() {
-            read_roots.insert(prefix.to_path_buf());
+    // Hazard: never grant the parent of a bin directory wholesale (e.g. ~/bin/ffmpeg would expose HOME);
+    // grant only the executable itself plus sibling lib/lib64 directories when they exist.
+    if let Some(bin_dir) = executable.parent()
+        && bin_dir.file_name().is_some_and(|n| n == "bin")
+        && let Some(prefix) = bin_dir.parent()
+    {
+        for lib_name in ["lib", "lib64"] {
+            let candidate = prefix.join(lib_name);
+            if candidate.is_dir()
+                && let Ok(canonical) = maka_sandbox::canonical_policy_path(&candidate)
+            {
+                read_roots.insert(canonical);
+            }
         }
     }
 
@@ -206,6 +230,7 @@ fn build_decoder_sandbox(
             rules.push(Rule::exact(anc, Access::Read));
         }
     }
+    rules.push(Rule::exact(executable.to_path_buf(), Access::Read));
     rules.push(Rule::exact(canonical_input.to_path_buf(), Access::Read));
     rules.push(Rule::subtree(
         canonical_work_dir.to_path_buf(),
@@ -224,8 +249,8 @@ fn build_decoder_sandbox(
 
 struct CapturedOutput {
     success: bool,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+    stdout: String,
+    stderr: String,
 }
 
 async fn run_sandboxed_tool(
@@ -260,52 +285,30 @@ async fn run_sandboxed_tool(
         .sandbox(&sandbox)
         .map_err(|e| ToolError::Failed(format!("Failed to configure {binary} sandbox: {e}")))?;
 
-    let spawned = maka_process::pipe::spawn(cmd).await?;
-    let maka_process::pipe::Spawned {
-        mut child,
-        stdin,
-        mut stdout,
-        mut stderr,
-    } = spawned;
-    drop(stdin);
+    let captured = cmd
+        .run_with_input(
+            Vec::new(),
+            DECODER_STDOUT_LIMIT_BYTES,
+            DECODER_TIMEOUT_MS,
+            cancellation.clone(),
+        )
+        .await?;
 
-    let read_out = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        stdout.read_to_end(&mut buf).await.map(|_| buf)
-    });
-    let read_err = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        stderr.read_to_end(&mut buf).await.map(|_| buf)
-    });
-
-    let status = tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => {
-            let _ = child.terminate().await;
-            let _ = child.wait().await;
-            read_out.abort();
-            read_err.abort();
-            return Err(ToolError::Failed("VideoView cancelled".into()));
-        }
-        status = child.wait() => {
-            status.map_err(|e| ToolError::Failed(format!("{binary} execution failed: {e}")))?
-        }
-    };
-
-    let stdout_bytes = read_out
-        .await
-        .map_err(|e| ToolError::Failed(format!("{binary} stdout read failed: {e}")))?
-        .map_err(|e| ToolError::Failed(format!("{binary} stdout read failed: {e}")))?;
-    let stderr_bytes = read_err
-        .await
-        .map_err(|e| ToolError::Failed(format!("{binary} stderr read failed: {e}")))?
-        .map_err(|e| ToolError::Failed(format!("{binary} stderr read failed: {e}")))?;
-
-    Ok(CapturedOutput {
-        success: status.success(),
-        stdout: stdout_bytes,
-        stderr: stderr_bytes,
-    })
+    match captured.outcome {
+        ProcessOutcome::Exited(status) => Ok(CapturedOutput {
+            success: status.success(),
+            stdout: captured.stdout,
+            stderr: captured.stderr,
+        }),
+        ProcessOutcome::Interrupted {
+            reason: Termination::Cancelled,
+            ..
+        } => Err(ToolError::Failed("VideoView cancelled".into())),
+        ProcessOutcome::Interrupted {
+            reason: Termination::Timeout,
+            ..
+        } => Err(ToolError::Failed(format!("{binary} timed out"))),
+    }
 }
 
 async fn probe_metadata(
@@ -335,13 +338,12 @@ async fn probe_metadata(
     )
     .await?;
     if !out.success {
-        let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(ToolError::Failed(format!(
             "ffprobe failed to inspect video: {}",
-            stderr.trim()
+            out.stderr.trim()
         )));
     }
-    let parsed: FfprobeOutput = serde_json::from_slice(&out.stdout)
+    let parsed: FfprobeOutput = serde_json::from_str(&out.stdout)
         .map_err(|err| ToolError::Failed(format!("Failed to parse ffprobe metadata: {err}")))?;
 
     let video_stream = parsed
@@ -515,10 +517,9 @@ pub(super) async fn inspect(
         )
         .await?;
         if !out.success {
-            let stderr = String::from_utf8_lossy(&out.stderr);
             return Err(ToolError::Failed(format!(
                 "ffmpeg failed to extract video frames: {}",
-                stderr.trim()
+                out.stderr.trim()
             )));
         }
 
@@ -553,6 +554,7 @@ pub(super) async fn inspect(
         }
     }
 
+    let mut extracted_audio_secs = 0.0f64;
     let (audio, audio_status) = if !req.want_audio {
         (
             None,
@@ -599,16 +601,17 @@ pub(super) async fn inspect(
         )
         .await?;
         if !out.success {
-            let stderr = String::from_utf8_lossy(&out.stderr);
             return Err(ToolError::Failed(format!(
                 "ffmpeg failed to extract video audio: {}",
-                stderr.trim()
+                out.stderr.trim()
             )));
         }
         let wav_bytes = tokio::fs::read(&wav_path)
             .await
             .map_err(|err| ToolError::Failed(format!("Failed to read extracted audio: {err}")))?;
-        let sample_count = wav_bytes.len().saturating_sub(44) / 2;
+        let data_bytes = wav_data_byte_len(&wav_bytes).unwrap_or(0);
+        let sample_count = data_bytes / 2;
+        extracted_audio_secs = (sample_count as f64) / f64::from(AUDIO_SAMPLE_RATE_HZ);
         if sample_count == 0 {
             (None, "no_audio_in_window".into())
         } else {
@@ -627,10 +630,7 @@ pub(super) async fn inspect(
 
     let has_more = match req_end {
         Some(end) => {
-            if req.want_frames && page_end >= end - TIME_EPSILON_SECS {
-                false
-            } else if page_end + TIME_EPSILON_SECS < end {
-                // Only paginate further if unknown-duration didn't already hit EOF (for known duration, end <= duration).
+            if page_end + TIME_EPSILON_SECS < end {
                 if known_duration.is_some() {
                     true
                 } else {
@@ -641,15 +641,12 @@ pub(super) async fn inspect(
             }
         }
         None => {
-            let frames_full = req.want_frames && frames.len() >= MAX_FRAMES_PER_PAGE;
-            let audio_full = req.want_audio
-                && meta.has_audio
-                && audio.as_ref().is_some_and(|clip| {
-                    let secs = (clip.bytes.len().saturating_sub(44) as f64)
-                        / (2.0 * f64::from(AUDIO_SAMPLE_RATE_HZ));
-                    secs >= page_duration - 0.1
-                });
-            frames_full || audio_full
+            let expected_frames =
+                ((page_duration * effective_fps).floor() as usize).clamp(1, MAX_FRAMES_PER_PAGE);
+            let frames_reached_window = req.want_frames && frames.len() >= expected_frames;
+            let audio_reached_window =
+                req.want_audio && meta.has_audio && extracted_audio_secs >= page_duration - 0.1;
+            frames_reached_window || audio_reached_window
         }
     };
     let next_cursor = has_more.then(|| encode_cursor(page_end));
