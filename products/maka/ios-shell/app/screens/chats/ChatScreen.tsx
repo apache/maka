@@ -25,7 +25,6 @@ import {
   keyboardFrame,
   keymap,
   List,
-  openUrl,
   platform,
   reduceMotion,
   safeAreaInsets,
@@ -105,6 +104,7 @@ import {
   hostConnectionProgress,
   hostStatusKind,
   isHostConnected,
+  openChatLink,
   savedHosts,
   showToast,
 } from '../../state/hostPool';
@@ -552,6 +552,7 @@ function UserBubble(props: { children?: JSX.Element }) {
 }
 
 function RoomTranscriptItem(props: {
+  rootId: string;
   message: AgentRoomMessage;
   onPreview: OnAttachmentPreview;
   expanded: boolean;
@@ -596,7 +597,7 @@ function RoomTranscriptItem(props: {
                     lineHeight: 24,
                   },
                 }}
-                onLinkPress={({ url }) => void openUrl(url)}
+                onLinkPress={({ url }) => openChatLink(url, props.rootId)}
               />
             }
           >
@@ -1488,6 +1489,7 @@ export function ChatScreen(
   const AssistantBody = (props: { row: HistoryRow; projected: boolean }) => (
     <View style={{ gap: 2 }}>
       <MessageBody
+        rootId={rootId}
         row={props.row}
         limitReached={quoteLimitReached()}
         onQuote={quoteMessage}
@@ -1617,6 +1619,7 @@ export function ChatScreen(
                 onToggle={() => toggleUserMessage(props.turn.key)}
               >
                 <MessageBody
+                  rootId={rootId}
                   row={row()}
                   limitReached={quoteLimitReached()}
                   onQuote={quoteMessage}
@@ -2317,7 +2320,7 @@ export function ChatScreen(
                       styles={{
                         paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
                       }}
-                      onLinkPress={({ url }) => void openUrl(url)}
+                      onLinkPress={({ url }) => openChatLink(url, rootId)}
                     />
                   </If>
                 </View>
@@ -2364,6 +2367,7 @@ export function ChatScreen(
                   }
                 >
                   <RoomTranscriptItem
+                    rootId={rootId}
                     message={(row() as RoomTranscriptRow).message}
                     onPreview={openRemotePreview}
                     expanded={expandedUserMessages().has(row().key)}
