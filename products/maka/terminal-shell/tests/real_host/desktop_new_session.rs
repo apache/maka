@@ -4482,7 +4482,7 @@ async fn desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom()
 /// Native cases run on the process main thread, required by AppKit.
 pub(crate) const CASES: &[&str] = &[
     "desktop_external_agent_satisfies_new_session_connection_prompt",
-    "desktop_room_mentions_wrap_without_leaving_the_editor",
+    "desktop_room_mention_keys_preserve_editor_focus",
     "desktop_room_reply_wakes_an_agent_without_mixing_drafts",
     "desktop_settings_page_shell_preserves_state_and_overlays",
     "desktop_remembers_folders_without_restoring_unsent_drafts",
@@ -4523,8 +4523,8 @@ pub(crate) fn run(name: &str) {
         "desktop_external_agent_satisfies_new_session_connection_prompt" => {
             runtime.block_on(desktop_external_agent_satisfies_new_session_connection_prompt())
         }
-        "desktop_room_mentions_wrap_without_leaving_the_editor" => {
-            runtime.block_on(rooms::desktop_room_mentions_wrap_without_leaving_the_editor())
+        "desktop_room_mention_keys_preserve_editor_focus" => {
+            runtime.block_on(rooms::desktop_room_mention_keys_preserve_editor_focus())
         }
         "desktop_room_reply_wakes_an_agent_without_mixing_drafts" => {
             runtime.block_on(rooms::desktop_room_reply_wakes_an_agent_without_mixing_drafts())

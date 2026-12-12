@@ -59,7 +59,7 @@ async fn focus_room(desktop: &Desktop) {
         .await;
 }
 
-pub(super) async fn desktop_room_mentions_wrap_without_leaving_the_editor() {
+pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
     let fixture = Fixture::open().await;
     let client = fixture.client().await;
     let mut candidates = Vec::new();
@@ -110,7 +110,11 @@ pub(super) async fn desktop_room_mentions_wrap_without_leaving_the_editor() {
     desktop.target_after(Some(editor)).await;
     desktop.key("escape", false);
 
-    for (keys, expected) in [(["up", "up"], 1), (["up", "down"], 0)] {
+    for (keys, expected) in [
+        (&["up"][..], 0),
+        (&["down"][..], 1),
+        (&["down", "down", "down"][..], 2),
+    ] {
         let editor = desktop
             .until("focus did not return to the room editor", || {
                 desktop
@@ -149,11 +153,32 @@ pub(super) async fn desktop_room_mentions_wrap_without_leaving_the_editor() {
         let mention = format!("[@{title}](maka://session/{id}) ");
         desktop
             .wait(
-                "the wrapped selection did not reach the room draft",
+                "the keyboard-selected mention did not reach the room draft",
                 super::super::support::wait_draft(&desktop.client, room_id, &mention),
             )
             .await;
     }
+    let message = "Send after leaving mention search";
+    desktop.type_text(message).await;
+    let button = desktop.control("Mention a session").await;
+    let editor = desktop.platform.text_input_target().unwrap();
+    desktop.press_at(button.center());
+    desktop.target_after(Some(editor)).await;
+    desktop.replace_text("Focus").await;
+    desktop.control(candidates[0].0).await;
+    desktop.press_at(point(button.center().x, button.top() - px(32.)));
+    desktop
+        .until("clicking back did not focus the room editor", || {
+            desktop
+                .platform
+                .text_input_target()
+                .filter(|target| target.node() == editor_node)
+        })
+        .await;
+    desktop.key("enter", false);
+    let post = room_messages(&desktop, room_id, 1).await.remove(0);
+    assert_eq!(post["content"]["text"], message);
+
     desktop.close().await;
     fixture.finish().await;
 }

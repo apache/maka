@@ -801,7 +801,7 @@ export function RoomComposer(props: {
   const moveChoice = (delta: -1 | 1) => {
     const list = visibleChoices();
     if (list.length === 0) return;
-    const next = (choice() + delta + list.length) % list.length;
+    const next = Math.max(0, Math.min(choice() + delta, list.length - 1));
     choice.set(next);
     const target = list[next];
     if (!target || !pickerScroll || pickerViewportHeight <= 0) return;
@@ -1510,6 +1510,7 @@ export function RoomComposer(props: {
             onPaste={(event) => paste.paste(pasteOwner, event)}
             onFileDrop={(event) => paste.drop(pasteOwner, event)}
             onFocus={() => {
+              if (choosing()) dismissPicker();
               editorFocused.set(true);
               paste.focus(pasteOwner);
             }}
