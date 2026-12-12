@@ -983,6 +983,7 @@ export function ToolCard(props: {
                 !searchFields().length &&
                 !writeFields().length &&
                 !readFields().length &&
+                !videoViewFields().length &&
                 !references().length &&
                 images().length === 0
               }

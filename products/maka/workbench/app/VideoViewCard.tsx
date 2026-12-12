@@ -26,7 +26,8 @@ import { immutableAsset } from './immutableAsset';
 import { tr } from './locale';
 import { delayed } from './delayed';
 import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
-import { record } from './toolCards';
+import { activityFailure } from './toolActivityPresentation';
+import { formatVideoTimecode, parseVideoView } from './toolNativeActivity';
 import { toolImageRead, type ToolImageRef } from './ToolImage';
 import {
   createToolSource,
@@ -45,119 +46,8 @@ import {
   textTooltip,
 } from './ui';
 
-type ParsedVideoView = {
-  target: string | null;
-  fullPath: string | null;
-  duration: number | null;
-  window: [number, number] | null;
-  width: number | null;
-  height: number | null;
-  frameCount: number | null;
-  frameTimestamps: number[];
-  audioStatus: string | null;
-  hasMore: boolean;
-  backend: string | null;
-};
-
 const FRAME_BOX = { width: 112, height: 64 } as const;
 const MIN_BAR_FRACTION = 0.03;
-
-function formatTimecode(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
-  const totalTenths = Math.round(seconds * 10);
-  const tenths = totalTenths % 10;
-  const totalSeconds = Math.floor(totalTenths / 10);
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const secs = totalSeconds % 60;
-  const base =
-    hours > 0
-      ? `${hours}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
-      : `${minutes}:${String(secs).padStart(2, '0')}`;
-  return tenths > 0 ? `${base}.${tenths}` : base;
-}
-
-function basename(raw: string): string {
-  const trimmed = raw.trim();
-  const slash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
-  return slash >= 0 && slash < trimmed.length - 1 ? trimmed.slice(slash + 1) : trimmed;
-}
-
-export function unwrapVideoViewResult(value: unknown): Record<string, unknown> | null {
-  const direct = record(value);
-  if (direct) return direct;
-  if (!Array.isArray(value)) return null;
-  for (const item of value) {
-    const part = record(item);
-    if (part?.kind === 'text' && typeof part.text === 'string') {
-      try {
-        const parsed = record(JSON.parse(part.text));
-        if (parsed) return parsed;
-      } catch {}
-    }
-  }
-  return null;
-}
-
-function parseVideoView(argsValue: unknown, resultValue: unknown): ParsedVideoView {
-  const args = record(argsValue);
-  const res = unwrapVideoViewResult(resultValue);
-  const fullPath = typeof args?.path === 'string' && args.path.trim() ? args.path.trim() : null;
-  const fileName =
-    typeof res?.file_name === 'string' && res.file_name.trim() ? res.file_name.trim() : null;
-  const target = fileName ?? (fullPath ? basename(fullPath) : null);
-
-  const duration =
-    typeof res?.duration_seconds === 'number' &&
-    Number.isFinite(res.duration_seconds) &&
-    res.duration_seconds > 0
-      ? res.duration_seconds
-      : null;
-
-  const rawWin = Array.isArray(res?.window_seconds) ? res.window_seconds : null;
-  const window: [number, number] | null =
-    rawWin &&
-    rawWin.length === 2 &&
-    typeof rawWin[0] === 'number' &&
-    typeof rawWin[1] === 'number' &&
-    Number.isFinite(rawWin[0]) &&
-    Number.isFinite(rawWin[1])
-      ? [rawWin[0], rawWin[1]]
-      : null;
-
-  const width =
-    typeof res?.width === 'number' && Number.isFinite(res.width) && res.width > 0
-      ? res.width
-      : null;
-  const height =
-    typeof res?.height === 'number' && Number.isFinite(res.height) && res.height > 0
-      ? res.height
-      : null;
-  const frameCount =
-    typeof res?.frame_count === 'number' && Number.isFinite(res.frame_count)
-      ? res.frame_count
-      : null;
-  const frameTimestamps = Array.isArray(res?.frame_timestamps)
-    ? res.frame_timestamps.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
-    : [];
-  const audioStatus = typeof res?.audio_status === 'string' ? res.audio_status : null;
-  const hasMore = typeof res?.next_cursor === 'string' && res.next_cursor.length > 0;
-  const backend = typeof res?.backend === 'string' ? res.backend : null;
-
-  return {
-    target,
-    fullPath,
-    duration,
-    window,
-    width,
-    height,
-    frameCount,
-    frameTimestamps,
-    audioStatus,
-    hasMore,
-    backend,
-  };
-}
 
 export function VideoViewCard(props: {
   args: ToolSourceRef;
@@ -169,15 +59,31 @@ export function VideoViewCard(props: {
   isError: boolean;
 }) {
   const host = useHost();
-  const args = createToolSource(host, props.args, props.sessionId, props.through);
-  const output =
-    props.output && createToolSource(host, props.output, props.sessionId, props.through);
+  const through = props.through;
+  const args = createToolSource(host, props.args, props.sessionId, through);
+  const output = props.output && createToolSource(host, props.output, props.sessionId, through);
   const parsed = computed(() => parseVideoView(args.json(), output?.json()));
   const loadError = () => args.error() || output?.error();
   const showLoading = delayed(
     () => !loadError() && (!args.complete() || (output !== null && !output.complete())),
     LOADING_DELAY_MS,
   );
+  const failureMessage = () => {
+    if (!props.isError) return null;
+    if (output && !output.complete()) return null;
+    if (output) {
+      const payload = output.format() === 'json' ? output.json() : output.content();
+      const failure = activityFailure(payload);
+      if (failure?.kind === 'failure') return failure.message;
+    }
+    return tr('Video inspection failed');
+  };
+  const hasUnexpectedOutput = () =>
+    !props.isError &&
+    output !== null &&
+    output.complete() &&
+    !output.error() &&
+    !parsed().hasResult;
 
   let alive = true;
   cleanup(() => {
@@ -187,10 +93,10 @@ export function VideoViewCard(props: {
   const resolvedFrames = computed(() => {
     const info = parsed();
     return props.images().map((ref, index) => {
-      const read = toolImageRead(props.sessionId, props.through, ref);
+      const read = toolImageRead(props.sessionId, through, ref);
       const uri = host.assetUri(immutableAsset('tool-image', read));
       const ts = info.frameTimestamps[index];
-      const timeLabel = ts !== undefined ? formatTimecode(ts) : `#${index + 1}`;
+      const timeLabel = ts !== undefined ? formatVideoTimecode(ts, true) : `#${index + 1}`;
       const viewerTitle =
         ts !== undefined
           ? info.target
@@ -237,9 +143,10 @@ export function VideoViewCard(props: {
   const specSummary = () => {
     const info = parsed();
     const dims = info.width && info.height ? `${info.width}×${info.height}` : null;
+    const durationOnly = !info.window && info.duration ? formatVideoTimecode(info.duration) : null;
     const count = info.frameCount ?? props.images().length;
-    const frames = count > 0 ? tr('{count} frames', { count: String(count) }) : null;
-    return [dims, frames].filter(Boolean).join(' · ');
+    const frames = count > 0 ? tr('{count} frames', { count }) : null;
+    return [dims, durationOnly, frames].filter(Boolean).join(' · ');
   };
 
   return (
@@ -283,7 +190,14 @@ export function VideoViewCard(props: {
                   </Text>
                 </If>
                 <If when={specSummary() !== ''}>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>{specSummary()}</Text>
+                  <Text
+                    style={[
+                      { ...captionTextStyle, color: C.muted, flexShrink: 0 },
+                      { numberOfLines: 1 },
+                    ]}
+                  >
+                    {specSummary()}
+                  </Text>
                 </If>
               </View>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
@@ -368,7 +282,7 @@ export function VideoViewCard(props: {
                     color: C.secondary,
                   }}
                 >
-                  {`${formatTimecode(parsed().window![0])} – ${formatTimecode(parsed().window![1])}${
+                  {`${formatVideoTimecode(parsed().window![0])} – ${formatVideoTimecode(parsed().window![1])}${
                     parsed().hasMore ? ' →' : ''
                   }`}
                 </Text>
@@ -381,7 +295,7 @@ export function VideoViewCard(props: {
                       color: C.muted,
                     }}
                   >
-                    {formatTimecode(parsed().duration!)}
+                    {formatVideoTimecode(parsed().duration!)}
                   </Text>
                 </If>
               </View>
@@ -401,8 +315,7 @@ export function VideoViewCard(props: {
                 {(frame) => (
                   <View style={{ width: FRAME_BOX.width, gap: 4, alignItems: 'center' }}>
                     <ImageThumbnail
-                      compact
-                      hoverPreview
+                      mini
                       box={FRAME_BOX}
                       source={{ kind: 'tool-image', read: frame().read }}
                       uri={frame().uri}
@@ -430,24 +343,27 @@ export function VideoViewCard(props: {
             </View>
           </If>
 
-          <If when={loadError() || props.isError}>
-            <If
-              when={output && props.isError}
-              else={
-                <Text style={{ ...secondaryTextStyle, color: C.danger }}>
-                  {loadError() || tr('Video inspection failed')}
-                </Text>
-              }
-            >
-              <OriginalToolSource source={output!} label={tr('Original result')} tone="output" />
-            </If>
+          <If when={loadError()}>
+            <Text style={[{ ...secondaryTextStyle, color: C.danger }, { userSelect: 'text' }]}>
+              {loadError()!}
+            </Text>
+          </If>
+
+          <If when={!loadError() && failureMessage()}>
+            <Text style={[{ ...secondaryTextStyle, color: C.danger }, { userSelect: 'text' }]}>
+              {failureMessage()!}
+            </Text>
+          </If>
+
+          <If when={hasUnexpectedOutput()}>
+            <OriginalToolSource source={output!} label={tr('Original result')} tone="output" />
           </If>
 
           <If when={showLoading()}>
             <LoadingIndicator label={tr('Reading details…')} color={C.muted} />
           </If>
 
-          <If when={viewing()}>
+          <If when={viewing() !== null && gallery().length > 0}>
             <ImageViewer
               images={gallery}
               start={viewing()!.start}
@@ -462,7 +378,7 @@ export function VideoViewCard(props: {
       }
     >
       <OriginalToolSource source={args} label={tr('Original arguments')} />
-      <If when={output}>
+      <If when={output !== null}>
         <ToolFieldDivider />
         <OriginalToolSource source={output!} label={tr('Original result')} tone="output" />
       </If>

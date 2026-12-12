@@ -4523,7 +4523,7 @@
   "Inspect video": "Inspect video",
   "Frames": "Frames",
   "Audio": "Audio",
-  "{count} frames": "{count} frames",
+  "{count} frames": "{count, plural, one {# frame} other {# frames}}",
   "Video inspection failed": "Video inspection failed",
   "Local decoder": "Local decoder"
 }

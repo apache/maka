@@ -320,11 +320,27 @@ function botResult(value: unknown): ToolSection[] | null {
   ];
 }
 
-function formatVideoTimecode(seconds: number): string {
+export type ParsedVideoView = {
+  target: string | null;
+  fullPath: string | null;
+  duration: number | null;
+  window: [number, number] | null;
+  width: number | null;
+  height: number | null;
+  frameCount: number | null;
+  frameTimestamps: number[];
+  audioStatus: string | null;
+  hasMore: boolean;
+  backend: string | null;
+  hasResult: boolean;
+};
+
+export function formatVideoTimecode(seconds: number, precise = false): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
-  const totalTenths = Math.round(seconds * 10);
-  const tenths = totalTenths % 10;
-  const totalSeconds = Math.floor(totalTenths / 10);
+  const scale = precise ? 1000 : 10;
+  const totalTicks = Math.round(seconds * scale);
+  const frac = totalTicks % scale;
+  const totalSeconds = Math.floor(totalTicks / scale);
   const hours = Math.floor(totalSeconds / 3600);
   const minutes = Math.floor((totalSeconds % 3600) / 60);
   const secs = totalSeconds % 60;
@@ -332,7 +348,91 @@ function formatVideoTimecode(seconds: number): string {
     hours > 0
       ? `${hours}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
       : `${minutes}:${String(secs).padStart(2, '0')}`;
-  return tenths > 0 ? `${base}.${tenths}` : base;
+  if (frac === 0) return base;
+  const fracStr = precise ? String(frac).padStart(3, '0').replace(/0+$/, '') : String(frac);
+  return `${base}.${fracStr}`;
+}
+
+function videoBasename(raw: string): string {
+  const trimmed = raw.trim();
+  const slash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  return slash >= 0 && slash < trimmed.length - 1 ? trimmed.slice(slash + 1) : trimmed;
+}
+
+export function unwrapVideoViewResult(value: unknown): Record<string, unknown> | null {
+  const direct = record(value);
+  if (direct) return direct;
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const first = record(value[0]);
+  if (first?.kind !== 'text' || typeof first.text !== 'string') return null;
+  const trimmed = first.text.trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    return record(JSON.parse(trimmed)) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseVideoView(argsValue: unknown, resultValue: unknown): ParsedVideoView {
+  const args = record(argsValue);
+  const res = unwrapVideoViewResult(resultValue);
+  const fullPath = typeof args?.path === 'string' && args.path.trim() ? args.path.trim() : null;
+  const fileName =
+    typeof res?.file_name === 'string' && res.file_name.trim() ? res.file_name.trim() : null;
+  const target = fileName ?? (fullPath ? videoBasename(fullPath) : null);
+
+  const duration =
+    typeof res?.duration_seconds === 'number' &&
+    Number.isFinite(res.duration_seconds) &&
+    res.duration_seconds > 0
+      ? res.duration_seconds
+      : null;
+
+  const rawWin = Array.isArray(res?.window_seconds) ? res.window_seconds : null;
+  const window: [number, number] | null =
+    rawWin &&
+    rawWin.length === 2 &&
+    typeof rawWin[0] === 'number' &&
+    typeof rawWin[1] === 'number' &&
+    Number.isFinite(rawWin[0]) &&
+    Number.isFinite(rawWin[1])
+      ? [rawWin[0], rawWin[1]]
+      : null;
+
+  const width =
+    typeof res?.width === 'number' && Number.isFinite(res.width) && res.width > 0
+      ? res.width
+      : null;
+  const height =
+    typeof res?.height === 'number' && Number.isFinite(res.height) && res.height > 0
+      ? res.height
+      : null;
+  const frameCount =
+    typeof res?.frame_count === 'number' && Number.isFinite(res.frame_count)
+      ? res.frame_count
+      : null;
+  const frameTimestamps = Array.isArray(res?.frame_timestamps)
+    ? res.frame_timestamps.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+    : [];
+  const audioStatus = typeof res?.audio_status === 'string' ? res.audio_status : null;
+  const hasMore = typeof res?.next_cursor === 'string' && res.next_cursor.length > 0;
+  const backend = typeof res?.backend === 'string' ? res.backend : null;
+
+  return {
+    target,
+    fullPath,
+    duration,
+    window,
+    width,
+    height,
+    frameCount,
+    frameTimestamps,
+    audioStatus,
+    hasMore,
+    backend,
+    hasResult: res !== null,
+  };
 }
 
 export const nativeToolPresentations: Record<string, ActivityPresentation> = {
@@ -342,8 +442,9 @@ export const nativeToolPresentations: Record<string, ActivityPresentation> = {
     arguments: (value) => {
       const input = record(value);
       if (!input) return null;
-      const start = typeof input.start === 'number' ? input.start : null;
-      const end = typeof input.end === 'number' ? input.end : null;
+      const start =
+        typeof input.start === 'number' && Number.isFinite(input.start) ? input.start : null;
+      const end = typeof input.end === 'number' && Number.isFinite(input.end) ? input.end : null;
       const windowText =
         start !== null || end !== null
           ? `${formatVideoTimecode(start ?? 0)} – ${end !== null ? formatVideoTimecode(end) : '…'}`
@@ -351,44 +452,27 @@ export const nativeToolPresentations: Record<string, ActivityPresentation> = {
       return [...section(tr('Video'), input.path), ...section(tr('Window'), windowText)];
     },
     result: (value) => {
-      const result = (() => {
-        const direct = record(value);
-        if (direct) return direct;
-        if (!Array.isArray(value)) return null;
-        for (const item of value) {
-          const part = record(item);
-          if (part?.kind === 'text' && typeof part.text === 'string') {
-            try {
-              const parsed = record(JSON.parse(part.text));
-              if (parsed) return parsed;
-            } catch {}
-          }
-        }
-        return null;
-      })();
-      if (!result) return null;
-      const windowArr = Array.isArray(result.window_seconds) ? result.window_seconds : null;
-      const windowText =
-        windowArr && typeof windowArr[0] === 'number' && typeof windowArr[1] === 'number'
-          ? `${formatVideoTimecode(windowArr[0])} – ${formatVideoTimecode(windowArr[1])}${
-              typeof result.duration_seconds === 'number' && result.duration_seconds > 0
-                ? ` / ${formatVideoTimecode(result.duration_seconds)}`
-                : ''
-            }`
+      const info = parseVideoView(null, value);
+      if (!info.hasResult) return null;
+      const windowText = info.window
+        ? `${formatVideoTimecode(info.window[0])} – ${formatVideoTimecode(info.window[1])}${
+            info.duration ? ` / ${formatVideoTimecode(info.duration)}` : ''
+          }${info.hasMore ? ' →' : ''}`
+        : null;
+      const dims = info.width && info.height ? `${info.width}×${info.height}` : null;
+      const frames =
+        info.frameCount !== null && info.frameCount > 0
+          ? tr('{count} frames', { count: info.frameCount })
           : null;
-      const dims =
-        typeof result.width === 'number' &&
-        typeof result.height === 'number' &&
-        result.width > 0 &&
-        result.height > 0
-          ? `${result.width}×${result.height}`
-          : null;
-      const frameCount =
-        typeof result.frame_count === 'number'
-          ? tr('{count} frames', { count: String(result.frame_count) })
-          : null;
-      const summary = [dims, frameCount].filter(Boolean).join(' · ');
-      return [...section(tr('Window'), windowText), ...section(tr('Frames'), summary || null)];
+      const durationOnly =
+        !info.window && info.duration ? formatVideoTimecode(info.duration) : null;
+      const audio = info.audioStatus === 'present' ? tr('Audio') : null;
+      const summary = [dims, durationOnly, frames, audio].filter(Boolean).join(' · ');
+      const sections = [
+        ...section(tr('Window'), windowText),
+        ...section(frames ? tr('Frames') : tr('Video'), summary || null),
+      ];
+      return sections.length > 0 ? sections : null;
     },
   },
   'maka.agent.Builtin@1/GenerateImage': {

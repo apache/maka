@@ -4523,7 +4523,7 @@
   "Inspect video": "Examiner la vidéo",
   "Frames": "Images",
   "Audio": "Audio",
-  "{count} frames": "{count} images",
+  "{count} frames": "{count, plural, one {# image} other {# images}}",
   "Video inspection failed": "Échec de l’analyse vidéo",
   "Local decoder": "Décodeur local"
 }

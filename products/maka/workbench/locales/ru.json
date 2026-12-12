@@ -4523,7 +4523,7 @@
   "Inspect video": "Просмотреть видео",
   "Frames": "Кадры",
   "Audio": "Аудио",
-  "{count} frames": "{count} кадр.",
+  "{count} frames": "{count, plural, one {# кадр} few {# кадра} many {# кадров} other {# кадров}}",
   "Video inspection failed": "Не удалось просмотреть видео",
   "Local decoder": "Локальный декодер"
 }

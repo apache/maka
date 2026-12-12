@@ -4523,7 +4523,7 @@
   "Inspect video": "查看视频",
   "Frames": "帧",
   "Audio": "音频",
-  "{count} frames": "{count} 帧",
+  "{count} frames": "{count, plural, other {# 帧}}",
   "Video inspection failed": "视频查看失败",
   "Local decoder": "本地解码"
 }

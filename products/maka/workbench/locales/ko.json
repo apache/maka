@@ -4523,7 +4523,7 @@
   "Inspect video": "동영상 확인",
   "Frames": "프레임",
   "Audio": "오디오",
-  "{count} frames": "{count}프레임",
+  "{count} frames": "{count, plural, other {#프레임}}",
   "Video inspection failed": "동영상 확인 실패",
   "Local decoder": "로컬 디코더"
 }

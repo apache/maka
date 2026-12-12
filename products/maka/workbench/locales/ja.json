@@ -4523,7 +4523,7 @@
   "Inspect video": "動画を確認",
   "Frames": "フレーム",
   "Audio": "音声",
-  "{count} frames": "{count} フレーム",
+  "{count} frames": "{count, plural, other {# フレーム}}",
   "Video inspection failed": "動画の確認に失敗しました",
   "Local decoder": "ローカルデコード"
 }

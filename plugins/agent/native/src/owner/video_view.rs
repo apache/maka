@@ -484,6 +484,10 @@ fn build_tool_success(file_name: &str, output: VideoViewOutput) -> ToolSuccess {
         "backend": output.backend,
     });
 
+    if output.frames.is_empty() && output.audio.is_none() {
+        return meta.into();
+    }
+
     let mut parts = Vec::with_capacity(1 + output.frames.len() * 2 + 2);
     parts.push(ToolContent::Text(meta.to_string()));
     for frame in output.frames {
@@ -1091,5 +1095,44 @@ mod tests {
         assert_eq!(out2.frames.len(), 1);
         assert_eq!(uploads.load(std::sync::atomic::Ordering::SeqCst), 2);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn build_tool_success_keeps_metadata_only_result_as_json_projection() {
+        let output = VideoViewOutput {
+            metadata: VideoMetadata {
+                duration_seconds: Some(12.5),
+                width: 1920,
+                height: 1080,
+                source_fps: Some(30.0),
+                has_audio: false,
+            },
+            window_seconds: None,
+            frames: Vec::new(),
+            audio: None,
+            audio_status: "not_requested".to_string(),
+            next_cursor: None,
+            backend: "local_ffmpeg",
+        };
+        let execution = maka_agent_facts::durable::ExecutionIdentity {
+            session_id: "sess_1".into(),
+            turn_id: "turn_1".into(),
+            run_id: maka_agent_facts::durable::RunId::new(),
+        };
+        let normalized = build_tool_success("silent.mp4", output)
+            .into_durable(
+                "tu_meta_only",
+                std::time::SystemTime::UNIX_EPOCH,
+                &execution,
+            )
+            .unwrap();
+        match normalized.projection {
+            maka_agent_facts::tool_output::DurableToolProjection::Json { value } => {
+                assert_eq!(value["file_name"], "silent.mp4");
+                assert_eq!(value["duration_seconds"], 12.5);
+                assert_eq!(value["frame_count"], 0);
+            }
+            other => panic!("expected Json projection for metadata-only result, got {other:?}"),
+        }
     }
 }
