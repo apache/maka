@@ -60,6 +60,7 @@
   "wire": {
     "tool_notification": "[ツール {id} からの通知]",
     "media_kind_audio": "音声",
+    "media_kind_video": "動画",
     "media_kind_image": "画像",
     "media_from_tool": "ツール {name}（{id}）からの{kind}：",
     "media_supplied_below": "{kind}は以下に提供されています。",

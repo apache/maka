@@ -49,6 +49,8 @@ fn request(base_url: &str) -> ModelRequest {
             network: Default::default(),
             body_overlay: None,
             request_compression: Default::default(),
+            input_modalities: Default::default(),
+            media_transport: Default::default(),
         },
         prompt: vec![maka_model::prompt::Message::user("hello")].into(),
         tools: vec![],

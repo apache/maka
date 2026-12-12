@@ -28,6 +28,7 @@ mod dictation;
 mod file_search;
 mod files;
 mod links;
+mod media_viewer;
 mod message_export;
 mod mutation;
 pub(crate) mod note_assets;
@@ -190,6 +191,7 @@ struct Owner {
     permission_windows:
         StdMutex<Option<tokio::sync::mpsc::UnboundedSender<SystemPermissionWindow>>>,
     pdf_viewer_url: tokio::sync::OnceCell<String>,
+    media_viewer: tokio::sync::OnceCell<Arc<media_viewer::MediaServer>>,
 }
 struct Scope {
     owner: Arc<Owner>,
@@ -360,6 +362,7 @@ impl Bindings {
                 initial_wsl_distro: StdMutex::new(None),
                 permission_windows: Default::default(),
                 pdf_viewer_url: tokio::sync::OnceCell::new(),
+                media_viewer: tokio::sync::OnceCell::new(),
             }),
         }
     }
@@ -2341,6 +2344,57 @@ impl ApplicationHost {
                 .cloned()
         })
         .await
+    }
+
+    /// Open a token-gated loopback Range media stream for an authorized file or attachment.
+    pub async fn open_media_viewer(
+        this: Instance<Self>,
+        request: JsonValue,
+    ) -> Result<JsonValue, String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        let req: media_viewer::MediaRequest = serde_json::from_value(request.into())
+            .map_err(|err| format!("Invalid media viewer request: {err}"))?;
+        let desktop = owner
+            .desktop_owner
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or_else(|| owner.clone());
+        execute(owner.clone(), async move {
+            let server = desktop
+                .media_viewer
+                .get_or_try_init(|| async {
+                    let (server, listener) = media_viewer::MediaServer::bind().await?;
+                    let cancel = desktop.stopping.clone();
+                    desktop
+                        .spawn(server.clone().serve(listener, cancel))
+                        .map_err(|_| "Workbench host is shutting down.".to_owned())?;
+                    Ok::<_, String>(server)
+                })
+                .await?
+                .clone();
+            let (token, url) = server.open(owner.client().clone(), req).await?;
+            Ok(JsonValue::from(serde_json::json!({
+                "token": token,
+                "url": url,
+            })))
+        })
+        .await
+    }
+
+    /// Revoke an active media viewer token and abort any in-flight Range stream.
+    pub async fn close_media_viewer(this: Instance<Self>, token: String) -> Result<(), String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        let desktop = owner
+            .desktop_owner
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or(owner);
+        if let Some(server) = desktop.media_viewer.get() {
+            server.close(&token);
+        }
+        Ok(())
     }
 
     /// Export a compiled Note HTML document to .html or .pdf via the native Save dialog.

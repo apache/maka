@@ -85,12 +85,14 @@ async fn parts(
             })?;
             let outputs: Vec<CellOutput> = serde_json::from_slice(&bytes)
                 .map_err(|_| ToolError::Failed("Computer output invalid".into()))?;
-            if outputs
-                .iter()
-                .any(|output| matches!(output, CellOutput::Image { .. }))
-            {
+            if outputs.iter().any(|output| {
+                matches!(
+                    output,
+                    CellOutput::Image { .. } | CellOutput::Audio { .. } | CellOutput::Video { .. }
+                )
+            }) {
                 return Err(ToolError::Failed(
-                    "Computer output contains an unowned image reference".into(),
+                    "Computer output contains an unowned media reference".into(),
                 ));
             }
             let mut parts: Vec<_> = outputs
@@ -98,7 +100,9 @@ async fn parts(
                 .map(|output| match output {
                     CellOutput::Text { text } => ToolContent::Text(text),
                     CellOutput::Media { content, detail } => ToolContent::Media { content, detail },
-                    CellOutput::Image { .. } => unreachable!("stored images rejected below"),
+                    CellOutput::Image { .. }
+                    | CellOutput::Audio { .. }
+                    | CellOutput::Video { .. } => unreachable!("stored media refs rejected above"),
                 })
                 .collect();
             parts.push(ToolContent::Text(format!(

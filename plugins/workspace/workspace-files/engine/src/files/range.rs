@@ -190,7 +190,7 @@ fn read_range_and_mime<F: Read + Seek>(
         let Some(header) = read_exact_bounded(file, sniff_len, cancel)? else {
             return Ok(None);
         };
-        let mime_type = sniff_range_mime(&header).to_owned();
+        let mime_type = probe_range_mime(file, total_bytes, &header, cancel)?.to_owned();
         return Ok(Some((Vec::new(), mime_type)));
     }
     let to_read = (total_bytes - offset).min(limit as u64) as usize;
@@ -198,13 +198,13 @@ fn read_range_and_mime<F: Read + Seek>(
         let Some(data) = read_exact_bounded(file, to_read, cancel)? else {
             return Ok(None);
         };
-        let mime_type = sniff_range_mime(&data[..sniff_len]).to_owned();
+        let mime_type = probe_head_mime(file, total_bytes, &data, cancel)?.to_owned();
         return Ok(Some((data, mime_type)));
     }
     let Some(header) = read_exact_bounded(file, sniff_len, cancel)? else {
         return Ok(None);
     };
-    let mime_type = sniff_range_mime(&header).to_owned();
+    let mime_type = probe_range_mime(file, total_bytes, &header, cancel)?.to_owned();
     let end = offset.saturating_add(to_read as u64);
     if end <= sniff_len as u64 {
         let start = offset as usize;
@@ -217,8 +217,37 @@ fn read_range_and_mime<F: Read + Seek>(
     Ok(Some((data, mime_type)))
 }
 
-fn sniff_range_mime(header: &[u8]) -> &'static str {
-    maka_agent_facts::attachment::sniff_mime(header).unwrap_or(DEFAULT_BINARY_MIME)
+fn probe_range_mime<F: Read + Seek>(
+    file: &mut F,
+    total_bytes: u64,
+    header: &[u8],
+    cancel: &AtomicBool,
+) -> io::Result<&'static str> {
+    if (header.len() >= 12 && &header[4..8] == b"ftyp")
+        || header.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])
+    {
+        return probe_head_mime(file, total_bytes, header, cancel);
+    }
+    Ok(maka_agent_facts::attachment::sniff_mime(header).unwrap_or(DEFAULT_BINARY_MIME))
+}
+
+fn probe_head_mime<F: Read + Seek>(
+    file: &mut F,
+    total_bytes: u64,
+    head: &[u8],
+    cancel: &AtomicBool,
+) -> io::Result<&'static str> {
+    let probed = maka_agent_facts::attachment::probe_media_mime(total_bytes, |off, len| {
+        if off == 0 && len <= head.len() {
+            return Ok(head[..len].to_vec());
+        }
+        let max_len = usize::try_from(total_bytes.saturating_sub(off))
+            .unwrap_or(len)
+            .min(len);
+        file.seek(SeekFrom::Start(off))?;
+        Ok(read_exact_bounded(file, max_len, cancel)?.unwrap_or_default())
+    })?;
+    Ok(probed.unwrap_or(DEFAULT_BINARY_MIME))
 }
 #[cfg(test)]
 mod tests {
@@ -752,5 +781,39 @@ mod tests {
                 file_kind: FileKind::Other,
             }
         );
+    }
+
+    #[test]
+    fn webm_audio_only_preserves_mime_across_offsets_when_tracks_past_1kib() {
+        let temp = tempfile::tempdir().unwrap();
+        let (workspace, dir) = open_test_dir(&temp);
+        let cancel = AtomicBool::new(false);
+
+        let mut webm = vec![0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x82, 0x84];
+        webm.extend_from_slice(b"webm");
+        webm.resize(1500, 0x00);
+        // Tracks (0x16 0x54 0xAE 0x6B), VINT size 0x88, TrackEntry (0xAE 0x86), TrackType Audio (0x83 0x81 0x02).
+        webm.extend_from_slice(&[
+            0x16, 0x54, 0xAE, 0x6B, 0x88, 0xAE, 0x86, 0x83, 0x81, 0x02, 0, 0, 0,
+        ]);
+        webm.resize(3000, 0xAB);
+
+        fs::write(workspace.join("voice.webm"), &webm).unwrap();
+        let wp = WorkspacePath::from_path(Path::new("voice.webm")).unwrap();
+
+        let FileRangeCapture::Ready(at_zero) = dir
+            .read_permitted_file_range(&wp, 0, 256, None, None, &cancel)
+            .unwrap()
+        else {
+            panic!("expected Ready at offset 0");
+        };
+        let FileRangeCapture::Ready(past_1k) = dir
+            .read_permitted_file_range(&wp, 1600, 256, Some(&at_zero.version), None, &cancel)
+            .unwrap()
+        else {
+            panic!("expected Ready at offset 1600");
+        };
+        assert_eq!(at_zero.mime_type, "audio/webm");
+        assert_eq!(past_1k.mime_type, "audio/webm");
     }
 }

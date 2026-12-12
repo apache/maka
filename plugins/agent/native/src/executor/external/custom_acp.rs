@@ -1480,9 +1480,17 @@ async fn run_v2(
         .and_then(|s| s.mcp.as_ref())
         .is_some_and(|mcp| mcp.http.is_some());
     let supports_system_prompt = session_caps.is_some_and(|s| s.system_prompt.is_some());
-    let supports_images = session_caps
-        .and_then(|s| s.prompt.as_ref())
-        .is_some_and(|p| p.image.is_some());
+    let prompt_caps = PromptMediaCaps {
+        image: session_caps
+            .and_then(|s| s.prompt.as_ref())
+            .is_some_and(|p| p.image.is_some()),
+        audio: session_caps
+            .and_then(|s| s.prompt.as_ref())
+            .is_some_and(|p| p.audio.is_some()),
+        embedded_context: session_caps
+            .and_then(|s| s.prompt.as_ref())
+            .is_some_and(|p| p.embedded_context.is_some()),
+    };
 
     let mcp_servers = if supports_http_mcp {
         vec![acp_v2::McpServer::Http(
@@ -1567,8 +1575,13 @@ async fn run_v2(
         message = format!("{}\n\n{message}", update.text);
     }
 
-    let blocks =
-        build_v2_prompt_blocks(message, request["images"].as_array(), supports_images).await?;
+    let blocks = build_v2_prompt_blocks(
+        message,
+        request["images"].as_array(),
+        request["files"].as_array(),
+        prompt_caps,
+    )
+    .await?;
 
     let active_model = current_v2_model(&config_options).or_else(|| {
         request["model"]
@@ -1593,7 +1606,7 @@ async fn run_v2(
         connection,
         &session_id,
         blocks,
-        supports_images,
+        prompt_caps,
         &mut projection,
         output.as_ref(),
         steering,
@@ -1722,7 +1735,7 @@ async fn drive_v2_turn<S: V2SteerSource>(
     connection: &mut Connection,
     session_id: &str,
     initial_blocks: Vec<acp_v2::ContentBlock>,
-    supports_images: bool,
+    prompt_caps: PromptMediaCaps,
     projection: &mut V2TurnProjection,
     output: &dyn OutputSink,
     steering: &mut S,
@@ -1854,7 +1867,8 @@ async fn drive_v2_turn<S: V2SteerSource>(
                     let blocks = build_v2_prompt_blocks(
                         text,
                         input["images"].as_array(),
-                        supports_images,
+                        input["files"].as_array(),
+                        prompt_caps,
                     )
                     .await?;
                     let req = acp_v2::PromptRequest::new(session_id.to_owned(), blocks)
@@ -2516,29 +2530,141 @@ fn append_image_file_references(
     Ok(message)
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct PromptMediaCaps {
+    image: bool,
+    audio: bool,
+    embedded_context: bool,
+}
+
+fn read_file_entry(file: &Value) -> Result<attachments::MaterializedFile, Error> {
+    let name = file
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::Invalid("attached file missing name".into()))?;
+    let mime_type = file
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::Invalid("attached file missing mimeType".into()))?;
+    let path = file
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::Invalid("attached file missing path".into()))?;
+    let bytes = file
+        .get("bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(u64::MAX);
+    Ok(attachments::MaterializedFile {
+        name: name.to_owned(),
+        mime_type: mime_type.to_owned(),
+        bytes,
+        path: path.to_owned(),
+    })
+}
+
+async fn read_and_encode_base64(path: &str, label: &str) -> Result<String, Error> {
+    let bytes = tokio::fs::read(Path::new(path)).await.map_err(|error| {
+        Error::Provider(format!("Failed to read attached {label} {path}: {error}"))
+    })?;
+    tokio::task::spawn_blocking(move || base64::engine::general_purpose::STANDARD.encode(bytes))
+        .await
+        .map_err(|error| Error::Provider(format!("Failed to encode attached {label}: {error}")))
+}
+
 async fn build_v2_prompt_blocks(
-    message: String,
+    mut message: String,
     images: Option<&Vec<Value>>,
-    supports_images: bool,
+    files: Option<&Vec<Value>>,
+    caps: PromptMediaCaps,
 ) -> Result<Vec<acp_v2::ContentBlock>, Error> {
-    if !supports_images {
-        let text = append_image_file_references(message, images)?;
-        return Ok(vec![acp_v2::ContentBlock::from(text)]);
-    }
-    let mut blocks = vec![acp_v2::ContentBlock::from(message)];
-    if let Some(images) = images {
+    let mut media_blocks = Vec::new();
+    let mut fallback_files = Vec::new();
+    let mut remaining_frame_bytes =
+        attachments::MAX_ACP_INLINE_FRAME_BYTES.saturating_sub(message.len() as u64);
+    if !caps.image {
+        message = append_image_file_references(message, images)?;
+    } else if let Some(images) = images {
         for image in images {
             let (path, media_type) = read_image_entry(image)?;
-            let bytes = tokio::fs::read(Path::new(path)).await.map_err(|error| {
-                Error::Provider(format!("Failed to read attached image {path}: {error}"))
-            })?;
-            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-            blocks.push(acp_v2::ContentBlock::Image(acp_v2::ImageContent::new(
-                encoded,
-                media_type.to_owned(),
-            )));
+            let meta = tokio::fs::metadata(Path::new(path))
+                .await
+                .map_err(|error| {
+                    Error::Provider(format!("Failed to stat attached image {path}: {error}"))
+                })?;
+            let frame_cost = attachments::inline_media_frame_cost(meta.len());
+            if frame_cost <= remaining_frame_bytes {
+                remaining_frame_bytes = remaining_frame_bytes.saturating_sub(frame_cost);
+                let encoded = read_and_encode_base64(path, "image").await?;
+                media_blocks.push(acp_v2::ContentBlock::Image(acp_v2::ImageContent::new(
+                    encoded,
+                    media_type.to_owned(),
+                )));
+            } else {
+                fallback_files.push(attachments::MaterializedFile {
+                    name: Path::new(path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("image")
+                        .to_owned(),
+                    mime_type: media_type.to_owned(),
+                    bytes: meta.len(),
+                    path: path.to_owned(),
+                });
+            }
         }
     }
+    for entry in files.into_iter().flatten() {
+        let file = read_file_entry(entry)?;
+        let frame_cost = attachments::inline_media_frame_cost(file.bytes);
+        let within_budget = frame_cost <= remaining_frame_bytes;
+        if file.mime_type.starts_with("audio/")
+            && within_budget
+            && (caps.audio || caps.embedded_context)
+        {
+            remaining_frame_bytes = remaining_frame_bytes.saturating_sub(frame_cost);
+            let encoded = read_and_encode_base64(&file.path, "audio").await?;
+            if caps.audio {
+                media_blocks.push(acp_v2::ContentBlock::Audio(acp_v2::AudioContent::new(
+                    encoded,
+                    file.mime_type,
+                )));
+            } else {
+                let uri = reqwest::Url::from_file_path(&file.path)
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|()| format!("file://{}", file.path));
+                media_blocks.push(acp_v2::ContentBlock::Resource(
+                    acp_v2::EmbeddedResource::new(
+                        acp_v2::EmbeddedResourceResource::BlobResourceContents(
+                            acp_v2::BlobResourceContents::new(encoded, uri)
+                                .mime_type(file.mime_type),
+                        ),
+                    ),
+                ));
+            }
+        } else if (file.mime_type.starts_with("video/") || file.mime_type == "application/pdf")
+            && within_budget
+            && caps.embedded_context
+        {
+            remaining_frame_bytes = remaining_frame_bytes.saturating_sub(frame_cost);
+            let encoded = read_and_encode_base64(&file.path, "media").await?;
+            let uri = reqwest::Url::from_file_path(&file.path)
+                .map(|u| u.to_string())
+                .unwrap_or_else(|()| format!("file://{}", file.path));
+            media_blocks.push(acp_v2::ContentBlock::Resource(
+                acp_v2::EmbeddedResource::new(
+                    acp_v2::EmbeddedResourceResource::BlobResourceContents(
+                        acp_v2::BlobResourceContents::new(encoded, uri).mime_type(file.mime_type),
+                    ),
+                ),
+            ));
+        } else {
+            fallback_files.push(file);
+        }
+    }
+    attachments::append_file_summary(&mut message, &fallback_files);
+    let mut blocks = Vec::with_capacity(1 + media_blocks.len());
+    blocks.push(acp_v2::ContentBlock::from(message));
+    blocks.extend(media_blocks);
     Ok(blocks)
 }
 
@@ -2560,7 +2686,11 @@ async fn run_v1(
 ) -> Result<Outcome, Error> {
     let supports_http_mcp = init.agent_capabilities.mcp_capabilities.http;
     let supports_load = init.agent_capabilities.load_session;
-    let supports_images = init.agent_capabilities.prompt_capabilities.image;
+    let prompt_caps = PromptMediaCaps {
+        image: init.agent_capabilities.prompt_capabilities.image,
+        audio: init.agent_capabilities.prompt_capabilities.audio,
+        embedded_context: init.agent_capabilities.prompt_capabilities.embedded_context,
+    };
 
     let mcp_servers = if supports_http_mcp {
         vec![acp_v1::McpServer::Http(
@@ -2642,8 +2772,13 @@ async fn run_v1(
         message = format!("{}\n\n{message}", update.text);
     }
 
-    let blocks =
-        build_v1_prompt_blocks(message, request["images"].as_array(), supports_images).await?;
+    let blocks = build_v1_prompt_blocks(
+        message,
+        request["images"].as_array(),
+        request["files"].as_array(),
+        prompt_caps,
+    )
+    .await?;
 
     journal
         .bind_task_record(NativeTask::CustomAcp {
@@ -3085,28 +3220,99 @@ async fn configure_v1_options(
 }
 
 async fn build_v1_prompt_blocks(
-    message: String,
+    mut message: String,
     images: Option<&Vec<Value>>,
-    supports_images: bool,
+    files: Option<&Vec<Value>>,
+    caps: PromptMediaCaps,
 ) -> Result<Vec<acp_v1::ContentBlock>, Error> {
-    if !supports_images {
-        let text = append_image_file_references(message, images)?;
-        return Ok(vec![acp_v1::ContentBlock::from(text)]);
-    }
-    let mut blocks = vec![acp_v1::ContentBlock::from(message)];
-    if let Some(images) = images {
+    let mut media_blocks = Vec::new();
+    let mut fallback_files = Vec::new();
+    let mut remaining_frame_bytes =
+        attachments::MAX_ACP_INLINE_FRAME_BYTES.saturating_sub(message.len() as u64);
+    if !caps.image {
+        message = append_image_file_references(message, images)?;
+    } else if let Some(images) = images {
         for image in images {
             let (path, media_type) = read_image_entry(image)?;
-            let bytes = tokio::fs::read(Path::new(path)).await.map_err(|error| {
-                Error::Provider(format!("Failed to read attached image {path}: {error}"))
-            })?;
-            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-            blocks.push(acp_v1::ContentBlock::Image(acp_v1::ImageContent::new(
-                encoded,
-                media_type.to_owned(),
-            )));
+            let meta = tokio::fs::metadata(Path::new(path))
+                .await
+                .map_err(|error| {
+                    Error::Provider(format!("Failed to stat attached image {path}: {error}"))
+                })?;
+            let frame_cost = attachments::inline_media_frame_cost(meta.len());
+            if frame_cost <= remaining_frame_bytes {
+                remaining_frame_bytes = remaining_frame_bytes.saturating_sub(frame_cost);
+                let encoded = read_and_encode_base64(path, "image").await?;
+                media_blocks.push(acp_v1::ContentBlock::Image(acp_v1::ImageContent::new(
+                    encoded,
+                    media_type.to_owned(),
+                )));
+            } else {
+                fallback_files.push(attachments::MaterializedFile {
+                    name: Path::new(path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("image")
+                        .to_owned(),
+                    mime_type: media_type.to_owned(),
+                    bytes: meta.len(),
+                    path: path.to_owned(),
+                });
+            }
         }
     }
+    for entry in files.into_iter().flatten() {
+        let file = read_file_entry(entry)?;
+        let frame_cost = attachments::inline_media_frame_cost(file.bytes);
+        let within_budget = frame_cost <= remaining_frame_bytes;
+        if file.mime_type.starts_with("audio/")
+            && within_budget
+            && (caps.audio || caps.embedded_context)
+        {
+            remaining_frame_bytes = remaining_frame_bytes.saturating_sub(frame_cost);
+            let encoded = read_and_encode_base64(&file.path, "audio").await?;
+            if caps.audio {
+                media_blocks.push(acp_v1::ContentBlock::Audio(acp_v1::AudioContent::new(
+                    encoded,
+                    file.mime_type,
+                )));
+            } else {
+                let uri = reqwest::Url::from_file_path(&file.path)
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|()| format!("file://{}", file.path));
+                media_blocks.push(acp_v1::ContentBlock::Resource(
+                    acp_v1::EmbeddedResource::new(
+                        acp_v1::EmbeddedResourceResource::BlobResourceContents(
+                            acp_v1::BlobResourceContents::new(encoded, uri)
+                                .mime_type(file.mime_type),
+                        ),
+                    ),
+                ));
+            }
+        } else if (file.mime_type.starts_with("video/") || file.mime_type == "application/pdf")
+            && within_budget
+            && caps.embedded_context
+        {
+            remaining_frame_bytes = remaining_frame_bytes.saturating_sub(frame_cost);
+            let encoded = read_and_encode_base64(&file.path, "media").await?;
+            let uri = reqwest::Url::from_file_path(&file.path)
+                .map(|u| u.to_string())
+                .unwrap_or_else(|()| format!("file://{}", file.path));
+            media_blocks.push(acp_v1::ContentBlock::Resource(
+                acp_v1::EmbeddedResource::new(
+                    acp_v1::EmbeddedResourceResource::BlobResourceContents(
+                        acp_v1::BlobResourceContents::new(encoded, uri).mime_type(file.mime_type),
+                    ),
+                ),
+            ));
+        } else {
+            fallback_files.push(file);
+        }
+    }
+    attachments::append_file_summary(&mut message, &fallback_files);
+    let mut blocks = Vec::with_capacity(1 + media_blocks.len());
+    blocks.push(acp_v1::ContentBlock::from(message));
+    blocks.extend(media_blocks);
     Ok(blocks)
 }
 
@@ -3606,7 +3812,7 @@ rl.on('line', (line) => {
             &mut conn,
             &session_id,
             vec![acp_v2::ContentBlock::from("initial")],
-            false,
+            PromptMediaCaps::default(),
             &mut projection,
             &sink,
             &mut steer,
@@ -4015,7 +4221,7 @@ rl.on('line', (line) => {
                         &mut conn,
                         &session_id,
                         vec![acp_v2::ContentBlock::from("init")],
-                        false,
+                        PromptMediaCaps::default(),
                         &mut proj,
                         &sink,
                         &mut steer,
@@ -4064,7 +4270,12 @@ rl.on('line', (line) => {
             "mediaType": "image/jpeg",
         })];
 
-        let v2_supported = build_v2_prompt_blocks("look".into(), Some(&images), true)
+        let caps_img = PromptMediaCaps {
+            image: true,
+            audio: false,
+            embedded_context: false,
+        };
+        let v2_supported = build_v2_prompt_blocks("look".into(), Some(&images), None, caps_img)
             .await
             .expect("v2 image blocks");
         assert_eq!(v2_supported.len(), 2);
@@ -4073,9 +4284,14 @@ rl.on('line', (line) => {
             acp_v2::ContentBlock::Image(img) if img.mime_type == "image/jpeg".into()
         ));
 
-        let v1_fallback = build_v1_prompt_blocks("look".into(), Some(&images), false)
-            .await
-            .expect("v1 fallback blocks");
+        let v1_fallback = build_v1_prompt_blocks(
+            "look".into(),
+            Some(&images),
+            None,
+            PromptMediaCaps::default(),
+        )
+        .await
+        .expect("v1 fallback blocks");
         assert_eq!(v1_fallback.len(), 1);
         let text = content_block_text_v1(&v1_fallback[0]);
         assert!(text.contains("image/jpeg") && text.contains("photo.jpg"));
@@ -4085,7 +4301,7 @@ rl.on('line', (line) => {
             "mediaType": "image/png",
         })];
         assert!(
-            build_v2_prompt_blocks("look".into(), Some(&missing), true)
+            build_v2_prompt_blocks("look".into(), Some(&missing), None, caps_img)
                 .await
                 .is_err()
         );
@@ -4303,7 +4519,7 @@ rl.on('line', (line) => {
             &mut conn,
             "s_old",
             vec![acp_v2::ContentBlock::from("go")],
-            false,
+            PromptMediaCaps::default(),
             &mut proj,
             &sink,
             &mut steer,

@@ -104,6 +104,100 @@ impl ContentPart {
     }
 }
 
+#[derive(Clone)]
+pub struct MediaByteSource {
+    source: std::sync::Arc<dyn super::prompt_source::source::ByteSource>,
+    digest: String,
+    bytes: u64,
+}
+
+impl MediaByteSource {
+    pub fn new(
+        source: std::sync::Arc<dyn super::prompt_source::source::ByteSource>,
+        digest: String,
+        bytes: u64,
+    ) -> Self {
+        Self {
+            source,
+            digest,
+            bytes,
+        }
+    }
+
+    pub fn byte_source(&self) -> std::sync::Arc<dyn super::prompt_source::source::ByteSource> {
+        self.source.clone()
+    }
+
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub async fn read_all_bytes(&self) -> std::io::Result<Vec<u8>> {
+        use super::prompt_source::source::{ChargedBuffer, SourceBudget};
+        struct Unbounded;
+        impl SourceBudget for Unbounded {
+            fn allocate(
+                &self,
+                bytes: usize,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = std::io::Result<ChargedBuffer>> + Send + '_>,
+            > {
+                Box::pin(async move { Ok(ChargedBuffer::new(vec![0u8; bytes], ())) })
+            }
+        }
+        let budget: std::sync::Arc<dyn SourceBudget> = std::sync::Arc::new(Unbounded);
+        let mut cursor = self.source.open(budget.clone());
+        let mut out = Vec::with_capacity(usize::try_from(self.bytes).unwrap_or(0));
+        loop {
+            let chunk_size = 64 * 1024;
+            let buf = budget.allocate(chunk_size).await?;
+            let read = cursor.read_chunk(buf).await?;
+            if read.bytes_read > 0 {
+                out.extend_from_slice(&read.buffer.as_ref()[..read.bytes_read]);
+            }
+            if read.eof {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn read_base64(&self) -> std::io::Result<String> {
+        use base64::Engine as _;
+        let raw = self.read_all_bytes().await?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(raw))
+    }
+}
+
+impl std::fmt::Debug for MediaByteSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaByteSource")
+            .field("digest", &self.digest)
+            .field("bytes", &self.bytes)
+            .finish()
+    }
+}
+
+impl PartialEq for MediaByteSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.digest == other.digest && self.bytes == other.bytes
+    }
+}
+
+impl Serialize for MediaByteSource {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut s = serializer.serialize_struct("MediaByteSource", 2)?;
+        s.serialize_field("digest", &self.digest)?;
+        s.serialize_field("bytes", &self.bytes)?;
+        s.end()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -113,6 +207,8 @@ impl ContentPart {
 )]
 pub enum FileData {
     Data(String),
+    #[serde(skip_deserializing)]
+    Source(MediaByteSource),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

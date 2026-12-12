@@ -500,11 +500,38 @@ impl Authority {
         page_budget: usize,
         cancellation: CancellationToken,
     ) -> Result<ReadOutput, ToolError> {
+        match self.read_with_media(
+            input,
+            page_budget,
+            |_meta, _reader| {
+                Err(failed(
+                    "Read audio/video requires a durable journal snapshot; use the Host typed Read path",
+                ))
+            },
+            cancellation,
+        )? {
+            crate::MediaReadOutput::Text(page) => Ok(ReadOutput::Text(page)),
+            crate::MediaReadOutput::Image { bytes, mime_type } => {
+                Ok(ReadOutput::Image { bytes, mime_type })
+            }
+            crate::MediaReadOutput::Media(never) => Ok(never),
+        }
+    }
+
+    pub(crate) fn read_with_media<T, F>(
+        &self,
+        input: ReadRequest,
+        page_budget: usize,
+        on_media: F,
+        cancellation: CancellationToken,
+    ) -> Result<crate::MediaReadOutput<T>, ToolError>
+    where
+        F: FnOnce(crate::MediaFileMetadata, &mut dyn Read) -> Result<T, ToolError>,
+    {
+        use std::io::{Seek, SeekFrom};
         check_cancelled(&cancellation)?;
         let path = Path::new(input.path());
-        // Dispatch on the requested extension, including symlink aliases. Never
-        // reopen the resolved pathname outside the captured directory capability.
-        let image = path
+        let has_image_ext = path
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| {
@@ -520,7 +547,29 @@ impl Authority {
         if !metadata.is_file() {
             return Err(failed("Read supports only regular files"));
         }
-        if image {
+        let file_len = metadata.len();
+        let probed = maka_agent_facts::attachment::probe_media_mime(file_len, |offset, len| {
+            file.seek(SeekFrom::Start(offset))?;
+            let mut buf = vec![0_u8; len];
+            let mut filled = 0;
+            while filled < len {
+                let n = file.read(&mut buf[filled..])?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            buf.truncate(filled);
+            Ok(buf)
+        })
+        .map_err(io_error)?;
+        file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+
+        let is_native_image = matches!(
+            probed,
+            Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
+        );
+        if is_native_image || has_image_ext {
             let mut bytes = Vec::new();
             let mut chunk = [0_u8; 8192];
             loop {
@@ -537,14 +586,38 @@ impl Authority {
             check_cancelled(&cancellation)?;
             let mime_type = crate::image::validate(&bytes)?;
             check_cancelled(&cancellation)?;
-            return Ok(ReadOutput::Image {
+            return Ok(crate::MediaReadOutput::Image {
                 bytes,
                 mime_type: mime_type.into(),
             });
         }
+        if let Some(mime_type) = probed
+            && (mime_type.starts_with("audio/") || mime_type.starts_with("video/"))
+        {
+            if input.has_explicit_line_range() {
+                return Err(failed(
+                    "Read does not support line offset or limit on audio or video files",
+                ));
+            }
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("media")
+                .to_owned();
+            let result = on_media(
+                crate::MediaFileMetadata {
+                    name,
+                    mime_type: mime_type.to_owned(),
+                    bytes: file_len,
+                },
+                &mut file,
+            )?;
+            check_cancelled(&cancellation)?;
+            return Ok(crate::MediaReadOutput::Media(result));
+        }
         let page = text_page(&mut file, &input, page_budget, &cancellation)?;
         check_cancelled(&cancellation)?;
-        Ok(ReadOutput::Text(page))
+        Ok(crate::MediaReadOutput::Text(page))
     }
 }
 

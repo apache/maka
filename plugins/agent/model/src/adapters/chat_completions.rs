@@ -45,13 +45,20 @@ impl Projector {
                 };
                 let mut labelled = false;
                 for part in parts {
-                    if matches!(part, ContentPart::File { media_type, .. } if media_type.starts_with("image/") || media_type.starts_with("audio/"))
+                    if matches!(part, ContentPart::File { media_type, .. } if media_type.starts_with("image/") || media_type.starts_with("audio/") || media_type.starts_with("video/"))
                     {
-                        let audio = matches!(part, ContentPart::File { media_type, .. } if media_type.starts_with("audio/"));
-                        let kind = if audio {
-                            maka_agent_facts::i18n::wire::media_kind_audio(language)
-                        } else {
-                            maka_agent_facts::i18n::wire::media_kind_image(language)
+                        let kind = match part {
+                            ContentPart::File { media_type, .. }
+                                if media_type.starts_with("audio/") =>
+                            {
+                                maka_agent_facts::i18n::wire::media_kind_audio(language)
+                            }
+                            ContentPart::File { media_type, .. }
+                                if media_type.starts_with("video/") =>
+                            {
+                                maka_agent_facts::i18n::wire::media_kind_video(language)
+                            }
+                            _ => maka_agent_facts::i18n::wire::media_kind_image(language),
                         };
                         if !labelled {
                             self.images.push(ContentPart::text(

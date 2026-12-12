@@ -60,10 +60,25 @@ impl FileResult {
     }
 }
 
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "WorkspaceMediaRefFrame")]
+pub enum MediaRefFrame {
+    MediaRef {
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+        #[serde(rename = "ref")]
+        reference: maka_agent_facts::attachment::StorageRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<maka_agent_facts::tool_output::ImageDetail>,
+    },
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(untagged)]
 #[schemars(rename = "WorkspaceReadFrame")]
 pub enum ReadFrame {
+    MediaRef(MediaRefFrame),
     Image(maka_agent_api::contract::ImageFrame),
     File(FileResult),
 }

@@ -433,11 +433,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                     return Err("invalid Application resource chunk length".into());
                 }
                 tokio::select! {biased; ()=self.stop.cancelled()=>return Err("Application transport is closing".into()), result=self.reader.inner.read_exact(&mut chunk[..length])=>result.map_err(|e|e.to_string())?};
-                capture.write(&slot, offset, &chunk[..length])?;
+                capture.write_async(&slot, offset, &chunk[..length]).await?;
                 offset += length as u64;
             }
         }
-        let resources = capture.finish()?;
+        let resources = capture.finish_async().await?;
         match mode {
             MethodMode::Query => {
                 let admission = server.client.start(

@@ -60,6 +60,7 @@
   "wire": {
     "tool_notification": "[Notificação da ferramenta {id}]",
     "media_kind_audio": "Áudio",
+    "media_kind_video": "Vídeo",
     "media_kind_image": "Imagem",
     "media_from_tool": "{kind} da ferramenta {name} ({id}):",
     "media_supplied_below": "{kind} disponível abaixo.",

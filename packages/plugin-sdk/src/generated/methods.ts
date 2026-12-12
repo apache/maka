@@ -2230,7 +2230,14 @@ export type AgentRoomSearchOutput_AgentRoomAuthor =
       sessionId: string;
     };
 export type AgentRoomSearchOutput_RunId = string;
-export type AgentRoomSearchOutput_AttachmentKind = 'image' | 'pdf' | 'doc' | 'code' | 'other';
+export type AgentRoomSearchOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
 export type AgentRoomSearchOutput_RoomDelivery =
   | {
       kind: 'accepted';
@@ -3054,7 +3061,14 @@ export type AgentSessionManageOutput_AgentRoomAuthor =
       rootId: string;
       sessionId: string;
     };
-export type AgentSessionManageOutput_AttachmentKind = 'image' | 'pdf' | 'doc' | 'code' | 'other';
+export type AgentSessionManageOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
 export type AgentSessionManageOutput_RoomDelivery =
   | {
       kind: 'accepted';
@@ -3558,7 +3572,14 @@ export type AgentSessionReadOutput_AgentRoomAuthor =
       rootId: string;
       sessionId: string;
     };
-export type AgentSessionReadOutput_AttachmentKind = 'image' | 'pdf' | 'doc' | 'code' | 'other';
+export type AgentSessionReadOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
 export type AgentSessionReadOutput_RoomDelivery =
   | {
       kind: 'accepted';

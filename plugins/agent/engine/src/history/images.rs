@@ -22,3 +22,43 @@ use maka_agent_facts::language::Language;
 pub(crate) fn no_vision(language: Language) -> &'static str {
     maka_agent_facts::i18n::history::no_vision(language)
 }
+
+pub(crate) fn unsupported_media_notice(
+    language: Language,
+    mime: &str,
+    label: Option<&str>,
+    bytes: Option<u64>,
+    resource_ref: Option<&str>,
+    video_view_available: bool,
+) -> String {
+    if mime.starts_with("image/") {
+        return no_vision(language).to_owned();
+    }
+    let kind = if mime.starts_with("audio/") {
+        "audio"
+    } else if mime.starts_with("video/") {
+        "video"
+    } else if mime == "application/pdf" {
+        "PDF"
+    } else {
+        "media"
+    };
+    let mut parts = vec![format!(
+        "Current model does not accept native {kind} input ({mime})."
+    )];
+    if let Some(name) = label.filter(|s| !s.is_empty()) {
+        parts.push(format!("File: {name}."));
+    }
+    if let Some(size) = bytes {
+        parts.push(format!("Size: {size} bytes."));
+    }
+    if let Some(uri) = resource_ref {
+        parts.push(format!("Reference: {uri}."));
+        if video_view_available && mime.starts_with("video/") {
+            parts.push(
+                "Use VideoView with this reference to inspect timestamped frames and audio.".into(),
+            );
+        }
+    }
+    parts.join(" ")
+}

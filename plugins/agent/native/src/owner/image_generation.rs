@@ -1322,6 +1322,7 @@ mod tests {
             session_id.into(),
             artifact_id.clone(),
             req,
+            false,
             &stop,
         )
         .await
@@ -1331,8 +1332,8 @@ mod tests {
                 assert_eq!(mime_type, "image/png");
                 assert_eq!(bytes, PNG_1X1);
             }
-            maka_files_native::Output::Json(_) => {
-                panic!("expected Output::Image, got Output::Json")
+            maka_files_native::Output::Json(_) | maka_files_native::Output::MediaRef { .. } => {
+                panic!("expected Output::Image")
             }
         }
 
@@ -1349,6 +1350,7 @@ mod tests {
             "other-session".into(),
             artifact_id.clone(),
             cross_req,
+            false,
             &stop,
         )
         .await;
