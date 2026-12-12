@@ -39,6 +39,8 @@ fn record(event: String) {
 #[component]
 fn Fields() -> impl IntoElement {
     let line = element_ref();
+    let anchor = element_ref();
+    let query = signal(String::new());
     set_interval(Duration::from_millis(10), move || {
         if BLUR.swap(false, Ordering::SeqCst) {
             line.blur();
@@ -60,6 +62,35 @@ fn Fields() -> impl IntoElement {
         .gap(px(8.0))
         .child(field("line").element_ref(&line))
         .child(field("area").multiline(true))
+        .child(
+            input()
+                .test_id("query")
+                .element_ref(&anchor)
+                .multiline(true)
+                .h(px(40.0))
+                .on_change(move |value: &str| query.set(value.to_owned())),
+        )
+        .child(when(
+            move || query.with(|q| q.starts_with('@')),
+            move || {
+                nsh_core::element::overlay()
+                    .anchor(&anchor)
+                    .w(px(240.0))
+                    .h(px(50.0))
+                    .child(
+                        view()
+                            .test_id("choice")
+                            .w_full()
+                            .h(px(30.0))
+                            .focusable(true)
+                            .style_when(
+                                move || query.with(|q| q == "@a"),
+                                |s| s.h(px(40.0)).bg(rgb(0xcccccc)),
+                            )
+                            .child(text("Choice")),
+                    )
+            },
+        ))
         .child(field("incomplete").multiline(true))
         .child(field("limited").max_length(3u32))
         .child(field("limited_area").multiline(true).max_length(3u32))
@@ -371,6 +402,19 @@ pub(super) fn run() {
     accepts_past_max_length(&window, &root, "accepted_area");
 
     println!("ime: a composition is committed and reported when its input loses the focus");
+    compose(&window, &root, "query", &NSString::from_str("@"));
+    assert_eq!(commit(&window, "@"), "@");
+    let choice_height = || {
+        window.childWindows()?.iter().find_map(|panel| {
+            let row = view_with_id(&*panel.contentView()?, "choice")?;
+            Some(row.frame().size.height)
+        })
+    };
+    until("the suggestion", || choice_height() == Some(30.0));
+    assert_eq!(commit(&window, "a"), "@a");
+    until("the updated suggestion", || choice_height() == Some(40.0));
+    assert_eq!(editor_text(&window), "@a");
+    assert_eq!(commit(&window, "b"), "@ab");
     surface.stop();
     window.close();
 }

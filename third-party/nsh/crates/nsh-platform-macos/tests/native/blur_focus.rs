@@ -29,8 +29,6 @@ use nsh_platform_macos::{
     objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSProcessInfo, NSRect, NSSize},
 };
 
-/// What the page does next: 1 focuses the stop, 2 the field, 3 blurs the
-/// stop, 4 dismisses the keyboard.
 static ACTION: AtomicU8 = AtomicU8::new(0);
 /// Focus and blur events, in order, as `focus field` / `blur stop`.
 static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -47,6 +45,8 @@ fn events() -> Vec<String> {
 
 #[component]
 fn Page() -> impl IntoElement {
+    let wide = signal(false);
+    let disabled = signal(false);
     let (stop, field) = (element_ref(), element_ref());
     set_interval(Duration::from_millis(5), move || {
         match ACTION.swap(0, Ordering::SeqCst) {
@@ -54,6 +54,8 @@ fn Page() -> impl IntoElement {
             2 => field.focus(),
             3 => stop.blur(),
             4 => dismiss_keyboard(),
+            5 => wide.set(true),
+            6 => disabled.set(true),
             _ => {}
         }
     });
@@ -66,7 +68,9 @@ fn Page() -> impl IntoElement {
                 .element_ref(&stop)
                 .test_id("stop")
                 .focusable(true)
+                .disabled(move || disabled.get())
                 .w(px(120.0))
+                .style_when(move || wide.get(), |s| s.w(px(160.0)).bg(rgb(0xdddddd)))
                 .h(px(32.0))
                 .on_focus(|| note("focus stop"))
                 .on_blur(|| note("blur stop"))
@@ -272,6 +276,7 @@ pub(super) fn run() {
         !focused_in(&window, &stop)
     });
 
+    let root_responder = window.firstResponder().expect("root after explicit blur");
     // A click on blank space ends the field's editing.
     act(&app, 2);
     until(&app, "the field took no focus", || {
@@ -323,6 +328,20 @@ pub(super) fn run() {
         "a click on the field ended its editing: {:?}",
         events()
     );
+    act(&app, 1);
+    assert!(focused_in(&window, &stop));
+    act(&app, 5);
+    until(&app, "the stop did not resize", || {
+        stop.frame().size.width == 160.0
+    });
+    assert!(focused_in(&window, &stop), "resizing the stop lost focus");
+    act(&app, 6);
+    until(
+        &app,
+        "disabling the stop did not return focus to the root",
+        || window.firstResponder().as_deref() == Some(&*root_responder),
+    );
+
     surface.stop();
     window.close();
     println!(
