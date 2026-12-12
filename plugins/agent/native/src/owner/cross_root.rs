@@ -1228,37 +1228,25 @@ impl Owner {
                                 let writer = match owner.root_writer() {
                                     Ok(writer) => writer,
                                     Err(error) => {
-                                        tracing::error!(
-                                            %error,
-                                            "Cross-Root outbox query failed; retrying"
-                                        );
-                                        retry_at = Some(Instant::now() + DELIVERY_RETRY);
-                                        next_wake_delay = Some(DELIVERY_RETRY);
-                                        break 'query;
+                                        tracing::debug!(%error, "Cross-Root outbox stopped");
+                                        return;
                                     }
                                 };
-                                let now = match clock() {
-                                    Ok(now) => now,
-                                    Err(error) => {
-                                        tracing::error!(
-                                            %error,
-                                            "Cross-Root outbox query failed; retrying"
-                                        );
-                                        retry_at = Some(Instant::now() + DELIVERY_RETRY);
-                                        next_wake_delay = Some(DELIVERY_RETRY);
-                                        break 'query;
-                                    }
+                                let queried = match clock() {
+                                    Ok(now) => writer
+                                        .query(NextOutgoingPerRoot {
+                                            owner: owner.run_owner(),
+                                            now,
+                                            exclude_roots: inflight_roots.iter().cloned().collect(),
+                                            limit: MAX_INFLIGHT_ROOTS - inflight.len(),
+                                        })
+                                        .await
+                                        .map(|batch| (now, batch))
+                                        .map_err(|error| error.to_string()),
+                                    Err(error) => Err(error),
                                 };
-                                let batch = match writer
-                                    .query(NextOutgoingPerRoot {
-                                        owner: owner.run_owner(),
-                                        now,
-                                        exclude_roots: inflight_roots.iter().cloned().collect(),
-                                        limit: MAX_INFLIGHT_ROOTS - inflight.len(),
-                                    })
-                                    .await
-                                {
-                                    Ok(batch) => batch,
+                                let (now, batch) = match queried {
+                                    Ok(queried) => queried,
                                     Err(error) => {
                                         tracing::error!(
                                             %error,
@@ -1338,7 +1326,7 @@ impl Owner {
                         }
                     }
                     () = sleep => {},
-                    result = changes.changed() => if result.is_err() { return; },
+                    result = changes.changed(), if retry_at.is_none() => if result.is_err() { return; },
                     event = online_event => match event {
                         Some(Ok(root_id)) => {
                             if inflight_roots.contains(&root_id) {
@@ -1371,24 +1359,30 @@ impl Owner {
             let mut changes = owner.store.subscribe_changes();
             let mut retry_at: Option<Instant> = None;
             loop {
+                let mut wait: Option<Instant> = None;
                 if let Some(at) = retry_at {
-                    let now = Instant::now();
-                    if at > now {
-                        tokio::select! {
-                            () = stop.cancelled() => return,
-                            () = tokio::time::sleep(at.duration_since(now)) => {}
-                            result = changes.changed() => if result.is_err() { return; },
-                        }
-                        continue;
+                    if at > Instant::now() {
+                        wait = Some(at);
+                    } else {
+                        retry_at = None;
                     }
-                    retry_at = None;
                 }
-                if let Err(error) = owner.publish_root_completions(&stop).await {
-                    tracing::error!(%error, "Cross-Root completion publication failed");
-                    retry_at = Some(Instant::now() + PUBLICATION_RETRY);
+                if retry_at.is_none() {
+                    let writer = match owner.root_writer() {
+                        Ok(writer) => writer,
+                        Err(error) => {
+                            tracing::debug!(%error, "Cross-Root completion publisher stopped");
+                            return;
+                        }
+                    };
+                    if let Err(error) = owner.publish_root_completions(&stop, writer).await {
+                        tracing::error!(%error, "Cross-Root completion publication failed");
+                        retry_at = Some(Instant::now() + PUBLICATION_RETRY);
+                        wait = retry_at;
+                    }
                 }
-                let wait = async {
-                    match retry_at {
+                let sleep = async {
+                    match wait {
                         Some(at) => {
                             tokio::time::sleep(at.saturating_duration_since(Instant::now())).await
                         }
@@ -1397,8 +1391,8 @@ impl Owner {
                 };
                 tokio::select! {
                     () = stop.cancelled() => return,
-                    () = wait => {}
-                    result = changes.changed() => if result.is_err() { return; },
+                    () = sleep => {}
+                    result = changes.changed(), if retry_at.is_none() => if result.is_err() { return; },
                 }
             }
         });
@@ -1481,8 +1475,11 @@ impl Owner {
             .unwrap_or_default()
     }
 
-    async fn publish_root_completions(&self, stop: &CancellationToken) -> Result<(), String> {
-        let writer = self.root_writer()?;
+    async fn publish_root_completions(
+        &self,
+        stop: &CancellationToken,
+        writer: DataWriter,
+    ) -> Result<(), String> {
         let mut after = None;
         let mut retire_error: Option<String> = None;
         while !stop.is_cancelled() {
@@ -1532,11 +1529,9 @@ impl Owner {
                     Some(Terminal::Cancelled) => CompletionStatus::Cancelled,
                     None => continue,
                 };
-                let route = match watch.route {
-                    Ok(value) => serde_json::from_value::<CompletionRoute>(value)
-                        .map_err(|error| error.to_string()),
-                    Err(error) => Err(error),
-                };
+                let route = watch.route_json.and_then(|raw| {
+                    serde_json::from_str::<CompletionRoute>(&raw).map_err(|error| error.to_string())
+                });
                 let route = match route {
                     Ok(route) => route,
                     Err(error) => {
@@ -1604,6 +1599,9 @@ impl Owner {
                     .await
                     .map_err(|e| e.to_string())?;
             }
+        }
+        if stop.is_cancelled() {
+            return Ok(());
         }
         match retire_error {
             Some(error) => Err(error),
