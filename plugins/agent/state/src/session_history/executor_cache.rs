@@ -132,6 +132,7 @@ impl CacheState {
         revision: u64,
         view: Arc<RunView>,
         transcript: Arc<ExecutorTranscript>,
+        estimated_bytes: usize,
     ) {
         if let Some(pos) = self.entries.iter().position(|entry| entry.key == key) {
             if self.entries[pos].revision > revision {
@@ -141,7 +142,6 @@ impl CacheState {
                 self.total_bytes = self.total_bytes.saturating_sub(old.estimated_bytes);
             }
         }
-        let estimated_bytes = estimate_bytes(&view, &transcript);
         if self.max_entries == 0 || estimated_bytes > self.max_bytes {
             return;
         }
@@ -243,11 +243,13 @@ impl ExecutorViewCache {
                     .unwrap_or_else(|e| e.into_inner())
                     .get_prefix(&key, target_revision);
                 let pair = load(prefix)?;
+                let estimated_bytes = estimate_bytes(&pair.0, &pair.1);
                 self.state.lock().unwrap_or_else(|e| e.into_inner()).insert(
                     key,
                     target_revision,
                     Arc::clone(&pair.0),
                     Arc::clone(&pair.1),
+                    estimated_bytes,
                 );
                 return Ok(pair);
             }
@@ -260,6 +262,7 @@ impl ExecutorViewCache {
             settled: false,
         };
         let pair = load(prefix)?;
+        let estimated_bytes = estimate_bytes(&pair.0, &pair.1);
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.insert(
@@ -267,6 +270,7 @@ impl ExecutorViewCache {
                 target_revision,
                 Arc::clone(&pair.0),
                 Arc::clone(&pair.1),
+                estimated_bytes,
             );
             if state
                 .in_flight
@@ -282,17 +286,183 @@ impl ExecutorViewCache {
     }
 }
 
+fn json_heap_bytes(root: &serde_json::Value) -> usize {
+    const MAP_ENTRY: usize =
+        std::mem::size_of::<(String, serde_json::Value)>() + 2 * std::mem::size_of::<usize>();
+    let mut total = 0usize;
+    let mut stack = vec![root];
+    while let Some(value) = stack.pop() {
+        match value {
+            serde_json::Value::String(text) => {
+                total = total.saturating_add(text.capacity());
+            }
+            serde_json::Value::Array(items) => {
+                total = total.saturating_add(
+                    items
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<serde_json::Value>()),
+                );
+                stack.extend(items.iter());
+            }
+            serde_json::Value::Object(fields) => {
+                if !fields.is_empty() {
+                    total = total.saturating_add(fields.len().saturating_mul(MAP_ENTRY));
+                    for (key, child) in fields {
+                        total = total.saturating_add(key.capacity());
+                        stack.push(child);
+                    }
+                }
+            }
+            serde_json::Value::Number(number) => {
+                total = total.saturating_add(number.to_string().len().max(8));
+            }
+            serde_json::Value::Null | serde_json::Value::Bool(_) => {}
+        }
+    }
+    total
+}
+
+fn cleanup_bytes(cleanup: &maka_plugin_core::operation::OperationCleanup) -> usize {
+    match cleanup {
+        maka_plugin_core::operation::OperationCleanup::Failed { diagnostic } => {
+            diagnostic.capacity()
+        }
+        maka_plugin_core::operation::OperationCleanup::Confirmed
+        | maka_plugin_core::operation::OperationCleanup::Unconfirmed => 0,
+    }
+}
+
+fn operation_reply_bytes(reply: &maka_plugin_core::operation::OperationReply) -> usize {
+    use maka_plugin_core::operation::{OperationOutcome, OperationResult, Receipt};
+    let mut bytes = 256usize;
+    match &reply.receipt {
+        Receipt::Recorded { outcome, cleanup } => {
+            bytes = bytes.saturating_add(cleanup_bytes(cleanup));
+            bytes = bytes.saturating_add(match outcome {
+                OperationOutcome::Returned { result } => match result {
+                    OperationResult::Success { value } => json_heap_bytes(value),
+                    OperationResult::Failure { diagnostic } => diagnostic.capacity(),
+                },
+                OperationOutcome::Unknown { diagnostic } => diagnostic.capacity(),
+                OperationOutcome::Unresolved | OperationOutcome::NotExecuted { .. } => 0,
+            });
+        }
+        Receipt::Unavailable { diagnostic } => {
+            bytes = bytes.saturating_add(diagnostic.capacity());
+        }
+        Receipt::NotRecorded => {}
+    }
+    bytes
+}
+
+fn recorded_receipt_bytes(receipt: &maka_agent_facts::operation::RecordedReceipt) -> usize {
+    use maka_agent_facts::operation::{RecordedOperationResult, RecordedOutcome, RecordedReceipt};
+    match receipt {
+        RecordedReceipt::Recorded { outcome, cleanup } => {
+            let outcome_bytes = match outcome {
+                RecordedOutcome::Returned { result } => match result {
+                    RecordedOperationResult::Success { value } => json_heap_bytes(value),
+                    RecordedOperationResult::Failure { diagnostic } => diagnostic.capacity(),
+                    RecordedOperationResult::Referenced { content, .. } => {
+                        content.digest.capacity()
+                    }
+                },
+                RecordedOutcome::Unknown { diagnostic } => diagnostic.capacity(),
+                RecordedOutcome::Unresolved | RecordedOutcome::NotExecuted { .. } => 0,
+            };
+            outcome_bytes.saturating_add(cleanup_bytes(cleanup))
+        }
+        RecordedReceipt::Unavailable { diagnostic } => diagnostic.capacity(),
+        RecordedReceipt::NotRecorded => 0,
+    }
+}
+
 fn estimate_bytes(view: &RunView, transcript: &ExecutorTranscript) -> usize {
-    let transcript_bytes = transcript.estimated_bytes();
-    let view_bytes = 2048usize
+    use maka_agent_facts::model::ToolInput;
+
+    let mut total = transcript
+        .estimated_bytes()
+        .saturating_add(2048usize)
         .saturating_add(view.steps.len().saturating_mul(128))
-        .saturating_add(view.attempts.len().saturating_mul(512))
-        .saturating_add(view.tools.len().saturating_mul(512))
         .saturating_add(view.cells.len().saturating_mul(256))
-        .saturating_add(view.external.as_ref().map_or(0, |ext| {
-            512usize.saturating_add(ext.effects.len().saturating_mul(256))
-        }));
-    transcript_bytes.saturating_add(view_bytes)
+        .saturating_add(view.waits.len().saturating_mul(256))
+        .saturating_add(view.blockers.len().saturating_mul(256))
+        .saturating_add(view.approvals.len().saturating_mul(256));
+
+    for attempt in view.attempts.values() {
+        total = total
+            .saturating_add(512)
+            .saturating_add(cleanup_bytes(&attempt.cleanup));
+        if let Some(admission) = &attempt.admission {
+            total = total.saturating_add(json_heap_bytes(&admission.upstream));
+        }
+        if let Some(closed) = &attempt.closed {
+            total = total.saturating_add(json_heap_bytes(&closed.protocol));
+            if let Some(diag) = &closed.diagnostic {
+                total = total.saturating_add(diag.capacity());
+            }
+        }
+        if let Some(interrupted) = &attempt.interrupted {
+            total = total.saturating_add(interrupted.capacity());
+        }
+        if let Some(retry) = &attempt.retry {
+            total = total.saturating_add(retry.diagnostic.capacity());
+        }
+    }
+
+    for (key, tool) in &view.tools {
+        total = total
+            .saturating_add(512)
+            .saturating_add(key.capacity())
+            .saturating_add(tool.call.id.capacity())
+            .saturating_add(tool.call.name.capacity());
+        total = total.saturating_add(match &tool.call.input {
+            ToolInput::Json(value) => json_heap_bytes(value),
+            ToolInput::InvalidJson { raw } => raw.capacity(),
+        });
+        if let Some(opts) = &tool.call.provider_options {
+            total = total.saturating_add(json_heap_bytes(opts));
+        }
+        if let Some(receipt) = &tool.receipt {
+            total = total.saturating_add(recorded_receipt_bytes(receipt));
+        }
+        if let Some(provider_result) = &tool.provider_result {
+            total = total.saturating_add(json_heap_bytes(&provider_result.output));
+            if let Some(opts) = &provider_result.provider_options {
+                total = total.saturating_add(json_heap_bytes(opts));
+            }
+        }
+    }
+
+    if let Some(ext) = &view.external {
+        total = total
+            .saturating_add(512)
+            .saturating_add(cleanup_bytes(&ext.cleanup));
+        if let Some(title) = &ext.session_title {
+            total = total.saturating_add(title.capacity());
+        }
+        for name in &ext.active_tools {
+            total = total.saturating_add(name.capacity().saturating_add(32));
+        }
+        if let Some(closed) = &ext.closed
+            && let Some(diag) = &closed.diagnostic
+        {
+            total = total.saturating_add(diag.capacity());
+        }
+        for effect in ext.effects.values() {
+            total = total
+                .saturating_add(256)
+                .saturating_add(cleanup_bytes(&effect.cleanup));
+            if let Some(rejected) = &effect.rejected {
+                total = total.saturating_add(rejected.diagnostic.capacity());
+            }
+            if let Some(observation) = &effect.observation {
+                total = total.saturating_add(operation_reply_bytes(observation));
+            }
+        }
+    }
+
+    total
 }
 
 static EXECUTOR_VIEW_CACHE: OnceLock<ExecutorViewCache> = OnceLock::new();
@@ -740,5 +910,128 @@ mod tests {
         assert_eq!(*t1_again, *t1);
         let (v2_still_cached, _) = src2.executor_view(run).await.unwrap();
         assert!(Arc::ptr_eq(&v2_inc, &v2_still_cached));
+    }
+
+    #[test]
+    fn executor_view_cache_accounts_for_external_effect_json_payload_budget() {
+        use crate::external_effects::ExternalEffect;
+        use crate::fold::ExternalTask;
+        use maka_plugin_core::operation::{
+            OperationCleanup, OperationOutcome, OperationReply, OperationResult, Receipt,
+            RecoveryRef,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let owner: RunOwner = serde_json::from_value(
+            json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
+        )
+        .unwrap();
+        let run = RunId::new();
+        let blob = ContentBlob::json(&json!({})).unwrap();
+        let mut view = RunView::admitted(
+            run,
+            sample_spec(
+                &owner,
+                "s1",
+                blob.reference().clone(),
+                blob.reference().clone(),
+            ),
+        )
+        .unwrap();
+        view.revision = 3;
+
+        let reference = RecoveryRef {
+            source: maka_plugin_core::deployment::DeploymentRef {
+                state_domain: "host".into(),
+                deployment: Uuid::new_v4(),
+                revision: 1,
+            },
+            namespace: maka_plugin_core::composition::InstanceId(vec![Uuid::new_v4()]),
+            export: "processes".into(),
+            method: "exec".into(),
+            operation: Uuid::new_v4(),
+            fingerprint: "fp-1".into(),
+            contract: maka_plugin_core::operation::RecoveryContract {
+                name: "exec".into(),
+                version: 1,
+                transport: maka_plugin_core::contract::Transport::Local,
+                digest: "sha256:00".into(),
+            },
+            recovery: maka_plugin_core::operation::RecoveryProtocol::JournalV1,
+        };
+        let mut effects = BTreeMap::new();
+        effects.insert(
+            Uuid::new_v4(),
+            ExternalEffect {
+                descriptor: blob.reference().clone(),
+                display: None,
+                admitted: true,
+                admission_approval: None,
+                rejected: None,
+                reference: Some(reference.clone()),
+                observation: Some(OperationReply {
+                    reference,
+                    receipt: Receipt::Recorded {
+                        outcome: OperationOutcome::Returned {
+                            result: OperationResult::Success {
+                                value: json!({ "stdout": "x".repeat(8192) }),
+                            },
+                        },
+                        cleanup: OperationCleanup::Confirmed,
+                    },
+                }),
+                returned: None,
+                missing_return: None,
+                cleanup: OperationCleanup::Confirmed,
+            },
+        );
+        view.external = Some(ExternalTask {
+            task: ExternalTaskId::new(),
+            descriptor: blob.reference().clone(),
+            live_workspace: false,
+            admitted: true,
+            binding: None,
+            observed: 1,
+            active_tools: BTreeSet::new(),
+            context_usage: None,
+            model_time_ms: None,
+            turn_usage: None,
+            session_title: None,
+            closed: None,
+            cleanup: OperationCleanup::Unconfirmed,
+            cleanup_not_before: None,
+            steering: None,
+            effects,
+            publication: None,
+        });
+
+        let transcript = ExecutorTranscript::default();
+        let bytes = estimate_bytes(&view, &transcript);
+        assert!(
+            bytes > 8192,
+            "expected estimate_bytes to count 8 KiB effect stdout payload, got {bytes}"
+        );
+
+        let key = ExecutorRunKey {
+            store_id: 9,
+            owner_key: "owner".into(),
+            session: "s1".into(),
+            run,
+        };
+        let tight_cache = ExecutorViewCache::with_limits(8, 4096);
+        let loads = AtomicUsize::new(0);
+        for _ in 0..2 {
+            tight_cache
+                .get_or_load(key.clone(), 3, |_| {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    Ok((Arc::new(view.clone()), Arc::new(transcript.clone())))
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            loads.load(Ordering::SeqCst),
+            2,
+            "entry exceeding max_bytes must not be cached"
+        );
     }
 }
