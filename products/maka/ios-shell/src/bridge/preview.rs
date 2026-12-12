@@ -91,9 +91,10 @@ impl Viewer {
     fn clear(&mut self) {
         self.stop.cancel();
         self.image.setImage(None);
+        let center = NSNotificationCenter::defaultCenter();
         for observer in self.observers.drain(..) {
             // SAFETY: each token is owned by this view and registered on the default center.
-            unsafe { NSNotificationCenter::defaultCenter().removeObserver(&observer) };
+            unsafe { center.removeObserver(observer.as_ref()) };
         }
     }
 }
@@ -132,11 +133,12 @@ impl NativeComponent for Viewer {
                     return;
                 }
                 stop.cancel();
-                cx.emit("unavailable", json!({}));
                 view.get(MainThreadMarker::new().expect("main queue"))
                     .setImage(None);
+                cx.emit("unavailable", json!({}));
             })
         };
+        let center = NSNotificationCenter::defaultCenter();
         // SAFETY: UIKit may take the switcher snapshot before JS receives lifecycle().
         // Clear synchronously on the main queue; the block owns only thread-safe handles.
         unsafe {
@@ -144,15 +146,13 @@ impl NativeComponent for Viewer {
                 UIApplicationWillResignActiveNotification,
                 UISceneWillDeactivateNotification,
             ] {
-                self.observers.push(
-                    NSNotificationCenter::defaultCenter()
-                        .addObserverForName_object_queue_usingBlock(
-                            Some(name),
-                            None,
-                            Some(&NSOperationQueue::mainQueue()),
-                            &clear,
-                        ),
-                );
+                self.observers
+                    .push(center.addObserverForName_object_queue_usingBlock(
+                        Some(name),
+                        None,
+                        Some(&NSOperationQueue::mainQueue()),
+                        &clear,
+                    ));
             }
         }
         let stop = self.stop.clone();
