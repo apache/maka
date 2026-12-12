@@ -178,6 +178,7 @@
     "read_note": "Ler nota",
     "patch_note": "Alterar nota",
     "move_note": "Mover nota",
-    "write_note": "Escrever nota"
+    "write_note": "Escrever nota",
+    "inspect_video": "Inspecionar vídeo"
   }
 }
