@@ -113,6 +113,7 @@ mod ios {
                     }
                     1 => Ok(Scan(None)),
                     3 => Err(failed().with_code("SCAN_TOO_LARGE")),
+                    4 => Err(failed().with_code("camera_denied")),
                     _ => Err(failed()),
                 };
                 // The only receiver may have left the conversation.

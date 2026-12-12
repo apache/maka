@@ -21,7 +21,7 @@
 #import <VisionKit/VisionKit.h>
 
 typedef NS_ENUM(int32_t, ScanStatus) {
-    ScanSuccess, ScanCancelled, ScanFailed, ScanTooLarge
+    ScanSuccess = 0, ScanCancelled = 1, ScanFailed = 2, ScanTooLarge = 3, ScanCameraDenied = 4
 };
 typedef void (^ScanReply)(ScanStatus, const uint8_t *, size_t);
 
@@ -76,14 +76,18 @@ static CGImageRef pageImage(UIImage *page) CF_RETURNS_RETAINED {
 
 @implementation MakaDocumentScan
 
+- (void)invalidate {
+    self.reply = nil;
+    self.cancelled = YES;
+    self.camera.delegate = nil;
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+
 - (void)finish:(ScanStatus)status data:(NSData *)data {
     ScanReply reply = self.reply;
     if (!reply) return;
-    self.reply = nil;
-    self.cancelled = YES;
-    [NSNotificationCenter.defaultCenter removeObserver:self];
+    [self invalidate];
     VNDocumentCameraViewController *camera = self.camera;
-    camera.delegate = nil;
     if (!camera.isBeingPresented) {
         [camera.presentingViewController dismissViewControllerAnimated:!UIAccessibilityIsReduceMotionEnabled()
                                                           completion:nil];
@@ -107,7 +111,9 @@ static CGImageRef pageImage(UIImage *page) CF_RETURNS_RETAINED {
 
 - (void)documentCameraViewController:(VNDocumentCameraViewController *)controller
                     didFailWithError:(NSError *)error {
-    [self finish:ScanFailed data:nil];
+    AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    BOOL denied = status == AVAuthorizationStatusDenied || status == AVAuthorizationStatusRestricted;
+    [self finish:denied ? ScanCameraDenied : ScanFailed data:nil];
 }
 
 - (ScanStatus)render:(VNDocumentCameraScan *)scan into:(NSMutableData *)pdf limit:(size_t)limit {
@@ -195,7 +201,10 @@ void *maka_scan_start(UIViewController *presenter, size_t limit, ScanReply reply
             [camera.presentingViewController dismissViewControllerAnimated:NO completion:nil];
         }
     }];
-    if (!camera.presentingViewController) return NULL;
+    if (!camera.presentingViewController) {
+        [session invalidate];
+        return NULL;
+    }
     return (__bridge_retained void *)session;
 }
 
