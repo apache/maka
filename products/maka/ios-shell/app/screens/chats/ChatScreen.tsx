@@ -1541,6 +1541,9 @@ export function ChatScreen(
       <MessageBody
         rootId={rootId}
         row={props.row}
+        onPreviewImage={(id) =>
+          openPreview({ location: { kind: 'remote', source: { kind: 'artifact', id } } })
+        }
         limitReached={quoteLimitReached()}
         onQuote={quoteMessage}
         onAskSide={

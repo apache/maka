@@ -71,6 +71,11 @@ export function AttachmentPreviewModal(props: {
 
 function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void }) {
   const info = () => props.preview.state()?.request.info;
+  const replyImage = () => {
+    const location = props.preview.state()?.request.location;
+    return location?.kind === 'remote' && location.source.kind === 'artifact';
+  };
+  const shareLabel = () => (replyImage() ? tr('Save to Photos or share…') : tr('Share or save'));
   const gallery = () => props.preview.state()?.request.gallery;
   const zoomed = signal(false);
   const image = () => isPreviewableImage(info()?.mimeType ?? '');
@@ -259,12 +264,16 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
               textOverflow: 'ellipsis',
             }}
           >
-            {info()?.name}
+            {replyImage() ? tr('Original image') : info()?.name}
           </Text>
-          <Text style={{ ...type.caption, color: token('image-viewer-muted') }}>
-            {gallery() ? gallery()!.index + 1 + ' / ' + gallery()!.items.length + ' · ' : ''}
-            {sizeLabel(info()?.bytes ?? 0)}
-          </Text>
+          <If when={info()}>
+            {(file) => (
+              <Text style={{ ...type.caption, color: token('image-viewer-muted') }}>
+                {gallery() ? gallery()!.index + 1 + ' / ' + gallery()!.items.length + ' · ' : ''}
+                {sizeLabel(file().bytes)}
+              </Text>
+            )}
+          </If>
         </View>
         <If when={props.onRemove}>
           <PreviewButton
@@ -330,12 +339,13 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
           </If>
           <Button
             disabled={sharing() || !url()}
-            accessibilityLabel={tr('Share or save')}
+            accessibilityLabel={shareLabel()}
             onPress={() => void share()}
             activeStyle={{ backgroundColor: token('image-viewer-pressed') }}
             style={{
               ...previewGlass(true),
               minHeight: spacing.rowMinHeight,
+              maxWidth: '100%',
               flexDirection: 'row',
               alignItems: 'center',
               gap: 8,
@@ -343,8 +353,15 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
             }}
           >
             <Icon name="share" size={20} color={token('image-viewer-foreground')} />
-            <Text style={{ ...type.subheadlineMedium, color: token('image-viewer-foreground') }}>
-              {tr('Share or save')}
+            <Text
+              style={{
+                ...type.subheadlineMedium,
+                color: token('image-viewer-foreground'),
+                flexShrink: 1,
+                textAlign: 'center',
+              }}
+            >
+              {shareLabel()}
             </Text>
           </Button>
         </View>

@@ -701,6 +701,8 @@
   "Could not load attachment": "添付ファイルを読み込めませんでした",
   "Could not play video": "ビデオを再生できませんでした",
   "Share or save": "共有または保存",
+  "Original image": "元の画像",
+  "Save to Photos or share…": "写真に保存または共有…",
   "Could not share attachment": "添付ファイルを共有できませんでした",
   "Save photos and videos you choose to your photo library.": "選択した写真やビデオを写真ライブラリに保存します。",
   "Remove {name}": "{name} を取り除く",

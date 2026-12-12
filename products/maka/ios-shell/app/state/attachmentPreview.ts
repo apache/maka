@@ -36,7 +36,11 @@ type AttachmentLocation =
   | { kind: 'remote'; source: AgentAttachmentImageSource };
 type Attachment = { info: AttachmentInfo; location: AttachmentLocation };
 type Gallery = { items: readonly Attachment[]; index: number };
-type Preview = Attachment & { draftKey?: number; gallery?: Gallery };
+type ReplyImage = {
+  location: { kind: 'remote'; source: Extract<AgentAttachmentImageSource, { kind: 'artifact' }> };
+  info?: never;
+};
+type Preview = (Attachment | ReplyImage) & { draftKey?: number; gallery?: Gallery };
 type PreviewState = { request: Preview } & (
   | { kind: 'loading' }
   | { kind: 'ready'; url: string }
@@ -169,10 +173,10 @@ async function queryPage(
   source: AgentAttachmentImageSource,
   epoch: number,
   offset: number,
-  info: AttachmentInfo,
+  info: AttachmentInfo | undefined,
   expectedVersion?: string,
 ): Promise<AgentAttachmentImagePage> {
-  if (!isPreviewableImage(info.mimeType)) {
+  if (info && !isPreviewableImage(info.mimeType)) {
     const page = await attachmentRange(rootId, epoch, {
       sessionId,
       path: { attachment: source },
@@ -192,6 +196,16 @@ async function queryPage(
   }
   const input = { sessionId, source, offset } satisfies AgentAttachmentImageRead;
   return hostQuery<AgentAttachmentImagePage>('agent', 'attachmentImage', input, rootId, epoch);
+}
+
+function replyImageInfo(page: AgentAttachmentImagePage): AttachmentInfo {
+  if (!isPreviewableImage(page.mimeType)) throw new Error('Unsupported reply image');
+  // Tool projections have extensionless names. UIKit infers the share item's type from the URL.
+  return {
+    name: 'image.' + page.mimeType.slice('image/'.length),
+    mimeType: page.mimeType,
+    bytes: page.totalBytes,
+  };
 }
 
 async function readAttachment(
@@ -361,7 +375,7 @@ export function createAttachmentPreview(
     }
     const key = keyFor(location.source);
     const expectedSource = JSON.stringify(sourceKey(location.source));
-    const cached = verifiedEntry(key, expectedSource, preview.info);
+    const cached = preview.info && verifiedEntry(key, expectedSource, preview.info);
     if (cached) {
       cache.delete(key);
       cache.set(key, cached);
@@ -378,7 +392,9 @@ export function createAttachmentPreview(
     try {
       const input = await queryPage(rootId, sessionId, location.source, epoch, 0, preview.info);
       if (!current()) return;
-      const { page } = decodePage(input, expectedSource, 0, preview.info);
+      const info = preview.info ?? replyImageInfo(input);
+      const { page } = decodePage(input, expectedSource, 0, info);
+      const request = { ...preview, info };
       // A newer history fence must authorize this address again. Matching content
       // can then reuse the already verified bytes without downloading them again.
       if (
@@ -390,7 +406,7 @@ export function createAttachmentPreview(
         previous.validatedSource = expectedSource;
         cache.delete(key);
         cache.set(key, previous);
-        state.set({ request: preview, kind: 'ready', url: previous.url });
+        state.set({ request, kind: 'ready', url: previous.url });
         return;
       }
       if (previous) evict(key);
@@ -404,7 +420,7 @@ export function createAttachmentPreview(
         rootId,
         sessionId,
         location.source,
-        preview.info,
+        info,
         page,
         download,
         epoch,
@@ -423,7 +439,7 @@ export function createAttachmentPreview(
       while (cache.size > maxCacheEntries || cachedBytes > maxCacheBytes) {
         evict(cache.keys().next().value!);
       }
-      state.set({ request: preview, kind: 'ready', url });
+      state.set({ request, kind: 'ready', url });
     } catch (cause) {
       if (!current()) return;
       console.warn('Could not load attachment', cause);

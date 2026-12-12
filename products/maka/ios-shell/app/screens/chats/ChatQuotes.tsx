@@ -19,7 +19,7 @@
 
 import { trimHostWhitespace } from '../../hostText';
 import { Clipboard, computed, Scroll, signal, Text, token, View, type ViewRef } from 'nsh';
-import { ContextMenu, TextView } from 'nsh/base';
+import { ContextMenu, TextView, type TextViewImage } from 'nsh/base';
 import type { AgentHistoryChunk } from '../../bridge';
 import { tr } from '../../locale';
 import {
@@ -38,9 +38,33 @@ function isQuotable(row: HistoryRow) {
   return !row.first.sourceCitation && Boolean(trimHostWhitespace(row.text));
 }
 
+function replyImage(image: TextViewImage, linked: boolean, preview: (id: string) => void) {
+  const id = /^attachment:([A-Za-z0-9_-]+)$/.exec(image.src)?.[1];
+  if (!id || linked) {
+    return (
+      <TextView
+        style={{ pointerEvents: 'none' }}
+        document={{ blocks: [{ type: 'paragraph', content: [{ type: 'image', ...image }] }] }}
+      />
+    );
+  }
+  const name = image.alt?.trim();
+  return (
+    <ActionButton
+      title={name ? tr('Preview {name}', { name }) : tr('Original image')}
+      icon="photo"
+      compact
+      minHeight={spacing.rowMinHeight}
+      variant="glassSecondary"
+      onPress={() => preview(id)}
+    />
+  );
+}
+
 export function MessageBody(props: {
   rootId: string;
   row: HistoryRow;
+  onPreviewImage?: (id: string) => void;
   limitReached: boolean;
   onQuote: (row: HistoryRow, text: string) => boolean;
   onAskSide?: (row: HistoryRow, text?: string) => boolean;
@@ -104,6 +128,12 @@ export function MessageBody(props: {
           else={
             <TextView
               markdown={props.row.text}
+              renderImage={
+                props.onPreviewImage && props.row.text.includes('attachment:')
+                  ? (image, context) =>
+                      replyImage(image, context.link != null, props.onPreviewImage!)
+                  : undefined
+              }
               sourceId={sourceId()}
               sourceOffset={props.row.first.offset}
               classes={{ codeBlockHeader: 'px-3 text-foreground' }}
