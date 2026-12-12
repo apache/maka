@@ -202,15 +202,14 @@ fn open(path: &Path, create: bool) -> io::Result<Option<File>> {
 fn append(path: &Path) -> io::Result<File> {
     use maka_event_log::root::windows::PrivateSecurity;
     use std::{
-        os::windows::{ffi::OsStrExt, fs::MetadataExt, io::FromRawHandle},
+        os::windows::{ffi::OsStrExt, io::FromRawHandle},
         ptr,
     };
     use windows_sys::Win32::{
         Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE},
         Storage::FileSystem::{
-            CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            OPEN_ALWAYS,
+            CreateFileW, FILE_APPEND_DATA, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS,
         },
     };
     let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -233,8 +232,99 @@ fn append(path: &Path) -> io::Result<File> {
     }
     // SAFETY: successful CreateFileW transfers one owned handle.
     let file = unsafe { File::from_raw_handle(handle) };
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    match maka_sandbox::windows::inspect_reparse_point(&file)? {
+        maka_sandbox::windows::ReparsePointKind::None => Ok(file),
+        maka_sandbox::windows::ReparsePointKind::Disallowed(_) => Err(denied()),
+        maka_sandbox::windows::ReparsePointKind::Transparent(_) => {
+            reopen_append_without_reparse_flag(&name, &file)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn reopen_append_without_reparse_flag(name: &[u16], initial: &File) -> io::Result<File> {
+    use std::{os::windows::io::FromRawHandle, ptr};
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{
+            CreateFileW, FILE_APPEND_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            OPEN_EXISTING,
+        },
+    };
+    // SAFETY: NUL-terminated pathname remains live for CreateFileW.
+    let reopened_handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | FILE_APPEND_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            0,
+            ptr::null_mut(),
+        )
+    };
+    if reopened_handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful CreateFileW transfers one owned handle.
+    let reopened = unsafe { File::from_raw_handle(reopened_handle) };
+    if maka_event_log::root::windows::file_identity(&reopened)?
+        != maka_event_log::root::windows::file_identity(initial)?
+    {
         return Err(denied());
     }
-    Ok(file)
+    Ok(reopened)
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        os::windows::ffi::OsStrExt,
+    };
+
+    #[test]
+    fn wof_compressed_log_appends_and_reopen_checks_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("private");
+        maka_event_log::root::private_directory(&private).unwrap();
+        let log_path = private.join("host.stderr.log");
+        let initial_payload = "initial-host-log-line\n".repeat(512);
+        {
+            let mut file = capture(&log_path).unwrap();
+            file.write_all(initial_payload.as_bytes()).unwrap();
+        }
+
+        let compact = std::process::Command::new("compact.exe")
+            .args(["/c", "/f", "/exe:xpress4k"])
+            .arg(&log_path)
+            .output()
+            .unwrap();
+        assert!(compact.status.success(), "{compact:?}");
+
+        {
+            let mut file = capture(&log_path).unwrap();
+            file.write_all(b"appended-tail\n").unwrap();
+        }
+        let mut reader = read(&log_path).unwrap().unwrap();
+        let mut content = String::new();
+        reader.read_to_string(&mut content).unwrap();
+        assert_eq!(content, format!("{initial_payload}appended-tail\n"));
+
+        let other = private.join("other.log");
+        std::fs::write(&other, b"other").unwrap();
+        let initial = append(&log_path).unwrap();
+        let log_wide: Vec<u16> = log_path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let other_wide: Vec<u16> = other.as_os_str().encode_wide().chain(Some(0)).collect();
+
+        let mut reopened = reopen_append_without_reparse_flag(&log_wide, &initial).unwrap();
+        reopened.write_all(b"reopened-tail\n").unwrap();
+        assert_eq!(
+            reopen_append_without_reparse_flag(&other_wide, &initial)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 }

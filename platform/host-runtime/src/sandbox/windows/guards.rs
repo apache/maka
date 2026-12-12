@@ -38,7 +38,6 @@ use std::{
     mem::{offset_of, size_of, size_of_val},
     os::windows::{
         ffi::OsStrExt,
-        fs::MetadataExt,
         io::{AsRawHandle, FromRawHandle},
     },
     path::{Path, PathBuf},
@@ -53,11 +52,10 @@ use windows_sys::{
             STATUS_NO_MORE_FILES, UNICODE_STRING,
         },
         Storage::FileSystem::{
-            DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-            FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_LIST_DIRECTORY,
-            FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FileDispositionInfo, FileDispositionInfoEx,
-            READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
+            DELETE, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_FLAG_DELETE,
+            FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+            FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FileDispositionInfo,
+            FileDispositionInfoEx, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -445,7 +443,7 @@ fn create_staging_entry(parent: &File, name: &OsStr, directory: bool) -> io::Res
         Some(&security),
         0,
     )?;
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    if maka_sandbox::windows::is_disallowed_reparse_point(&file)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "reparse point in guard staging",
@@ -801,10 +799,12 @@ fn collect_pending_staging(
         Err(error) if is_device_offline(&error) => return Ok(Removal::VolumeOffline),
         Err(_) => false,
     };
-    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || metadata.is_dir() != pending.directory
-        || !private
-    {
+    let disallowed_reparse = match maka_sandbox::windows::is_disallowed_reparse_point(&file) {
+        Ok(disallowed) => disallowed,
+        Err(error) if is_device_offline(&error) => return Ok(Removal::VolumeOffline),
+        Err(error) => return Err(error),
+    };
+    if disallowed_reparse || metadata.is_dir() != pending.directory || !private {
         return if in_registry {
             Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,

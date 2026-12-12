@@ -24,7 +24,7 @@ use std::{
     io,
     mem::size_of,
     os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
+        fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle},
     },
     path::Path,
@@ -375,7 +375,7 @@ fn open(path: &Path, access: u32) -> io::Result<File> {
         .open(path)
 }
 fn reject_reparse(file: &File) -> io::Result<()> {
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    if crate::windows::is_disallowed_reparse_point(file)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "ACL target is a reparse point",

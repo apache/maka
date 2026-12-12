@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Mutex,
 };
 use tokio_util::sync::CancellationToken;
@@ -67,11 +67,20 @@ pub(super) async fn open_validated(
     result
 }
 
-fn open_and_hash_file(
-    path: PathBuf,
-    cancel: CancellationToken,
-) -> Result<ValidatedFile, crate::Error> {
-    active(&cancel)?;
+#[cfg(windows)]
+fn reopen_regular_without_reparse_flag(path: &Path, initial: &File) -> Result<File, crate::Error> {
+    let reopened = std::fs::OpenOptions::new().read(true).open(path)?;
+    let initial_id = maka_sandbox::windows::file_identity(initial)?;
+    let reopened_id = maka_sandbox::windows::file_identity(&reopened)?;
+    if initial_id.VolumeSerialNumber != reopened_id.VolumeSerialNumber
+        || initial_id.FileId.Identifier != reopened_id.FileId.Identifier
+    {
+        return Err("Resource changed while opening".into());
+    }
+    Ok(reopened)
+}
+
+fn open_regular_resource(path: &Path) -> Result<(File, std::fs::Metadata), crate::Error> {
     if !path.is_absolute()
         || path
             .to_str()
@@ -79,7 +88,7 @@ fn open_and_hash_file(
     {
         return Err("Invalid local resource path".into());
     }
-    let before = std::fs::symlink_metadata(&path)?;
+    let before = std::fs::symlink_metadata(path)?;
     if !before.is_file() {
         return Err("Resource must be a regular file, not a symlink".into());
     }
@@ -95,18 +104,35 @@ fn open_and_hash_file(
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
     }
-    let mut file = options.open(&path)?;
+    let file = options.open(path)?;
     let opened = file.metadata()?;
     if !opened.is_file() {
         return Err("Invalid local resource file".into());
     }
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if opened.file_attributes() & 0x400 != 0 {
+    let (file, opened) = match maka_sandbox::windows::inspect_reparse_point(&file)? {
+        maka_sandbox::windows::ReparsePointKind::None => (file, opened),
+        maka_sandbox::windows::ReparsePointKind::Disallowed(_) => {
             return Err("Resource is a reparse point".into());
         }
-    }
+        maka_sandbox::windows::ReparsePointKind::Transparent(_) => {
+            let reopened = reopen_regular_without_reparse_flag(path, &file)?;
+            let reopened_meta = reopened.metadata()?;
+            if !reopened_meta.is_file() {
+                return Err("Invalid local resource file".into());
+            }
+            (reopened, reopened_meta)
+        }
+    };
+    Ok((file, opened))
+}
+
+fn open_and_hash_file(
+    path: PathBuf,
+    cancel: CancellationToken,
+) -> Result<ValidatedFile, crate::Error> {
+    active(&cancel)?;
+    let (mut file, opened) = open_regular_resource(&path)?;
     let total_bytes = usize::try_from(opened.len())?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
@@ -158,41 +184,7 @@ pub(super) async fn read(
 #[cfg(test)]
 fn read_file(path: PathBuf, cancel: CancellationToken) -> Result<Vec<u8>, crate::Error> {
     active(&cancel)?;
-    if !path.is_absolute()
-        || path
-            .to_str()
-            .is_none_or(|s| s.chars().any(char::is_control))
-    {
-        return Err("Invalid local resource path".into());
-    }
-    let before = std::fs::symlink_metadata(&path)?;
-    if !before.is_file() {
-        return Err("Resource must be a regular file, not a symlink".into());
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
-    }
-    let mut file = options.open(&path)?;
-    let opened = file.metadata()?;
-    if !opened.is_file() {
-        return Err("Invalid local resource file".into());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if opened.file_attributes() & 0x400 != 0 {
-            return Err("Resource is a reparse point".into());
-        }
-    }
+    let (mut file, opened) = open_regular_resource(&path)?;
     let mut bytes = Vec::new();
     let mut buffer = [0; 64 * 1024];
     let mut remaining = opened.len();
@@ -243,5 +235,40 @@ mod tests {
         let token = CancellationToken::new();
         assert!(read(fifo, &token).await.is_err());
         assert!(read(link, &token).await.is_err());
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn wof_compressed_resource_validates_and_reopen_checks_identity() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("attachment.txt");
+        let other_path = dir.path().join("other.txt");
+        let payload = b"acp-wof-attachment-payload\n".repeat(512);
+        std::fs::write(&file_path, &payload).unwrap();
+        std::fs::write(&other_path, b"different").unwrap();
+
+        let compact = std::process::Command::new("compact.exe")
+            .args(["/c", "/f", "/exe:xpress4k"])
+            .arg(&file_path)
+            .output()
+            .unwrap();
+        assert!(compact.status.success(), "{compact:?}");
+
+        let token = CancellationToken::new();
+        let validated = open_validated(file_path.clone(), &token).await.unwrap();
+        assert_eq!(validated.bytes, payload.len());
+        assert_eq!(validated.read_range(0..payload.len()).unwrap(), payload);
+        assert_eq!(read(file_path.clone(), &token).await.unwrap(), payload);
+
+        let initial = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x00200000)
+            .open(&file_path)
+            .unwrap();
+        let mut reopened = reopen_regular_without_reparse_flag(&file_path, &initial).unwrap();
+        let mut bytes = Vec::new();
+        reopened.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, payload);
+        assert!(reopen_regular_without_reparse_flag(&other_path, &initial).is_err());
     }
 }

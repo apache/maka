@@ -44,5 +44,8 @@ hex.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+maka-sandbox.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
