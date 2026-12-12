@@ -80,6 +80,7 @@ pub(super) fn agent(app: Arc<App>) -> impl ConnectTo<AcpClient> {
                                 .prompt(
                                     acp::PromptCapabilities::new()
                                         .image(acp::PromptImageCapabilities::new())
+                                        .audio(acp::PromptAudioCapabilities::new())
                                         .embedded_context(
                                             acp::PromptEmbeddedContextCapabilities::new(),
                                         ),

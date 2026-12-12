@@ -37,6 +37,7 @@ const HELPERS: &[&str] = &[
     "text",
     "image",
     "audio",
+    "video",
     "generated_image",
     "notify",
     "store",

@@ -4520,6 +4520,8 @@
   "This Word document is password-protected or encrypted and cannot be previewed.": "Dieses Word-Dokument ist passwortgeschützt oder verschlüsselt und kann nicht in der Vorschau angezeigt werden.",
   "This Word document is too large to preview safely.": "Dieses Word-Dokument ist zu groß für eine sichere Vorschau.",
   "This Word document appears to be corrupted or unreadable.": "Dieses Word-Dokument scheint beschädigt oder unlesbar zu sein.",
+  "Message image export theme": "Design für Bildexport",
+  "Follow app": "App folgen",
   "Got it": "Verstanden",
   "What's New": "Neuigkeiten",
   "What's New in {version}": "Neu in {version}",

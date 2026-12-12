@@ -81,15 +81,19 @@ fn content(item: &ContentPart) -> ContentRecipe {
             provider_options: options(provider_options),
         },
         ContentPart::File {
-            data: FileData::Data(data),
+            data,
             media_type,
             provider_options,
         } => {
-            // Explicit generated media already uses base64; decode once at this owned-input boundary.
-            use base64::Engine as _;
-            let bytes = match base64::engine::general_purpose::STANDARD.decode(data) {
-                Ok(bytes) => SourceBytes::Inline(Bytes::from(bytes)),
-                Err(_) => SourceBytes::Source(Arc::new(InvalidMedia)),
+            let bytes = match data {
+                FileData::Data(data) => {
+                    use base64::Engine as _;
+                    match base64::engine::general_purpose::STANDARD.decode(data) {
+                        Ok(bytes) => SourceBytes::Inline(Bytes::from(bytes)),
+                        Err(_) => SourceBytes::Source(Arc::new(InvalidMedia)),
+                    }
+                }
+                FileData::Source(source) => SourceBytes::Source(source.byte_source()),
             };
             ContentRecipe::Media {
                 media: MediaSource {

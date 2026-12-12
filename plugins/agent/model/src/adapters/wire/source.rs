@@ -424,7 +424,7 @@ pub(in crate::adapters) enum MediaKind {
     Text,
     Other,
 }
-async fn starts_with(
+pub(in crate::adapters) async fn starts_with(
     text: &TextSource,
     expected: &[u8],
     budget: Arc<dyn SourceBudget>,
@@ -509,10 +509,15 @@ pub(in crate::adapters) fn responses_content_array(
                 maka_agent_facts::model::prompt_source::source::ContentRecipe,
             >,
     >,
+    media_transport: maka_agent_facts::configuration::MediaTransportCapabilities,
+    staged: Option<Arc<std::collections::BTreeMap<usize, String>>>,
 ) -> io::Result<Vec<SourceFragment>> {
     content_array::plan(
         parts,
-        content_array::Codec::Responses,
+        content_array::Codec::Responses {
+            media_transport,
+            staged,
+        },
         maka_agent_facts::language::Language::EN,
     )
 }

@@ -1152,24 +1152,25 @@ impl Compiler {
                             .await
                             .map_err(error)?;
                         if self.projection == Projection::Generated
-                            && (kind == source::MediaKind::Image
-                                || matches!(
-                                    kind,
-                                    source::MediaKind::AudioWav
-                                        | source::MediaKind::AudioMp3
-                                        | source::MediaKind::AudioOther
-                                ))
-                        {
-                            let audio = matches!(
+                            && matches!(
                                 kind,
-                                source::MediaKind::AudioWav
+                                source::MediaKind::Image
+                                    | source::MediaKind::Video
+                                    | source::MediaKind::AudioWav
                                     | source::MediaKind::AudioMp3
                                     | source::MediaKind::AudioOther
-                            );
-                            let kind = if audio {
-                                maka_agent_facts::i18n::wire::media_kind_audio(self.language)
-                            } else {
-                                maka_agent_facts::i18n::wire::media_kind_image(self.language)
+                            )
+                        {
+                            let kind = match kind {
+                                source::MediaKind::AudioWav
+                                | source::MediaKind::AudioMp3
+                                | source::MediaKind::AudioOther => {
+                                    maka_agent_facts::i18n::wire::media_kind_audio(self.language)
+                                }
+                                source::MediaKind::Video => {
+                                    maka_agent_facts::i18n::wire::media_kind_video(self.language)
+                                }
+                                _ => maka_agent_facts::i18n::wire::media_kind_image(self.language),
                             };
                             if !labelled {
                                 const ID_SLOT: &str = "\0ID\0";

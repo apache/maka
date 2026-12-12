@@ -18,11 +18,8 @@
  */
 use super::*;
 use crate::ContentBlob;
-use maka_agent_facts::artifact::{ArtifactSource, content_digest, upload_artifact_id};
-use maka_event_log::{
-    content,
-    writeback::{Notification, Prepared, Statement},
-};
+use maka_agent_facts::artifact::{ArtifactSource, upload_artifact_id};
+use maka_event_log::writeback::{Notification, Prepared, Statement};
 use rusqlite::{Connection, OptionalExtension, params};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,7 +38,7 @@ enum Origin {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Registration {
+pub(crate) struct Registration {
     schema_version: u32,
     owner: RunOwner,
     operation: String,
@@ -179,7 +176,7 @@ pub(super) enum Write {
         scope: SessionScope,
         registration: Registration,
         body: ContentBlob,
-        bytes: Arc<Vec<u8>>,
+        payload: UploadPayload,
         provenance: Option<ContentBlob>,
     },
     Copy(CopyArtifact),
@@ -203,7 +200,7 @@ impl Write {
         let Self::PreparedMaterial {
             scope,
             registration,
-            bytes,
+            payload,
             provenance,
             ..
         } = self
@@ -230,7 +227,7 @@ impl Write {
             scope: new_scope,
             registration: new_registration,
             body,
-            bytes: Arc::clone(bytes),
+            payload: payload.clone(),
             provenance: provenance.clone(),
         })
     }
@@ -242,12 +239,10 @@ impl Statement for Write {
     fn prepare(self) -> Result<Self, StoreError> {
         match self {
             Self::Upload(upload) => {
+                let (digest, bytes) = upload.payload.digest_and_len();
                 let record = PublishedArtifact {
                     artifact: upload.artifact,
-                    payload: ContentRef {
-                        digest: content_digest(&upload.bytes),
-                        bytes: upload.bytes.len() as u64,
-                    },
+                    payload: ContentRef { digest, bytes },
                 };
                 let registration = Registration {
                     schema_version: SCHEMA_VERSION,
@@ -264,17 +259,15 @@ impl Statement for Write {
                     scope: upload.scope,
                     registration,
                     body,
-                    bytes: upload.bytes,
+                    payload: upload.payload,
                     provenance: None,
                 })
             }
             Self::Produced(write) => {
+                let (digest, bytes) = write.payload.digest_and_len();
                 let record = PublishedArtifact {
                     artifact: write.artifact,
-                    payload: ContentRef {
-                        digest: content_digest(&write.bytes),
-                        bytes: write.bytes.len() as u64,
-                    },
+                    payload: ContentRef { digest, bytes },
                 };
                 let registration = Registration {
                     schema_version: SCHEMA_VERSION,
@@ -291,7 +284,7 @@ impl Statement for Write {
                     scope: write.scope,
                     registration,
                     body,
-                    bytes: write.bytes,
+                    payload: write.payload,
                     provenance: Some(write.provenance),
                 })
             }
@@ -299,18 +292,18 @@ impl Statement for Write {
         }
     }
     fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
-        let (scope, registration, body, bytes, provenance) = match self {
+        let (scope, registration, body, payload, provenance) = match self {
             Self::PreparedMaterial {
                 scope,
                 registration,
                 body,
-                bytes,
+                payload,
                 provenance,
             } => (
                 scope,
                 registration.clone(),
                 Some(body.clone()),
-                Some(bytes.as_slice()),
+                Some(payload),
                 provenance.clone(),
             ),
             Self::Copy(copy) => {
@@ -340,7 +333,7 @@ impl Statement for Write {
                 return Err(invalid("artifact bytes were not prepared off thread"));
             }
         };
-        let (record, changed) = register(c, scope, registration, body, bytes, provenance)?;
+        let (record, changed) = register(c, scope, registration, body, payload, provenance)?;
         Ok(Prepared {
             value: record,
             changed,
@@ -366,7 +359,7 @@ fn register(
     scope: &SessionScope,
     mut registration: Registration,
     body: Option<ContentBlob>,
-    bytes: Option<&[u8]>,
+    payload: Option<&UploadPayload>,
     provenance: Option<ContentBlob>,
 ) -> Result<(PublishedArtifact, bool), StoreError> {
     let previous:Option<Vec<u8>>=c.query_row("SELECT maka_content_bytes(b.payload,b.encoding) FROM agent_session_artifact_registrations r JOIN contents b ON b.id=r.body_content_id WHERE r.session=? AND (r.artifact=? OR r.operation=?)",params![scope.session,registration.record.artifact.id,registration.operation],|r|r.get(0)).optional()?;
@@ -382,8 +375,8 @@ fn register(
         previous.retained_provenance(c)?;
         return Ok((previous.record, false));
     }
-    if let Some(bytes) = bytes {
-        content::put(c, &registration.record.payload.digest, bytes)?;
+    if let Some(payload) = payload {
+        payload.store(c, &registration.record.payload.digest)?;
     }
     let payload_id = tool::content_id(c, &registration.record.payload)?;
     let stored_provenance = provenance.as_ref().map(|blob| blob.store(c)).transpose()?;

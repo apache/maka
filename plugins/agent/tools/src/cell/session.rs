@@ -987,7 +987,12 @@ async fn run_cell(
                     let mut omitted_indices = Vec::new();
                     let mut safe_output = Vec::with_capacity(output.len());
                     for (index, item) in output.into_iter().enumerate() {
-                        if matches!(item, CellOutput::Image { .. }) {
+                        if matches!(
+                            item,
+                            CellOutput::Image { .. }
+                                | CellOutput::Audio { .. }
+                                | CellOutput::Video { .. }
+                        ) {
                             omitted_indices.push(index);
                         } else {
                             safe_output.push(item);
@@ -1238,6 +1243,23 @@ impl ToolExecutor for Nested {
             for image in &returned.images {
                 context.authorize_image(image);
             }
+            match &returned.output {
+                ToolOutput::Audio(audio) => {
+                    context.authorize_media(
+                        &audio.reference,
+                        &audio.mime_type,
+                        maka_agent_facts::artifact::ArtifactKind::Audio,
+                    );
+                }
+                ToolOutput::Video(video) => {
+                    context.authorize_media(
+                        &video.reference,
+                        &video.mime_type,
+                        maka_agent_facts::artifact::ArtifactKind::Video,
+                    );
+                }
+                _ => {}
+            }
             let value = returned
                 .output
                 .into_code_value()
@@ -1342,6 +1364,8 @@ impl CodeCells {
             parts.push(match output {
                 CellOutput::Text { text } => ToolContent::Text(text),
                 CellOutput::Image { image } => ToolContent::Image(image),
+                CellOutput::Audio { audio } => ToolContent::Audio(audio),
+                CellOutput::Video { video } => ToolContent::Video(video),
                 CellOutput::Media { content, detail } => ToolContent::Media { content, detail },
             });
         }

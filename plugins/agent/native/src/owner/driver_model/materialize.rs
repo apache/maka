@@ -95,7 +95,8 @@ impl FrozenMaterializer {
                     crate::owner::driver::validate_tool_digest(&self.request, &self.surface)?;
                     let _ = self.tool_digest_checked.set(());
                 }
-                let model = self.model_source.capture().await?;
+                let mut model = self.model_source.capture().await?;
+                validate_model_input_policy(&self.provenance, &mut model)?;
                 self.access
                     .authorize_request_tools_with_live(
                         &self.request,
@@ -107,7 +108,6 @@ impl FrozenMaterializer {
                         cancellation,
                     )
                     .await?;
-                validate_model_input_policy(&self.provenance,&model)?;
                 let recovery=&self.recovery;
                 let binding=self.executor.binding(&model.provider)?;
                 if self.frozen.accepted!=self.model_source.accepted||!same_adapter(binding.source(),&self.frozen.adapter)

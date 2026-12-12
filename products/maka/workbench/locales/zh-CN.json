@@ -4520,6 +4520,8 @@
   "This Word document is password-protected or encrypted and cannot be previewed.": "此 Word 文档已加密或受密码保护，无法预览。",
   "This Word document is too large to preview safely.": "此 Word 文档过大，无法安全预览。",
   "This Word document appears to be corrupted or unreadable.": "此 Word 文档可能已损坏或无法读取。",
+  "Message image export theme": "消息图片导出主题",
+  "Follow app": "跟随应用",
   "Got it": "知道了",
   "What's New": "更新内容",
   "What's New in {version}": "{version} 更新内容",

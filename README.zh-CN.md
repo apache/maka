@@ -20,7 +20,7 @@
 <h1 align="center"><img src="assets/logo.png" alt="Maka" width="72" align="absmiddle" /> Apache Maka (Incubating)</h1>
 
 <p align="center">
-  <a href="https://maka.apache.org/zh-CN/downloads/"><img src="https://img.shields.io/badge/Apache%20Release-0.2.2%20(incubating)-blue" alt="Apache 正式版 0.2.2 (incubating)" /></a>
+  <a href="https://maka.apache.org/zh-CN/downloads/"><img src="https://img.shields.io/badge/Apache%20Release-0.3.0%20(incubating)-blue" alt="Apache 正式版 0.3.0 (incubating)" /></a>
 </p>
 
 [English](README.md)
@@ -81,7 +81,7 @@ cargo build --release --locked -p maka-cli -p maka-python-runtime
 
 ## 分发方式
 
-**Apache Releases**：最新获批的正式版本是 Apache Maka `0.2.2`（孵化中）。带签名的源码包才是正式 release，下载与验包步骤见[下载页面](https://maka.apache.org/zh-CN/downloads/)与 [`.github/ASF_SOURCE_RELEASE.md`](.github/ASF_SOURCE_RELEASE.md)。
+**Apache Releases**：最新获批的正式版本是 Apache Maka `0.3.0`（孵化中）。带签名的源码包才是正式 release，下载与验包步骤见[下载页面](https://maka.apache.org/zh-CN/downloads/)与 [`.github/ASF_SOURCE_RELEASE.md`](.github/ASF_SOURCE_RELEASE.md)。
 
 **便利构建**：`@maka-agent/cli` 只做按平台分发并启动原生二进制的薄封装，本身不包含运行时逻辑；各平台二进制由同一份经校验的源码归档构建，发布流程见 [packages/cli](packages/cli/README.zh-CN.md)。
 

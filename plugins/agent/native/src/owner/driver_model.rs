@@ -1002,7 +1002,7 @@ impl DriverModel {
                                 },
                                 content,
                                 view.spec.language,
-                                model.allows_image_input(),
+                                model.input_modalities(),
                                 true,
                                 source.message.origin.as_ref(),
                                 &self.resources,
@@ -1045,7 +1045,7 @@ impl DriverModel {
                             notification_through,
                             notice,
                             knowledge.as_ref(),
-                            model.allows_image_input(),
+                            model.input_modalities(),
                             &mut messages,
                         )
                         .await?;
@@ -1460,7 +1460,7 @@ impl DriverModel {
                 "resumeModel": summary_options.resume_model,
                 "routeIdentity": request.route_identity,
                 "requestCompression": model.provider.request_compression,
-                "modelInputPolicy": {"vision": model.allows_image_input(), "imageInput": model.provider.image_input},
+                "modelInputPolicy": {"modalities": model.input_modalities(), "imageInput": model.provider.image_input},
                 "breakdown": request.context_breakdown,
                 "estimatedInputTokens":request.estimated_input_tokens,
                 "modelContext": request_context,
@@ -1849,7 +1849,7 @@ impl DriverModel {
                                 reader,
                                 claim.source.execution.run_id,
                                 view.spec.language,
-                                model.allows_image_input(),
+                                model.input_modalities(),
                                 &mut system,
                                 &mut messages,
                             )
@@ -1860,7 +1860,7 @@ impl DriverModel {
                             self.canonical_messages(
                                 target,
                                 &before,
-                                model.allows_image_input(),
+                                model.input_modalities(),
                                 view.spec.language,
                                 &mut messages,
                             )
@@ -1922,7 +1922,7 @@ impl DriverModel {
                             reader,
                             view,
                             prefix_attempt,
-                            model.allows_image_input(),
+                            model.input_modalities(),
                             &mut ignored_system,
                             &mut messages,
                             prev.covered_through,
@@ -1969,7 +1969,7 @@ impl DriverModel {
                             target,
                             reader,
                             prefix_attempt,
-                            model.allows_image_input(),
+                            model.input_modalities(),
                             view.spec.language,
                             &mut messages,
                         )
@@ -2036,7 +2036,7 @@ impl DriverModel {
                         reader,
                         view,
                         prefix_attempt,
-                        model.allows_image_input(),
+                        model.input_modalities(),
                         &mut system,
                         &mut messages,
                         after,
@@ -2094,7 +2094,7 @@ impl DriverModel {
                                 reader,
                                 view,
                                 prefix_attempt,
-                                model.allows_image_input(),
+                                model.input_modalities(),
                                 &mut system,
                                 &mut messages,
                                 0,
@@ -2151,7 +2151,7 @@ impl DriverModel {
                                         reader,
                                         claim.source.execution.run_id,
                                         view.spec.language,
-                                        model.allows_image_input(),
+                                        model.input_modalities(),
                                         &mut system,
                                         &mut messages,
                                     )
@@ -2161,7 +2161,7 @@ impl DriverModel {
                                     self.canonical_messages(
                                         target,
                                         &source_evidence.cut,
-                                        model.allows_image_input(),
+                                        model.input_modalities(),
                                         view.spec.language,
                                         &mut messages,
                                     )
@@ -2174,7 +2174,7 @@ impl DriverModel {
                             reader,
                             view,
                             input,
-                            model.allows_image_input(),
+                            model.input_modalities(),
                             false,
                             Some(&mut last_mcp_tools),
                             &mut messages,
@@ -2186,7 +2186,7 @@ impl DriverModel {
                                 reader,
                                 view,
                                 prefix_attempt,
-                                model.allows_image_input(),
+                                model.input_modalities(),
                                 &mut system,
                                 &mut messages,
                                 0,
@@ -2338,7 +2338,7 @@ impl DriverModel {
                     && prev.source.current_revision <= source_evidence.current_revision
                     && prev.source.current.through_sequence
                         <= source_evidence.current.through_sequence
-                    && prev.allows_image_input == model.allows_image_input()
+                    && prev.input_modalities == model.input_modalities()
                     && prev.language == view.spec.language
                     && target_digest == Some(prev.target_digest.as_str())
                     && (if verified_from_snapshot {
@@ -2461,7 +2461,7 @@ impl DriverModel {
         if prev.run == view.run
             || !prev.stable_when_sealed
             || prev.target_digest != target_digest
-            || prev.allows_image_input != model.allows_image_input()
+            || prev.input_modalities != model.input_modalities()
             || prev.language != view.spec.language
             || prev.pinned != self.pinned_digest()?
             || prev.source.current.through_sequence > cut.through_sequence
@@ -2524,7 +2524,7 @@ impl DriverModel {
             &reader,
             &prev_view,
             None,
-            model.allows_image_input(),
+            model.input_modalities(),
             &mut None,
             &mut builder,
             covered_through,
@@ -2625,7 +2625,7 @@ impl DriverModel {
                 baseline: view.baseline.clone(),
                 covered_through,
                 target_digest,
-                allows_image_input: model.allows_image_input(),
+                input_modalities: model.input_modalities(),
                 language: view.spec.language,
                 system: system.cloned(),
                 previous_checkpoint_id: previous_checkpoint_id.map(str::to_owned),
@@ -2662,17 +2662,17 @@ impl DriverModel {
             let source = self.request_source(&frozen)?;
             async move { source.capture().await }
         });
-        let model = original
+        let mut model = original
             .await
             .map_err(|error| RunError::Internal(error.to_string()))??;
+        let provenance: Value = self.decode(view.run, &request.provenance).await?;
+        validate_model_input_policy(&provenance, &mut model)?;
         let binding = self.executor.binding(&model.provider)?;
         if !same_adapter(binding.source(), &frozen.adapter)
             || preparation::route_identity(&model.provider)? != frozen.route_identity
         {
             return Err(unsupported("frozen-tool-model-route-changed"));
         }
-        let provenance: Value = self.decode(view.run, &request.provenance).await?;
-        validate_model_input_policy(&provenance, &model)?;
         let surface: CompositionSurface =
             self.decode(view.run, &request.composition.surface).await?;
         let recovery: FrozenRecovery = self
@@ -2721,7 +2721,7 @@ impl DriverModel {
         through: u64,
         notification: &maka_agent_state::cells::PendingNotification,
         knowledge: Option<&FrozenCellKnowledge>,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         messages: &mut preparation::PromptBuilder,
     ) -> Result<Vec<ContentRef>, RunError> {
         let (message, mut dependencies) = preparation::project_cell_notification_from(
@@ -2734,7 +2734,7 @@ impl DriverModel {
             },
             notification,
             view.spec.language,
-            vision,
+            modalities,
             &self.resources,
             &self.cancellation,
         )
@@ -2753,7 +2753,7 @@ impl DriverModel {
                 knowledge.cell,
                 &knowledge.children,
                 view.spec.language,
-                vision,
+                modalities,
                 &self.resources,
                 &self.cancellation,
             )
@@ -2840,7 +2840,7 @@ impl DriverModel {
         reader: &'a HistorySource<'_>,
         view: &'a RunView,
         input: &'a RunInput,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         steering: bool,
         last_mcp_tools: Option<&'a mut LastMcpTools>,
         messages: &'a mut preparation::PromptBuilder,
@@ -2906,7 +2906,7 @@ impl DriverModel {
                                 reader.media_source(scope.clone().into()),
                                 projected_content.as_ref(),
                                 view.spec.language,
-                                vision,
+                                modalities,
                                 steering,
                                 None,
                                 &self.resources,
@@ -2936,7 +2936,7 @@ impl DriverModel {
                                     reader.media_source(scope.clone().into()),
                                     projected_content.as_ref(),
                                     view.spec.language,
-                                    vision,
+                                    modalities,
                                     steering,
                                     source.message.origin.as_ref(),
                                     &self.resources,
@@ -3226,7 +3226,7 @@ impl DriverModel {
                 reader,
                 source_run,
                 original.spec.language,
-                model.allows_image_input(),
+                model.input_modalities(),
                 &mut system,
                 &mut messages,
             )
@@ -3315,13 +3315,13 @@ impl DriverModel {
         &'a self,
         target: ReplayTarget<'a>,
         cut: &'a maka_agent_state::session_history::HistoryCut,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         language: maka_agent_facts::language::Language,
         messages: &'a mut preparation::PromptBuilder,
     ) -> BoxFuture<'a, Result<(Option<String>, LastMcpTools), RunError>> {
         Box::pin(async move {
             let reader = HistorySource::live(&self.state, cut);
-            self.project_history(target, &reader, None, vision, language, messages)
+            self.project_history(target, &reader, None, modalities, language, messages)
                 .await
                 .map(|(previous, _, last_mcp, _)| (previous, last_mcp))
         })
@@ -3332,7 +3332,7 @@ impl DriverModel {
         target: ReplayTarget<'a>,
         reader: &'a HistorySource<'_>,
         prefix_attempt: Option<ModelAttemptId>,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         language: maka_agent_facts::language::Language,
         messages: &'a mut preparation::PromptBuilder,
     ) -> BoxFuture<'a, Result<ProjectedHistory, RunError>> {
@@ -3368,7 +3368,7 @@ impl DriverModel {
                                 target,
                                 snapshot,
                                 reader.source_path(),
-                                vision,
+                                modalities,
                                 language,
                                 messages,
                             )
@@ -3570,7 +3570,7 @@ impl DriverModel {
                                     reader,
                                     &view,
                                     &input,
-                                    vision,
+                                    modalities,
                                     false,
                                     Some(&mut last_mcp_tools),
                                     messages,
@@ -3591,7 +3591,7 @@ impl DriverModel {
                                     reader,
                                     &view,
                                     attempt,
-                                    vision,
+                                    modalities,
                                     &mut None,
                                     messages,
                                     after,
@@ -3645,7 +3645,7 @@ impl DriverModel {
                                 reader,
                                 &view,
                                 &input,
-                                vision,
+                                modalities,
                                 false,
                                 Some(&mut last_mcp_tools),
                                 messages,
@@ -3662,7 +3662,7 @@ impl DriverModel {
                                     reader,
                                     &view,
                                     attempt,
-                                    vision,
+                                    modalities,
                                     &mut None,
                                     messages,
                                     after,
@@ -3693,7 +3693,7 @@ impl DriverModel {
                                     reader,
                                     &view,
                                     attempt,
-                                    vision,
+                                    modalities,
                                     &mut None,
                                     messages,
                                     after,
@@ -3737,7 +3737,7 @@ impl DriverModel {
         reader: &'a HistorySource<'_>,
         mut source_run: RunId,
         language: maka_agent_facts::language::Language,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         system: &'a mut Option<SystemPrompt>,
         messages: &'a mut preparation::PromptBuilder,
     ) -> BoxFuture<'a, Result<(Option<String>, LastMcpTools), RunError>> {
@@ -3876,7 +3876,7 @@ impl DriverModel {
                             reader,
                             &prior,
                             &input,
-                            vision,
+                            modalities,
                             false,
                             Some(&mut last_mcp_tools),
                             messages,
@@ -3889,7 +3889,7 @@ impl DriverModel {
                             reader,
                             &prior,
                             None,
-                            vision,
+                            modalities,
                             system,
                             messages,
                             after,
@@ -3912,7 +3912,7 @@ impl DriverModel {
                     inherit_prior_skills(&self.state, &history, cut.clone(), system).await?;
                 }
                 let (previous, mut last_mcp_tools) = self
-                    .canonical_messages(target, &cut, vision, language, messages)
+                    .canonical_messages(target, &cut, modalities, language, messages)
                     .await?;
                 for (prior, input) in ancestry.into_iter().rev() {
                     merge_input_skills(system, &input)?;
@@ -3920,7 +3920,7 @@ impl DriverModel {
                         reader,
                         &prior,
                         &input,
-                        vision,
+                        modalities,
                         false,
                         Some(&mut last_mcp_tools),
                         messages,
@@ -3932,7 +3932,7 @@ impl DriverModel {
                             reader,
                             &prior,
                             None,
-                            vision,
+                            modalities,
                             system,
                             messages,
                             0,
@@ -3955,7 +3955,7 @@ impl DriverModel {
         reader: &'a HistorySource<'_>,
         view: &'a RunView,
         prefix_attempt: Option<ModelAttemptId>,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         system: &'a mut Option<SystemPrompt>,
         messages: &'a mut preparation::PromptBuilder,
         after_revision: u64,
@@ -3968,7 +3968,7 @@ impl DriverModel {
                     reader,
                     view,
                     prefix_attempt,
-                    vision,
+                    modalities,
                     system,
                     messages,
                     after_revision,
@@ -3995,7 +3995,7 @@ impl DriverModel {
         reader: &'a HistorySource<'_>,
         view: &'a RunView,
         prefix_attempt: Option<ModelAttemptId>,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         system: &'a mut Option<SystemPrompt>,
         messages: &'a mut preparation::PromptBuilder,
         covered_through: u64,
@@ -4053,7 +4053,7 @@ impl DriverModel {
                 reader,
                 view,
                 prefix_attempt,
-                vision,
+                modalities,
                 system,
                 messages,
                 covered_through,
@@ -4082,7 +4082,7 @@ impl DriverModel {
         reader: &'a HistorySource<'_>,
         view: &'a RunView,
         prefix_attempt: Option<ModelAttemptId>,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         system: &'a mut Option<SystemPrompt>,
         messages: &'a mut preparation::PromptBuilder,
         covered_through: u64,
@@ -4116,7 +4116,7 @@ impl DriverModel {
                 reader,
                 view,
                 prefix_attempt,
-                vision,
+                modalities,
                 system,
                 messages,
                 recorded,
@@ -4156,7 +4156,7 @@ impl DriverModel {
         through: u64,
         original_cells: &BTreeMap<maka_agent_facts::cells::CellId, FrozenCellKnowledge>,
         evidence: maka_agent_facts::tool_output::AcceptedToolResult,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         inline_return: Option<&[u8]>,
     ) -> Result<maka_model::prompt::ToolOutput, RunError> {
         use maka_agent_facts::tool_output::AcceptedToolResult;
@@ -4177,7 +4177,7 @@ impl DriverModel {
                 result: Some(result),
                 ..
             } => {
-                self.returned_projection(reader, view, through, &result, inline_return, vision)
+                self.returned_projection(reader, view, through, &result, inline_return, modalities)
                     .await?
             }
             AcceptedToolResult::Operation {
@@ -4223,7 +4223,7 @@ impl DriverModel {
                     cell,
                     &evidence,
                     language,
-                    vision,
+                    modalities,
                     &self.resources,
                     &self.cancellation,
                 )
@@ -4250,7 +4250,7 @@ impl DriverModel {
                     cell,
                     &knowledge.children,
                     language,
-                    vision,
+                    modalities,
                     &self.resources,
                     &self.cancellation,
                 )
@@ -4672,11 +4672,11 @@ impl DriverModel {
                 if cancellation.is_cancelled() {
                     return Err(RunError::Cancelled);
                 }
-                let prepared = match live_model {
+                let mut prepared = match live_model {
                     Some(prepared) => prepared,
                     None => source.capture().await?,
                 };
-                validate_model_input_policy(&provenance, &prepared)?;
+                validate_model_input_policy(&provenance, &mut prepared)?;
                 let binding = executor.binding(&prepared.provider)?;
                 if !same_adapter(binding.source(), &frozen.adapter) {
                     return Err(unsupported("model-adapter-changed"));
@@ -5292,7 +5292,9 @@ impl DriverModel {
         {
             return Err(unsupported("recovery-contract-version"));
         }
-        let model = self.request_source(frozen)?.capture().await?;
+        let mut model = self.request_source(frozen)?.capture().await?;
+        let provenance: Value = self.decode(view.run, &request.provenance).await?;
+        validate_model_input_policy(&provenance, &mut model)?;
         let binding = self.executor.binding(&model.provider)?;
         let Some(contract) = recovery.contract.as_ref() else {
             return Err(unsupported("provider-effects-or-unproved-adapter"));
@@ -5568,21 +5570,43 @@ async fn flush_assistant(
     Ok(())
 }
 
-fn validate_model_input_policy(
+fn validate_provider_input_policy(
     provenance: &Value,
-    model: &maka_agent_engine::PreparedModel,
+    provider: &mut maka_model::ProviderConfig,
 ) -> Result<(), RunError> {
     let original = provenance
         .get("modelInputPolicy")
         .ok_or_else(|| unsupported("original-model-input-policy"))?;
-    if original
-        != &json!({"vision": model.allows_image_input(), "imageInput": model.provider.image_input})
-    {
+    if original.get("modalities").is_some() {
+        if original
+            != &json!({"modalities": provider.input_modalities, "imageInput": provider.image_input})
+        {
+            return Err(super::driver::source_authority_changed(
+                "original model input policy changed",
+            ));
+        }
+        return Ok(());
+    }
+    // Pre-audio/video frozen requests recorded {"vision": capabilities.vision != Some(false), "imageInput": ...};
+    // preserve that exact original authority without granting audio/video modalities or Files API transport.
+    let legacy_vision = provider.capabilities.vision != Some(false);
+    if original != &json!({"vision": legacy_vision, "imageInput": provider.image_input}) {
         return Err(super::driver::source_authority_changed(
             "original model input policy changed",
         ));
     }
+    provider.input_modalities.image = legacy_vision;
+    provider.input_modalities.audio = false;
+    provider.input_modalities.video = false;
+    provider.media_transport = Default::default();
     Ok(())
+}
+
+fn validate_model_input_policy(
+    provenance: &Value,
+    model: &mut maka_agent_engine::PreparedModel,
+) -> Result<(), RunError> {
+    validate_provider_input_policy(provenance, &mut model.provider)
 }
 
 fn same_adapter(current: &SourceRevision, original: &SourceRevision) -> bool {
@@ -6504,5 +6528,140 @@ fn format_retry_diagnostic(error: &RunError, now_unix_ms: u64) -> String {
     {
         Some(ts) => format!("{base} (the service asks to retry after {ts})"),
         None => format!("{base} (the service asks to retry after more than 15 minutes)"),
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use maka_agent_facts::configuration::{
+        InputModalities, MediaTransportCapabilities, ModelCapabilities,
+    };
+    use maka_model::{ProviderConfig, ProviderKind};
+
+    fn sample_provider(
+        vision: Option<bool>,
+        modalities: InputModalities,
+        media_transport: MediaTransportCapabilities,
+    ) -> ProviderConfig {
+        ProviderConfig {
+            adapter: None,
+            connection_id: Some("conn-1".into()),
+            kind: ProviderKind::OpenaiResponses,
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-6.3-astra".into(),
+            auth: maka_model::ProviderAuth::ApiKey("sk-test".into()),
+            headers: Default::default(),
+            network: Default::default(),
+            capabilities: ModelCapabilities {
+                vision,
+                ..Default::default()
+            },
+            image_input: None,
+            body_overlay: None,
+            request_compression: Default::default(),
+            input_modalities: modalities,
+            media_transport,
+        }
+    }
+
+    #[test]
+    fn legacy_vision_policy_matches_capabilities_vision_and_survives_compaction_redispatch() {
+        let legacy_provenance = json!({
+            "modelInputPolicy": { "vision": true, "imageInput": null }
+        });
+        let legacy_route_baseline = preparation::route_identity(&sample_provider(
+            None,
+            InputModalities {
+                image: true,
+                audio: false,
+                video: false,
+                pdf: false,
+            },
+            MediaTransportCapabilities::default(),
+        ))
+        .unwrap();
+
+        // Upgraded provider has explicit text-only modalities (image=false) + vision=None,
+        // plus newly enabled OpenAI Files API media_transport.
+        let mut adopted_provider = sample_provider(
+            None,
+            InputModalities {
+                image: false,
+                audio: true,
+                video: true,
+                pdf: false,
+            },
+            MediaTransportCapabilities {
+                files_api: true,
+                server_video_read: true,
+                inline_video_file: false,
+            },
+        );
+        validate_provider_input_policy(&legacy_provenance, &mut adopted_provider).unwrap();
+        assert_eq!(
+            adopted_provider.input_modalities,
+            InputModalities {
+                image: true,
+                audio: false,
+                video: false,
+                pdf: false,
+            }
+        );
+        assert_eq!(
+            adopted_provider.media_transport,
+            MediaTransportCapabilities::default()
+        );
+        assert_eq!(
+            preparation::route_identity(&adopted_provider).unwrap(),
+            legacy_route_baseline
+        );
+
+        // Second dispatch after compaction keeps the original legacy provenance untouched,
+        // so fresh provider capture validates and reproduces the exact same route_identity.
+        let mut redispatch_provider = sample_provider(
+            None,
+            InputModalities {
+                image: false,
+                audio: true,
+                video: true,
+                pdf: false,
+            },
+            MediaTransportCapabilities {
+                files_api: true,
+                server_video_read: true,
+                inline_video_file: false,
+            },
+        );
+        validate_provider_input_policy(&legacy_provenance, &mut redispatch_provider).unwrap();
+        assert_eq!(
+            preparation::route_identity(&redispatch_provider).unwrap(),
+            legacy_route_baseline
+        );
+
+        // Mismatched legacy vision (false vs capabilities.vision=None -> true) is rejected.
+        let mismatched = json!({
+            "modelInputPolicy": { "vision": false, "imageInput": null }
+        });
+        assert!(validate_provider_input_policy(&mismatched, &mut redispatch_provider).is_err());
+
+        // New modalities-format policy remains strict without relaxing to legacy semantics.
+        let modern_provenance = json!({
+            "modelInputPolicy": {
+                "modalities": { "image": false, "audio": false, "video": false, "pdf": false },
+                "imageInput": null
+            }
+        });
+        let mut audio_provider = sample_provider(
+            None,
+            InputModalities {
+                image: false,
+                audio: true,
+                video: false,
+                pdf: false,
+            },
+            MediaTransportCapabilities::default(),
+        );
+        assert!(validate_provider_input_policy(&modern_provenance, &mut audio_provider).is_err());
     }
 }
