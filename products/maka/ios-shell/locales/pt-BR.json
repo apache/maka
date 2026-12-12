@@ -772,5 +772,8 @@
   "Could not load skills.": "Não foi possível carregar as habilidades.",
   "No skills match this search.": "Nenhuma habilidade corresponde a esta busca.",
   "Selected": "Selecionadas",
-  "Failed": "Falhou"
+  "Failed": "Falhou",
+  "All projects": "Todos os projetos",
+  "Clear project filter": "Limpar filtro de projeto",
+  "No projects in loaded chats": "Nenhum projeto nas conversas carregadas"
 }

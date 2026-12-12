@@ -772,5 +772,8 @@
   "Could not load skills.": "Could not load skills.",
   "No skills match this search.": "No skills match this search.",
   "Selected": "Selected",
-  "Failed": "Failed"
+  "Failed": "Failed",
+  "All projects": "All projects",
+  "Clear project filter": "Clear project filter",
+  "No projects in loaded chats": "No projects in loaded chats"
 }

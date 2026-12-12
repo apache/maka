@@ -105,5 +105,9 @@
   "Loading image…": "載入圖片中…",
   "Preview {name}": "預覽 {name}",
   "Built-in": "內置",
-  "Project": "項目"
+  "Project": "項目",
+  "All projects": "所有項目",
+  "Clear project filter": "清除項目篩選",
+  "No projects in loaded chats": "已載入的聊天中沒有項目",
+  "Projects": "項目"
 }

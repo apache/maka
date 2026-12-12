@@ -1,0 +1,175 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { Scroll, Text, token, View, windowSize } from 'nsh';
+import { Sheet } from 'nsh/base';
+import { formatCount, tr } from '../../locale';
+import { type createChatProjects, projectName } from '../../state/chatProjects';
+import { hostById } from '../../state/hostPool';
+import {
+  canLoadMoreSessions,
+  loadMoreSessions,
+  loadingMoreSessions,
+  scopedCatalogPartial,
+} from '../../state/sessions';
+import { spacing, type } from '../../theme/tokens';
+import { ActionButton, Button, GroupRow, Icon, InsetGroup } from '../../ui';
+import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
+
+type Projects = ReturnType<typeof createChatProjects>;
+
+export function ProjectFilter(props: { projects: Projects }) {
+  const projects = props.projects;
+  const layout = sheetInsets();
+  const close = () => projects.open.set(false);
+  return (
+    <View>
+      <If when={projects.selected()}>
+        {(project) => (
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              marginHorizontal: spacing.pageX,
+              marginBottom: 12,
+              backgroundColor: token('primary-tint'),
+              borderRadius: spacing.controlRadius,
+              overflow: 'hidden',
+            }}
+          >
+            <Button
+              accessibilityLabel={tr('Projects')}
+              accessibilityValue={{ text: project().name }}
+              onPress={() => projects.open.set(true)}
+              style={{
+                flex: 1,
+                minHeight: spacing.rowMinHeight,
+                paddingHorizontal: spacing.pageX,
+                flexDirection: 'row',
+                gap: 8,
+                alignItems: 'center',
+              }}
+            >
+              <Icon name="folder" color={token('primary')} size={18} />
+              <Text
+                style={{
+                  ...type.bodyMedium,
+                  flexShrink: 1,
+                  color: token('foreground'),
+                  numberOfLines: 1,
+                  textOverflow: 'ellipsis',
+                }}
+              >
+                {project().name}
+              </Text>
+              <Icon name="chevronDown" color={token('muted-foreground')} size={14} />
+            </Button>
+            <Button
+              accessibilityLabel={tr('Clear project filter')}
+              onPress={() => projects.choose(null)}
+              style={{
+                width: spacing.rowMinHeight,
+                height: spacing.rowMinHeight,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Icon name="close" color={token('muted-foreground')} size={16} />
+            </Button>
+          </View>
+        )}
+      </If>
+      <Sheet
+        open={projects.open()}
+        accessibilityLabel={tr('Projects')}
+        detents={windowSize().height <= 430 ? ['large'] : ['medium', 'large']}
+        onOpenChange={({ open }) => projects.open.set(open)}
+        backdropStyle={{ backgroundColor: token('scrim') }}
+        popupStyle={{
+          ...layout.extraGutters(),
+          backgroundColor: token('grouped-bg'),
+          borderTopLeftRadius: spacing.panelRadius,
+          borderTopRightRadius: spacing.panelRadius,
+          borderCurve: 'continuous',
+          paddingTop: 4,
+        }}
+      >
+        <SheetHeader title={tr('Projects')} action={tr('Cancel')} onPress={close} />
+        <Scroll
+          style={{ flex: 1, minHeight: 0 }}
+          contentStyle={{ paddingBottom: layout.bottomPadding() }}
+        >
+          <InsetGroup
+            elevated
+            footer={scopedCatalogPartial() ? tr('Showing partial results') : undefined}
+          >
+            <GroupRow
+              title={tr('All projects')}
+              selected={!projects.selected()}
+              leading={<Icon name="chat" size={18} color={token('muted-foreground')} />}
+              trailing={
+                !projects.selected() ? (
+                  <Icon name="check" color={token('primary')} size={18} />
+                ) : undefined
+              }
+              onPress={() => projects.choose(null)}
+              divider={projects.groups().length > 0}
+            />
+            <Each of={projects.groups()} key={(group) => group.key}>
+              {(group, index) => (
+                <GroupRow
+                  title={projectName(group())}
+                  subtitle={group()
+                    .checkouts.map(({ rootId, path }) =>
+                      [hostById(rootId)?.hostName, path].join(' · '),
+                    )
+                    .join('\n')}
+                  value={formatCount(group().sessions.length)}
+                  leading={<Icon name="folder" size={18} color={token('muted-foreground')} />}
+                  selected={projects.selected()?.key === group().key}
+                  trailing={
+                    projects.selected()?.key === group().key ? (
+                      <Icon name="check" color={token('primary')} size={18} />
+                    ) : undefined
+                  }
+                  onPress={() => projects.choose(group())}
+                  divider={index() < projects.groups().length - 1}
+                />
+              )}
+            </Each>
+          </InsetGroup>
+          <If when={loadingMoreSessions() || projects.groups().length === 0}>
+            <Text
+              style={{ ...type.footnote, color: token('muted-foreground'), textAlign: 'center' }}
+            >
+              {loadingMoreSessions() ? tr('Loading…') : tr('No projects in loaded chats')}
+            </Text>
+          </If>
+          <If when={canLoadMoreSessions()}>
+            <ActionButton
+              variant="quiet"
+              title={tr('Load more chats')}
+              onPress={() => void loadMoreSessions()}
+            />
+          </If>
+        </Scroll>
+      </Sheet>
+    </View>
+  );
+}

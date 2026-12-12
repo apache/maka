@@ -772,5 +772,8 @@
   "Could not load skills.": "Impossibile caricare le competenze.",
   "No skills match this search.": "Nessuna competenza corrisponde a questa ricerca.",
   "Selected": "Selezionate",
-  "Failed": "Non riuscito"
+  "Failed": "Non riuscito",
+  "All projects": "Tutti i progetti",
+  "Clear project filter": "Rimuovi filtro progetto",
+  "No projects in loaded chats": "Nessun progetto nelle chat caricate"
 }
