@@ -29,6 +29,8 @@ import {
   watchHost,
   type AgentBackendPreference,
   type AgentDeliveryPage,
+  type AgentFork,
+  type AgentForkResult,
   type AgentGitWorkspaceDiff,
   type AgentHistoryChunk,
   type AgentHistoryPage,
@@ -2700,6 +2702,71 @@ export function createConversationController(
     stopWatch();
   });
 
+  const forking = signal(false);
+  const fork = async (position: AgentFork['position'], open: (session: AgentSession) => void) => {
+    const generation = activeHostInfo(rootId)?.generation;
+    const source = observation()?.session;
+    if (
+      !enabled ||
+      !active() ||
+      generation === undefined ||
+      !isCurrent(generation) ||
+      source?.kind !== 'agent' ||
+      source.branch?.side ||
+      selectingModel() ||
+      forking()
+    )
+      return;
+    const name = source.title || tr('New Chat');
+    const input: AgentFork = {
+      sessionId,
+      expectedRevision: source.revision,
+      position,
+      title: name.startsWith(tr('Fork · {title}', { title: '' }))
+        ? name
+        : tr('Fork · {title}', { title: name }),
+      labels: source.labels,
+    };
+    forking.set(true);
+    let result: AgentForkResult;
+    try {
+      result = await hostMutate<AgentForkResult>(
+        'agent',
+        'fork',
+        { ...input },
+        { rootId, generation },
+      );
+    } catch (cause) {
+      if (isCurrent(generation) && active())
+        showToast(
+          cause instanceof MutationNotSubmitted
+            ? tr('Could not fork the conversation.')
+            : tr('Could not confirm the fork. Check Chats before trying again.'),
+        );
+      return;
+    } finally {
+      if (!disposed) forking.set(false);
+    }
+    if (!isCurrent(generation)) return;
+    if (result.kind === 'forked') {
+      void refreshHostSessions(rootId, hostById(rootId)?.hostName ?? rootId, 'mutation');
+      if (active()) open(result.session);
+    } else if (active()) {
+      if (result.kind === 'revision_conflict') {
+        void loadObserve();
+        showToast(tr('Chat settings changed. Review them and try again.'));
+      } else if (result.reason === 'history_unavailable') {
+        showToast(
+          tr(
+            'The Host cannot copy this history yet. Fork a completed turn, or wait for the current turn to finish.',
+          ),
+        );
+      } else {
+        showToast(tr('Could not fork the conversation.'));
+      }
+    }
+  };
+
   const goal = createGoalController({
     rootId,
     sessionId,
@@ -2733,6 +2800,8 @@ export function createConversationController(
 
   return {
     goal,
+    fork,
+    forking,
     observation,
     lastObservation,
     predictionObservation,
