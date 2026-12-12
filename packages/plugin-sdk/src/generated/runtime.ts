@@ -2900,6 +2900,11 @@ export type MemoryScope =
   | {
       kind: 'project';
       sessionId: string;
+    }
+  | {
+      kind: 'registered_project';
+      projectId: string;
+      path: string;
     };
 export type RecallFactSource =
   | {

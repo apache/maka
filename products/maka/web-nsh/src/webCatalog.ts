@@ -380,6 +380,7 @@ export function buildWebUiCatalog() {
           Settings: { kind: 'view', contract: 'maka.settings' },
           general: { kind: 'settings', title: text('General') },
           connections: { kind: 'settings', title: text('Models') },
+          memory: { kind: 'settings', title: text('Memory') },
           roles: { kind: 'settings', title: text('Roles') },
           skills: { kind: 'settings', title: text('Skills') },
           mcp: { kind: 'settings', title: text('MCP servers') },

@@ -35,6 +35,12 @@ pub enum MemoryMode {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+pub enum MemorySection {
+    Always,
+    Automatic,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum MemoryState {
     Active,
     Unresolved,
@@ -119,6 +125,29 @@ pub struct MemoryRecord {
     pub created_at: i64,
     pub modified_at: i64,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PendingMemoryTargets {
+    pub targets: Vec<MemoryRecord>,
+    pub can_accept: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum PendingMemoryDecision {
+    Accept {
+        target_id: MemoryId,
+        expected_target_revision: MemoryRevision,
+    },
+    Ignore,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MemoryVersion {
@@ -145,6 +174,11 @@ pub enum MemoryEdit {
         reference: MemoryEvidenceReference,
     },
     Create {
+        body: String,
+        #[serde(default)]
+        metadata: MemoryMetadata,
+    },
+    CreateAlways {
         body: String,
         #[serde(default)]
         metadata: MemoryMetadata,
@@ -276,7 +310,14 @@ pub enum MemoryBatchResult {
 )]
 pub enum MemoryScope {
     Personal,
-    Project { session_id: String },
+    Project {
+        session_id: String,
+    },
+    RegisteredProject {
+        project_id: uuid::Uuid,
+        #[schemars(length(min = 1))]
+        path: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]

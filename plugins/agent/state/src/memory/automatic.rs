@@ -18,7 +18,7 @@
  */
 
 use super::{
-    extraction::{AutomaticSource, eligible_session},
+    extraction::{AutomaticSource, SessionBackend, eligible_session},
     invalid,
     resolution::{ExtractionCommit, ExtractionGrant},
 };
@@ -78,6 +78,7 @@ pub struct SendState {
 }
 
 pub struct Grant {
+    pub enabled: bool,
     pub epoch: u64,
     pub master_epoch: u64,
     pub project: String,
@@ -90,19 +91,20 @@ impl Query for SendState {
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         let (room, grant) = c.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM agent_rooms WHERE owner=?1 AND session=?2),
-                    a.epoch,a.master_epoch,a.project,a.permission_basis
-             FROM (SELECT 1) LEFT JOIN agent_memory_automatic_sessions a ON a.owner=?1 AND a.session=?2 AND a.enabled=1"
+                    a.epoch,a.master_epoch,a.project,a.permission_basis,a.enabled
+             FROM (SELECT 1) LEFT JOIN agent_memory_automatic_sessions a ON a.owner=?1 AND a.session=?2"
         )?.query_row(params![serde_json::to_string(&self.owner)?,self.session], |r| {
             let grant = match r.get::<_,Option<u64>>(1)? {
-                Some(epoch) => Some((epoch,r.get::<_,u64>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?)),
+                Some(epoch) => Some((epoch,r.get::<_,u64>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,bool>(5)?)),
                 None => None,
             };
             Ok((r.get(0)?,grant))
         })?;
         let grant = grant
             .map(
-                |(epoch, master_epoch, project, basis)| -> Result<_, StoreError> {
+                |(epoch, master_epoch, project, basis, enabled)| -> Result<_, StoreError> {
                     Ok(Grant {
+                        enabled,
                         epoch,
                         master_epoch,
                         project,
@@ -135,9 +137,16 @@ impl Statement for Renew {
             return Ok(prepared(None, false));
         };
         if room
+            || !grant.enabled
             || grant.project != self.grant.project
             || grant.basis != self.grant.basis
-            || !binding_matches(c, &self.owner, &self.session, grant.basis)?
+            || !binding_matches(
+                c,
+                &self.owner,
+                &self.session,
+                grant.basis,
+                SessionBackend::IncomingModel,
+            )?
         {
             return Ok(prepared(None, false));
         }
@@ -180,22 +189,46 @@ impl Statement for Renew {
 impl Query for Status {
     type Output = (AutomaticMemoryStatus, Option<String>);
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        self.read(c, SessionBackend::Current)
+    }
+}
+
+impl Status {
+    fn read(
+        self,
+        c: &Connection,
+        backend: SessionBackend,
+    ) -> Result<(AutomaticMemoryStatus, Option<String>), StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         let master_epoch = number(self.master_epoch)?;
         let (granted, epoch, settled_through, pending_through, project, basis) = c
             .prepare_cached(
-                "SELECT enabled,epoch,settled_through,CASE WHEN master_epoch=?3 THEN pending_through END,project,permission_basis
+                "SELECT CASE WHEN master_epoch=?3 THEN enabled END,epoch,settled_through,
+                        CASE WHEN master_epoch=?3 THEN pending_through END,
+                        CASE WHEN master_epoch=?3 THEN project END,permission_basis
                  FROM agent_memory_automatic_sessions WHERE owner=?1 AND session=?2",
             )?
             .query_row(params![owner, self.session, master_epoch], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_,Option<String>>(5)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
             })
             .optional()?
-            .unwrap_or((false, 0, 0, None, None, None));
+            .unwrap_or((None, 0, 0, None, None, None));
         let enabled = match (granted, basis) {
-            (true, Some(basis)) => {
-                binding_matches(c, &self.owner, &self.session, serde_json::from_str(&basis)?)?
-            }
+            (None, _) => eligible_session(c, &self.owner, &self.session, backend)?,
+            (Some(true), Some(basis)) => binding_matches(
+                c,
+                &self.owner,
+                &self.session,
+                serde_json::from_str(&basis)?,
+                backend,
+            )?,
             _ => false,
         };
         let mut status = AutomaticMemoryStatus {
@@ -257,11 +290,17 @@ impl Query for Status {
     }
 }
 
+pub enum Selection {
+    Inherit(String, PermissionBasis),
+    Enable(String, PermissionBasis),
+    Disable(Option<(String, PermissionBasis)>),
+}
+
 pub struct Set {
     pub owner: RunOwner,
     pub session: String,
     pub master_epoch: u64,
-    pub grant: Option<(String, PermissionBasis)>,
+    pub selection: Selection,
     pub authority: std::sync::Arc<dyn Send + Sync>,
 }
 
@@ -269,11 +308,16 @@ impl Statement for Set {
     type Value = AutomaticMemoryStatus;
     type Output = AutomaticMemoryStatus;
     fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
-        let grant = if let Some((project, basis)) = &self.grant {
-            check_binding(c, &self.owner, &self.session, *basis)?;
-            Some((project.clone(), serde_json::to_string(basis)?))
-        } else {
-            None
+        let backend = match self.selection {
+            Selection::Inherit(..) => SessionBackend::IncomingModel,
+            _ => SessionBackend::Current,
+        };
+        let grant = match &self.selection {
+            Selection::Enable(project, basis) | Selection::Inherit(project, basis) => {
+                check_binding(c, &self.owner, &self.session, *basis, backend)?;
+                Some((project.clone(), serde_json::to_string(basis)?))
+            }
+            Selection::Disable(_) => None,
         };
         let owner = serde_json::to_string(&self.owner)?;
         let master_epoch = number(self.master_epoch)?;
@@ -287,11 +331,33 @@ impl Statement for Set {
             return Err(invalid("automatic memory master permission changed"));
         }
         let unchanged = current.as_ref().is_some_and(|(enabled, previous, pair)| {
-            *enabled && *previous == master_epoch && Some(pair) == grant.as_ref()
+            *previous == master_epoch
+                && (*enabled && Some(pair) == grant.as_ref()
+                    || !*enabled && matches!(self.selection, Selection::Inherit(..)))
         });
         let mut changed = false;
-        if current.is_some_and(|(enabled, _, _)| enabled && !unchanged) {
+        if current
+            .as_ref()
+            .is_some_and(|(enabled, _, _)| *enabled && !unchanged)
+        {
             changed = revocation::disable(c, &owner, &self.session)?;
+        }
+        if let Selection::Disable(initial) = &self.selection {
+            if let Some((project, basis)) = initial
+                && current.is_none()
+            {
+                check_binding(c, &self.owner, &self.session, *basis, backend)?;
+                c.prepare_cached(
+                    "INSERT INTO agent_memory_automatic_sessions(owner,session,enabled,epoch,master_epoch,enabled_after,settled_through,project,permission_basis)
+                     VALUES(?1,?2,0,1,?3,0,0,?4,?5)"
+                )?.execute(params![owner, self.session, master_epoch, project, serde_json::to_string(basis)?])?;
+                changed = true;
+            } else if changed || current.is_some_and(|(_, previous, _)| previous < master_epoch) {
+                c.prepare_cached(
+                    "UPDATE agent_memory_automatic_sessions SET master_epoch=?3 WHERE owner=?1 AND session=?2"
+                )?.execute(params![owner, self.session, master_epoch])?;
+                changed = true;
+            }
         }
         if let Some((project, basis)) = grant.filter(|_| !unchanged) {
             // Session history is indexed in the canonical append transaction, so this
@@ -332,7 +398,7 @@ impl Statement for Set {
             Notification::NONE
         };
         Ok(Prepared {
-            value: status.execute(c)?.0,
+            value: status.read(c, backend)?.0,
             changed,
             notification,
         })
@@ -424,7 +490,7 @@ impl Statement for Mark {
         let BackendSpec::Model { binding, .. } = spec.backend else {
             return Ok(prepared(false, false));
         };
-        if !eligible_session(c, &spec.owner, &spec.session_id)?
+        if !eligible_session(c, &spec.owner, &spec.session_id, SessionBackend::Current)?
             || current_basis(c, &spec.session_id)? != Some(spec.permission_basis)
         {
             return Ok(prepared(false, false));
@@ -516,7 +582,13 @@ pub(crate) fn checkpoint(
             return Ok(false);
         }
     }
-    if !binding_matches(c, &spec.owner, &spec.session_id, spec.permission_basis)? {
+    if !binding_matches(
+        c,
+        &spec.owner,
+        &spec.session_id,
+        spec.permission_basis,
+        SessionBackend::Current,
+    )? {
         return Ok(false);
     }
     let route = Route {
@@ -825,7 +897,13 @@ impl Query for FitClaim {
         if !plan.current(c)? {
             return Ok(Some(self.through));
         }
-        if !binding_matches(c, &plan.owner, &plan.session, plan.permission_basis)? {
+        if !binding_matches(
+            c,
+            &plan.owner,
+            &plan.session,
+            plan.permission_basis,
+            SessionBackend::Current,
+        )? {
             return Ok(None);
         }
         let cut =
@@ -1041,7 +1119,13 @@ fn check(c: &Connection, work: &Work) -> Result<(), StoreError> {
     if !active(c, &owner, &work.cut.session)?.is_some_and(|active| active.matches(work)) {
         return Err(invalid("automatic memory claim is no longer current"));
     }
-    check_binding(c, &work.cut.owner, &work.cut.session, work.permission_basis)
+    check_binding(
+        c,
+        &work.cut.owner,
+        &work.cut.session,
+        work.permission_basis,
+        SessionBackend::Current,
+    )
 }
 
 fn check_binding(
@@ -1049,8 +1133,9 @@ fn check_binding(
     owner: &RunOwner,
     session: &str,
     basis: PermissionBasis,
+    backend: SessionBackend,
 ) -> Result<(), StoreError> {
-    if !binding_matches(c, owner, session, basis)? {
+    if !binding_matches(c, owner, session, basis, backend)? {
         return Err(invalid("automatic memory session permission changed"));
     }
     Ok(())
@@ -1061,8 +1146,9 @@ fn binding_matches(
     owner: &RunOwner,
     session: &str,
     basis: PermissionBasis,
+    backend: SessionBackend,
 ) -> Result<bool, StoreError> {
-    Ok(eligible_session(c, owner, session)? && current_basis(c, session)? == Some(basis))
+    Ok(eligible_session(c, owner, session, backend)? && current_basis(c, session)? == Some(basis))
 }
 
 pub(crate) fn check_usage(
@@ -1080,7 +1166,13 @@ pub(crate) fn check_usage(
                 && work.operation == operation
                 && work.attempt == claim_attempt =>
         {
-            check_binding(c, owner, session, work.route.permission_basis)
+            check_binding(
+                c,
+                owner,
+                session,
+                work.route.permission_basis,
+                SessionBackend::Current,
+            )
         }
         _ => Err(invalid("automatic memory usage has no active claim")),
     }
@@ -1114,9 +1206,8 @@ impl Statement for WorkCommit {
                 .history
                 .background_steering_basis
                 .is_some_and(|basis| basis != self.work.permission_basis)
-            || !guard.source.binding.as_ref().is_some_and(|(bound, basis)| {
-                bound == session && *basis == self.work.permission_basis
-            })
+            || guard.source.session_binding()
+                != Some((session.as_str(), self.work.permission_basis))
             || guard.source.location != self.work.project
             || guard.destination.location != self.work.project
             || self

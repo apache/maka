@@ -358,6 +358,13 @@ impl Handler for Agent {
                     .await?
                     .complete(&context)
             }),
+            "resolvePendingMemory" => handler_rpc(&mut args, |owner, input, context| async move {
+                let operation = context.operation().ok_or("agent_mutation_required")?;
+                owner
+                    .resolve_pending_memory(decode(input)?, operation, context.scope())
+                    .await?
+                    .complete(&context)
+            }),
             "reconcileMemories" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 owner
@@ -914,11 +921,25 @@ impl Handler for Agent {
                         .await?,
                 )
             }),
+            "memorySection" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    owner
+                        .memory_section(decode(input)?, context.scope())
+                        .await?,
+                )
+            }),
             "memories" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.memories(decode(input)?, context.scope()).await?)
             }),
             "memory" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.memory(decode(input)?, context.scope()).await?)
+            }),
+            "pendingMemoryTargets" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    owner
+                        .pending_memory_targets(decode(input)?, context.scope())
+                        .await?,
+                )
             }),
             "pendingMemories" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(

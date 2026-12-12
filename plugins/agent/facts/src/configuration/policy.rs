@@ -109,7 +109,7 @@ impl Default for RuntimePolicy {
             language: None,
             personalization: Personalization::default(),
             memory: MemoryPolicy {
-                enabled: true,
+                enabled: false,
                 agent_read_enabled: false,
             },
             workspace_instructions: EnabledPolicy { enabled: true },

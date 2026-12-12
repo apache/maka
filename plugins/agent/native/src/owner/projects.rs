@@ -119,7 +119,10 @@ impl Owner {
             path,
         })
     }
-    async fn project_directory(&self, path: &str) -> Result<Option<ProjectRegistration>, String> {
+    async fn project_directory(
+        &self,
+        path: &str,
+    ) -> Result<Option<(ProjectRegistration, filesystem::ResolvedProject)>, String> {
         let excluded = self.private_exclusions()?;
         let Some(directory) = workspace::selected(path, self.home.as_deref(), &excluded).await?
         else {
@@ -136,7 +139,9 @@ impl Owner {
         {
             return Ok(None);
         }
-        Ok(self.project_registration(directory.path, &physical))
+        Ok(self
+            .project_registration(directory.path, &physical)
+            .map(|registration| (registration, physical)))
     }
 
     fn project_registration(
@@ -161,7 +166,7 @@ impl Owner {
         let records = self.project_records().await?;
         let result = match input {
             ProjectsRead::Directory { path } => {
-                let Some(location) = self.project_directory(&path).await? else {
+                let Some((location, _)) = self.project_directory(&path).await? else {
                     return Ok(ProjectsPage::Unavailable);
                 };
                 let project = match records
@@ -322,14 +327,14 @@ impl Owner {
         &self,
         project_id: Uuid,
         path: &str,
-    ) -> Result<Option<(ProjectRecord, String)>, String> {
+    ) -> Result<Option<(ProjectRecord, String, filesystem::ResolvedProject)>, String> {
         let Some(record) = self.project_record(project_id).await? else {
             return Ok(None);
         };
         if record.archived_at.is_some() {
             return Ok(None);
         }
-        let Some(registration) = self.project_directory(path).await? else {
+        let Some((registration, physical)) = self.project_directory(path).await? else {
             return Ok(None);
         };
         if registration.identity != record.identity
@@ -340,7 +345,7 @@ impl Owner {
         {
             return Ok(None);
         }
-        Ok(Some((record, registration.path)))
+        Ok(Some((record, registration.path, physical)))
     }
 
     pub(super) async fn select_project(
@@ -348,7 +353,7 @@ impl Owner {
         project_id: Uuid,
         path: &str,
     ) -> Result<Option<PreparedProjectWorkspace>, String> {
-        let Some((record, path)) = self.project_selection(project_id, path).await? else {
+        let Some((record, path, _)) = self.project_selection(project_id, path).await? else {
             return Ok(None);
         };
         let writer = self
@@ -466,7 +471,7 @@ impl Owner {
         let archiving = matches!(&input, ProjectChange::Archive { .. });
         match input {
             ProjectChange::Register { path, expected } => {
-                let Some(registration) = self.project_directory(&path).await? else {
+                let Some((registration, _)) = self.project_directory(&path).await? else {
                     return Ok(NativeMutation::Returned(ProjectResult::Unavailable));
                 };
                 let current = self
@@ -571,7 +576,7 @@ impl Owner {
                 if reference(&current) != project {
                     return Ok(NativeMutation::Returned(ProjectResult::Changed));
                 }
-                let Some(registration) = self.project_directory(&path).await? else {
+                let Some((registration, _)) = self.project_directory(&path).await? else {
                     return Ok(NativeMutation::Returned(ProjectResult::Unavailable));
                 };
                 let path = &registration.path;

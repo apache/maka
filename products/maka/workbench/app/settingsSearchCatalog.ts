@@ -69,6 +69,10 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['connections', 'Connections', '模型连接 providers'],
     ['external-agents', 'External agents', '外部 Agent 外部代理 ACP'],
   ],
+  memory: [
+    ['pinned-memories', 'Pinned memories', '常驻记忆 固定记忆 personal project 个人 项目'],
+    ['automatic-memories', 'Automatic memories', '自动记忆 提取 recall'],
+  ],
   roles: [],
   skills: [['skills', 'Skills', '技能']],
   mcp: [

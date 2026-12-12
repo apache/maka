@@ -1024,6 +1024,27 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
         Some(format!("BOT_CUSTOM_PROMPT_{nonce}").as_str())
     );
 
+    let preferences = call(
+        &client,
+        "settings",
+        "assistantPreferences",
+        json!({}),
+        Attachments::new(),
+    )
+    .await;
+    let enabled = call(
+        &client,
+        "settings",
+        "updateAssistantPreferences",
+        json!({
+            "expectedRevision": preferences["revision"],
+            "mutation": {"kind":"memory", "value":{"enabled":true, "agentReadEnabled":true}}
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(enabled["kind"], "committed", "{enabled}");
+
     // Bot is eligible for automatic memory controls.
     let auto_mem = call(
         &client,

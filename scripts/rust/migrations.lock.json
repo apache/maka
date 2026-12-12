@@ -445,6 +445,10 @@
       "plugins/settings/store/migrations/0011_channel_proactive_routing.sql": {
         "version": 11,
         "sha384": "11d0244602ca64d70f05f847e36a26bdf7a45e028dda962d37638381539394a5db28739824440fe875b7ea7c351c506b"
+      },
+      "plugins/settings/store/migrations/0012_global_memory_extraction.sql": {
+        "version": 12,
+        "sha384": "d073cd7ee673836b9148d8f073fc4e2808b1d60591c57536f7c56dbf698c5a4b318cdb856c789dd91390f2b3f77329ea"
       }
     },
     "deployment": {

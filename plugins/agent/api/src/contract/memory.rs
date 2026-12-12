@@ -27,10 +27,28 @@ pub struct MemoryRead {
     pub scope: MemoryScope,
     pub id: MemoryId,
 }
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResolvePendingMemory {
+    pub scope: MemoryScope,
+    pub id: MemoryId,
+    pub expected_revision: MemoryRevision,
+    pub decision: PendingMemoryDecision,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MemoriesRead {
     pub scope: MemoryScope,
+    pub after: Option<MemoryId>,
+    pub limit: u32,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MemorySectionRead {
+    pub scope: MemoryScope,
+    pub section: MemorySection,
     pub after: Option<MemoryId>,
     pub limit: u32,
 }

@@ -58,9 +58,12 @@ impl ConfigurationStore {
 
     pub async fn memory_state(&self) -> Result<(bool, u64)> {
         self.transaction(TransactionMode::Deferred, |connection| {
-            let (enabled, epoch) = connection.prepare_cached("SELECT document->>'$.policy.memory.enabled', memory_epoch FROM runtime_policy WHERE singleton=1")?
+            let (enabled, epoch) = connection.prepare_cached(
+                "SELECT (document->>'$.policy.memory.enabled') AND (document->>'$.policy.memory.agentReadEnabled'),
+                        memory_epoch FROM runtime_policy WHERE singleton=1"
+            )?
                 .query_row([], |row| Ok((row.get(0)?,row.get(1)?))).optional()?
-                .unwrap_or_else(|| (RuntimePolicy::default().memory.enabled, 0));
+                .unwrap_or((false, 0));
             Ok((enabled, crate::database::unsigned(epoch)?))
         }).await
     }
@@ -352,9 +355,10 @@ pub(crate) fn write(connection: &Connection, snapshot: &RuntimePolicySnapshot) -
     connection.execute(
         "INSERT INTO runtime_policy(singleton, document, memory_epoch) VALUES (1, ?1, ?2)
          ON CONFLICT(singleton) DO UPDATE SET document=excluded.document, memory_epoch=CASE
-           WHEN runtime_policy.document->>'$.policy.memory.enabled' <> excluded.document->>'$.policy.memory.enabled'
+           WHEN ((runtime_policy.document->>'$.policy.memory.enabled') AND (runtime_policy.document->>'$.policy.memory.agentReadEnabled'))
+             <> ((excluded.document->>'$.policy.memory.enabled') AND (excluded.document->>'$.policy.memory.agentReadEnabled'))
            THEN ?3 ELSE runtime_policy.memory_epoch END",
-        rusqlite::params![document, if snapshot.policy.memory.enabled { 0 } else { revision }, revision],
+        rusqlite::params![document, if snapshot.policy.memory.enabled && snapshot.policy.memory.agent_read_enabled { revision } else { 0 }, revision],
     )?;
     Ok(())
 }

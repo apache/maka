@@ -31,6 +31,7 @@ pub mod automatic;
 pub mod extraction;
 mod matching;
 pub(crate) mod migrate_pinned;
+pub mod pending;
 pub mod pinned;
 pub mod reads;
 pub mod recall;
@@ -46,14 +47,45 @@ fn revision_value(value: i64) -> Result<MemoryRevision, StoreError> {
 pub struct Scope {
     pub namespace: String,
     pub location: String,
-    pub binding: Option<(String, maka_sandbox::workspace::PermissionBasis)>,
+    pub binding: ScopeBinding,
+}
+
+#[derive(Clone)]
+pub enum ScopeBinding {
+    Personal,
+    Session {
+        id: String,
+        basis: maka_sandbox::workspace::PermissionBasis,
+    },
+    RegisteredProject {
+        id: String,
+        identity: String,
+        path: String,
+    },
 }
 
 impl Scope {
+    fn session_binding(&self) -> Option<(&str, maka_sandbox::workspace::PermissionBasis)> {
+        match &self.binding {
+            ScopeBinding::Session { id, basis } => Some((id, *basis)),
+            _ => None,
+        }
+    }
+
     fn validate(&self, c: &Connection) -> Result<(), StoreError> {
-        if let Some((session, expected)) = &self.binding
-            && crate::interactions::sql::current_basis(c, session)? != Some(*expected)
-        {
+        let valid = match &self.binding {
+            ScopeBinding::Personal => true,
+            ScopeBinding::Session { id, basis } => {
+                crate::interactions::sql::current_basis(c, id)? == Some(*basis)
+            }
+            ScopeBinding::RegisteredProject { id, identity, path } => c
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM projects p JOIN project_locations l ON l.project_id=p.id
+                     WHERE p.id=? AND p.identity=? AND p.archived_at IS NULL AND l.path=?)",
+                )?
+                .query_row(params![id, identity, path], |row| row.get(0))?,
+        };
+        if !valid {
             return Err(invalid("memory scope binding changed"));
         }
         Ok(())
@@ -94,72 +126,75 @@ impl Query for Read {
         record(c, &self.scope, &self.id)
     }
 }
+pub enum PageFilter {
+    Active,
+    Pending,
+    Section(MemorySection),
+}
 pub struct Page {
     pub scope: Scope,
+    pub filter: PageFilter,
     pub after: Option<MemoryId>,
     pub limit: u32,
 }
 impl Query for Page {
     type Output = Vec<MemoryRecord>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        self.page(c, false)
-    }
-}
-pub struct PendingPage(pub Page);
-impl Query for PendingPage {
-    type Output = Vec<MemoryRecord>;
-    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        self.0.page(c, true)
-    }
-}
-impl Page {
-    fn page(self, c: &Connection, pending: bool) -> Result<Vec<MemoryRecord>, StoreError> {
         self.scope.validate(c)?;
         if !(1..=101).contains(&self.limit) {
             return Err(invalid("memory page limit"));
         }
-        let mut statement=c.prepare("SELECT m.id,m.revision,m.mode,v.body,m.created_at,m.modified_at,v.metadata,m.assertion FROM agent_memories m JOIN agent_memory_versions v ON v.namespace=m.namespace AND v.scope=m.scope AND v.id=m.id AND v.revision=m.assertion WHERE m.namespace=?1 AND m.scope=?2 AND m.state=?5 AND m.id>?3 ORDER BY m.id LIMIT ?4")?;
-        let rows = statement.query_map(
-            params![
-                self.scope.namespace,
-                self.scope.location,
-                self.after.map(|id| id.0.to_string()).unwrap_or_default(),
-                self.limit,
-                if pending { "unresolved" } else { "active" }
-            ],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, i64>(7)?,
-                ))
-            },
-        )?;
-        rows.map(|r| {
-            let (id, revision, mode, body, created_at, modified_at, metadata, assertion) = r?;
-            Ok(MemoryRecord {
-                assertion: revision_value(assertion)?,
-                id: MemoryId(uuid::Uuid::parse_str(&id).map_err(|e| invalid(e.to_string()))?),
-                revision: revision_value(revision)?,
-                mode: serde_json::from_value(serde_json::Value::String(mode))?,
-                state: if pending {
-                    MemoryState::Unresolved
-                } else {
-                    MemoryState::Active
-                },
-                body,
-                metadata: serde_json::from_str(&metadata)?,
-                created_at,
-                modified_at,
-            })
-        })
-        .collect()
+        let pending = matches!(self.filter, PageFilter::Pending);
+        let (index, mode) = match self.filter {
+            PageFilter::Active | PageFilter::Pending => ("agent_memories_active", ""),
+            PageFilter::Section(MemorySection::Always) => {
+                ("agent_memories_mode", "AND m.mode='user_always'")
+            }
+            PageFilter::Section(MemorySection::Automatic) => {
+                ("agent_memories_active", "AND m.mode<>'user_always'")
+            }
+        };
+        let mut statement = c.prepare_cached(&format!(
+            "SELECT m.id,m.revision,m.mode,v.body,m.created_at,m.modified_at,v.metadata,m.assertion
+             FROM agent_memories m INDEXED BY {index}
+             CROSS JOIN agent_memory_versions v
+               ON (v.namespace,v.scope,v.id,v.revision)=(m.namespace,m.scope,m.id,m.assertion)
+             WHERE m.namespace=?1 AND m.scope=?2 AND m.state=?5 AND m.id>?3 {mode}
+             ORDER BY m.id LIMIT ?4"
+        ))?;
+        let mut rows = statement.query(params![
+            self.scope.namespace,
+            self.scope.location,
+            self.after.map(|id| id.0.to_string()).unwrap_or_default(),
+            self.limit,
+            if pending { "unresolved" } else { "active" }
+        ])?;
+        let state = if pending {
+            MemoryState::Unresolved
+        } else {
+            MemoryState::Active
+        };
+        let mut records = Vec::new();
+        while let Some(row) = rows.next()? {
+            records.push(page_record(row, state)?);
+        }
+        Ok(records)
     }
+}
+
+fn page_record(row: &rusqlite::Row<'_>, state: MemoryState) -> Result<MemoryRecord, StoreError> {
+    let id = row.get::<_, String>(0)?;
+    Ok(MemoryRecord {
+        id: MemoryId(uuid::Uuid::parse_str(&id).map_err(|e| invalid(e.to_string()))?),
+        revision: revision_value(row.get(1)?)?,
+        mode: serde_json::from_value(serde_json::Value::String(row.get(2)?))?,
+        state,
+        body: row.get(3)?,
+        created_at: row.get(4)?,
+        modified_at: row.get(5)?,
+        metadata: serde_json::from_str(&row.get::<_, String>(6)?)?,
+        assertion: revision_value(row.get(7)?)?,
+    })
 }
 // Only the native user-management service constructs this statement. It is not a model tool.
 pub(crate) struct UserChange {
@@ -218,6 +253,9 @@ impl UserChange {
         }
         let (id, expected, body) = match &self.edit {
             MemoryEdit::AddEvidence { .. } => unreachable!(),
+            MemoryEdit::CreateAlways { .. } => {
+                return Err(invalid("pinned creation requires memory resolution"));
+            }
             MemoryEdit::Create { body, .. } => (MemoryId(uuid::Uuid::new_v4()), None, Some(body)),
             MemoryEdit::Correct {
                 id,

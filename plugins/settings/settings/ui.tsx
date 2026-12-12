@@ -47,6 +47,8 @@ import { SettingsSkeleton } from '../../../products/maka/workbench/app/Loading';
 import { SettingsBody, SettingsProblem } from '../../../products/maka/workbench/app/SettingsPage';
 import { ConnectionSettings } from '../../../products/maka/workbench/app/ConnectionSettings';
 import { GeneralSettings } from '../../../products/maka/workbench/app/GeneralSettings';
+import { MemorySettings } from '../../../products/maka/workbench/app/MemorySettings';
+import { createMemorySettings } from '../../../products/maka/workbench/app/memorySettingsState';
 import { SystemPermissionSettings } from '../../../products/maka/workbench/app/SystemPermissionSettings';
 import { createPermissionSettings } from '../../../products/maka/workbench/app/permissionSettingsState';
 import { RemoteAccessSettings } from '../../../products/maka/workbench/app/RemoteAccessSettings';
@@ -211,6 +213,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     (locale) => runtime.setLocale(locale),
     (observed) => decisionModel.observePreferences(observed),
   );
+  const memory = createMemorySettings(host, operations, active('memory'));
   const webSearch = createWebSearchSettings(host, operations, active('web-search'));
   const permissions = createPermissionSettings(host);
   const remoteAccess = createRemoteAccessSettings();
@@ -352,6 +355,11 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   operations.onRecovered(async (original, value) => {
     if (original.endpoint === 'agent' && original.method === 'updateGlobalInstructions')
       await general.recovered(value);
+    else if (
+      original.endpoint === 'agent' &&
+      ['changeMemory', 'resolvePendingMemory'].includes(original.method)
+    )
+      await memory.recovered(value);
     else if (original.endpoint === 'agent' && ['saveRole', 'deleteRole'].includes(original.method))
       await roles.recovered(value);
     else if (original.endpoint === 'web') await webSearch.load();
@@ -372,6 +380,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       }
     } else if (original.method === 'updateAssistantPreferences') {
       general.reset();
+      await memory.refresh();
       await decisionModel.loadPreferences();
       await imageGeneration.load();
     } else if (original.method === 'updateNetwork') network.reset();
@@ -759,6 +768,25 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             ),
           );
         },
+      },
+      memory: {
+        kind: 'settings',
+        search: () => settingsItems('memory'),
+        render: (props) =>
+          mountPage(
+            'memory',
+            memory,
+            props,
+            {
+              title: () => tr('Memory'),
+              nested: () => false,
+              navigation: memory.navigation,
+              back: memory.back,
+              leave: memory.leave,
+              busy: operations.navigationBusy,
+            },
+            () => <MemorySettings owner={memory} />,
+          ),
       },
       roles: {
         kind: 'settings',
