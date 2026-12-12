@@ -810,7 +810,7 @@ export function ChatScreen(
   const hasContent = () => ctrl.hasDraftEdits() || composing();
   const generation = computed(() => activeHostInfo(rootId)?.generation);
   const moving = signal<number | null>(null);
-  const canMove = () => !pending && canMoveToGroup(ctrl.observation()?.session);
+  const canMove = () => !pending && canMoveToGroup(ctrl.nonBotSession());
   effect(() => {
     const target = moving();
     if (target !== null && (!props.active() || target !== generation() || !canMove()))
@@ -2951,6 +2951,7 @@ export function ChatScreen(
             hostName={hostName()}
             sessionId={sessionId}
             generation={moving()!}
+            eligible={canMove}
             onClose={() => moving.set(null)}
           />
         </If>

@@ -49,6 +49,7 @@ export function MoveToGroupSheet(props: {
   hostName: string;
   sessionId: string;
   generation: number;
+  eligible: () => boolean;
   onClose: () => void;
 }) {
   const { rootId, sessionId, generation } = props;
@@ -62,9 +63,11 @@ export function MoveToGroupSheet(props: {
   cleanup(() => {
     alive = false;
   });
-  const current = () => alive && activeHostInfo(rootId)?.generation === generation;
+  const current = () =>
+    alive && activeHostInfo(rootId)?.generation === generation && props.eligible();
 
   const load = async () => {
+    if (!current()) return;
     phase.set('loading');
     error.set(null);
     try {
@@ -92,7 +95,11 @@ export function MoveToGroupSheet(props: {
   });
 
   const move = async (group: Destination) => {
-    if (!current() || phase() !== 'ready' || group.id === selected()) return;
+    if (!current() || phase() !== 'ready') return;
+    if (group.id === selected()) {
+      props.onClose();
+      return;
+    }
     phase.set('saving');
     const change: Change['input'] = { kind: 'assign_session', sessionId, groupId: group.id };
     let result: Change['output'];
@@ -151,7 +158,7 @@ export function MoveToGroupSheet(props: {
       />
       <List
         each={phase() === 'ready' || saving() ? choices() : []}
-        keyExtractor={(group) => group.id ?? 'ungrouped'}
+        keyExtractor={(group) => (group.id === null ? 'ungrouped' : 'group:' + group.id)}
         estimatedItemSize={spacing.rowMinHeight}
         style={{ flex: 1 }}
         contentStyle={{ paddingBottom: layout.bottomPadding() }}
@@ -164,7 +171,9 @@ export function MoveToGroupSheet(props: {
                   tone="warning"
                   title={message()}
                   actionLabel={tr('Refresh')}
-                  onAction={() => void load()}
+                  onAction={() => {
+                    if (phase() === 'failed') void load();
+                  }}
                 />
               )}
             </If>
@@ -181,18 +190,32 @@ export function MoveToGroupSheet(props: {
           />
         }
       >
-        {(group) => (
-          <GroupRow
-            title={group().name}
-            selected={group().id === selected()}
-            disabled={saving()}
-            trailing={
-              group().id === selected() ? (
-                <Icon name="check" size={18} color={token('primary')} />
-              ) : undefined
-            }
-            onPress={() => void move(group())}
-          />
+        {(group, index) => (
+          <View
+            style={{
+              marginHorizontal: spacing.pageX,
+              backgroundColor: token('surface'),
+              borderCurve: 'continuous',
+              borderTopLeftRadius: index() === 0 ? spacing.groupRadius : 0,
+              borderTopRightRadius: index() === 0 ? spacing.groupRadius : 0,
+              borderBottomLeftRadius: index() === choices().length - 1 ? spacing.groupRadius : 0,
+              borderBottomRightRadius: index() === choices().length - 1 ? spacing.groupRadius : 0,
+              overflow: 'hidden',
+            }}
+          >
+            <GroupRow
+              divider={index() < choices().length - 1}
+              title={group().name}
+              selected={group().id === selected()}
+              disabled={saving()}
+              trailing={
+                group().id === selected() ? (
+                  <Icon name="check" size={18} color={token('primary')} />
+                ) : undefined
+              }
+              onPress={() => void move(group())}
+            />
+          </View>
         )}
       </List>
     </Sheet>

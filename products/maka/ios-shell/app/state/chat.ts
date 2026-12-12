@@ -1801,10 +1801,42 @@ export function createConversationController(
     }
   });
 
+  // A Bot is also an agent. The host-wide outbox may still be cold and only
+  // names the current Bot; a session-scoped head also identifies former Bots.
+  const nonBotGeneration = signal<number>();
+  const nonBotSession = () => {
+    const snapshot = observed();
+    if (snapshot && snapshot.generation === nonBotGeneration() && isCurrent(snapshot.generation))
+      return snapshot.value.session;
+  };
+  const checkBotIdentity = async () => {
+    const generation = activeHostInfo(rootId)?.generation;
+    if (
+      generation === undefined ||
+      !enabled ||
+      initialSession.kind !== 'agent' ||
+      initialSession.branch?.side
+    )
+      return;
+    try {
+      const head = await hostQuery<AgentOutput<'botOutbox'>>(
+        'agent',
+        'botOutbox',
+        { sessionId, limit: 0 },
+        rootId,
+        generation,
+      );
+      if (isCurrent(generation) && head.isBot === false) nonBotGeneration.set(generation);
+    } catch (cause) {
+      if (isCurrent(generation)) console.warn('Could not check Bot identity', cause);
+    }
+  };
+
   const refreshAll = async () => {
     error.set(null);
     loading.set(true);
     const stop = stoppingTarget();
+    void checkBotIdentity();
     void refreshQueue();
     try {
       const [snapshot] = await Promise.all([
@@ -2752,6 +2784,7 @@ export function createConversationController(
     chunks: visibleChunks,
     roomMessages: visibleRoomMessages,
     historyLoaded: () => chunks() !== null || roomMessages() !== null,
+    nonBotSession,
     isRoom,
     hasMoreBefore: () => earlierHistory() !== null,
     loading,
