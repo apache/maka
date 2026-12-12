@@ -1176,6 +1176,12 @@ pub enum CellOutput {
     Image {
         image: crate::tool_output::ImageOutput,
     },
+    Audio {
+        audio: crate::tool_output::AudioOutput,
+    },
+    Video {
+        video: crate::tool_output::VideoOutput,
+    },
     Media {
         content: crate::capability::ContentBlock,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -188,6 +188,7 @@ impl HostedItem {
                 "file_search_call"
                     | "code_interpreter_call"
                     | "image_generation_call"
+                    | "video_read_call"
                     | "mcp_call"
                     | "mcp_list_tools"
                     | "x_search_call"
@@ -892,8 +893,10 @@ impl Decoder {
             }
             Item::Hosted(item) => {
                 self.done.insert(item.item_id().to_owned());
-                if matches!(item.kind.as_str(), "shell_call" | "tool_search_call")
-                    && item.settlement() != Some(true)
+                if matches!(
+                    item.kind.as_str(),
+                    "shell_call" | "tool_search_call" | "video_read_call"
+                ) && item.settlement() != Some(true)
                 {
                     self.pending_receipts
                         .insert(item.call_id().to_owned(), item);
@@ -945,6 +948,7 @@ impl Decoder {
         let call_kind = match record.kind.as_str() {
             "shell_call_output" => "shell_call",
             "tool_search_output" => "tool_search_call",
+            "video_read_call_output" | "video_read_output" => "video_read_call",
             _ => return Some(Item::Hosted(record)),
         };
         let owner = record.fields.get("execution").and_then(Value::as_str);
@@ -1844,5 +1848,106 @@ mod tests {
                 })
             ));
         }
+    }
+
+    #[test]
+    fn video_read_call_pairs_with_output_and_settles_without_output() {
+        // Case 1: paired video_read_call + video_read_call_output
+        let mut decoder = Decoder::new(ReasoningMode::Encrypted, None);
+        let added = decoder
+            .push(json!({
+                "type": "response.output_item.added",
+                "item": {
+                    "type": "video_read_call",
+                    "id": "vr_1",
+                    "call_id": "call_vr_1",
+                    "execution": "server",
+                    "status": "in_progress"
+                }
+            }))
+            .unwrap();
+        assert!(matches!(
+            &added[..],
+            [OutputEvent::ToolCall {
+                provider_executed: true,
+                ..
+            }]
+        ));
+        let call_done = decoder
+            .push(json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "video_read_call",
+                    "id": "vr_1",
+                    "call_id": "call_vr_1",
+                    "execution": "server",
+                    "status": "completed"
+                }
+            }))
+            .unwrap();
+        assert!(call_done.is_empty(), "waits for video_read_call_output");
+        let out_done = decoder
+            .push(json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "video_read_call_output",
+                    "id": "vro_1",
+                    "call_id": "call_vr_1",
+                    "execution": "server",
+                    "status": "completed",
+                    "output": {"frames": 4}
+                }
+            }))
+            .unwrap();
+        assert!(matches!(
+            &out_done[..],
+            [OutputEvent::HostedResult { id, items, is_error: false, .. }]
+                if id == "call_vr_1" && items.len() == 2
+        ));
+
+        // Case 2: self-settled video_read_call without a separate output item
+        let mut decoder = Decoder::new(ReasoningMode::Encrypted, None);
+        decoder
+            .push(json!({
+                "type": "response.output_item.added",
+                "item": {
+                    "type": "video_read_call",
+                    "id": "vr_2",
+                    "call_id": "call_vr_2",
+                    "status": "in_progress"
+                }
+            }))
+            .unwrap();
+        decoder
+            .push(json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "video_read_call",
+                    "id": "vr_2",
+                    "call_id": "call_vr_2",
+                    "status": "completed"
+                }
+            }))
+            .unwrap();
+        let completed = decoder
+            .push(json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_vr_2",
+                    "status": "completed",
+                    "output": [{
+                        "type": "video_read_call",
+                        "id": "vr_2",
+                        "call_id": "call_vr_2",
+                        "status": "completed"
+                    }]
+                }
+            }))
+            .unwrap();
+        assert!(completed.iter().any(|ev| matches!(
+            ev,
+            OutputEvent::HostedResult { id, items, is_error: false, .. }
+                if id == "call_vr_2" && items.len() == 1
+        )));
     }
 }

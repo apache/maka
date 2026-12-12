@@ -58,6 +58,7 @@ import type { DiffReviewBridge } from '../CurrentDiff';
 import type { Host } from '../host';
 import type { ImagePreview } from '../ImageThumbnail';
 import type { ViewerImage } from '../ImageViewer';
+import { registerMediaOpener, type MediaPreview } from '../viewers/MediaViewer';
 import { tr } from '../locale';
 import {
   type CodeDefinitionResult as AgentCodeDefinitionResult,
@@ -107,6 +108,7 @@ export type ResourceTab = {
         hostname?: string;
       };
     }
+  | { kind: 'media'; sessionId: string; media: MediaPreview }
   | { kind: 'terminal'; sessionId: string; model: TerminalModel }
   | {
       kind: 'pr';
@@ -197,7 +199,8 @@ export function createResources(
   let opener: (() => boolean) | undefined;
 
   const dispose = (tab: ResourceTab) => {
-    if (tab.kind !== 'image' && tab.kind !== 'pr' && tab.kind !== 'stage') tab.model.dispose();
+    if (tab.kind !== 'image' && tab.kind !== 'media' && tab.kind !== 'pr' && tab.kind !== 'stage')
+      tab.model.dispose();
   };
 
   const ensureSectionTab = (section: StageSectionTab) => {
@@ -769,6 +772,22 @@ export function createResources(
       attachment.sessionId,
     );
   };
+  const openMedia = (media: MediaPreview): boolean => {
+    if (!admits(media.sessionId)) return false;
+    const identity = JSON.stringify(['media', media.sessionId, media.source]);
+    open(media.sessionId, identity, (instance) => ({
+      kind: 'media',
+      instance,
+      identity,
+      sessionId: media.sessionId,
+      title: media.name,
+      media,
+    }));
+    const fallback = headerOpener(media.sessionId);
+    opener = () => fallback();
+    return true;
+  };
+  const unregisterMediaOpener = registerMediaOpener(openMedia);
   const openLink = async (
     sessionId: string,
     target: string,
@@ -1470,6 +1489,7 @@ export function createResources(
     );
   });
   cleanup(() => {
+    unregisterMediaOpener();
     alive = false;
     imageViewer.set(null);
     tabs().forEach(dispose);
@@ -1523,7 +1543,7 @@ export function createResources(
           title:
             t.kind === 'pr' ? t.title : t.title.split(/[\\/]/).filter(Boolean).at(-1) || t.title,
           detail: t.title,
-          kind: t.kind,
+          kind: t.kind === 'media' ? 'file' : t.kind,
           select: () => select({ sessionId: sid, instance: t.instance }),
         }));
     },
@@ -1545,6 +1565,7 @@ export function createResources(
     openDiff,
     openImage,
     openAttachment,
+    openMedia,
     openLink,
     openImageViewer,
     imageViewer,

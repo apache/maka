@@ -558,7 +558,7 @@ pub(super) async fn prepare(
         if !mime.starts_with("image/") {
             continue;
         }
-        if provider.capabilities.vision == Some(false) {
+        if !provider.input_modalities.image {
             return Err(failure(
                 "selected route does not support image input; original image is preserved",
             ));

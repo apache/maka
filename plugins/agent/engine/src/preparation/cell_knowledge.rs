@@ -60,7 +60,7 @@ pub async fn project_cell_knowledge(
     cell: CellId,
     children: &BTreeMap<Uuid, CellChild>,
     language: Language,
-    vision: bool,
+    modalities: maka_agent_facts::configuration::InputModalities,
     resources: &ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<(Message, Vec<ContentRef>), RunError> {
@@ -235,7 +235,7 @@ pub async fn project_cell_knowledge(
             };
             let output = match returned {
                 ChildOutput::Projection(projection) => {
-                    if !media_fits(&media, &projection, vision, remaining).await? {
+                    if !media_fits(&media, &projection, modalities, remaining).await? {
                         content.push(ContentPart::text(
                             originals
                                 .reference(*operation, &result.result, field)
@@ -248,7 +248,7 @@ pub async fn project_cell_knowledge(
                         &projection,
                         result.is_error,
                         language,
-                        vision,
+                        modalities,
                         resources,
                         cancellation,
                     )
@@ -256,7 +256,7 @@ pub async fn project_cell_knowledge(
                 }
                 ChildOutput::Lossless(output) => lossless_output(output, result.is_error)?,
             };
-            if inline(&mut remaining, super::encoded_len(&output)?) {
+            if inline(&mut remaining, output_encoded_len(&output)?) {
                 append_output(&mut content, output)?;
             } else {
                 content.push(ContentPart::text(
@@ -277,18 +277,48 @@ pub async fn project_cell_knowledge(
     ))
 }
 
+fn output_encoded_len(output: &maka_model::prompt::ToolOutput) -> Result<usize, RunError> {
+    use maka_model::prompt::{ContentPart, FileData, ToolOutput};
+    match output {
+        ToolOutput::Content(parts) => {
+            let mut total = 0usize;
+            for part in parts {
+                match part {
+                    ContentPart::File {
+                        data: FileData::Source(source),
+                        media_type,
+                        ..
+                    } => {
+                        total = total.saturating_add(media_type.len()).saturating_add(
+                            usize::try_from(source.bytes().div_ceil(3).saturating_mul(4))
+                                .unwrap_or(usize::MAX),
+                        );
+                    }
+                    other => {
+                        total = total.saturating_add(super::encoded_len(other)?);
+                    }
+                }
+            }
+            Ok(total)
+        }
+        other => super::encoded_len(other),
+    }
+}
+
 async fn media_fits(
     media: &MediaSource<'_>,
     projection: &DurableToolProjection,
-    vision: bool,
+    modalities: maka_agent_facts::configuration::InputModalities,
     mut remaining: usize,
 ) -> Result<bool, RunError> {
     let DurableToolProjection::Content { parts } = projection else {
         return Ok(true);
     };
-    use maka_agent_facts::{attachment::StorageRef, tool_output::ProjectionPart};
+    use maka_agent_facts::attachment::StorageRef;
     for part in parts {
-        if !vision && matches!(part, ProjectionPart::Artifact { .. }) {
+        if let Some((_, mime)) = part.media()
+            && !modalities.allows_mime(mime)
+        {
             continue;
         }
         let Some((reference, _)) = part.media() else {
@@ -437,7 +467,9 @@ fn lossless_output(output: ActualToolOutput, is_error: bool) -> Result<ToolOutpu
         | ActualToolOutput::Cell(_)
         | ActualToolOutput::Operation(_)
         | ActualToolOutput::Mcp(_)
-        | ActualToolOutput::Image(_) => {
+        | ActualToolOutput::Image(_)
+        | ActualToolOutput::Audio(_)
+        | ActualToolOutput::Video(_) => {
             return Err(RunError::from(BlockerKind::UnsupportedProtocol {
                 protocol: "maka.cell-child-knowledge/output-without-normalized-projection".into(),
                 version: 1,

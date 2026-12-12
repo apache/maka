@@ -41,6 +41,7 @@ import { errorText, renderText } from '../text';
 import { toast } from '../toastStore';
 import type { ImagePreview } from '../ImageThumbnail';
 import { PreviewImageCanvas, ImageViewerButton, type OpenImageViewer } from '../ImageViewer';
+import { MediaViewer } from '../viewers/MediaViewer';
 import { tr } from '../locale';
 import { PullRequestTab } from '../PullRequestTab';
 import { ReviewBatchBar, SymbolLocationsDrawer } from '../ReviewComposer';
@@ -214,7 +215,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
       const meta = tab.meta();
       return meta.title + (meta.dirty ? ' •' : '');
     }
-    if (tab.kind === 'pr' || tab.kind === 'image') return tab.title;
+    if (tab.kind === 'pr' || tab.kind === 'image' || tab.kind === 'media') return tab.title;
     if (tab.kind === 'diff') return basenameLabel(tab.model.target.title);
     return basenameLabel(tab.title) + (tab.kind === 'file' && tab.model.dirty() ? ' •' : '');
   };
@@ -230,6 +231,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
     }
     if (tab.kind === 'pr') return 'pullRequest';
     if (tab.kind === 'image') return 'image';
+    if (tab.kind === 'media') return tab.media.mimeType.startsWith('video/') ? 'video' : 'audio';
     if (tab.kind === 'diff') return 'diff';
     return 'file';
   };
@@ -1057,6 +1059,21 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                   </View>
                 </If>
                 <Terminal model={current.model} />
+              </View>
+            );
+          if (current.kind === 'media')
+            return (
+              <View style={{ flex: 1, minHeight: 0 }}>
+                <MediaViewer
+                  request={{
+                    kind: 'attachment',
+                    sessionId: current.media.sessionId,
+                    source: current.media.source,
+                  }}
+                  name={current.media.name}
+                  mimeType={current.media.mimeType}
+                  bytes={current.media.bytes}
+                />
               </View>
             );
           return (

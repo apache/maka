@@ -21,6 +21,7 @@
 mod adapter;
 pub(super) mod body;
 mod decode;
+pub(super) mod files;
 mod lane;
 pub(super) mod request;
 mod stream;

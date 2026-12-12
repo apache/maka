@@ -100,6 +100,31 @@ pub fn decode_model_inventory(bytes: &[u8]) -> Result<Vec<ModelInfo>, Error> {
         info.supports_reasoning_summary = row
             .supports_reasoning_summary_parameter
             .or(row.supports_reasoning_summaries);
+        if let Some(input_modalities) = row.input_modalities.as_ref() {
+            use maka_agent_facts::configuration::{ModelModalities, ModelModality};
+            let mut input = Vec::new();
+            for kind in input_modalities {
+                let modality = match kind.as_str() {
+                    "text" => Some(ModelModality::Text),
+                    "image" => Some(ModelModality::Image),
+                    "audio" => Some(ModelModality::Audio),
+                    "video" => Some(ModelModality::Video),
+                    "pdf" => Some(ModelModality::Pdf),
+                    _ => None,
+                };
+                if let Some(modality) = modality
+                    && !input.contains(&modality)
+                {
+                    input.push(modality);
+                }
+            }
+            if !input.is_empty() {
+                info.modalities = Some(ModelModalities {
+                    input,
+                    output: vec![ModelModality::Text],
+                });
+            }
+        }
         let capabilities = ModelCapabilities {
             reasoning: info
                 .thinking_levels

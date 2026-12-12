@@ -34,8 +34,8 @@ mod model_validation;
 pub mod policy;
 pub mod quick_tools;
 pub use model_override::{
-    ApiProtocol, CatalogModelReference, ModelModalities, ModelModality, ModelOverride,
-    ModelOverrideCapabilities, RelayServiceTier,
+    ApiProtocol, CatalogModelReference, InputModalities, MediaTransportCapabilities,
+    ModelModalities, ModelModality, ModelOverride, ModelOverrideCapabilities, RelayServiceTier,
 };
 pub mod validation;
 mod vault;

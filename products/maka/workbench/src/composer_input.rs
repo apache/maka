@@ -82,6 +82,7 @@ pub(crate) struct ComposerKeyCapture {
 #[derive(Debug)]
 struct Receipt {
     source: String,
+    selection: Option<ComposerSelection>,
     count: u32,
     pending: Option<(String, u32)>,
 }
@@ -110,13 +111,22 @@ impl Events {
             .emit(ComposerInputEvent::Change(ComposerChange { value, count }));
     }
 
+    fn selection_changed(&self, selected: ComposerSelection) {
+        {
+            let mut receipt = self.receipt.lock().expect("composer receipt lock poisoned");
+            if receipt.selection == Some(selected) {
+                return;
+            }
+            receipt.selection = Some(selected);
+        }
+        self.cx.emit(ComposerInputEvent::SelectionChange(selected));
+    }
+
     fn flush_state(&self, state: &EditorState) {
         let projection = model::Projection::new(state.doc());
-        self.changed(projection.source.clone());
-        self.cx.emit(ComposerInputEvent::SelectionChange(selection(
-            state,
-            &projection,
-        )));
+        let selected = selection(state, &projection);
+        self.changed(projection.source);
+        self.selection_changed(selected);
     }
 
     fn apply_value(
@@ -192,7 +202,7 @@ pub(crate) struct ComposerChange {
     pub count: u32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, JsObject)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, JsObject)]
 pub(crate) struct ComposerSelection {
     pub start: u32,
     pub end: u32,
@@ -559,6 +569,7 @@ pub(crate) fn ComposerInput(
     let events = Events {
         receipt: Arc::new(Mutex::new(Receipt {
             source: initial.clone(),
+            selection: None,
             count: props.value_count.get_untracked(),
             pending: None,
         })),
@@ -620,6 +631,7 @@ pub(crate) fn ComposerInput(
     }
     let changed = session.clone();
     let selected = session.clone();
+    let selection_events = events.clone();
     let composing = session.clone();
     let change_events = events.clone();
     let pasted = session.clone();
@@ -636,10 +648,8 @@ pub(crate) fn ComposerInput(
         })
         .on_selection_change(move |_: &_| {
             let state = selected.state();
-            cx.emit(ComposerInputEvent::SelectionChange(selection(
-                &state,
-                &model::Projection::new(state.doc()),
-            )));
+            selection_events
+                .selection_changed(selection(&state, &model::Projection::new(state.doc())));
         })
         .on_composition_change(move |active: &bool| {
             if !active {

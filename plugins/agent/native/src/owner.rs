@@ -82,6 +82,7 @@ mod predictions;
 mod preferences;
 mod remote_image;
 mod roles;
+mod video_view;
 pub use roles::role_model_availability;
 mod projects;
 mod queue;
@@ -350,6 +351,7 @@ pub(crate) struct Owner {
         )>,
     >,
     image_generation_cache: std::sync::Mutex<Option<image_generation::CandidateCache>>,
+    codex_video_cache: Arc<video_view::CodexVideoUploadCache>,
     mcp: crate::mcp::Servers,
     mcp_projects: Arc<crate::mcp::Projects>,
     tool_providers: Arc<tool_providers::Registry>,
@@ -680,6 +682,7 @@ impl Owner {
             additional.extend(bot.tools());
         }
         additional.push(image_generation::declaration());
+        additional.push(video_view::declaration());
         additional.extend(mcp::tools::declarations());
         additional.extend(settings_tools::declarations());
         additional.extend(quick_tools_tools::declarations());
@@ -701,16 +704,21 @@ impl Owner {
             .chain(mcp_registrations.iter())
             .map(|tool| tool.definition.clone())
             .collect();
-        let always_visible: Vec<_> = [bot::SEND_USER, bot::SLEEP, image_generation::NAME]
-            .into_iter()
-            .chain(discovery::VISIBLE_TOOLS.iter().copied())
-            .chain(
-                goal::tools::NAMES
-                    .iter()
-                    .copied()
-                    .filter(|_| settings.goals),
-            )
-            .collect();
+        let always_visible: Vec<_> = [
+            bot::SEND_USER,
+            bot::SLEEP,
+            image_generation::NAME,
+            video_view::NAME,
+        ]
+        .into_iter()
+        .chain(discovery::VISIBLE_TOOLS.iter().copied())
+        .chain(
+            goal::tools::NAMES
+                .iter()
+                .copied()
+                .filter(|_| settings.goals),
+        )
+        .collect();
         let prepared_tools = crate::tools::catalog(
             context.services(),
             &settings.tools,
@@ -854,6 +862,7 @@ impl Owner {
             tool_catalog,
             selection_cache: std::sync::Mutex::new(Vec::new()),
             image_generation_cache: std::sync::Mutex::new(None),
+            codex_video_cache: Arc::new(video_view::CodexVideoUploadCache::default()),
             mcp,
             mcp_projects,
             tool_providers,

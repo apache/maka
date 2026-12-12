@@ -273,7 +273,9 @@ impl DriverModel {
         if frozen.accepted != self.source.accepted {
             return Err(unsupported("adopted-main-model-changed"));
         }
-        let model = self.source.capture().await?;
+        let mut model = self.source.capture().await?;
+        let provenance: Value = reader.decode(view.run, &request.provenance).await?;
+        validate_model_input_policy(&provenance, &mut model)?;
         let adapter = self.executor.binding(&model.provider)?;
         if !same_adapter(adapter.source(), &frozen.adapter)
             || preparation::route_identity(&model.provider)? != frozen.route_identity
@@ -281,8 +283,8 @@ impl DriverModel {
             return Err(unsupported("adopted-main-route-changed"));
         }
         if let Some(native) = &compacted.native {
-            let main_context: RequestContextEvidence =
-                reader.decode(view.run, &request.provenance).await?;
+            let main_context: RequestContextEvidence = serde_json::from_value(provenance)
+                .map_err(|error| RunError::InvalidInput(error.to_string()))?;
             let compatible = main_context
                 .model_context
                 .and_then(|context| context.codex)
@@ -480,7 +482,6 @@ impl DriverModel {
                     .then(|| ContentBlob::json(&tool_contracts))
                     .transpose()?;
                 let fields=provenance.as_object_mut().ok_or_else(||unsupported("frozen-main-provenance"))?;
-                fields.insert("modelInputPolicy".into(), json!({"vision": model.allows_image_input(), "imageInput": model.provider.image_input}));
                 fields.remove("toolContracts");
                 fields.remove("notifications");
                 fields.remove("recoveredCells");
@@ -778,7 +779,7 @@ impl DriverModel {
                     &capture_reader,
                     &capture_view,
                     None,
-                    model.allows_image_input(),
+                    model.input_modalities(),
                     &mut ignored_system,
                     &mut seed_builder,
                     covered_through,
@@ -857,7 +858,7 @@ impl DriverModel {
                 baseline: Some(baseline.clone()),
                 covered_through,
                 target_digest,
-                allows_image_input: model.allows_image_input(),
+                input_modalities: model.input_modalities(),
                 language: view.spec.language,
                 system,
                 previous_checkpoint_id: Some(checkpoint.to_owned()),

@@ -105,6 +105,12 @@ export type FileView =
       initialChunkBase64: string;
       initialChunkBytes: number;
     }
+  | {
+      kind: 'media';
+      totalBytes: number;
+      version: string;
+      mimeType: string;
+    }
   | { kind: 'absent' }
   | { kind: 'changed' }
   | { kind: 'binary'; bytes: number }
@@ -225,6 +231,11 @@ export function createHost(application: UiHost) {
     typeof (nativeHost as unknown as { pdfViewerUrl?: unknown }).pdfViewerUrl === 'function';
   const hasPdfViewerOrigin =
     typeof (nativeHost as unknown as { pdfViewerOrigin?: unknown }).pdfViewerOrigin === 'function';
+  const hasOpenMediaViewer =
+    typeof (nativeHost as unknown as { openMediaViewer?: unknown }).openMediaViewer === 'function';
+  const hasCloseMediaViewer =
+    typeof (nativeHost as unknown as { closeMediaViewer?: unknown }).closeMediaViewer ===
+    'function';
 
   // Local journal methods serialize these actual Rust DTOs. Their receipt business
   // values remain unknown and continue through the application's existing guards.
@@ -316,6 +327,22 @@ export function createHost(application: UiHost) {
       : undefined,
     pdfViewerOrigin: hasPdfViewerOrigin
       ? () => (nativeHost as unknown as { pdfViewerOrigin(): Promise<string> }).pdfViewerOrigin()
+      : undefined,
+    openMediaViewer: hasOpenMediaViewer
+      ? (request: MediaViewerRequest) =>
+          (
+            nativeHost as unknown as {
+              openMediaViewer(req: MediaViewerRequest): Promise<{ token: string; url: string }>;
+            }
+          ).openMediaViewer(request)
+      : undefined,
+    closeMediaViewer: hasCloseMediaViewer
+      ? (token: string) =>
+          (
+            nativeHost as unknown as {
+              closeMediaViewer(token: string): Promise<void>;
+            }
+          ).closeMediaViewer(token)
       : undefined,
     async openLink(target: string, sessionId: string) {
       const link = nativeHost.markdownLink(target);
@@ -473,6 +500,18 @@ export function createHost(application: UiHost) {
     [Symbol.for('maka.hostIdentity')]: uiHost,
   };
 }
+
+export type MediaViewerRequest =
+  | {
+      kind: 'file';
+      sessionId: string;
+      path: Input<'agent', 'readFileRange'>['path'];
+    }
+  | {
+      kind: 'attachment';
+      sessionId: string;
+      source: Input<'agent', 'attachmentImage'>['source'];
+    };
 
 export type Host = ReturnType<typeof createHost>;
 export async function searchSessions(

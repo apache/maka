@@ -141,9 +141,208 @@ pub(super) struct Reserved {
     group: Arc<Resources>,
     pub(super) parent: Option<Ticket>,
 }
+const INLINE_RESOURCE_LIMIT: usize = 2 * 1024 * 1024;
+
+struct SpoolFile {
+    file: std::sync::Mutex<std::fs::File>,
+    len: usize,
+    path: Option<std::path::PathBuf>,
+}
+
+impl Drop for SpoolFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+enum ResourceBuffer {
+    Memory(Box<[u8]>),
+    PendingFile(usize),
+    File(Arc<SpoolFile>),
+}
+
+impl SpoolFile {
+    fn open(length: usize) -> Result<Arc<Self>> {
+        let path = std::env::temp_dir().join(format!("maka-ingress-{}.tmp", uuid::Uuid::new_v4()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts
+            .open(&path)
+            .map_err(|_| "Host resource spool file creation failed")?;
+        #[cfg(unix)]
+        let keep_path = if std::fs::remove_file(&path).is_ok() {
+            None
+        } else {
+            Some(path)
+        };
+        #[cfg(not(unix))]
+        let keep_path = Some(path);
+        Ok(Arc::new(Self {
+            file: std::sync::Mutex::new(file),
+            len: length,
+            path: keep_path,
+        }))
+    }
+
+    fn write_chunk(&self, chunk: &[u8]) -> Result<()> {
+        use std::io::Write;
+        let mut guard = self
+            .file
+            .lock()
+            .map_err(|_| "Host resource spool lock poisoned")?;
+        guard
+            .write_all(chunk)
+            .map_err(|_| "Host resource spool write failed")?;
+        Ok(())
+    }
+}
+
+impl ResourceBuffer {
+    fn create(length: usize) -> Result<Self> {
+        if length <= INLINE_RESOURCE_LIMIT {
+            let mut buffer = Vec::new();
+            buffer
+                .try_reserve_exact(length)
+                .map_err(|_| "Host resource allocation failed")?;
+            buffer.resize(length, 0);
+            return Ok(Self::Memory(buffer.into_boxed_slice()));
+        }
+        Ok(Self::PendingFile(length))
+    }
+
+    fn is_file_backed(&self) -> bool {
+        matches!(self, Self::PendingFile(_) | Self::File(_))
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Memory(buf) => buf.len(),
+            Self::PendingFile(len) => *len,
+            Self::File(spool) => spool.len,
+        }
+    }
+
+    fn write_at(&mut self, offset: usize, chunk: &[u8]) -> Result<()> {
+        if let Self::PendingFile(len) = *self {
+            *self = Self::File(SpoolFile::open(len)?);
+        }
+        match self {
+            Self::Memory(buf) => {
+                buf[offset..offset + chunk.len()].copy_from_slice(chunk);
+                Ok(())
+            }
+            Self::File(spool) => spool.write_chunk(chunk),
+            Self::PendingFile(_) => unreachable!(),
+        }
+    }
+
+    fn validate_utf8(&self) -> Result<()> {
+        match self {
+            Self::Memory(buf) => {
+                std::str::from_utf8(buf).map_err(|_| "captured text is not UTF-8")?;
+                Ok(())
+            }
+            Self::PendingFile(_) => Err("resource capture is incomplete".into()),
+            Self::File(spool) => {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut guard = spool
+                    .file
+                    .lock()
+                    .map_err(|_| "Host resource spool lock poisoned")?;
+                guard
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|_| "Host resource spool seek failed")?;
+                let mut buf = [0_u8; 64 * 1024 + 4];
+                let mut carry = 0usize;
+                loop {
+                    let n = guard
+                        .read(&mut buf[carry..carry + 64 * 1024])
+                        .map_err(|_| "Host resource spool read failed")?;
+                    if n == 0 {
+                        if carry != 0 {
+                            return Err("captured text is not UTF-8".into());
+                        }
+                        break;
+                    }
+                    let total = carry + n;
+                    match std::str::from_utf8(&buf[..total]) {
+                        Ok(_) => carry = 0,
+                        Err(err) if err.error_len().is_none() => {
+                            let valid = err.valid_up_to();
+                            buf.copy_within(valid..total, 0);
+                            carry = total - valid;
+                        }
+                        Err(_) => return Err("captured text is not UTF-8".into()),
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn read_range(&self, range: Range<usize>, utf8: bool) -> Result<Vec<u8>> {
+        if range.start > range.end || range.end > self.len() {
+            return Err("resource read exceeds declared length".into());
+        }
+        match self {
+            Self::Memory(buf) => {
+                if utf8
+                    && [range.start, range.end]
+                        .iter()
+                        .any(|&offset| buf.get(offset).is_some_and(|b| b & 0xc0 == 0x80))
+                {
+                    return Err("invalid UTF-8 range".into());
+                }
+                Ok(buf[range].to_vec())
+            }
+            Self::PendingFile(_) => Err("resource capture is incomplete".into()),
+            Self::File(spool) => {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut guard = spool
+                    .file
+                    .lock()
+                    .map_err(|_| "Host resource spool lock poisoned")?;
+                if utf8 {
+                    for &offset in &[range.start, range.end] {
+                        if offset < spool.len {
+                            let mut byte = [0_u8; 1];
+                            guard
+                                .seek(SeekFrom::Start(offset as u64))
+                                .map_err(|_| "Host resource spool seek failed")?;
+                            guard
+                                .read_exact(&mut byte)
+                                .map_err(|_| "Host resource spool read failed")?;
+                            if byte[0] & 0xc0 == 0x80 {
+                                return Err("invalid UTF-8 range".into());
+                            }
+                        }
+                    }
+                }
+                let mut out = vec![0_u8; range.len()];
+                if !out.is_empty() {
+                    guard
+                        .seek(SeekFrom::Start(range.start as u64))
+                        .map_err(|_| "Host resource spool seek failed")?;
+                    guard
+                        .read_exact(&mut out)
+                        .map_err(|_| "Host resource spool read failed")?;
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
 struct Receiving {
     descriptor: ResourceDescriptor,
-    buffer: Box<[u8]>,
+    buffer: ResourceBuffer,
     written: usize,
 }
 /// No effect has been accepted. The receiving owner must drop/drain this custody
@@ -230,16 +429,12 @@ impl Dispatch {
         let mut receiving = BTreeMap::new();
         for (name, descriptor) in descriptors {
             let length = usize::try_from(descriptor.length).expect("checked resource length");
-            let mut buffer = Vec::new();
-            buffer
-                .try_reserve_exact(length)
-                .map_err(|_| "Host resource allocation failed")?;
-            buffer.resize(length, 0);
+            let buffer = ResourceBuffer::create(length)?;
             receiving.insert(
                 name,
                 Receiving {
                     descriptor,
-                    buffer: buffer.into_boxed_slice(),
+                    buffer,
                     written: 0,
                 },
             );
@@ -283,16 +478,81 @@ impl ResourceCapture {
         if offset != resource.written {
             return Err("resource chunk is not contiguous".into());
         }
-        resource.buffer[offset..end].copy_from_slice(chunk);
+        resource.buffer.write_at(offset, chunk)?;
         resource.written = end;
         Ok(())
     }
+    /// Async write path that keeps small <=2 MiB buffers on the fast in-memory path
+    /// while offloading file-backed spool creation and writes to the blocking pool.
+    pub async fn write_async(&mut self, slot: &str, offset: u64, chunk: &[u8]) -> Result<()> {
+        self.check_open()?;
+        if chunk.is_empty() || chunk.len() > RESOURCE_CHUNK_LIMIT {
+            return Err("invalid resource chunk size".into());
+        }
+        let resource = self
+            .receiving
+            .get_mut(slot)
+            .ok_or("unknown resource slot")?;
+        let offset = usize::try_from(offset).map_err(|_| "invalid resource offset")?;
+        let end = offset
+            .checked_add(chunk.len())
+            .filter(|&n| n <= resource.buffer.len())
+            .ok_or("resource chunk exceeds declared length")?;
+        if offset != resource.written {
+            return Err("resource chunk is not contiguous".into());
+        }
+        match &mut resource.buffer {
+            ResourceBuffer::Memory(buf) => {
+                buf[offset..end].copy_from_slice(chunk);
+                resource.written = end;
+                Ok(())
+            }
+            ResourceBuffer::PendingFile(len) => {
+                let len = *len;
+                let data = chunk.to_vec();
+                let spool = tokio::task::spawn_blocking(move || {
+                    let spool = SpoolFile::open(len)?;
+                    spool.write_chunk(&data)?;
+                    Ok::<_, String>(spool)
+                })
+                .await
+                .map_err(|e| format!("Host resource spool worker failed: {e}"))??;
+                resource.buffer = ResourceBuffer::File(spool);
+                resource.written = end;
+                Ok(())
+            }
+            ResourceBuffer::File(spool) => {
+                let spool = Arc::clone(spool);
+                let data = chunk.to_vec();
+                tokio::task::spawn_blocking(move || spool.write_chunk(&data))
+                    .await
+                    .map_err(|e| format!("Host resource spool worker failed: {e}"))??;
+                resource.written = end;
+                Ok(())
+            }
+        }
+    }
+
     /// Moves the original buffers and reservations. No socket reader, writable
     /// alias or whole-payload copy escapes this transition.
     pub fn finish(self) -> Result<CallResources> {
         Ok(CallResources(ResourceInput::Captured(Box::new(
             self.finish_reserved()?,
         ))))
+    }
+
+    /// Async finish path that offloads file-backed UTF-8 validation to the blocking pool.
+    pub async fn finish_async(self) -> Result<CallResources> {
+        let has_file_utf8 = self
+            .receiving
+            .values()
+            .any(|r| r.descriptor.encoding == ResourceEncoding::Utf8 && r.buffer.is_file_backed());
+        if !has_file_utf8 {
+            return self.finish();
+        }
+        tokio::task::spawn_blocking(move || self.finish())
+            .await
+            .map_err(|e| format!("Host resource finish worker failed: {e}"))?
     }
 
     /// Freeze resources while keeping their original budgets and Scope ticket.
@@ -319,7 +579,7 @@ impl ResourceCapture {
         }
         for resource in self.receiving.values() {
             if resource.descriptor.encoding == ResourceEncoding::Utf8 {
-                std::str::from_utf8(&resource.buffer).map_err(|_| "captured text is not UTF-8")?;
+                resource.buffer.validate_utf8()?;
             }
         }
         let Self {
@@ -378,7 +638,7 @@ impl ReadResource for OwnedResource {
 }
 struct Frozen {
     descriptor: ResourceDescriptor,
-    buffer: Box<[u8]>,
+    buffer: ResourceBuffer,
 }
 impl ReadResource for Frozen {
     fn encoding(&self) -> ResourceEncoding {
@@ -394,17 +654,8 @@ impl ReadResource for Frozen {
         self.descriptor.metadata.clone()
     }
     fn read(&self, range: Range<usize>) -> Result<Vec<u8>> {
-        if self.descriptor.encoding == ResourceEncoding::Utf8
-            && [range.start, range.end]
-                .iter()
-                .any(|&offset| self.buffer.get(offset).is_some_and(|b| b & 0xc0 == 0x80))
-        {
-            return Err("invalid UTF-8 range".into());
-        }
         self.buffer
-            .get(range)
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| "resource read exceeds declared length".into())
+            .read_range(range, self.descriptor.encoding == ResourceEncoding::Utf8)
     }
 }
 fn check_slot(slot: &str) -> Result<()> {

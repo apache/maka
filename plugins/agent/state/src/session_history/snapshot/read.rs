@@ -668,9 +668,10 @@ fn artifact(
     let raw:Vec<String>=c.prepare_cached("SELECT entry_json FROM agent_history_snapshot_entries INDEXED BY agent_history_snapshot_artifact WHERE snapshot=?1 AND kind='artifact' AND json_extract(entry_json,'$.owner')=?2 AND json_extract(entry_json,'$.session')=?3 AND json_extract(entry_json,'$.record.artifact.id')=?4 AND (?5 IS NULL OR run=?5) ORDER BY sequence LIMIT 2")?.query_map(params![snapshot.id.to_string(),serde_json::to_string(owner)?,session,id,run.map(|r|r.to_string())],|r|r.get(0))?.collect::<Result<_,_>>()?;
     let mut found = None;
     for raw in raw {
-        let Entry::Artifact { record, .. } = serde_json::from_str(&raw)? else {
+        let Entry::Artifact { mut record, .. } = serde_json::from_str(&raw)? else {
             return Err(invalid("snapshot artifact index has another entry kind"));
         };
+        crate::migrate_v96::normalize_media_kind(&mut record);
         record.artifact.validate().map_err(invalid)?;
         if record.artifact.id != id
             || record.artifact.session_id != session
@@ -703,6 +704,32 @@ impl Query for ArtifactMetadata {
         artifact(c, &self.0, &self.1, &self.2, self.3, &self.4)
     }
 }
+pub(super) struct ArtifactChunkQuery(
+    pub Snapshot,
+    pub RunOwner,
+    pub String,
+    pub Option<RunId>,
+    pub String,
+    pub u64,
+    pub u32,
+);
+impl Query for ArtifactChunkQuery {
+    type Output = Option<crate::artifacts::ArtifactChunk>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let Some(record) = artifact(c, &self.0, &self.1, &self.2, self.3, &self.4)? else {
+            return Ok(None);
+        };
+        let row = pinned(c, &self.0, &record.payload, None)?;
+        let bytes = maka_event_log::content::read_range_by_id(c, row, self.5, u64::from(self.6))?;
+        let total_bytes = record.payload.bytes;
+        Ok(Some(crate::artifacts::ArtifactChunk {
+            record,
+            bytes,
+            total_bytes,
+        }))
+    }
+}
+
 pub(super) struct ArtifactContent<F>(
     pub Snapshot,
     pub RunOwner,

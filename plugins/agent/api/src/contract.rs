@@ -2379,7 +2379,9 @@ pub enum AttachmentImagePage {
         offset: u64,
         #[schemars(range(min = 1, max = 9_007_199_254_740_991u64))]
         total_bytes: u64,
-        #[schemars(regex(pattern = "^image/(png|jpeg|gif|webp|avif)$"))]
+        #[schemars(regex(
+            pattern = "^(image/(png|jpeg|gif|webp|avif)|audio/[a-z0-9.+-]+|video/[a-z0-9.+-]+)$"
+        ))]
         mime_type: String,
         #[schemars(regex(pattern = "^sha256:[a-f0-9]{64}$"))]
         digest: String,

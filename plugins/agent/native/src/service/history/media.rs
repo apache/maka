@@ -41,8 +41,18 @@ fn supported_image(artifact: &Artifact) -> bool {
             Some("image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif")
         )
 }
+fn supported_media(artifact: &Artifact) -> bool {
+    if supported_image(artifact) {
+        return true;
+    }
+    match (artifact.kind, artifact.mime_type.as_deref()) {
+        (ArtifactKind::Audio, Some(mime)) => mime.starts_with("audio/"),
+        (ArtifactKind::Video, Some(mime)) => mime.starts_with("video/"),
+        _ => false,
+    }
+}
 fn validate(image: &maka_agent_state::artifacts::ArtifactChunk) -> Result<(), String> {
-    if !supported_image(&image.record.artifact) {
+    if !supported_media(&image.record.artifact) {
         return Err("agent_image_source_invalid".into());
     }
     Ok(())

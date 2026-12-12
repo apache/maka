@@ -652,6 +652,27 @@ impl Snapshot {
             ))
             .await
     }
+    pub async fn artifact_chunk(
+        &self,
+        owner: RunOwner,
+        session: String,
+        run: Option<RunId>,
+        id: String,
+        offset: u64,
+        limit: u32,
+    ) -> Result<Option<crate::artifacts::ArtifactChunk>, StoreError> {
+        self.data
+            .query(read::ArtifactChunkQuery(
+                self.clone(),
+                owner,
+                session,
+                run,
+                id,
+                offset,
+                limit,
+            ))
+            .await
+    }
     pub async fn with_artifact<T: Send + 'static>(
         &self,
         owner: RunOwner,

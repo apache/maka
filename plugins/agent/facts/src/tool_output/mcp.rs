@@ -52,6 +52,26 @@ pub(super) fn project(
                 parts.push(part);
                 artifacts.extend(artifact);
             }
+            ContentBlock::Resource {
+                mime_type: Some(mime_type),
+                blob: Some(data),
+                ..
+            } if crate::attachment::normalize_media_mime(mime_type).starts_with("audio/") => {
+                let (part, artifact) =
+                    super::audio::project(data, mime_type, id, parts.len(), time, execution)?;
+                parts.push(part);
+                artifacts.extend(artifact);
+            }
+            ContentBlock::Resource {
+                mime_type: Some(mime_type),
+                blob: Some(data),
+                ..
+            } if crate::attachment::normalize_media_mime(mime_type).starts_with("video/") => {
+                let (part, artifact) =
+                    super::audio::project_video(data, mime_type, id, parts.len(), time, execution)?;
+                parts.push(part);
+                artifacts.extend(artifact);
+            }
             _ => parts.push(ProjectionPart::Text {
                 text: serde_json::to_string(block).ok()?,
             }),

@@ -113,6 +113,7 @@ import {
 } from './viewers/DocxDocumentView';
 import { isCsvFileName } from './viewers/csvParser';
 import { buildStageFileQuote, extractEditorSelection } from './stageFileQuote';
+import { isMediaFileName, MediaViewer, workspaceMediaRequest } from './viewers/MediaViewer';
 import { PdfViewer, type PdfFileView } from './viewers/PdfViewer';
 import {
   isPdfFileName,
@@ -256,7 +257,8 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
   const isDocx = isDocxFileName(target.title);
   const isSpreadsheet = isSpreadsheetFileName(target.title);
   const isPdf = isPdfFileName(target.title);
-  const readOnly = nonWorkspace || isDocx;
+  const isMedia = isMediaFileName(target.title);
+  const readOnly = nonWorkspace || isDocx || isMedia;
   const state = signal<FileState>({ kind: 'idle' });
   const buffer = signal<FileBuffer | null>(null);
   const saving = signal(false);
@@ -375,6 +377,44 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
         ) {
           revision.set(revision() + 1);
         }
+        buffer.set(null);
+        stale.set((watch !== null && watch.changes !== changes) || result.kind === 'changed');
+        state.set(result);
+        return;
+      }
+      if (isMedia) {
+        const range = await host.query('agent', 'readFileRange', {
+          sessionId: target.sessionId,
+          path: target.path,
+          offset: 0,
+          limit: 64 * 1024,
+        });
+        if (!ownsRead(request, watch)) return;
+        let result: FileView;
+        switch (range.kind) {
+          case 'ready':
+            if (range.mimeType.startsWith('audio/') || range.mimeType.startsWith('video/')) {
+              result = {
+                kind: 'media',
+                totalBytes: range.totalBytes,
+                version: range.version,
+                mimeType: range.mimeType,
+              };
+            } else {
+              result = { kind: 'binary', bytes: range.totalBytes };
+            }
+            break;
+          case 'version_mismatch':
+            result = { kind: 'changed' };
+            break;
+          case 'absent':
+            result = { kind: 'absent' };
+            break;
+          case 'unsupported':
+            result = { kind: 'unsupported', fileKind: range.fileKind };
+            break;
+        }
+        revision.set(revision() + 1);
         buffer.set(null);
         stale.set((watch !== null && watch.changes !== changes) || result.kind === 'changed');
         state.set(result);
@@ -727,7 +767,8 @@ export function CurrentFile(props: {
       value?.kind === 'text' ||
       value?.kind === 'docx' ||
       value?.kind === 'spreadsheet' ||
-      value?.kind === 'pdf'
+      value?.kind === 'pdf' ||
+      value?.kind === 'media'
     );
   };
   const emptyHeight = signal(0);
@@ -846,7 +887,7 @@ export function CurrentFile(props: {
     return Boolean(
       askEnabled() ||
         ((model.externalPath || model.reveal || model.openInDefaultApp) &&
-          (kind === 'image' || kind === 'changed')),
+          (kind === 'image' || kind === 'media' || kind === 'changed')),
     );
   };
 
@@ -856,13 +897,25 @@ export function CurrentFile(props: {
         <View
           style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}
         >
-          <If when={model.state().kind === 'image' || model.state().kind === 'changed'}>
+          <If
+            when={
+              model.state().kind === 'image' ||
+              model.state().kind === 'media' ||
+              model.state().kind === 'changed'
+            }
+          >
             <ExternalPathLabel path={model.externalPath} />
           </If>
           <If when={askEnabled()}>
             <AskFileAction hasSelection={false} onPress={askWholeFile} />
           </If>
-          <If when={model.state().kind === 'image' || model.state().kind === 'changed'}>
+          <If
+            when={
+              model.state().kind === 'image' ||
+              model.state().kind === 'media' ||
+              model.state().kind === 'changed'
+            }
+          >
             <RevealFile model={model} />
             <OpenExternalFile model={model} />
           </If>
@@ -971,7 +1024,9 @@ export function CurrentFile(props: {
                 ? 'spreadsheet'
                 : value.kind === 'pdf'
                   ? 'pdf'
-                  : value
+                  : value.kind === 'media'
+                    ? 'media'
+                    : value
         }
       >
         {(value) => {
@@ -1054,6 +1109,16 @@ export function CurrentFile(props: {
             );
           if (snapshot.kind === 'pdf')
             return <PdfViewer model={model} pdf={() => value() as PdfFileView} />;
+          if (snapshot.kind === 'media')
+            return (
+              <MediaViewer
+                request={workspaceMediaRequest(model.target)}
+                name={model.target.title}
+                mimeType={snapshot.mimeType}
+                bytes={snapshot.totalBytes}
+                revision={model.revision}
+              />
+            );
           if (snapshot.kind === 'image')
             return (
               <FileImage model={model} view={snapshot} openImageViewer={props.openImageViewer} />

@@ -1619,7 +1619,12 @@ impl HostEffects for NativeExternalEffects {
                 media,
                 returned,
                 spec.language,
-                true,
+                maka_agent_facts::configuration::InputModalities {
+                    image: true,
+                    audio: true,
+                    video: true,
+                    pdf: true,
+                },
                 &self.owner.services.model_preparation_resources(),
                 cancellation,
             )
