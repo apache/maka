@@ -12,6 +12,7 @@
   "channel-telegram": "plugins/application/channel-telegram",
   "channel-feishu": "plugins/application/channel-feishu",
   "channel-slack": "plugins/application/channel-slack",
+  "channel-dingtalk": "plugins/application/channel-dingtalk",
   "screenshot": "plugins/application/screenshot",
   "symbols": "plugins/application/symbols",
   "dictation": "plugins/application/dictation",

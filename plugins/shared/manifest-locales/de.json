@@ -145,5 +145,8 @@
   "title.Web search": "Websuche",
   "title.WeChat iLink": "WeChat iLink",
   "title.Write note": "Notiz schreiben",
-  "title.Your persistent Bot conversation, created on first use": "Ihre dauerhafte Bot-Unterhaltung, wird bei erster Nutzung erstellt"
+  "title.Your persistent Bot conversation, created on first use": "Ihre dauerhafte Bot-Unterhaltung, wird bei erster Nutzung erstellt",
+  "pkg.maka.channel.dingtalk.description": "Verbindet DingTalk-Bots per Stream Mode für Nachrichten und Absender-Freigaben.",
+  "pkg.maka.channel.dingtalk.displayName": "DingTalk",
+  "title.DingTalk": "DingTalk"
 }
