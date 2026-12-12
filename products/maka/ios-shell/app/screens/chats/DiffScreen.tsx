@@ -202,7 +202,7 @@ export function DiffScreen(props: {
               ios={{
                 scrollEdgeElement: diffScroll()
                   ? { scrollView: diffScroll()!, edge: 'bottom' }
-                  : null,
+                  : undefined,
               }}
               onLayout={({ bounds }) => quoteBarHeight.set(Math.ceil(bounds.size.height))}
               style={{ ...glassSurfaceStyle(spacing.pillRadius), padding: 4, maxWidth: '100%' }}

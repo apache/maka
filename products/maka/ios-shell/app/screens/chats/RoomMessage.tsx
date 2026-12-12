@@ -1,0 +1,431 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { Clipboard, computed, openUrl, Scroll, signal, Text, token, View } from 'nsh';
+import { ContextMenu, MenuButton, TextView, type MenuButtonItem } from 'nsh/base';
+import {
+  roomAvatarColor,
+  roomAvatarInitial,
+  roomAuthorSession,
+  roomMemberId,
+} from '../../../../workbench/app/roomMessage';
+import type { AgentRoomMessage } from '../../bridge';
+import { tr } from '../../locale';
+import { showToast } from '../../state/hostPool';
+import { roomReply, roomText, type RoomReply } from '../../state/roomDraft';
+import type { RoomMember, RoomAction } from '../../state/sessions';
+import { spacing, type } from '../../theme/tokens';
+import { Button, Icon } from '../../ui';
+import { HistoryAttachments, type OnAttachmentPreview } from './AttachmentStrip';
+import { UserMessageBody } from './UserMessageBody';
+
+const oneLine = { numberOfLines: 1, textOverflow: 'ellipsis' as const, minWidth: 0, flexShrink: 1 };
+const target = {
+  minHeight: spacing.rowMinHeight,
+  minWidth: spacing.rowMinHeight,
+  justifyContent: 'center' as const,
+  alignItems: 'center' as const,
+};
+const quickReactions = ['👍', '❤️', '🎉', '👀', '🙏'];
+
+export function memberName(member: RoomMember) {
+  return [member.title, member.rootName].filter(Boolean).join(' · ') || member.sessionId;
+}
+
+export function RoomAvatar(props: { id: string; name: string }) {
+  return (
+    <View
+      accessibilityElementsHidden
+      style={{
+        width: 28,
+        height: 28,
+        borderRadius: spacing.pillRadius,
+        alignItems: 'center',
+        justifyContent: 'center',
+        backgroundColor: roomAvatarColor(props.id),
+      }}
+    >
+      <Text style={{ ...type.subheadlineMedium, color: token('primary-foreground') }}>
+        {roomAvatarInitial(props.name)}
+      </Text>
+    </View>
+  );
+}
+
+export function RoomReplyBar(props: {
+  reply: RoomReply;
+  name: string;
+  onJump: (id: string) => void;
+  onCancel?: () => void;
+}) {
+  return (
+    <View
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        backgroundColor: token('inline-card'),
+        borderRadius: spacing.controlRadius,
+        marginBottom: 4,
+      }}
+    >
+      <Button
+        onPress={() => props.onJump(props.reply.id)}
+        style={{
+          flex: 1,
+          minWidth: 0,
+          minHeight: spacing.rowMinHeight,
+          justifyContent: 'center',
+          paddingHorizontal: 12,
+          paddingVertical: 4,
+        }}
+      >
+        <Text style={{ ...type.caption, ...oneLine, color: token('glass-accent') }}>
+          {props.name}
+        </Text>
+        <Text style={{ ...type.footnote, ...oneLine, color: token('glass-foreground') }}>
+          {props.reply.preview || tr('Original message')}
+        </Text>
+      </Button>
+      <If when={props.onCancel}>
+        <Button
+          accessibilityLabel={tr('Cancel reply')}
+          onPress={() => props.onCancel?.()}
+          style={target}
+        >
+          <Icon name="close" color={token('glass-muted')} size={16} />
+        </Button>
+      </If>
+    </View>
+  );
+}
+
+export function RoomMentions(props: {
+  members: RoomMember[];
+  onPick: (member: RoomMember) => void;
+  compact: boolean;
+}) {
+  return (
+    <Scroll
+      keyboardShouldPersistTaps="handled"
+      style={{
+        maxHeight: props.compact ? 56 : 144,
+        backgroundColor: token('surface-elevated'),
+        borderRadius: spacing.groupRadius,
+        marginBottom: 4,
+        borderColor: token('separator'),
+        borderWidth: spacing.hairline,
+      }}
+    >
+      <Each of={props.members} key={roomMemberId}>
+        {(member) => (
+          <Button
+            onPress={() => props.onPick(member())}
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              minHeight: 48,
+              gap: 8,
+              paddingHorizontal: 12,
+            }}
+          >
+            <RoomAvatar id={roomMemberId(member())} name={memberName(member())} />
+            <Text style={{ ...type.bodyMedium, ...oneLine, color: token('foreground') }}>
+              {memberName(member())}
+            </Text>
+            <If when={member().roleName}>
+              <Text style={{ ...type.footnote, ...oneLine, color: token('glass-muted') }}>
+                {member().roleName}
+              </Text>
+            </If>
+          </Button>
+        )}
+      </Each>
+    </Scroll>
+  );
+}
+
+export function PinnedBanner(props: {
+  pins: AgentRoomMessage[];
+  disabled: boolean;
+  onJump: (id: string) => void;
+  onUnpin: (id: string) => void;
+}) {
+  const collapsed = signal(false);
+  const pin = () => props.pins[0];
+  return (
+    <View
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        backgroundColor: token('inline-card'),
+        borderRadius: spacing.controlRadius,
+      }}
+    >
+      <Button
+        style={target}
+        accessibilityLabel={collapsed() ? tr('Show more') : tr('Show less')}
+        accessibilityState={{ expanded: !collapsed() }}
+        onPress={() => collapsed.update((v) => !v)}
+      >
+        <Icon
+          name={collapsed() ? 'chevronRight' : 'chevronDown'}
+          size={16}
+          color={token('glass-muted')}
+        />
+      </Button>
+      <Button
+        style={{
+          flex: 1,
+          minWidth: 0,
+          minHeight: 44,
+          paddingVertical: 6,
+          justifyContent: 'center',
+        }}
+        onPress={() => props.onJump(pin().id)}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+          <Icon name="pin" size={14} color={token('glass-accent')} />
+          <Text style={{ ...type.subheadlineMedium, ...oneLine, color: token('glass-accent') }}>
+            {tr('Pinned messages') + ' · ' + props.pins.length}
+          </Text>
+        </View>
+        <If when={collapsed() ? undefined : pin()}>
+          {(current) => (
+            <Text style={{ ...type.footnote, ...oneLine, color: token('foreground') }}>
+              {roomReply(current()).preview || tr('Original message')}
+            </Text>
+          )}
+        </If>
+      </Button>
+      <Button
+        disabled={props.disabled}
+        style={target}
+        accessibilityLabel={tr('Unpin')}
+        onPress={() => props.onUnpin(pin().id)}
+      >
+        <Icon name="close" size={16} color={token('glass-muted')} />
+      </Button>
+    </View>
+  );
+}
+
+export function RoomTranscriptItem(props: {
+  message: AgentRoomMessage;
+  member?: RoomMember;
+  pinned: boolean;
+  disabled: boolean;
+  reply?: RoomReply;
+  replyName: (reply: RoomReply) => string;
+  onJump: (id: string) => void;
+  onReply: (message: AgentRoomMessage) => void;
+  change: (action: RoomAction) => void;
+  onPreview: OnAttachmentPreview;
+  expanded: boolean;
+  onToggle(): void;
+}) {
+  const sender = () => roomAuthorSession(props.message);
+  const name = () =>
+    props.member ? memberName(props.member) : (sender()?.slice(-10) ?? tr('You'));
+  const mine = (emoji: string) =>
+    !!props.message.reactions?.some(
+      (r) => r.emoji === emoji && r.actors.some((a) => a.kind === 'human'),
+    );
+  const react = (emoji: string) =>
+    props.change({ kind: 'react', messageId: props.message.id, emoji, add: !mine(emoji) });
+  const menu = computed((): MenuButtonItem[] => [
+    { id: 'reply', label: tr('Reply'), icon: 'arrowshape.turn.up.left', disabled: props.disabled },
+    {
+      id: 'pin',
+      label: props.pinned ? tr('Unpin') : tr('Pin'),
+      icon: props.pinned ? 'pin.slash' : 'pin',
+      disabled: props.disabled,
+    },
+    { id: 'copy', label: tr('Copy'), icon: 'doc.on.doc', disabled: !props.message.content.text },
+    ...quickReactions.map((emoji) => ({
+      id: emoji,
+      label: emoji,
+      checked: mine(emoji),
+      disabled: props.disabled,
+    })),
+  ]);
+  const select = ({ id }: { id: string }) => {
+    if (id === 'copy') {
+      void Clipboard.writeText(props.message.content.text).catch((cause) =>
+        showToast(String(cause)),
+      );
+      return;
+    }
+    if (props.disabled || props.message.deletedAt != null) return;
+    if (id === 'reply') props.onReply(props.message);
+    else if (id === 'pin')
+      props.change({ kind: props.pinned ? 'unpin' : 'pin', messageId: props.message.id });
+    else react(id);
+  };
+  const humanText = computed(() => (!sender() ? roomText(props.message.content.text) : ''));
+  return (
+    <View style={{ alignItems: sender() ? 'flex-start' : 'flex-end' }}>
+      <If
+        when={props.message.deletedAt == null}
+        else={
+          <Text style={{ ...type.footnote, color: token('glass-muted') }}>
+            {tr('Message deleted')}
+          </Text>
+        }
+      >
+        <View
+          style={{
+            flexDirection: sender() ? 'column' : 'row',
+            alignItems: sender() ? 'flex-start' : 'center',
+            maxWidth: '100%',
+            gap: 4,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              maxWidth: '100%',
+              flexShrink: 0,
+            }}
+          >
+            <If when={sender()}>
+              <RoomAvatar id={sender()!} name={name()} />
+              <Text style={{ ...type.bodyMedium, ...oneLine, color: token('foreground') }}>
+                {name()}
+              </Text>
+              <View
+                style={{
+                  backgroundColor: token('inline-card'),
+                  paddingHorizontal: 8,
+                  paddingVertical: 2,
+                  borderRadius: spacing.controlRadius,
+                  maxWidth: '40%',
+                }}
+              >
+                <Text style={{ ...type.caption, ...oneLine, color: token('glass-muted') }}>
+                  {props.member?.roleName ?? tr('Agent')}
+                </Text>
+              </View>
+            </If>
+            <If when={props.pinned}>
+              <Icon name="pin" size={16} color={token('glass-accent')} />
+            </If>
+            <MenuButton accessibilityLabel={tr('More')} items={menu()} onSelect={select}>
+              <View style={target}>
+                <Icon name="more" size={18} color={token('glass-muted')} />
+              </View>
+            </MenuButton>
+          </View>
+          <View style={sender() ? { width: '100%' } : { flexShrink: 1, maxWidth: '84%' }}>
+            <If when={props.reply}>
+              {(reply) => (
+                <RoomReplyBar
+                  reply={reply()}
+                  name={props.replyName(reply())}
+                  onJump={props.onJump}
+                />
+              )}
+            </If>
+            <ContextMenu
+              items={menu()}
+              onSelect={select}
+              trigger={
+                <View
+                  style={
+                    sender()
+                      ? { width: '100%' }
+                      : {
+                          paddingHorizontal: 14,
+                          paddingVertical: 10,
+                          borderRadius: 18,
+                          borderCurve: 'continuous',
+                          backgroundColor: token('user-bubble-tint'),
+                        }
+                  }
+                >
+                  <If when={props.message.content.text}>
+                    <If
+                      when={!sender()}
+                      else={
+                        <TextView
+                          selectable
+                          markdown={props.message.content.text}
+                          styles={{ paragraph: { ...type.body, color: token('foreground') } }}
+                          onLinkPress={({ url }) => void openUrl(url)}
+                        />
+                      }
+                    >
+                      <UserMessageBody
+                        text={humanText}
+                        expanded={props.expanded}
+                        onToggle={props.onToggle}
+                      />
+                    </If>
+                  </If>
+                  <HistoryAttachments
+                    items={props.message.content.attachments}
+                    source={(_, attachmentIndex) => ({
+                      kind: 'room',
+                      messageId: props.message.id,
+                      attachmentIndex,
+                    })}
+                    onPreview={props.onPreview}
+                  />
+                </View>
+              }
+            />
+          </View>
+        </View>
+        <If when={props.message.reactions?.length}>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
+            <Each of={props.message.reactions ?? []} key={(r) => r.emoji}>
+              {(reaction) => (
+                <Button
+                  disabled={props.disabled}
+                  accessibilityState={{ selected: mine(reaction().emoji) }}
+                  onPress={() => react(reaction().emoji)}
+                  style={target}
+                >
+                  <View
+                    style={{
+                      borderRadius: spacing.pillRadius,
+                      paddingHorizontal: 10,
+                      paddingVertical: 4,
+                      backgroundColor: token(
+                        mine(reaction().emoji) ? 'glass-action-bg' : 'inline-card',
+                      ),
+                    }}
+                  >
+                    <Text style={{ ...type.subheadlineMedium, color: token('foreground') }}>
+                      {reaction().emoji +
+                        ' ' +
+                        reaction().actors.length +
+                        (mine(reaction().emoji) ? ' ✓' : '')}
+                    </Text>
+                  </View>
+                </Button>
+              )}
+            </Each>
+          </View>
+        </If>
+      </If>
+    </View>
+  );
+}

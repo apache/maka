@@ -60,7 +60,15 @@ import { activeHostInfo, hostById, showToast } from './hostPool';
 import { createGoalController } from './goal';
 import { dismissInboxRequest, refreshHostInbox } from './inbox';
 import { hapticNotification, hapticSelection } from './preferences';
-import { listHostModels, refreshHostSessions } from './sessions';
+import {
+  listHostModels,
+  manageRoom,
+  readRoom,
+  refreshHostSessions,
+  type RoomAction,
+  type RoomState,
+} from './sessions';
+import { roomAddress, roomReply, type RoomReply } from './roomDraft';
 import {
   loadModelCatalog,
   labelModelChoices,
@@ -412,6 +420,7 @@ interface Draft {
   readonly input: { readonly text: string };
   readonly quotes: readonly DraftQuote[];
   readonly links: readonly DraftLink[];
+  readonly reply?: RoomReply;
   readonly sending: boolean;
 }
 
@@ -432,7 +441,7 @@ function updateDraft(rootId: string, sessionId: string, update: (draft: Draft) =
     const next = update(current);
     if (next === current) return prev;
     const drafts = { ...prev };
-    if (next.input.text || next.quotes.length || next.links.length || next.sending)
+    if (next.input.text || next.quotes.length || next.links.length || next.reply || next.sending)
       drafts[key] = next;
     else delete drafts[key];
     return drafts;
@@ -737,7 +746,7 @@ export async function fetchGitWorkspaceDiff(
 
 export type SendDelivery = 'steer' | 'queue';
 
-type DraftContent = Pick<Draft, 'input' | 'quotes' | 'links'> & {
+type DraftContent = Pick<Draft, 'input' | 'quotes' | 'links' | 'reply'> & {
   readonly attachments: readonly ReadyAttachment[];
 };
 
@@ -765,6 +774,7 @@ function consumeDraft(rootId: string, sessionId: string, snapshot: DraftContent)
   consumeAttachments(conversationKey(rootId, sessionId), snapshot.attachments);
   updateDraft(rootId, sessionId, (draft) => ({
     ...draft,
+    reply: draft.reply === snapshot.reply ? undefined : draft.reply,
     input: draft.input === snapshot.input ? emptyDraft.input : draft.input,
     quotes: draft.quotes.filter((quote) => !sentQuoteIds.has(quote.id)),
     links: draft.links.filter((link) => !snapshot.links.includes(link)),
@@ -800,8 +810,9 @@ function deliverDraft(
     'agent',
     'send',
     {
-      mentions: [],
-      replyTo: null,
+      ...(room
+        ? roomAddress(sessionId, draft.input.text, draft.reply)
+        : { mentions: [], replyTo: null }),
       onComplete: null,
       ...(!room && { quotes: draft.quotes.map((quote) => quote.reference), ...target }),
       delivery,
@@ -1092,7 +1103,17 @@ export function createConversationController(
   });
   // Never hide a Room post. The bridge supplies our exact ID before confirming
   // the mutation; handoff can then use identity even before the final receipt.
-  const visibleRoomMessages = computed(() => roomMessages() ?? []);
+  type RoomPage = Extract<AgentHistoryPage, { kind: 'room' }>['page'];
+  const roomWindow = signal<{ anchor: string; page: RoomPage } | null>(null);
+  const visibleRoomMessages = computed(() => roomWindow()?.page.items ?? roomMessages() ?? []);
+  const roomState = signal<RoomState | null>(null);
+  const roomBusy = signal(false);
+  const roomError = signal<string | null>(null);
+  const replyTo = (message?: AgentRoomMessage) =>
+    updateDraft(rootId, sessionId, (draft) => ({
+      ...draft,
+      reply: message ? roomReply(message) : undefined,
+    }));
   const unacknowledgedSteer = computed(() =>
     composerSends().find(
       (send) =>
@@ -1315,6 +1336,99 @@ export function createConversationController(
     }
   };
 
+  const around = async (messageId: string) => {
+    const result = await queryHistory({ kind: 'around_message', messageId }, null);
+    if (result.kind !== 'room' || !result.page.items.some((item) => item.id === messageId))
+      throw new Error(tr('Could not load conversation history.'));
+    return result.page;
+  };
+
+  const jumping = signal(false);
+  let jumpId = 0;
+  const leaveRoomWindow = () => {
+    jumpId++;
+    jumping.set(false);
+    roomWindow.set(null);
+  };
+  const openRoomWindow = async (anchor: string) => {
+    if (jumping()) return false;
+    const generation = activeHostInfo(rootId)?.generation;
+    if (generation == null) {
+      showToast(tr('Computer is offline'));
+      return false;
+    }
+    const request = ++jumpId;
+    jumping.set(true);
+    const current = () => active() && request === jumpId && isCurrent(generation);
+    try {
+      const page = await around(anchor);
+      if (!current()) return false;
+      roomWindow.set({ anchor, page });
+      return true;
+    } catch (cause) {
+      if (current()) showToast(cause instanceof Error ? cause.message : String(cause));
+      return false;
+    } finally {
+      if (request === jumpId) jumping.set(false);
+    }
+  };
+
+  const refreshRoom = async (generation: number) => {
+    const window = roomWindow();
+    try {
+      const state = await readRoom(rootId, sessionId);
+      if (!isCurrent(generation)) return;
+      roomState.set(state);
+      roomError.set(null);
+      if (window && roomWindow() === window) {
+        const page = await around(window.anchor);
+        if (isCurrent(generation) && roomWindow() === window)
+          roomWindow.set({ anchor: window.anchor, page });
+      }
+    } catch (cause) {
+      if (isCurrent(generation))
+        roomError.set(cause instanceof Error ? cause.message : String(cause));
+    }
+  };
+
+  const changeRoom = async (action: RoomAction) => {
+    const generation = activeHostInfo(rootId)?.generation;
+    if (generation === undefined || roomBusy() || disposed) return false;
+    roomError.set(null);
+    roomBusy.set(true);
+    try {
+      const result = await manageRoom(rootId, generation, sessionId, action);
+      if (!isCurrent(generation)) return false;
+      await loadHistory();
+      if (result.kind === 'reaction_updated' && isCurrent(generation) && !roomWindow()) {
+        const target = roomMessages()?.find((message) => message.id === result.messageId);
+        const present = target?.reactions?.some(
+          (r) => r.emoji === result.emoji && r.actors.some((a) => a.kind === 'human'),
+        );
+        if (target && !!present !== result.present) {
+          const page = await around(result.messageId);
+          if (isCurrent(generation))
+            roomMessages.update(
+              (messages) =>
+                messages?.map((message) =>
+                  message === target ? page.items.find((item) => item.id === target.id)! : message,
+                ) ?? null,
+            );
+        }
+      }
+      return true;
+    } catch (cause) {
+      if (isCurrent(generation)) {
+        const message = cause instanceof Error ? cause.message : String(cause);
+        roomError.set(message);
+        showToast(message);
+      }
+      return false;
+    } finally {
+      roomBusy.set(false);
+    }
+  };
+
   let pagedHistory = false;
   const refreshTail = async () => {
     const generation = activeHostInfo(rootId)?.generation;
@@ -1444,7 +1558,11 @@ export function createConversationController(
       try {
         while (historyDirty && !disposed) {
           historyDirty = false;
-          await refreshTail();
+          const generation = activeHostInfo(rootId)?.generation;
+          await Promise.all([
+            refreshTail(),
+            isRoom() && generation != null && refreshRoom(generation),
+          ]);
         }
       } finally {
         historyFlight = undefined;
@@ -1891,7 +2009,10 @@ export function createConversationController(
   const sending = () => draft().sending;
   const hasDraftReferences = () => !isRoom() && !!(draft().quotes.length || draft().links.length);
   const hasDraftEdits = () =>
-    draft().input.text.length > 0 || draftAttachments(key).length > 0 || hasDraftReferences();
+    draft().input.text.length > 0 ||
+    draftAttachments(key).length > 0 ||
+    !!draft().reply ||
+    hasDraftReferences();
   const hasDraftContent = () =>
     !!trimHostWhitespace(draft().input.text) ||
     draftAttachments(key).length > 0 ||
@@ -2097,7 +2218,13 @@ export function createConversationController(
         : [current.input.text, send.draft.input.text].filter(Boolean).join('\n\n');
     return batch(() => {
       if (!mergeAttachments(key, send.draft.attachments)) return false;
-      updateDraft(rootId, sessionId, (draft) => ({ ...draft, input: { text }, quotes, links }));
+      updateDraft(rootId, sessionId, (draft) => ({
+        ...draft,
+        input: { text },
+        quotes,
+        links,
+        reply: draft.reply ?? send.draft.reply,
+      }));
       dismissPendingSend(id);
       return true;
     });
@@ -2745,6 +2872,15 @@ export function createConversationController(
     selectingModel,
     chunks: visibleChunks,
     roomMessages: visibleRoomMessages,
+    roomState,
+    roomBusy,
+    roomError,
+    changeRoom,
+    replyTo,
+    roomWindow,
+    jumping,
+    openRoomWindow,
+    leaveRoomWindow,
     historyLoaded: () => chunks() !== null || roomMessages() !== null,
     isRoom,
     hasMoreBefore: () => earlierHistory() !== null,
