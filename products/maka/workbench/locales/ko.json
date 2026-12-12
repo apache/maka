@@ -4458,5 +4458,10 @@
   "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "대상 세션 {count}개의 콜드 아카이브 및 오래된 도구 기록 영구 정리를 실행합니다(약 {size} 확보 예상). 대화 메시지는 계속 검색할 수 있습니다.",
   "startup.failed": "Maka를 시작하지 못했습니다",
   "startup.stepProgress": "{current} / {total}단계",
-  "startup.upgradingDatabase": "데이터베이스 업그레이드 중"
+  "startup.upgradingDatabase": "데이터베이스 업그레이드 중",
+  "Ask": "질문",
+  "Ask about this file": "이 파일에 대해 질문",
+  "Ask about selection": "선택한 내용에 대해 질문",
+  "Attachment": "첨부 파일",
+  "Could not open link in browser.": "브라우저에서 링크를 열 수 없습니다."
 }

@@ -67,14 +67,15 @@ pub(crate) async fn attachment_is_image(
     authorize(owner, scope, &input.session_id).await?;
     Ok(descriptor.is_some_and(|record| supported_image(&record.artifact)))
 }
-async fn uploaded(
+async fn uploaded_chunk(
     owner: &Owner,
     scope: &Scope,
     session: &str,
     id: String,
     offset: u64,
-) -> Result<maka_agent_state::artifacts::ArtifactChunk, String> {
-    let image = scoped_state(owner, scope)?
+    limit: u32,
+) -> Result<Option<maka_agent_state::artifacts::ArtifactChunk>, String> {
+    let Some(chunk) = scoped_state(owner, scope)?
         .artifacts()
         .chunk(
             SessionScope {
@@ -83,26 +84,41 @@ async fn uploaded(
             },
             id,
             offset,
-            32 * 1024,
+            limit,
         )
         .await
         .map_err(|error| error.to_string())?
-        .ok_or("agent_image_unavailable")?;
-    validate(&image)?;
-    if image.record.artifact.source != maka_agent_facts::artifact::ArtifactSource::UserUpload {
+    else {
+        return Ok(None);
+    };
+    if chunk.record.artifact.source != maka_agent_facts::artifact::ArtifactSource::UserUpload {
         return Err("agent_image_source_invalid".into());
     }
+    Ok(Some(chunk))
+}
+async fn uploaded(
+    owner: &Owner,
+    scope: &Scope,
+    session: &str,
+    id: String,
+    offset: u64,
+) -> Result<maka_agent_state::artifacts::ArtifactChunk, String> {
+    let image = uploaded_chunk(owner, scope, session, id, offset, 32 * 1024)
+        .await?
+        .ok_or("agent_image_unavailable")?;
+    validate(&image)?;
     Ok(image)
 }
-async fn historical(
+async fn historical_chunk(
     owner: &Owner,
     scope: &Scope,
     selected: &source::Selected,
     reference: &StorageRef,
     offset: u64,
-) -> Result<maka_agent_state::artifacts::ArtifactChunk, String> {
+    limit: u32,
+) -> Result<Option<maka_agent_state::artifacts::ArtifactChunk>, String> {
     if matches!(&selected.data, data::DataSource::Snapshot(_)) {
-        return snapshot_artifact(selected, reference, offset).await;
+        return snapshot_artifact_chunk(selected, reference, offset, limit).await;
     }
     let maka_agent_state::session_history::source_tree::SourceItem::Canonical(item) =
         &selected.item
@@ -115,7 +131,7 @@ async fn historical(
         .await
         .map_err(|error| error.to_string())?;
     let artifact = id(reference, &source.spec.session_id)?;
-    let image = scoped_state(owner, scope)?
+    scoped_state(owner, scope)?
         .artifacts()
         .chunk(
             ArtifactScope {
@@ -126,19 +142,30 @@ async fn historical(
             },
             artifact,
             offset,
-            32 * 1024,
+            limit,
         )
         .await
-        .map_err(|error| error.to_string())?
-        .ok_or("agent_image_unavailable")?;
-    validate(&image)?;
-    Ok(image)
+        .map_err(|error| error.to_string())
 }
-async fn snapshot_artifact(
+async fn historical(
+    owner: &Owner,
+    scope: &Scope,
     selected: &source::Selected,
     reference: &StorageRef,
     offset: u64,
 ) -> Result<maka_agent_state::artifacts::ArtifactChunk, String> {
+    let image = historical_chunk(owner, scope, selected, reference, offset, 32 * 1024)
+        .await?
+        .ok_or("agent_image_unavailable")?;
+    validate(&image)?;
+    Ok(image)
+}
+async fn snapshot_artifact_chunk(
+    selected: &source::Selected,
+    reference: &StorageRef,
+    offset: u64,
+    limit: u32,
+) -> Result<Option<maka_agent_state::artifacts::ArtifactChunk>, String> {
     use maka_agent_state::session_history::source_tree::SourceItem;
     let data::DataSource::Snapshot(snapshot) = &selected.data else {
         return Err("agent_image_source_invalid".into());
@@ -163,22 +190,131 @@ async fn snapshot_artifact(
         ),
     };
     let artifact = id(reference, &session)?;
-    let record = snapshot
+    let Some(record) = snapshot
         .artifact(owner, session, run, artifact)
         .await
         .map_err(|error| error.to_string())?
-        .ok_or("agent_image_unavailable")?;
+    else {
+        return Ok(None);
+    };
     let bytes = snapshot
-        .chunk(&record.payload, offset, 32 * 1024)
+        .chunk(&record.payload, offset, limit)
         .await
         .map_err(|error| error.to_string())?;
-    let image = maka_agent_state::artifacts::ArtifactChunk {
+    Ok(Some(maka_agent_state::artifacts::ArtifactChunk {
         total_bytes: record.payload.bytes,
         record,
         bytes,
-    };
+    }))
+}
+async fn snapshot_artifact(
+    selected: &source::Selected,
+    reference: &StorageRef,
+    offset: u64,
+) -> Result<maka_agent_state::artifacts::ArtifactChunk, String> {
+    let image = snapshot_artifact_chunk(selected, reference, offset, 32 * 1024)
+        .await?
+        .ok_or("agent_image_unavailable")?;
     validate(&image)?;
     Ok(image)
+}
+pub(crate) async fn attachment_chunk(
+    owner: &Owner,
+    scope: &Scope,
+    session_id: &str,
+    source: &ui::AttachmentImageSource,
+    offset: u64,
+    limit: u32,
+) -> Result<Option<maka_agent_state::artifacts::ArtifactChunk>, String> {
+    authorize(owner, scope, session_id).await?;
+    let chunk = match source {
+        ui::AttachmentImageSource::Room {
+            message_id,
+            attachment_index,
+        } => {
+            let Some(message) = scoped_state(owner, scope)?
+                .rooms(owner.run_owner())
+                .get(session_id, message_id)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(None);
+            };
+            let Some(attachment) = message
+                .content
+                .attachments
+                .as_ref()
+                .and_then(|attachments| attachments.get(*attachment_index as usize))
+            else {
+                return Ok(None);
+            };
+            uploaded_chunk(
+                owner,
+                scope,
+                session_id,
+                id(&attachment.storage_ref, session_id)?,
+                offset,
+                limit,
+            )
+            .await?
+        }
+        ui::AttachmentImageSource::Artifact { id } => scoped_state(owner, scope)?
+            .artifacts()
+            .reference_chunk(
+                SessionScope {
+                    owner: owner.run_owner(),
+                    session: session_id.to_owned(),
+                },
+                id.clone(),
+                offset,
+                limit,
+            )
+            .await
+            .map_err(|error| error.to_string())?,
+        ui::AttachmentImageSource::Uploaded { id } => {
+            uploaded_chunk(owner, scope, session_id, id.clone(), offset, limit).await?
+        }
+        ui::AttachmentImageSource::History {
+            through,
+            position,
+            attachment_index,
+        } => {
+            position.validate().map_err(str::to_owned)?;
+            let history = scoped_state(owner, scope)?
+                .session_history(owner.run_owner(), session_id.to_owned());
+            let cut = cut(&history, Some(*through)).await?;
+            let tree =
+                maka_agent_state::session_history::source_tree::SourceTree::live(&history, &cut)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            let selected = source::selected(
+                &tree,
+                position,
+                &mut source::Cache::default(),
+                &scope.cancellation,
+            )
+            .await?;
+            let Some(attachment) = selected
+                .row
+                .chunk
+                .attachments
+                .get(*attachment_index as usize)
+            else {
+                return Ok(None);
+            };
+            historical_chunk(
+                owner,
+                scope,
+                &selected,
+                &attachment.storage_ref,
+                offset,
+                limit,
+            )
+            .await?
+        }
+    };
+    authorize(owner, scope, session_id).await?;
+    Ok(chunk)
 }
 fn bounded_data(metadata: &impl serde::Serialize, bytes: &[u8]) -> Result<String, String> {
     let room = (60_usize * 1024)

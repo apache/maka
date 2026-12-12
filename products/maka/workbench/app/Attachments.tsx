@@ -22,8 +22,18 @@ import { Button, lineWidth, radius, textTooltip } from './ui';
 import { tr } from './locale';
 import { Image, inputAction, Scroll, signal, Text, View } from 'nsh';
 import type { JSX, ViewRef } from 'nsh';
-import type { AgentHistoryAttachment } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  AgentAttachmentImageRead,
+  AgentHistoryAttachment,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import type { ComposerAttachments } from '../../../../packages/plugin-sdk/src/composer-view.js';
+
+export type AttachmentFilePreview = {
+  readonly sessionId: string;
+  readonly source: AgentAttachmentImageRead['source'];
+  readonly name: string;
+  restoreFocus?(): boolean;
+};
 
 import { ImageThumbnail, type ImagePreview } from './ImageThumbnail';
 import { ImageViewer } from './ImageViewer';
@@ -69,20 +79,56 @@ const removeStyle = () =>
     borderColor: C.line,
   }) as const;
 
-function FileTile(props: { name: string; bytes: number }) {
-  return (
-    <View
-      tooltip={textTooltip(() => `${props.name}\n${size(props.bytes)}`)}
-      style={fileTileStyle()}
-    >
-      <Icon name="file" color={C.secondary} />
-      <View style={{ flex: 1, minWidth: 0, paddingRight: 24, gap: 4 }}>
+function FileTile(props: {
+  name: string;
+  bytes: number;
+  subtitle?: string;
+  icon?: 'file' | 'image';
+  padRight?: boolean;
+  onOpen?(restoreFocus: () => boolean): void;
+}) {
+  let opener: ViewRef | undefined;
+  const detail = () => props.subtitle ?? size(props.bytes);
+  const content = () => (
+    <>
+      <Icon name={props.icon ?? 'file'} color={C.secondary} />
+      <View
+        style={{
+          flex: 1,
+          minWidth: 0,
+          ...(props.padRight !== false ? { paddingRight: 24 } : {}),
+          gap: 4,
+        }}
+      >
         <Text style={[{ ...captionTextStyle, color: C.text }, { numberOfLines: 1 }]}>
           {props.name}
         </Text>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>{size(props.bytes)}</Text>
+        <Text style={{ ...captionTextStyle, color: C.muted }}>{detail()}</Text>
       </View>
-    </View>
+    </>
+  );
+  if (!props.onOpen) {
+    return (
+      <View tooltip={textTooltip(() => `${props.name}\n${detail()}`)} style={fileTileStyle()}>
+        {content()}
+      </View>
+    );
+  }
+  return (
+    <Button
+      ref={(node) => {
+        opener = node;
+      }}
+      accessibilityLabel={tr('Open attachment {name}', { name: props.name })}
+      tooltip={textTooltip(() => `${props.name}\n${detail()}`)}
+      onPress={inputAction(() => props.onOpen!(() => opener?.focus() ?? false), null)}
+      style={fileTileStyle()}
+      hoverStyle={{ borderColor: C.secondary }}
+      activeStyle={{ borderColor: C.text, opacity: 0.9 }}
+      focusVisibleStyle={{ borderColor: C.accent }}
+    >
+      {content()}
+    </Button>
   );
 }
 
@@ -176,6 +222,7 @@ export function StagedAttachments(props: {
 export function DraftAttachments(props: {
   draft: ComposerAttachments<JSX.Element>;
   preview(image: ImagePreview): void;
+  openAttachment?(attachment: AttachmentFilePreview): void;
 }) {
   const owner = props.draft;
   const Picker = owner.renderPicker;
@@ -218,7 +265,23 @@ export function DraftAttachments(props: {
                   <View style={{ flexShrink: 0 }}>
                     <If
                       when={image(original.mimeType)}
-                      else={<FileTile name={original.name} bytes={original.bytes} />}
+                      else={
+                        <FileTile
+                          name={original.name}
+                          bytes={original.bytes}
+                          onOpen={
+                            props.openAttachment
+                              ? (restoreFocus) =>
+                                  props.openAttachment!({
+                                    sessionId: owner.sessionId,
+                                    source: read.source,
+                                    name: original.name,
+                                    restoreFocus,
+                                  })
+                              : undefined
+                          }
+                        />
+                      }
                     >
                       <ImageThumbnail
                         compact
@@ -312,6 +375,7 @@ export function HistoryAttachments(props: {
   roomMessageId?: string;
   attachments: AgentHistoryAttachment[];
   preview(image: ImagePreview): void;
+  openAttachment?(attachment: AttachmentFilePreview): void;
   userScroll(): void;
 }) {
   const host = useHost();
@@ -329,23 +393,25 @@ export function HistoryAttachments(props: {
         >
           {(attachment) => {
             const original = attachment();
+            const hasSource = props.position !== undefined || props.roomMessageId !== undefined;
+            const attachmentSource = (): AgentAttachmentImageRead['source'] =>
+              props.roomMessageId !== undefined
+                ? {
+                    kind: 'room' as const,
+                    messageId: props.roomMessageId,
+                    attachmentIndex: original.index,
+                  }
+                : {
+                    kind: 'history' as const,
+                    through: props.through,
+                    position: { ...props.position! },
+                    attachmentIndex: original.index,
+                  };
             const HistoryImage = () => {
               const read = {
                 sessionId: props.sessionId,
                 offset: 0,
-                source:
-                  props.roomMessageId !== undefined
-                    ? {
-                        kind: 'room' as const,
-                        messageId: props.roomMessageId,
-                        attachmentIndex: original.index,
-                      }
-                    : {
-                        kind: 'history' as const,
-                        through: props.through,
-                        position: { ...props.position! },
-                        attachmentIndex: original.index,
-                      },
+                source: attachmentSource(),
               };
               return (
                 <ImageThumbnail
@@ -360,27 +426,26 @@ export function HistoryAttachments(props: {
             };
             return (
               <If
-                when={
-                  image(original.mimeType) &&
-                  (props.position !== undefined || props.roomMessageId !== undefined)
-                }
+                when={image(original.mimeType) && hasSource}
                 else={
-                  <View
-                    tooltip={textTooltip(
-                      () => `${original.name}\n${size(original.bytes)} · ${original.kind}`,
-                    )}
-                    style={fileTileStyle()}
-                  >
-                    <Icon name={image(original.mimeType) ? 'image' : 'file'} color={C.secondary} />
-                    <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-                      <Text style={[{ ...captionTextStyle, color: C.text }, { numberOfLines: 1 }]}>
-                        {original.name}
-                      </Text>
-                      <Text style={{ ...captionTextStyle, color: C.muted }}>
-                        {size(original.bytes)} · {original.kind}
-                      </Text>
-                    </View>
-                  </View>
+                  <FileTile
+                    name={original.name}
+                    bytes={original.bytes}
+                    subtitle={`${size(original.bytes)} · ${original.kind}`}
+                    icon={image(original.mimeType) ? 'image' : 'file'}
+                    padRight={false}
+                    onOpen={
+                      hasSource && props.openAttachment
+                        ? (restoreFocus) =>
+                            props.openAttachment!({
+                              sessionId: props.sessionId,
+                              source: attachmentSource(),
+                              name: original.name,
+                              restoreFocus,
+                            })
+                        : undefined
+                    }
+                  />
                 }
               >
                 <HistoryImage />

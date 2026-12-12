@@ -4458,5 +4458,10 @@
   "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "將歸檔冷會話並永久裁剪 {count} 個符合條件會話的陳年工具軌跡（預計可釋放約 {size}）。對話內容仍可直接搜尋。",
   "startup.failed": "啟動 Maka 失敗",
   "startup.stepProgress": "第 {current} / {total} 步",
-  "startup.upgradingDatabase": "正在升級資料庫"
+  "startup.upgradingDatabase": "正在升級資料庫",
+  "Ask": "追問",
+  "Ask about this file": "就這個檔案提問",
+  "Ask about selection": "就選取內容提問",
+  "Attachment": "附件",
+  "Could not open link in browser.": "無法在瀏覽器中開啟連結。"
 }

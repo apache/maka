@@ -2336,7 +2336,7 @@ pub struct AttachmentImageRead {
     #[schemars(range(max = 9_007_199_254_740_991u64))]
     pub offset: u64,
 }
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "kind",
     rename_all = "snake_case",

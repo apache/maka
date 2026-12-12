@@ -4458,5 +4458,10 @@
   "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Архивировать неактивные сессии и безвозвратно удалить устаревшие трассировки инструментов в {count} подходящих сессиях (~{size} можно освободить). Сообщения диалогов останутся доступными для поиска.",
   "startup.failed": "Не удалось запустить Maka",
   "startup.stepProgress": "Шаг {current} из {total}",
-  "startup.upgradingDatabase": "Обновление базы данных"
+  "startup.upgradingDatabase": "Обновление базы данных",
+  "Ask": "Спросить",
+  "Ask about this file": "Спросить об этом файле",
+  "Ask about selection": "Спросить о выделении",
+  "Attachment": "Вложение",
+  "Could not open link in browser.": "Не удалось открыть ссылку в браузере."
 }

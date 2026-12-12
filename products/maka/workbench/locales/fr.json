@@ -4458,5 +4458,10 @@
   "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Archiver les sessions inactives et purger définitivement les anciennes traces d'outils sur {count} session(s) éligible(s) (~{size} récupérables). Les messages restent recherchables.",
   "startup.failed": "Impossible de démarrer Maka",
   "startup.stepProgress": "Étape {current} sur {total}",
-  "startup.upgradingDatabase": "Mise à niveau de la base de données"
+  "startup.upgradingDatabase": "Mise à niveau de la base de données",
+  "Ask": "Demander",
+  "Ask about this file": "Poser une question sur ce fichier",
+  "Ask about selection": "Poser une question sur la sélection",
+  "Attachment": "Pièce jointe",
+  "Could not open link in browser.": "Impossible d'ouvrir le lien dans le navigateur."
 }

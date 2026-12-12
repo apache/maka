@@ -35,7 +35,10 @@ import { CurrentDiff } from '../CurrentDiff';
 import { CurrentFile } from '../CurrentFile';
 import { createReorderSession, DragGhostOverlay } from '../dragDrop';
 import { RegionEmptyError } from '../Feedback';
+import { useHost } from '../host';
 import { Icon } from '../Icon';
+import { errorText, renderText } from '../text';
+import { toast } from '../toastStore';
 import type { ImagePreview } from '../ImageThumbnail';
 import { PreviewImageCanvas, ImageViewerButton, type OpenImageViewer } from '../ImageViewer';
 import { tr } from '../locale';
@@ -1000,7 +1003,11 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                 <CurrentFile
                   model={current.model}
                   openImageViewer={openImageViewer}
-                  navigation={resources.fileNavigation(current.model.target)}
+                  navigation={resources.fileNavigation(current.model.target, current.sessionId)}
+                  canAsk={resources.canPrompt}
+                  onAsk={(quote) =>
+                    resources.deliverPrompt(current.sessionId, { quotes: [quote] }, 'insert')
+                  }
                 />
               </View>
             );
@@ -1086,9 +1093,14 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
 }
 
 function OriginalImage(props: {
-  image: Pick<ImagePreview, 'uri'>;
+  image: Pick<ImagePreview, 'uri'> & {
+    title?: string;
+    externalUrl?: string;
+    hostname?: string;
+  };
   openImageViewer: OpenImageViewer;
 }) {
+  const host = useHost();
   const error = signal('');
   const attempt = signal(0);
   const size = signal<{ width: number; height: number } | null>(null);
@@ -1096,11 +1108,59 @@ function OriginalImage(props: {
   cleanup(() => {
     mounted = false;
   });
+  const displayTitle = () => props.image.title || tr('Original image');
+  const openExternal = () => {
+    const url = props.image.externalUrl;
+    if (!url) return;
+    void host.openBrowser(url).catch((reason) => {
+      toast.show({
+        id: 'stage-image.open-browser',
+        tone: 'danger',
+        message: renderText(errorText(reason, 'Could not open link in browser.')),
+      });
+    });
+  };
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
-      <Text style={{ ...captionTextStyle, color: C.secondary, fontWeight: fontWeights.medium }}>
-        {tr('Image preview')}
-      </Text>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <Text
+            style={[
+              { ...captionTextStyle, color: C.secondary, fontWeight: fontWeights.medium },
+              { numberOfLines: 1 },
+            ]}
+          >
+            {props.image.title || tr('Image preview')}
+          </Text>
+          <If when={Boolean(props.image.hostname)}>
+            <Text
+              tooltip={textTooltip(() => props.image.externalUrl ?? props.image.hostname!)}
+              style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}
+            >
+              {props.image.hostname!}
+            </Text>
+          </If>
+        </View>
+        <If when={Boolean(props.image.externalUrl)}>
+          <Button
+            accessibilityLabel={tr('Open in browser')}
+            tooltip={textTooltip(() => tr('Open in browser'))}
+            onPress={inputAction(openExternal, null)}
+            style={{
+              ...controlStyle(),
+              minHeight: 28,
+              paddingHorizontal: 8,
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 5,
+            }}
+            focusStyle={quietFocusStyle()}
+          >
+            <Icon name="arrow" size={13} color={C.secondary} />
+            <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Open in browser')}</Text>
+          </Button>
+        </If>
+      </View>
       <If
         when={!error()}
         else={
@@ -1113,6 +1173,11 @@ function OriginalImage(props: {
               size.set(null);
               attempt.set(attempt() + 1);
             }}
+            secondaryAction={
+              props.image.externalUrl
+                ? { label: tr('Open in browser'), onPress: openExternal }
+                : undefined
+            }
           />
         }
       >
@@ -1120,7 +1185,7 @@ function OriginalImage(props: {
           {() => (
             <PreviewImageCanvas
               uri={props.image.uri}
-              title={tr('Original image')}
+              title={displayTitle()}
               onLoad={(value) => {
                 if (mounted) size.set(value);
               }}
@@ -1133,7 +1198,7 @@ function OriginalImage(props: {
         <If when={size()}>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
             <Text style={{ ...captionTextStyle, flex: 1, color: C.muted }}>
-              {size()!.width} × {size()!.height} · {tr('Original image')}
+              {size()!.width} × {size()!.height} · {displayTitle()}
             </Text>
             <ImageViewerButton
               open={props.openImageViewer}
@@ -1141,7 +1206,7 @@ function OriginalImage(props: {
                 uri: props.image.uri,
                 width: size()!.width,
                 height: size()!.height,
-                title: tr('Original image'),
+                title: displayTitle(),
               }}
             />
           </View>

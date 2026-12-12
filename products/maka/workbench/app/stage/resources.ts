@@ -42,6 +42,7 @@ import type {
   WorkspacePath,
 } from '../../../../../packages/plugin-sdk/src/index.js';
 import type {
+  WorkspaceAttachmentPreview,
   WorkspaceFocusTarget,
   WorkspacePullRequestTarget,
   WorkspaceSourceItem,
@@ -76,6 +77,7 @@ import {
   createWorkspaceFiles,
   externalBasename,
   filePathKey,
+  isExternalFilePath,
   isWorkspacePath,
   type WorkspaceFileAnchor,
   type WorkspaceFileTarget,
@@ -96,7 +98,15 @@ export type ResourceTab = {
 } & (
   | { kind: 'file'; sessionId: string; model: CurrentFileModel }
   | { kind: 'diff'; sessionId: string; model: CurrentDiffModel }
-  | { kind: 'image'; sessionId: string; image: Pick<ImagePreview, 'uri'> }
+  | {
+      kind: 'image';
+      sessionId: string;
+      image: Pick<ImagePreview, 'uri'> & {
+        title?: string;
+        externalUrl?: string;
+        hostname?: string;
+      };
+    }
   | { kind: 'terminal'; sessionId: string; model: TerminalModel }
   | {
       kind: 'pr';
@@ -724,7 +734,12 @@ export function createResources(
     };
   };
 
-  const showImage = (sessionId: string, uri: string, restoreFocus?: () => boolean) => {
+  const showImage = (
+    sessionId: string,
+    uri: string,
+    restoreFocus?: () => boolean,
+    meta?: { title?: string; externalUrl?: string; hostname?: string },
+  ) => {
     if (!admits(sessionId)) return;
     open(sessionId, uri, (instance) => ({
       kind: 'image',
@@ -732,15 +747,28 @@ export function createResources(
       identity: uri,
       sessionId,
       get title() {
-        return tr('Original image');
+        return meta?.title || tr('Original image');
       },
-      image: { uri },
+      image: { uri, ...(meta ?? {}) },
     }));
     const fallback = headerOpener(sessionId);
     opener = () => restoreFocus?.() || fallback();
   };
   const openImage = (image: ImagePreview) =>
     showImage(image.source.read.sessionId, image.uri, image.restoreFocus);
+  const openAttachment = (attachment: WorkspaceAttachmentPreview) => {
+    if (!admits(attachment.sessionId)) return;
+    openFile(
+      {
+        sessionId: attachment.sessionId,
+        path: { attachment: attachment.source },
+        parent: null,
+        title: attachment.name,
+      },
+      attachment.restoreFocus,
+      attachment.sessionId,
+    );
+  };
   const openLink = async (
     sessionId: string,
     target: string,
@@ -758,7 +786,15 @@ export function createResources(
     try {
       const link = await host.openLink(target, sourceSessionId);
       if (link && pendingPreview === request && admits(sessionId)) {
-        if ('uri' in link) {
+        if (link.kind === 'remote-image') {
+          showImage(sessionId, link.uri, restoreFocus, {
+            title: link.title,
+            externalUrl: link.uri,
+            hostname: link.hostname,
+          });
+          return;
+        }
+        if (link.kind === 'image') {
           showImage(sessionId, link.uri, restoreFocus);
           return;
         }
@@ -770,14 +806,17 @@ export function createResources(
                 ...(typeof link.column === 'number' ? { column: link.column } : {}),
               }
             : undefined;
+        const title = isWorkspacePath(link.path)
+          ? host.pathLabel(link.path)
+          : isExternalFilePath(link.path)
+            ? externalBasename(link.path.absolute)
+            : link.title || tr('Attachment');
         openFile(
           {
             sessionId: sourceSessionId,
             path: link.path,
             parent: isWorkspacePath(link.path) ? parentPathOf(link.path) : null,
-            title: isWorkspacePath(link.path)
-              ? host.pathLabel(link.path)
-              : externalBasename(link.path.absolute),
+            title,
             ...(anchor ? { anchor } : {}),
           },
           restoreFocus,
@@ -1102,7 +1141,7 @@ export function createResources(
     payload: string | { text?: string; quotes?: QuoteRef[]; files?: readonly StagePromptFile[] },
     mode: 'insert' | 'send',
   ): boolean => {
-    if (!options.prompt) return false;
+    if (!options.prompt || !admits(sessionId) || session() !== sessionId) return false;
     return options.prompt(
       sessionId,
       typeof payload === 'string' ? { text: payload, mode } : { ...payload, mode },
@@ -1201,7 +1240,10 @@ export function createResources(
     }
   };
 
-  const fileNavigation = (target: WorkspaceFileTarget): FileCodeNavigation | undefined => {
+  const fileNavigation = (
+    target: WorkspaceFileTarget,
+    displaySession = target.sessionId,
+  ): FileCodeNavigation | undefined => {
     if (!isWorkspacePath(target.path)) return undefined;
     const workspacePath = target.path;
     return {
@@ -1209,7 +1251,7 @@ export function createResources(
       get canPrompt() {
         return canPrompt();
       },
-      deliverPrompt: (text, mode) => deliverPrompt(target.sessionId, text, mode),
+      deliverPrompt: (text, mode) => deliverPrompt(displaySession, text, mode),
       async checkDefinition(position) {
         try {
           return await host.query('agent', 'codeDefinition', {
@@ -1502,6 +1544,7 @@ export function createResources(
     openFileRaw,
     openDiff,
     openImage,
+    openAttachment,
     openLink,
     openImageViewer,
     imageViewer,
@@ -1527,7 +1570,12 @@ export function createResources(
     jumpToNote,
     fileNavigation,
     diffReview,
-    pathLabel: (path: WorkspaceFileTarget['path']) => host.pathLabel(path),
+    pathLabel: (path: WorkspaceFileTarget['path']) =>
+      isWorkspacePath(path)
+        ? host.pathLabel(path)
+        : isExternalFilePath(path)
+          ? externalBasename(path.absolute)
+          : tr('Attachment'),
     attach(node: ViewRef) {
       root = node;
     },

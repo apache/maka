@@ -87,13 +87,27 @@ pub struct WorkspaceFileReveal {
     pub path: FileReadPath,
 }
 
+/// A workspace file, Host-local external file, or session attachment selected for read-only preview.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+#[schemars(rename = "AgentFileReadTarget")]
+pub enum FileReadTarget {
+    Workspace(WorkspacePath),
+    External {
+        absolute: String,
+    },
+    Attachment {
+        attachment: super::AttachmentImageSource,
+    },
+}
+
 /// One bounded current-file capture. A version is a precondition, never read authority.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentFileRead")]
 pub struct FileRead {
     pub session_id: String,
-    pub path: FileReadPath,
+    pub path: FileReadTarget,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 71, max = 71), regex(pattern = "^sha256:[a-f0-9]{64}$"))]
     pub expected_version: Option<String>,
@@ -147,7 +161,7 @@ pub enum FileReadPart {
 #[schemars(rename = "AgentFileRangeRead")]
 pub struct FileRangeRead {
     pub session_id: String,
-    pub path: FileReadPath,
+    pub path: FileReadTarget,
     #[schemars(range(max = 9_007_199_254_740_991u64))]
     pub offset: u64,
     #[schemars(range(min = 1, max = 262_144u32))]

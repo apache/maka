@@ -1631,13 +1631,64 @@ export type AgentQuickToolsSyncInput_ScreenshotInkColor =
   | '#1C1C1E';
 export type AgentQuickToolsSyncInput_ScreenshotInkSize = 'small' | 'medium' | 'large';
 /**
- * A file selected for reading. Only workspace paths are accepted by editing APIs.
+ * A workspace file, Host-local external file, or session attachment selected for read-only preview.
  */
-export type AgentReadFileInput_FileReadPath =
+export type AgentReadFileInput_AgentFileReadTarget =
   | AgentReadFileInput_WorkspacePath
   | {
       absolute: string;
+    }
+  | {
+      attachment: AgentReadFileInput_AgentAttachmentImageSource;
     };
+export type AgentReadFileInput_AgentAttachmentImageSource =
+  | {
+      kind: 'artifact';
+      id: string;
+    }
+  | {
+      kind: 'room';
+      messageId: string;
+      attachmentIndex: number;
+    }
+  | {
+      kind: 'uploaded';
+      id: string;
+    }
+  | {
+      kind: 'history';
+      through: number;
+      position: AgentReadFileInput_HistoryRowAddress;
+      attachmentIndex: number;
+    };
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type AgentReadFileInput_HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: AgentReadFileInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: AgentReadFileInput_RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: AgentReadFileInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: AgentReadFileInput_RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type AgentReadFileInput_FactId = string;
+export type AgentReadFileInput_RunId = string;
 /**
  * All parts are subscription items; only End admits a complete preview.
  * Offsets and byte counts refer to original bytes, not Base64 or UTF-16 lengths.
@@ -1685,13 +1736,64 @@ export type AgentReadFileOutput_AgentFileContent =
     };
 export type AgentReadFileOutput_AgentFileKind = 'file' | 'directory' | 'symlink' | 'other';
 /**
- * A file selected for reading. Only workspace paths are accepted by editing APIs.
+ * A workspace file, Host-local external file, or session attachment selected for read-only preview.
  */
-export type AgentReadFileRangeInput_FileReadPath =
+export type AgentReadFileRangeInput_AgentFileReadTarget =
   | AgentReadFileRangeInput_WorkspacePath
   | {
       absolute: string;
+    }
+  | {
+      attachment: AgentReadFileRangeInput_AgentAttachmentImageSource;
     };
+export type AgentReadFileRangeInput_AgentAttachmentImageSource =
+  | {
+      kind: 'artifact';
+      id: string;
+    }
+  | {
+      kind: 'room';
+      messageId: string;
+      attachmentIndex: number;
+    }
+  | {
+      kind: 'uploaded';
+      id: string;
+    }
+  | {
+      kind: 'history';
+      through: number;
+      position: AgentReadFileRangeInput_HistoryRowAddress;
+      attachmentIndex: number;
+    };
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type AgentReadFileRangeInput_HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: AgentReadFileRangeInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: AgentReadFileRangeInput_RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: AgentReadFileRangeInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: AgentReadFileRangeInput_RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type AgentReadFileRangeInput_FactId = string;
+export type AgentReadFileRangeInput_RunId = string;
 export type AgentReadHistoryCheckpointOutput_AgentHistoryCheckpointFrame =
   | {
       kind: 'checkpoint';
@@ -5735,7 +5837,7 @@ export interface ServiceMethods {
        */
       input: {
         sessionId: string;
-        path: AgentReadFileInput_FileReadPath;
+        path: AgentReadFileInput_AgentFileReadTarget;
         expectedVersion?: string | null;
         /**
          * When true (e.g. inline Markdown image rendering), stop after sniffing the
@@ -5753,7 +5855,7 @@ export interface ServiceMethods {
        */
       input: {
         sessionId: string;
-        path: AgentReadFileRangeInput_FileReadPath;
+        path: AgentReadFileRangeInput_AgentFileReadTarget;
         offset: number;
         limit: number;
         expectedVersion?: string | null;

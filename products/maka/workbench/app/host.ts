@@ -19,6 +19,7 @@
 
 import { UiError } from './text';
 import { immutableAsset } from './immutableAsset';
+import { parseSafeRemoteImageUrl } from './remoteImageUrl';
 import { tr } from './locale';
 import { host as nativeHost } from 'maka/host';
 import { context } from 'nsh';
@@ -299,26 +300,53 @@ export function createHost(application: UiHost) {
         : undefined,
     openBrowser: (target: string) => nativeHost.openBrowser(target),
     async openLink(target: string, sessionId: string) {
-      const source = await markdownSource(sessionId, target);
-      if (source.kind === 'remote') {
-        await nativeHost.openBrowser(source.uri);
+      const link = nativeHost.markdownLink(target);
+      if (link.kind === 'attachment') {
+        const isImg = await query('agent', 'attachmentIsImage', { sessionId, id: link.id });
+        if (isImg) {
+          const read = { sessionId, source: { kind: 'artifact' as const, id: link.id }, offset: 0 };
+          let uri = nativeHost.assetUri(immutableAsset('attachment-image', read));
+          if (nativeResolveImageUri && uri.startsWith('asset:/attachment-image/')) {
+            uri = await nativeResolveImageUri(uri);
+          }
+          return { kind: 'image' as const, uri };
+        }
+        return {
+          kind: 'file' as const,
+          path: { attachment: { kind: 'artifact' as const, id: link.id } } as Input<
+            'agent',
+            'readFile'
+          >['path'],
+          title: link.id,
+          line: undefined,
+          endLine: undefined,
+          column: undefined,
+        };
+      }
+      if (link.kind === 'remote') {
+        const safeImage = parseSafeRemoteImageUrl(link.uri);
+        if (safeImage) {
+          return {
+            kind: 'remote-image' as const,
+            uri: safeImage.url,
+            title: safeImage.filename,
+            hostname: safeImage.hostname,
+          };
+        }
+        await nativeHost.openBrowser(link.uri);
         return null;
       }
-      if (source.kind === 'image') {
-        if (
-          nativeResolveImageUri &&
-          (source.uri.startsWith('asset:/tool-image/') ||
-            source.uri.startsWith('asset:/attachment-image/'))
-        ) {
-          source.uri = await nativeResolveImageUri(source.uri);
-        }
-        return source;
-      }
+      const path = await query('agent', 'resolveFileLink', {
+        sessionId,
+        pathBytes: link.pathBytes,
+      });
       return {
-        path: source.path,
-        line: source.line ?? undefined,
-        endLine: source.endLine ?? undefined,
-        column: source.column ?? undefined,
+        kind: 'file' as const,
+        path,
+        title: undefined,
+        line: link.line ?? undefined,
+        endLine: link.endLine ?? undefined,
+        column: link.column ?? undefined,
       };
     },
     query,

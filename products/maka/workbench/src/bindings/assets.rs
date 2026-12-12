@@ -145,6 +145,31 @@ impl Assets for HostAssets {
     }
 }
 
+fn validate_attachment_source(source: &AttachmentImageSource) -> Result<(), String> {
+    match source {
+        AttachmentImageSource::Uploaded { id } | AttachmentImageSource::Artifact { id }
+            if id.is_empty() =>
+        {
+            Err("Invalid uploaded image source".into())
+        }
+        AttachmentImageSource::Room { message_id, .. } if message_id.is_empty() => {
+            Err("Invalid room attachment source".into())
+        }
+        AttachmentImageSource::History {
+            through, position, ..
+        } => {
+            position.validate().map_err(str::to_owned)?;
+            if *through > 9_007_199_254_740_991
+                || matches!(position, maka_agent_api::contract::HistoryRowAddress::Live { sequence, .. } if *sequence > *through)
+            {
+                return Err("Invalid attachment history source".into());
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 enum AssetSource {
     File(maka_agent_api::contract::FileRead),
     Image(ImageSource),
@@ -159,8 +184,14 @@ impl AssetSource {
                     .map_err(|_| "Invalid current file selector")?,
             )
             .map_err(|_| "Invalid current file selector")?;
-            if let maka_agent_api::contract::FileReadPath::Workspace(path) = &source.path {
-                path.validate().map_err(|_| "Invalid current file path")?;
+            match &source.path {
+                maka_agent_api::contract::FileReadTarget::Workspace(path) => {
+                    path.validate().map_err(|_| "Invalid current file path")?;
+                }
+                maka_agent_api::contract::FileReadTarget::Attachment { attachment } => {
+                    validate_attachment_source(attachment)?;
+                }
+                maka_agent_api::contract::FileReadTarget::External { .. } => {}
             }
             if source.session_id.is_empty() || source.expected_version.is_none() {
                 return Err("Invalid current file selector".into());
@@ -189,22 +220,7 @@ impl AssetSource {
                     .map_err(|_| "Invalid attachment image source")?,
             )
             .map_err(|_| "Invalid attachment image source")?;
-            match &source.source {
-                AttachmentImageSource::Uploaded { id } if id.is_empty() => {
-                    return Err("Invalid uploaded image source".into());
-                }
-                AttachmentImageSource::History {
-                    through, position, ..
-                } => {
-                    position.validate().map_err(str::to_owned)?;
-                    if *through > 9_007_199_254_740_991
-                        || matches!(position, maka_agent_api::contract::HistoryRowAddress::Live { sequence, .. } if *sequence > *through)
-                    {
-                        return Err("Invalid attachment history source".into());
-                    }
-                }
-                _ => {}
-            }
+            validate_attachment_source(&source.source)?;
             if source.offset != 0 {
                 return Err("Invalid attachment image offset".into());
             }

@@ -83,6 +83,23 @@ const host = {
   async subscribe() {
     return idleStream();
   },
+  async readFile() {
+    return {
+      readFile: () => new Promise(() => {}),
+      close: async () => {},
+    };
+  },
+  async openLink(target: string) {
+    if (target.startsWith('https://cdn.example.com/')) {
+      return {
+        kind: 'remote-image' as const,
+        uri: target,
+        title: 'chart.png',
+        hostname: 'cdn.example.com',
+      };
+    }
+    return null;
+  },
   session(sessionId: string) {
     return {
       sessionId,
@@ -94,9 +111,12 @@ const host = {
 function App() {
   const admitted = signal<string[]>(['session-a', 'session-b']);
   const lastOpened = signal<string>('none');
+  const delivered = signal<string>('none');
   const fakeRuntime = {
     ready: () => true,
     stages: () => [stageContribution, workspaceStageContribution],
+    stageForScheme: () => undefined,
+    stageForExtension: () => undefined,
     locale: () => 'en',
     handleStages: () => () => {},
   } as unknown as NonNullable<Parameters<typeof createResources>[1]['runtime']>;
@@ -105,6 +125,11 @@ function App() {
     sessions: () => admitted(),
     blocked: () => false,
     directory: () => '/tmp',
+    prompt: (sessionId, action) => {
+      const label = action.quotes?.[0]?.label ?? action.text ?? '';
+      delivered.set(`${sessionId}:${label}`);
+      return true;
+    },
     report: () => {},
   });
 
@@ -116,10 +141,19 @@ function App() {
     const ctxAny = resources.activeStageContext()?.selection ?? 'null';
     return `opened=${lastOpened()}:shown=${resources.shown()}:full=${resources.fullscreen()}:tabs=${tabs.length}:owner=${tab?.sessionId ?? 'none'}:ctxA=${ctxA}:ctxB=${ctxB}:ctxAny=${ctxAny}`;
   };
+  const handoffSummary = () => {
+    const active = resources.activeTab();
+    const kind = active?.kind ?? 'none';
+    const title = active?.title ?? 'none';
+    const ext = active?.kind === 'image' ? (active.image.externalUrl ?? 'none') : 'none';
+    const ro = active?.kind === 'file' ? String(active.model.readOnly) : 'none';
+    return `scope=${resources.sessionId() ?? 'none'}:active=${kind}:${title}:ro=${ro}:ext=${ext}:delivered=${delivered()}`;
+  };
 
   return (
     <View style={{ width: '100%', height: '100%', gap: 4 }}>
       <Text>{`state:${summary()}`}</Text>
+      <Text>{`handoff:${handoffSummary()}`}</Text>
       <Button
         onPress={() => {
           const ok = resources.openPluginStage(stageContribution, {
@@ -223,6 +257,49 @@ function App() {
         }}
       >
         Close Stage Tab
+      </Button>
+      <Button
+        onPress={() => {
+          const ok = resources.deliverPrompt(
+            'session-a',
+            { quotes: [{ label: 'README.md#L2', text: 'hello' }] },
+            'insert',
+          );
+          lastOpened.set(`promptA=${ok}`);
+        }}
+      >
+        Prompt Session A
+      </Button>
+      <Button
+        onPress={() => {
+          resources.openAttachment({
+            sessionId: 'session-b',
+            source: { kind: 'uploaded', id: 'att-notes' },
+            name: 'notes.md',
+          });
+          lastOpened.set('attB');
+        }}
+      >
+        Open Attachment B
+      </Button>
+      <Button
+        onPress={() => {
+          resources.openAttachment({
+            sessionId: 'session-background',
+            source: { kind: 'uploaded', id: 'att-bg' },
+            name: 'secret.md',
+          });
+          lastOpened.set('attBg');
+        }}
+      >
+        Open Background Attachment
+      </Button>
+      <Button
+        onPress={() => {
+          void resources.openLink('session-b', 'https://cdn.example.com/chart.png', () => false);
+        }}
+      >
+        Open Remote Image B
       </Button>
     </View>
   );

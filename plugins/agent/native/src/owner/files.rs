@@ -28,6 +28,8 @@ use std::{io, path::Path};
 // The existing readFile byte quantum also targets path-observation batches.
 const FILE_STREAM_BYTES: usize = 32 * 1024;
 const MAX_SAFE_JSON_OFFSET: u64 = 9_007_199_254_740_991;
+const MAX_ATTACHMENT_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ATTACHMENT_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum DraftWorkspace {
@@ -249,6 +251,11 @@ impl Owner {
         require_user_file_client(&scope.identity)?;
         self.resource_work(&scope, move |owner, scope| {
             Box::pin(async move {
+                if let FileReadTarget::Attachment { attachment } = &input.path {
+                    return owner
+                        .read_attachment_file(&input, attachment, &scope, &context)
+                        .await;
+                }
                 let (original, directory) = owner
                     .file_directory(&input.session_id, None, &scope)
                     .await?;
@@ -258,7 +265,7 @@ impl Owner {
                 let capture = worktrees::blocking(&scope, &owner.stop, move |cancel| {
                     let version = input.expected_version.as_deref();
                     match &input.path {
-                        FileReadPath::Workspace(path) => {
+                        FileReadTarget::Workspace(path) => {
                             let policy = read_policy(&sandbox)?;
                             directory.read_permitted_file(
                                 path,
@@ -268,7 +275,7 @@ impl Owner {
                                 &cancel,
                             )
                         }
-                        FileReadPath::External { absolute } => {
+                        FileReadTarget::External { absolute } => {
                             require_local_preview_workspace(&sandbox)?;
                             Directory::read_external_file(
                                 Path::new(absolute),
@@ -276,6 +283,9 @@ impl Owner {
                                 input.image_only,
                                 &cancel,
                             )
+                        }
+                        FileReadTarget::Attachment { .. } => {
+                            unreachable!("attachment read handled before workspace capture")
                         }
                     }
                     .map_err(file_failure)
@@ -352,6 +362,150 @@ impl Owner {
         .await
     }
 
+    async fn read_attachment_file(
+        &self,
+        input: &FileRead,
+        attachment: &AttachmentImageSource,
+        scope: &Scope,
+        context: &Context,
+    ) -> Result<Value, String> {
+        let Some(first) = crate::service::history::attachment_chunk(
+            self,
+            scope,
+            &input.session_id,
+            attachment,
+            0,
+            FILE_STREAM_BYTES as u32,
+        )
+        .await?
+        else {
+            self.emit_file_part(FileReadPart::Absent, context).await?;
+            return Ok(Value::Null);
+        };
+        let version = first.record.payload.digest.clone();
+        let digest = version.clone();
+        let total = first.total_bytes;
+        if input
+            .expected_version
+            .as_deref()
+            .is_some_and(|expected| expected != version)
+        {
+            self.emit_file_part(FileReadPart::Changed, context).await?;
+            return Ok(Value::Null);
+        }
+        if input.image_only && total == 0 {
+            self.emit_file_part(FileReadPart::Binary { bytes: 0 }, context)
+                .await?;
+            return Ok(Value::Null);
+        }
+        let sniffed = maka_agent_facts::attachment::sniff_binary_mime(&first.bytes);
+        let is_supported_image = matches!(
+            sniffed,
+            Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
+        );
+        if input.image_only && !is_supported_image {
+            self.emit_file_part(FileReadPart::Binary { bytes: total }, context)
+                .await?;
+            return Ok(Value::Null);
+        }
+        if !is_supported_image
+            && (sniffed.is_some()
+                || first.record.artifact.kind == maka_agent_facts::artifact::ArtifactKind::Pdf
+                || first.bytes.contains(&0)
+                || total > MAX_ATTACHMENT_TEXT_BYTES)
+        {
+            self.emit_file_part(FileReadPart::Binary { bytes: total }, context)
+                .await?;
+            return Ok(Value::Null);
+        }
+        if is_supported_image && total > MAX_ATTACHMENT_IMAGE_BYTES {
+            self.emit_file_part(FileReadPart::Binary { bytes: total }, context)
+                .await?;
+            return Ok(Value::Null);
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
+        bytes.extend_from_slice(&first.bytes);
+        while (bytes.len() as u64) < total {
+            let Some(next) = crate::service::history::attachment_chunk(
+                self,
+                scope,
+                &input.session_id,
+                attachment,
+                bytes.len() as u64,
+                MAX_RANGE_BYTES as u32,
+            )
+            .await?
+            else {
+                self.emit_file_part(FileReadPart::Changed, context).await?;
+                return Ok(Value::Null);
+            };
+            if next.record.payload.digest != digest || next.bytes.is_empty() {
+                self.emit_file_part(FileReadPart::Changed, context).await?;
+                return Ok(Value::Null);
+            }
+            bytes.extend_from_slice(&next.bytes);
+        }
+        let content = if is_supported_image {
+            match maka_fs_tools::image::validate(&bytes) {
+                Ok(mime_type) => FileContent::Image {
+                    mime_type: mime_type.into(),
+                },
+                Err(_) => {
+                    self.emit_file_part(FileReadPart::Binary { bytes: total }, context)
+                        .await?;
+                    return Ok(Value::Null);
+                }
+            }
+        } else if !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok() {
+            FileContent::Text
+        } else {
+            self.emit_file_part(FileReadPart::Binary { bytes: total }, context)
+                .await?;
+            return Ok(Value::Null);
+        };
+        self.emit_file_part(
+            FileReadPart::Begin {
+                version: version.clone(),
+                digest: digest.clone(),
+                bytes: total,
+                content: content.clone(),
+            },
+            context,
+        )
+        .await?;
+        let text = matches!(content, FileContent::Text)
+            .then(|| std::str::from_utf8(&bytes).expect("verified UTF-8 attachment text"));
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let mut end = (offset + FILE_STREAM_BYTES).min(bytes.len());
+            if let Some(text) = text {
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+            }
+            self.emit_file_part(
+                FileReadPart::Chunk {
+                    offset: offset as u64,
+                    data: STANDARD.encode(&bytes[offset..end]),
+                },
+                context,
+            )
+            .await?;
+            offset = end;
+        }
+        self.scoped_session(scope, &input.session_id).await?;
+        self.emit_file_part(
+            FileReadPart::End {
+                version,
+                digest,
+                bytes: total,
+            },
+            context,
+        )
+        .await?;
+        Ok(Value::Null)
+    }
+
     pub async fn read_file_range(
         self: &Arc<Self>,
         input: FileRangeRead,
@@ -364,6 +518,11 @@ impl Owner {
         }
         self.resource_work(scope, move |owner, scope| {
             Box::pin(async move {
+                if let FileReadTarget::Attachment { attachment } = &input.path {
+                    return owner
+                        .read_attachment_file_range(&input, attachment, &scope)
+                        .await;
+                }
                 let (original, directory) = owner
                     .file_directory(&input.session_id, None, &scope)
                     .await?;
@@ -373,7 +532,7 @@ impl Owner {
                 let capture = worktrees::blocking(&scope, &owner.stop, move |cancel| {
                     let version = input.expected_version.as_deref();
                     match &input.path {
-                        FileReadPath::Workspace(path) => {
+                        FileReadTarget::Workspace(path) => {
                             let policy = read_policy(&sandbox)?;
                             directory.read_permitted_file_range(
                                 path,
@@ -384,7 +543,7 @@ impl Owner {
                                 &cancel,
                             )
                         }
-                        FileReadPath::External { absolute } => {
+                        FileReadTarget::External { absolute } => {
                             require_local_preview_workspace(&sandbox)?;
                             Directory::read_external_file_range(
                                 Path::new(absolute),
@@ -393,6 +552,9 @@ impl Owner {
                                 version,
                                 &cancel,
                             )
+                        }
+                        FileReadTarget::Attachment { .. } => {
+                            unreachable!("attachment range read handled before workspace capture")
                         }
                     }
                     .map_err(file_failure)
@@ -426,6 +588,97 @@ impl Owner {
             })
         })
         .await
+    }
+
+    async fn read_attachment_file_range(
+        &self,
+        input: &FileRangeRead,
+        attachment: &AttachmentImageSource,
+        scope: &Scope,
+    ) -> Result<FileRangeResult, String> {
+        let fetched = crate::service::history::attachment_chunk(
+            self,
+            scope,
+            &input.session_id,
+            attachment,
+            input.offset,
+            input.limit,
+        )
+        .await;
+        let chunk = match fetched {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => return Ok(FileRangeResult::Absent),
+            Err(err) if input.offset > 0 => {
+                let Some(head) = crate::service::history::attachment_chunk(
+                    self,
+                    scope,
+                    &input.session_id,
+                    attachment,
+                    0,
+                    1,
+                )
+                .await?
+                else {
+                    return Ok(FileRangeResult::Absent);
+                };
+                if input.offset < head.total_bytes {
+                    return Err(err);
+                }
+                let version = head.record.payload.digest;
+                if input
+                    .expected_version
+                    .as_deref()
+                    .is_some_and(|expected| expected != version)
+                {
+                    return Ok(FileRangeResult::VersionMismatch {
+                        current_version: version,
+                        total_bytes: head.total_bytes,
+                    });
+                }
+                let mime_type = head
+                    .record
+                    .artifact
+                    .mime_type
+                    .unwrap_or_else(|| "application/octet-stream".into());
+                return Ok(FileRangeResult::Ready {
+                    data_base64: String::new(),
+                    offset: input.offset,
+                    bytes_read: 0,
+                    total_bytes: head.total_bytes,
+                    eof: true,
+                    version,
+                    mime_type,
+                });
+            }
+            Err(err) => return Err(err),
+        };
+        let version = chunk.record.payload.digest;
+        if input
+            .expected_version
+            .as_deref()
+            .is_some_and(|expected| expected != version)
+        {
+            return Ok(FileRangeResult::VersionMismatch {
+                current_version: version,
+                total_bytes: chunk.total_bytes,
+            });
+        }
+        let mime_type = chunk
+            .record
+            .artifact
+            .mime_type
+            .unwrap_or_else(|| "application/octet-stream".into());
+        let bytes_read = chunk.bytes.len() as u64;
+        let eof = input.offset.saturating_add(bytes_read) >= chunk.total_bytes;
+        Ok(FileRangeResult::Ready {
+            data_base64: STANDARD.encode(&chunk.bytes),
+            offset: input.offset,
+            bytes_read,
+            total_bytes: chunk.total_bytes,
+            eof,
+            version,
+            mime_type,
+        })
     }
 
     async fn emit_file_part(&self, part: FileReadPart, context: &Context) -> Result<(), String> {
@@ -1202,7 +1455,7 @@ mod tests {
                         "consumer": [gateway_key],
                         "import": "agent",
                         "grant": {
-                            "methods": ["create", "readFileRange"],
+                            "methods": ["create", "uploadAttachment", "readFile", "readFileRange"],
                             "recovery": false
                         }
                     }
@@ -1285,6 +1538,59 @@ mod tests {
                 .map_err(|error| error.to_string())?
                 .await
                 .map_err(|error| error.to_string())
+        }
+
+        async fn read_file_parts(
+            &self,
+            req: &NativeRequest,
+            input: Value,
+        ) -> Result<Vec<Value>, String> {
+            let mut sub = req
+                .subscribe("agent", 0, "readFile".into(), input, Attachments::new())
+                .map_err(|error| error.to_string())?
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut parts = Vec::new();
+            while let Some(value) = sub.recv().await {
+                if !value.is_null() {
+                    parts.push(value);
+                }
+            }
+            Ok(parts)
+        }
+
+        async fn upload_attachment(&self, session_id: &str, name: &str, bytes: &[u8]) -> String {
+            let user = self.remote_req();
+            let digest = maka_agent_facts::artifact::content_digest(bytes);
+            let mut attachments = Attachments::new();
+            attachments.insert(
+                "file".into(),
+                maka_capabilities::call::immutable_bytes(name.into(), bytes.to_vec()),
+            );
+            let reply = user
+                .mutate(
+                    "agent",
+                    0,
+                    "uploadAttachment".into(),
+                    json!({
+                        "sessionId": session_id,
+                        "name": name,
+                        "bytes": bytes.len(),
+                        "digest": digest,
+                    }),
+                    Uuid::new_v4(),
+                    json!({}),
+                    attachments,
+                )
+                .expect("upload call")
+                .await
+                .expect("upload reply");
+            let uploaded = returned_result(&reply).expect("uploaded attachment");
+            assert_eq!(uploaded["kind"], "uploaded", "{uploaded}");
+            uploaded["attachment"]["id"]
+                .as_str()
+                .expect("attachment id")
+                .to_owned()
         }
 
         async fn create_session(&self) -> String {
@@ -1447,6 +1753,168 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(traversal, "agent_files_invalid_path");
+    }
+
+    #[tokio::test]
+    async fn read_file_and_range_support_session_attachments_with_strict_isolation() {
+        let fx = FileRangeFixture::start().await;
+        let session_a = fx.create_session().await;
+        let session_b = fx.create_session().await;
+
+        let md_bytes = b"# Quarterly Notes\nRevenue,Q1\nAlpha,42\n";
+        let pdf_bytes = b"%PDF-1.7\n\x00binary-pdf-payload-for-range-reads";
+        let md_id = fx.upload_attachment(&session_a, "notes.md", md_bytes).await;
+        let pdf_id = fx
+            .upload_attachment(&session_a, "spec.pdf", pdf_bytes)
+            .await;
+
+        let md_path = json!({ "attachment": { "kind": "uploaded", "id": md_id } });
+        let pdf_path = json!({ "attachment": { "kind": "uploaded", "id": pdf_id } });
+
+        // Text attachment streams Begin(text) + Chunk + End via readFile.
+        let parts = fx
+            .read_file_parts(
+                &fx.remote_req(),
+                json!({ "sessionId": session_a, "path": md_path }),
+            )
+            .await
+            .expect("read text attachment");
+        assert_eq!(parts[0]["kind"], "begin");
+        assert_eq!(parts[0]["content"]["kind"], "text");
+        assert_eq!(parts[0]["bytes"], md_bytes.len());
+        let mut assembled = Vec::new();
+        for part in &parts[1..parts.len() - 1] {
+            assert_eq!(part["kind"], "chunk");
+            assembled.extend(STANDARD.decode(part["data"].as_str().unwrap()).unwrap());
+        }
+        assert_eq!(assembled, md_bytes);
+        assert_eq!(parts.last().unwrap()["kind"], "end");
+
+        // Binary attachment short-circuits to FileReadPart::Binary in readFile.
+        let pdf_parts = fx
+            .read_file_parts(
+                &fx.remote_req(),
+                json!({ "sessionId": session_a, "path": pdf_path }),
+            )
+            .await
+            .expect("read binary attachment");
+        assert_eq!(pdf_parts.len(), 1);
+        assert_eq!(pdf_parts[0]["kind"], "binary");
+        assert_eq!(pdf_parts[0]["bytes"], pdf_bytes.len());
+
+        // readFileRange paginates binary attachment bytes, checks version mismatch, and handles past-EOF.
+        let first = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_a,
+                    "path": pdf_path,
+                    "offset": 0,
+                    "limit": 10,
+                }),
+            )
+            .await
+            .expect("first range");
+        assert_eq!(first["kind"], "ready");
+        assert_eq!(first["bytesRead"], 10);
+        assert_eq!(first["totalBytes"], pdf_bytes.len());
+        assert_eq!(first["eof"], false);
+        assert_eq!(
+            STANDARD
+                .decode(first["dataBase64"].as_str().unwrap())
+                .unwrap(),
+            &pdf_bytes[..10]
+        );
+        let version = first["version"].as_str().unwrap().to_owned();
+
+        let tail = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_a,
+                    "path": pdf_path,
+                    "offset": 10,
+                    "limit": 128,
+                    "expectedVersion": version,
+                }),
+            )
+            .await
+            .expect("tail range");
+        assert_eq!(tail["kind"], "ready");
+        assert_eq!(tail["eof"], true);
+        assert_eq!(
+            STANDARD
+                .decode(tail["dataBase64"].as_str().unwrap())
+                .unwrap(),
+            &pdf_bytes[10..]
+        );
+
+        let past_eof = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_a,
+                    "path": pdf_path,
+                    "offset": pdf_bytes.len() + 64,
+                    "limit": 32,
+                }),
+            )
+            .await
+            .expect("past eof range");
+        assert_eq!(past_eof["kind"], "ready");
+        assert_eq!(past_eof["bytesRead"], 0);
+        assert_eq!(past_eof["eof"], true);
+
+        let stale = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_a,
+                    "path": pdf_path,
+                    "offset": 0,
+                    "limit": 10,
+                    "expectedVersion": format!("sha256:{}", "0".repeat(64)),
+                }),
+            )
+            .await
+            .expect("version mismatch");
+        assert_eq!(stale["kind"], "version_mismatch");
+
+        // Cross-session access must never read another session's attachment.
+        let cross_session = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_b,
+                    "path": pdf_path,
+                    "offset": 0,
+                    "limit": 10,
+                }),
+            )
+            .await
+            .expect("cross-session query");
+        assert_eq!(cross_session["kind"], "absent");
+
+        // Agent identities remain blocked from user file preview RPCs.
+        let denied = fx
+            .query(
+                &fx.agent_req(&session_a),
+                "readFileRange",
+                json!({
+                    "sessionId": session_a,
+                    "path": pdf_path,
+                    "offset": 0,
+                    "limit": 10,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(denied.contains("user client"), "unexpected error: {denied}");
     }
 
     #[test]

@@ -52,7 +52,7 @@ import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import { MarkdownFileEditor } from 'maka/host';
 import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
 import { settingsValue } from './settingsOperations';
-import type { AgentFileChange } from '../../../../packages/plugin-sdk/src/index.js';
+import type { AgentFileChange, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { FileView, Host, Output } from './host';
 import { MermaidView } from './MermaidView';
 import { InlineCallout, RegionEmptyError } from './Feedback';
@@ -106,8 +106,12 @@ import {
 } from './ui';
 import { CsvTableView } from './viewers/CsvTableView';
 import { isCsvFileName } from './viewers/csvParser';
+import { buildStageFileQuote, extractEditorSelection } from './stageFileQuote';
 import {
+  isAttachmentFilePath,
+  isExternalFilePath,
   isWorkspacePath,
+  type DiskFileReadPath,
   type WorkspaceFileAnchor,
   type WorkspaceFileTarget,
 } from './workspaceFileState';
@@ -188,8 +192,9 @@ const close = async (resource: { stream: { close(): Promise<void> } | null } | n
 };
 
 export function createCurrentFile(host: Host, target: WorkspaceFileTarget): CurrentFileModel {
-  const externalPath = isWorkspacePath(target.path) ? undefined : target.path.absolute;
-  const isExternal = externalPath !== undefined;
+  const externalPath = isExternalFilePath(target.path) ? target.path.absolute : undefined;
+  const isAttachment = isAttachmentFilePath(target.path);
+  const readOnly = !isWorkspacePath(target.path);
   const state = signal<FileState>({ kind: 'idle' });
   const buffer = signal<FileBuffer | null>(null);
   const saving = signal(false);
@@ -374,20 +379,20 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     stop();
     const previous = captured(state());
     if (state().kind === 'loading') state.set(previous ?? { kind: 'idle' });
-    if (previous) stale.set(true);
+    if (previous && !isAttachment) stale.set(true);
   };
-  const localDesktop = host.localFolderPicker && platform.idiom === 'desktop';
+  const localDesktop = host.localFolderPicker && platform.idiom === 'desktop' && !isAttachment;
   const model: CurrentFileModel = {
     target,
-    readOnly: isExternal,
+    readOnly,
     externalPath,
     anchor,
     reveal: localDesktop
-      ? () => host.revealWorkspaceFile(target.sessionId, target.path)
+      ? () => host.revealWorkspaceFile(target.sessionId, target.path as DiskFileReadPath)
       : undefined,
     openInDefaultApp:
       localDesktop && host.openWorkspaceFile
-        ? () => host.openWorkspaceFile!(target.sessionId, target.path)
+        ? () => host.openWorkspaceFile!(target.sessionId, target.path as DiskFileReadPath)
         : undefined,
     setAnchor(next) {
       anchor.set(next);
@@ -399,7 +404,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     saveError,
     revision,
     edit(text) {
-      if (isExternal) return;
+      if (readOnly) return;
       let b = buffer();
       if (!b) {
         const view = captured(state());
@@ -411,7 +416,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
       buffer.set({ ...b, text });
     },
     async save() {
-      if (isExternal) return true;
+      if (readOnly) return true;
       if (pendingSave) return (await pendingSave) && model.save();
       const b = buffer();
       if (!b || !dirty()) return true;
@@ -434,13 +439,13 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     activate() {
       if (!alive || active) return;
       active = true;
-      if (isExternal) read(null);
+      if (readOnly) read(null);
       else startWatch();
     },
     suspend,
     refresh() {
       if (!alive || !active) return;
-      if (isExternal) read(null);
+      if (readOnly) read(null);
       else if (watching?.ready) read(watching);
       else startWatch();
     },
@@ -456,6 +461,8 @@ export function CurrentFile(props: {
   model: CurrentFileModel;
   openImageViewer: OpenImageViewer;
   navigation?: FileCodeNavigation;
+  canAsk?: () => boolean;
+  onAsk?(quote: QuoteRef): boolean;
 }) {
   const model = props.model;
   const view = () => model.buffer()?.view ?? captured(model.state());
@@ -575,20 +582,43 @@ export function CurrentFile(props: {
     return notice();
   };
 
+  const askEnabled = () => Boolean(props.onAsk && (props.canAsk ? props.canAsk() : true));
+  const askWholeFile = () => {
+    if (!props.onAsk) return;
+    props.onAsk(
+      buildStageFileQuote({
+        fileRef: model.externalPath ?? model.target.title,
+        title: model.target.title,
+        isAttachment: isAttachmentFilePath(model.target.path),
+        fileLabel: tr('File'),
+        attachmentLabel: tr('Attachment'),
+      }),
+    );
+  };
+  const nonTextTopBar = () => {
+    const kind = model.state().kind;
+    if (kind === 'text' || kind === 'idle' || kind === 'loading' || kind === 'absent') return false;
+    return Boolean(
+      askEnabled() ||
+        ((model.externalPath || model.reveal || model.openInDefaultApp) &&
+          (kind === 'image' || kind === 'changed')),
+    );
+  };
+
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 6 }}>
-      <If
-        when={
-          (model.externalPath || model.reveal || model.openInDefaultApp) &&
-          (model.state().kind === 'image' || model.state().kind === 'changed')
-        }
-      >
+      <If when={nonTextTopBar()}>
         <View
           style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}
         >
           <ExternalPathLabel path={model.externalPath} />
-          <RevealFile model={model} />
-          <OpenExternalFile model={model} />
+          <If when={askEnabled()}>
+            <AskFileAction hasSelection={false} onPress={askWholeFile} />
+          </If>
+          <If when={model.state().kind === 'image' || model.state().kind === 'changed'}>
+            <RevealFile model={model} />
+            <OpenExternalFile model={model} />
+          </If>
         </View>
       </If>
       <If when={!readable()}>
@@ -697,6 +727,8 @@ export function CurrentFile(props: {
                 copyAction={copyAction}
                 copied={copied}
                 navigation={props.navigation}
+                canAsk={askEnabled}
+                onAsk={props.onAsk}
               />
             );
           if (snapshot.kind === 'image')
@@ -833,6 +865,30 @@ function RevealFile(props: { model: CurrentFileModel; primary?: boolean }) {
   );
 }
 
+function AskFileAction(props: { hasSelection: boolean; onPress(): void }) {
+  const tooltipText = () =>
+    props.hasSelection ? tr('Ask about selection') : tr('Ask about this file');
+  return (
+    <Button
+      accessibilityLabel={tooltipText()}
+      tooltip={textTooltip(tooltipText)}
+      onPress={inputAction(props.onPress, null)}
+      style={{
+        ...controlStyle(),
+        minHeight: 28,
+        paddingHorizontal: 8,
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 5,
+      }}
+      focusStyle={controlFocusStyle()}
+    >
+      <Icon name="snippet" size={14} color={C.secondary} />
+      <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Ask')}</Text>
+    </Button>
+  );
+}
+
 function OpenExternalFile(props: { model: CurrentFileModel; primary?: boolean }) {
   const open = props.model.openInDefaultApp;
   if (!open) return null;
@@ -861,6 +917,8 @@ function SourceEditorView(props: {
   copyAction: () => (() => void) | undefined;
   copied: () => { failed: boolean; message: UiText } | null;
   navigation?: FileCodeNavigation;
+  canAsk?: () => boolean;
+  onAsk?(quote: QuoteRef): boolean;
 }) {
   const model = props.model;
   const fileMenu = signal(false);
@@ -913,6 +971,10 @@ function SourceEditorView(props: {
 
   const originalText = computed(() => props.view().rows.originalText());
   const fullText = () => model.buffer()?.text ?? originalText();
+  const activeSelection = computed(() => {
+    if (formatted() || tableView()) return null;
+    return extractEditorSelection(fullText(), selections().at(-1));
+  });
 
   const primaryPosition = (): EditorPosition => {
     const primary = selections().at(-1);
@@ -1133,6 +1195,24 @@ function SourceEditorView(props: {
         </If>
         <If when={tabular && !model.externalPath}>
           <View style={{ flex: 1, minWidth: 0 }} />
+        </If>
+        <If when={Boolean(props.onAsk && (props.canAsk ? props.canAsk() : true))}>
+          <AskFileAction
+            hasSelection={activeSelection() !== null}
+            onPress={() => {
+              if (!props.onAsk) return;
+              props.onAsk(
+                buildStageFileQuote({
+                  fileRef: model.externalPath ?? model.target.title,
+                  title: model.target.title,
+                  isAttachment: isAttachmentFilePath(model.target.path),
+                  selection: activeSelection(),
+                  fileLabel: tr('File'),
+                  attachmentLabel: tr('Attachment'),
+                }),
+              );
+            }}
+          />
         </If>
         <If when={model.state().kind === 'text'}>
           <RevealFile model={model} />
