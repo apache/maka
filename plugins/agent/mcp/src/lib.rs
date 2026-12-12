@@ -77,7 +77,6 @@ struct Inner {
     stop: CancellationToken,
     owner: CleanupMaterial,
     timeout: Duration,
-    remote: bool,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -256,10 +255,6 @@ impl Connection {
             stop,
             owner: material,
             timeout: Duration::from_millis(configuration.call_timeout_ms),
-            remote: matches!(
-                configuration.transport,
-                TransportConfiguration::StreamableHttp { .. }
-            ),
         })))
     }
     pub fn tools(&self) -> &[RemoteTool] {
@@ -391,11 +386,10 @@ impl Connection {
             "{}: {reason}; external effects are unconfirmed and the connection was retired",
             self.0.name
         );
-        Err(if self.0.remote {
-            ToolError::CleanupUnconfirmed(message)
-        } else {
-            ToolError::OutcomeUnknown(message)
-        })
+        // `close()` above succeeded, so the worker and its resources are
+        // confirmed released. Only the external effect is unknown; this holds
+        // for remote transports too, so the caller can release the conversation.
+        Err(ToolError::OutcomeUnknown(message))
     }
 }
 fn failed(message: impl Into<String>) -> ToolError {
