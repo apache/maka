@@ -83539,6 +83539,18 @@ export const contracts: {
                     description: 'None or blank selects the localized built-in instructions.',
                     type: ['string', 'null'],
                   },
+                  fallbackModel: {
+                    description:
+                      'Optional native model used for predictions in external executor sessions.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ModelSelection',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -83548,6 +83560,25 @@ export const contracts: {
                   'catchUpSamplePercent',
                   'prompt',
                 ],
+              },
+              ModelSelection: {
+                description:
+                  'Selected model and optional service tier, resolved from the connection at admission.',
+                type: 'object',
+                properties: {
+                  serviceTier: {
+                    type: ['string', 'null'],
+                  },
+                  connectionId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  modelId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                },
+                required: ['connectionId', 'modelId'],
               },
               LanguagePreference: {
                 description: 'Language preference: "auto" or a canonical BCP 47 locale tag.',
@@ -90350,6 +90381,18 @@ export const contracts: {
                     description: 'None or blank selects the localized built-in instructions.',
                     type: ['string', 'null'],
                   },
+                  fallbackModel: {
+                    description:
+                      'Optional native model used for predictions in external executor sessions.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ModelSelection',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -90358,6 +90401,25 @@ export const contracts: {
                   'liveSamplePercent',
                   'catchUpSamplePercent',
                 ],
+              },
+              ModelSelection: {
+                description:
+                  'Selected model and optional service tier, resolved from the connection at admission.',
+                type: 'object',
+                properties: {
+                  serviceTier: {
+                    type: ['string', 'null'],
+                  },
+                  connectionId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  modelId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                },
+                required: ['connectionId', 'modelId'],
               },
               LanguagePreference: {
                 description: 'Language preference: "auto" or a canonical BCP 47 locale tag.',
@@ -93197,6 +93259,18 @@ export const contracts: {
                     description: 'None or blank selects the localized built-in instructions.',
                     type: ['string', 'null'],
                   },
+                  fallbackModel: {
+                    description:
+                      'Optional native model used for predictions in external executor sessions.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ModelSelection',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -93206,6 +93280,25 @@ export const contracts: {
                   'catchUpSamplePercent',
                   'prompt',
                 ],
+              },
+              ModelSelection: {
+                description:
+                  'Selected model and optional service tier, resolved from the connection at admission.',
+                type: 'object',
+                properties: {
+                  serviceTier: {
+                    type: ['string', 'null'],
+                  },
+                  connectionId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  modelId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                },
+                required: ['connectionId', 'modelId'],
               },
               LanguagePreference: {
                 description: 'Language preference: "auto" or a canonical BCP 47 locale tag.',

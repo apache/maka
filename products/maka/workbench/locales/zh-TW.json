@@ -3787,7 +3787,7 @@
   "User action required": "需要使用者操作",
   "User input": "使用者輸入",
   "User message copied": "使用者訊息已複製",
-  "Uses the current conversation’s model and reasoning effort.": "使用目前對話的模型和推理強度。",
+  "Uses the conversation’s model when available, or the fallback model below.": "可用時使用目前對話的模型，否則使用下方的回退模型。",
   "Value": "值",
   "Verification code": "驗證碼",
   "Version {version} is available for manual download.": "發現新版本 {version}（目前目錄不可寫，請手動下載）。",
@@ -4506,5 +4506,7 @@
   "This spreadsheet is password-protected and cannot be previewed.": "此試算表受密碼保護，無法預覽。",
   "This spreadsheet archive exceeded safety decompression limits and was not opened.": "此試算表封存檔超出安全解壓縮上限，已停止開啟。",
   "This spreadsheet format is not supported for preview.": "不支援預覽此試算表格式。",
-  "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "無法剖析此試算表，檔案可能已損毀或不完整。"
+  "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "無法剖析此試算表，檔案可能已損毀或不完整。",
+  "Fallback model": "回退模型",
+  "Used for conversations powered by external agents. Leave off to skip predictions there.": "用於由外部 Agent 驅動的對話。保持關閉將略過這些對話的輸入預測。"
 }

@@ -3787,7 +3787,7 @@
   "User action required": "사용자 조치 필요",
   "User input": "사용자 입력",
   "User message copied": "사용자 메시지 복사됨",
-  "Uses the current conversation’s model and reasoning effort.": "현재 대화의 모델과 추론 강도를 사용합니다.",
+  "Uses the conversation’s model when available, or the fallback model below.": "가능한 경우 대화의 모델을 사용하고, 그렇지 않으면 아래 대체 모델을 사용합니다.",
   "Value": "값",
   "Verification code": "확인 코드",
   "Version {version} is available for manual download.": "버전 {version} 수동 다운로드가 가능합니다.",
@@ -4506,5 +4506,7 @@
   "This spreadsheet is password-protected and cannot be previewed.": "이 스프레드시트는 암호로 보호되어 있어 미리볼 수 없습니다.",
   "This spreadsheet archive exceeded safety decompression limits and was not opened.": "이 스프레드시트 압축 파일이 안전한 압축 해제 한도를 초과하여 열리지 않았습니다.",
   "This spreadsheet format is not supported for preview.": "이 스프레드시트 형식은 미리보기를 지원하지 않습니다.",
-  "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "이 스프레드시트를 구문 분석할 수 없습니다. 손상되었거나 불완전할 수 있습니다."
+  "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "이 스프레드시트를 구문 분석할 수 없습니다. 손상되었거나 불완전할 수 있습니다.",
+  "Fallback model": "대체 모델",
+  "Used for conversations powered by external agents. Leave off to skip predictions there.": "외부 에이전트를 사용하는 대화에 적용됩니다. 꺼 두면 해당 대화에서는 입력 예측을 건너뜁니다."
 }

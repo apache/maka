@@ -3787,7 +3787,7 @@
   "User action required": "User action required",
   "User input": "User input",
   "User message copied": "User message copied",
-  "Uses the current conversation’s model and reasoning effort.": "Uses the current conversation’s model and reasoning effort.",
+  "Uses the conversation’s model when available, or the fallback model below.": "Uses the conversation’s model when available, or the fallback model below.",
   "Value": "Value",
   "Verification code": "Verification code",
   "Version {version} is available for manual download.": "Version {version} is available for manual download.",
@@ -4506,5 +4506,7 @@
   "This spreadsheet is password-protected and cannot be previewed.": "This spreadsheet is password-protected and cannot be previewed.",
   "This spreadsheet archive exceeded safety decompression limits and was not opened.": "This spreadsheet archive exceeded safety decompression limits and was not opened.",
   "This spreadsheet format is not supported for preview.": "This spreadsheet format is not supported for preview.",
-  "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "This spreadsheet could not be parsed. It may be corrupted or incomplete."
+  "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "This spreadsheet could not be parsed. It may be corrupted or incomplete.",
+  "Fallback model": "Fallback model",
+  "Used for conversations powered by external agents. Leave off to skip predictions there.": "Used for conversations powered by external agents. Leave off to skip predictions there."
 }
