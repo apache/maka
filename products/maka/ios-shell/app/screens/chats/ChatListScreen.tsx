@@ -85,6 +85,7 @@ import { spacing, type } from '../../theme/tokens';
 import {
   ActionButton,
   BannerNotice,
+  Button,
   EmptyState,
   GroupDivider,
   GroupRow,
@@ -99,11 +100,12 @@ import {
 import { HostListNotices } from '../../ui/HostListNotices';
 import { ListSkeleton } from '../../ui/Skeleton';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
-import { createChatProjects } from '../../state/chatProjects';
+import { createChatProjects, groupRecentChats } from '../../state/chatProjects';
 import { ProjectFilter } from './ProjectFilter';
 import { NewChatSheet } from './NewChatSheet';
 
 const catalogEdge = 160;
+const projectPreviewLimit = 6;
 
 function formatRelativeTime(timestampMs: number): string {
   if (!timestampMs) return '';
@@ -314,17 +316,47 @@ function SessionRow(props: {
 function SessionSection(props: {
   title: string;
   items: readonly ScopedSession[];
+  preview?: boolean;
   onOpen: (item: ScopedSession) => void;
   onRequestRename: (item: ScopedSession) => void;
 }) {
+  const expanded = signal(false);
+  const preview = computed(() =>
+    props.preview && props.items.length > projectPreviewLimit
+      ? props.items.filter((item, index) => index < projectPreviewLimit || item.session.hasUnread)
+      : props.items,
+  );
+  const canExpand = computed(() => preview().length < props.items.length);
+  const visible = () => (expanded() ? props.items : preview());
+  const action = () => (expanded() ? tr('Show less') : tr('Show more'));
   return (
     <If when={props.items.length > 0}>
-      <InsetGroup header={props.title}>
-        <Each of={[...props.items]} key={(item) => item.key}>
+      <InsetGroup
+        header={props.title}
+        headerTrailing={
+          canExpand() ? (
+            <Button
+              accessibilityLabel={`${action()} · ${props.title}`}
+              accessibilityState={{ expanded: expanded() }}
+              onPress={() => expanded.update((value) => !value)}
+              style={{
+                minHeight: spacing.rowMinHeight,
+                minWidth: spacing.rowMinHeight,
+                justifyContent: 'center',
+                alignItems: 'center',
+                borderRadius: spacing.controlRadius,
+              }}
+            >
+              <Text style={{ ...type.footnote, color: token('primary') }}>{action()}</Text>
+            </Button>
+          ) : undefined
+        }
+      >
+        <Each of={visible()} key={(item) => item.key}>
           {(item, index) => (
             <SessionRow
               item={item()}
-              divider={index() < props.items.length - 1}
+              divider={index() < visible().length - 1}
               onOpen={props.onOpen}
               onRequestRename={props.onRequestRename}
             />
@@ -398,6 +430,9 @@ export function ChatListScreen(props: {
   const working = inCategory(workingSessions);
   const pinned = inCategory(pinnedSessions);
   const recent = inCategory(recentSessions);
+  const grouped = computed(() =>
+    projects.grouped() ? groupRecentChats(recent(), projects.groups()) : null,
+  );
   const canCompose = () =>
     connectedHosts().some(
       (c) =>
@@ -513,7 +548,7 @@ export function ChatListScreen(props: {
         headerLeftItems: [
           {
             key: 'chat-projects',
-            symbol: projects.selected() ? 'folder.fill' : 'folder',
+            symbol: projects.selectionKey() ? 'folder.fill' : 'folder',
             title: tr('Projects'),
             onPress: () => projects.open.set(true),
           },
@@ -848,9 +883,22 @@ export function ChatListScreen(props: {
             onOpen={openRow}
             onRequestRename={openRename}
           />
+          <Each of={grouped()?.sections ?? []} key={(section) => section.key}>
+            {(section) => (
+              <SessionSection
+                title={section().title}
+                items={section().items}
+                preview={!sessionSearchQuery().trim()}
+                onOpen={openRow}
+                onRequestRename={openRename}
+              />
+            )}
+          </Each>
           <SessionSection
-            title={showingArchivedSessions() ? tr('Archived') : tr('Recent')}
-            items={recent()}
+            title={
+              grouped() ? tr('Rooms') : showingArchivedSessions() ? tr('Archived') : tr('Recent')
+            }
+            items={grouped()?.rooms ?? recent()}
             onOpen={openRow}
             onRequestRename={openRename}
           />
@@ -924,7 +972,7 @@ export function ChatListScreen(props: {
           <If
             when={
               canLoadMoreSessions() &&
-              (projects.selected() !== null ||
+              (projects.selectionKey() !== undefined ||
                 !hasAnySessions() ||
                 (viewportHeight() > 0 && catalogEnd() + bottomPadding() <= viewportHeight() + 1))
             }

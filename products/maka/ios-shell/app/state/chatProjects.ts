@@ -24,12 +24,18 @@ import {
   groupLogicalProjects,
   normalizeRepositoryIdentity,
   type CatalogProject,
+  type CatalogSession,
   type LogicalProjectGroup,
   type ScopedCatalogRow,
 } from '../../../workbench/app/scopedRoots';
 import { hasAgentEndpoint, hostQuery, type ServiceMethods } from '../bridge';
 import { activeHostInfo, scopedHosts, selectedScopeRootId } from './hostPool';
-import { catalogSessions, listHostProjects, showingArchivedSessions } from './sessions';
+import {
+  catalogSessions,
+  listHostProjects,
+  type ScopedSession,
+  showingArchivedSessions,
+} from './sessions';
 
 type Revisions = ServiceMethods['agent']['gitRevisions']['output'];
 
@@ -53,9 +59,51 @@ export function projectName(group: LogicalProjectGroup) {
   return group.name.split(/[\\/]/).filter(Boolean).pop() ?? group.name;
 }
 
+export function groupRecentChats(
+  items: readonly ScopedSession[],
+  groups: readonly LogicalProjectGroup[],
+) {
+  const membership = new Map<CatalogSession, LogicalProjectGroup>();
+  const names = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const group of groups) {
+    const name = projectName(group);
+    if (names.has(name)) duplicates.add(name);
+    names.add(name);
+    for (const row of group.sessions) membership.set(row.session, group);
+  }
+
+  const sections = new Map<string, { key: string; title: string; items: ScopedSession[] }>();
+  const rooms: ScopedSession[] = [];
+  for (const item of items) {
+    if (item.session.kind === 'room') {
+      rooms.push(item);
+      continue;
+    }
+    const group = membership.get(item.session)!;
+    let section = sections.get(group.key);
+    if (!section) {
+      const name = projectName(group);
+      const title = duplicates.has(name)
+        ? [name, item.hostName, checkoutPath(item.session)].join(' · ')
+        : name;
+      section = { key: group.key, title, items: [] };
+      sections.set(group.key, section);
+    }
+    section.items.push(item);
+  }
+  return { rooms, sections: [...sections.values()] };
+}
+
 export function createChatProjects() {
   const open = signal(false);
-  const selection = signal<{ key: string; name: string; anchor: ScopedCatalogRow } | null>(null);
+  const selection = signal<
+    'grouped' | { key: string; name: string; anchor: ScopedCatalogRow } | null
+  >(null);
+  const selectionKey = () => {
+    const choice = selection();
+    return choice === 'grouped' ? choice : choice?.key;
+  };
   const enabled = computed(() => open() || selection() !== null);
   const rows = computed(() =>
     enabled()
@@ -161,7 +209,7 @@ export function createChatProjects() {
   });
   const selected = computed(() => {
     const choice = selection();
-    if (!choice) return null;
+    if (!choice || choice === 'grouped') return null;
     let group = groups().find((item) => item.key === choice.key);
     if (!group) {
       // Git may have resolved since selection, even if the original chat has left the page.
@@ -174,11 +222,13 @@ export function createChatProjects() {
       sessions: new Set(group?.sessions.map((row) => row.session)),
     };
   });
-  const choose = (group: LogicalProjectGroup | null) => {
+  const choose = (group: LogicalProjectGroup | 'grouped' | null) => {
     selection.set(
-      group ? { key: group.key, name: projectName(group), anchor: group.sessions[0]! } : null,
+      group && group !== 'grouped'
+        ? { key: group.key, name: projectName(group), anchor: group.sessions[0]! }
+        : group,
     );
     open.set(false);
   };
-  return { open, groups, selected, choose, selectionKey: () => selection()?.key };
+  return { open, groups, selected, choose, selectionKey, grouped: () => selection() === 'grouped' };
 }

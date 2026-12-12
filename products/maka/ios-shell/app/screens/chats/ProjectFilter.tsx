@@ -17,13 +17,14 @@
  * under the License.
  */
 
-import { Scroll, Text, token, View, windowSize } from 'nsh';
+import { computed, Scroll, Text, token, View, windowSize } from 'nsh';
 import { Sheet } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
 import { type createChatProjects, projectName } from '../../state/chatProjects';
 import { hostById } from '../../state/hostPool';
 import {
   canLoadMoreSessions,
+  hasMoreSessions,
   loadMoreSessions,
   loadingMoreSessions,
   scopedCatalogPartial,
@@ -36,12 +37,14 @@ type Projects = ReturnType<typeof createChatProjects>;
 
 export function ProjectFilter(props: { projects: Projects }) {
   const projects = props.projects;
+  const label = () => (projects.grouped() ? tr('Group by project') : projects.selected()?.name);
+  const partial = computed(() => scopedCatalogPartial() || hasMoreSessions());
   const layout = sheetInsets();
   const close = () => projects.open.set(false);
   return (
     <View>
-      <If when={projects.selected()}>
-        {(project) => (
+      <If when={label()}>
+        {(name) => (
           <View
             style={{
               flexDirection: 'row',
@@ -55,7 +58,7 @@ export function ProjectFilter(props: { projects: Projects }) {
           >
             <Button
               accessibilityLabel={tr('Projects')}
-              accessibilityValue={{ text: project().name }}
+              accessibilityValue={{ text: name() }}
               onPress={() => projects.open.set(true)}
               style={{
                 flex: 1,
@@ -76,7 +79,7 @@ export function ProjectFilter(props: { projects: Projects }) {
                   textOverflow: 'ellipsis',
                 }}
               >
-                {project().name}
+                {name()}
               </Text>
               <Icon name="chevronDown" color={token('muted-foreground')} size={14} />
             </Button>
@@ -115,20 +118,29 @@ export function ProjectFilter(props: { projects: Projects }) {
           style={{ flex: 1, minHeight: 0 }}
           contentStyle={{ paddingBottom: layout.bottomPadding() }}
         >
-          <InsetGroup
-            elevated
-            footer={scopedCatalogPartial() ? tr('Showing partial results') : undefined}
-          >
+          <InsetGroup elevated footer={partial() ? tr('Showing partial results') : undefined}>
             <GroupRow
               title={tr('All projects')}
-              selected={!projects.selected()}
+              selected={!projects.selectionKey()}
               leading={<Icon name="chat" size={18} color={token('muted-foreground')} />}
               trailing={
-                !projects.selected() ? (
+                !projects.selectionKey() ? (
                   <Icon name="check" color={token('primary')} size={18} />
                 ) : undefined
               }
               onPress={() => projects.choose(null)}
+              divider
+            />
+            <GroupRow
+              title={tr('Group by project')}
+              selected={projects.grouped()}
+              leading={<Icon name="folder" size={18} color={token('muted-foreground')} />}
+              trailing={
+                projects.grouped() ? (
+                  <Icon name="check" color={token('primary')} size={18} />
+                ) : undefined
+              }
+              onPress={() => projects.choose('grouped')}
               divider={projects.groups().length > 0}
             />
             <Each of={projects.groups()} key={(group) => group.key}>
@@ -140,7 +152,7 @@ export function ProjectFilter(props: { projects: Projects }) {
                       [hostById(rootId)?.hostName, path].join(' · '),
                     )
                     .join('\n')}
-                  value={formatCount(group().sessions.length)}
+                  value={partial() ? undefined : formatCount(group().sessions.length)}
                   leading={<Icon name="folder" size={18} color={token('muted-foreground')} />}
                   selected={projects.selected()?.key === group().key}
                   trailing={
