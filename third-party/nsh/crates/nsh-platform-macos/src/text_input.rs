@@ -6440,15 +6440,9 @@ pub(crate) fn terminal_editor(surface: &Surface) -> Option<(u32, Retained<NSText
 
 #[cfg(feature = "terminal")]
 pub(crate) fn terminal_caret(surface: &Surface) -> Option<Bounds<Points>> {
-    let (id, _) = terminal_editor(surface)?;
-    let mounter = surface.mounter.borrow();
-    let view = mounter.views.get(&id)?;
-    let input = view.state().input.clone()?;
-    Editor::caret(
-        input.editor.borrow().editing()?.as_ref(),
-        surface.root.ns(),
-        false,
-    )
+    let (_, editor) = terminal_editor(surface)?;
+    let range = editor.selectedRange();
+    terminal_input_rect(surface, &editor, range.location + range.length)
 }
 
 /// Reads a focused editor without exposing secure input content.
@@ -6591,8 +6585,19 @@ pub(crate) fn terminal_candidate(surface: &Surface) -> Option<Bounds<Points>> {
     if !editor.hasMarkedText() {
         return terminal_caret(surface);
     }
+    terminal_input_rect(surface, &editor, editor.markedRange().location)
+}
+
+// Ask the input client, not the strict TextKit query: a rich editor's
+// narrow sink can wrap out of view while its IME anchor stays at the caret.
+#[cfg(feature = "terminal")]
+fn terminal_input_rect(
+    surface: &Surface,
+    editor: &NSTextView,
+    location: usize,
+) -> Option<Bounds<Points>> {
     let window = editor.window()?;
-    let at = NSRange::new(editor.markedRange().location, 0);
+    let at = NSRange::new(location, 0);
     // SAFETY: no actual range is requested from AppKit.
     let screen = unsafe { editor.firstRectForCharacterRange_actualRange(at, std::ptr::null_mut()) };
     let rect = surface
