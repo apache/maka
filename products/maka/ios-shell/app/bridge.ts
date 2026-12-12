@@ -505,7 +505,7 @@ host.on('ios.subscriptionItem', dispatchSubscription);
 host.on('ios.subscriptionEnded', dispatchSubscription);
 
 export interface HostWatch {
-  stop(): void;
+  (): void;
   retry(): void;
   setAvailable(available: boolean): void;
 }
@@ -528,6 +528,7 @@ export function watchHost<T>(
   onItem: (item: T) => void,
   onError: (cause: unknown) => void,
   onOpen?: () => void,
+  endpoint: 'agent' | 'computer' = 'agent',
 ): HostWatch {
   let state: 'opening' | 'interrupted' | 'ended' | 'stopped' | SubscriptionHandle = 'opening';
   // A wake and the old stream's EOF can arrive in either order. Spend at
@@ -570,7 +571,7 @@ export function watchHost<T>(
     disarm();
     state = 'opening';
     subscriptionRoutes.set(subscriptionId, receive);
-    void subscribe(subscriptionId, 'agent', method, input, rootId, connectionGeneration).then(
+    void subscribe(subscriptionId, endpoint, method, input, rootId, connectionGeneration).then(
       (opened) => {
         if (state === 'stopped' || !current()) {
           detach('stopped');
@@ -593,23 +594,23 @@ export function watchHost<T>(
       },
     );
   };
+  const stop = () => {
+    const handle = state;
+    detach('stopped');
+    if (typeof handle !== 'string') cancel(handle);
+  };
   open();
-  return {
-    stop() {
-      const handle = state;
-      detach('stopped');
-      if (typeof handle !== 'string') cancel(handle);
-    },
+  return Object.assign(stop, {
     retry() {
       if ((state === 'ended' || state === 'interrupted') && current()) open();
     },
-    setAvailable(available) {
+    setAvailable(available: boolean) {
       disarm();
       if (!available || state === 'stopped' || state === 'ended' || !current()) return;
       if (state === 'interrupted') open();
       else recovery = 'armed';
     },
-  };
+  });
 }
 
 /* ---- Typed Agent Host RPC helpers ---- */
@@ -650,7 +651,7 @@ export const goalHost = {
       { ...input },
       onItem,
       onError,
-    ).stop,
+    ),
   change: (rootId: string, generation: number, input: AgentGoalChange) =>
     hostMutate<AgentGoalResult>('agent', 'changeGoal', input, { rootId, generation }),
 };

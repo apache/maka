@@ -115,7 +115,7 @@ export function ReviewDetailScreen(props: {
     if (generation === undefined) return;
     untracked(() => void refreshAuthoritativeRecord());
     const input = { sessionId, after: 0 };
-    const watch = watchHost<AgentDeliveryPage>(
+    const stop = watchHost<AgentDeliveryPage>(
       rootId,
       generation,
       'review:' + ++reviewSequence,
@@ -128,8 +128,8 @@ export function ReviewDetailScreen(props: {
       },
       (cause) => console.warn('Could not watch review', cause),
     );
-    onWatchAvailability(watch.setAvailable, props.active);
-    cleanup(watch.stop);
+    onWatchAvailability(stop.setAvailable, props.active);
+    cleanup(stop);
   });
   cleanup(() => {
     disposed = true;

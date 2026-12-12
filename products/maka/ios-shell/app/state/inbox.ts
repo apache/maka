@@ -101,7 +101,7 @@ interface InboxHost {
   rootId: string;
   hostName: string;
   connectionGeneration: number;
-  watch?: HostWatch;
+  stopWatch?: HostWatch;
   queued?: string | null;
   flight?: { hint: string | null; revision?: string; dismissed: Set<string> };
   drain?: Promise<void>;
@@ -123,7 +123,7 @@ function setStatus(host: InboxHost, patch: Partial<InboxStatus>) {
 }
 
 function startWatch(host: InboxHost) {
-  host.watch = watchHost<AgentSessionPage>(
+  host.stopWatch = watchHost<AgentSessionPage>(
     host.rootId,
     host.connectionGeneration,
     'pending:' + host.rootId + ':' + ++inboxSequence,
@@ -163,7 +163,7 @@ function enqueueInbox(host: InboxHost, hint: string | null): Promise<void> | und
 export function refreshHostInbox(rootId: string, retry = false) {
   const host = inboxHosts.get(rootId);
   if (!host) return;
-  if (retry) host.watch?.retry();
+  if (retry) host.stopWatch?.retry();
   void enqueueInbox(host, null);
 }
 
@@ -171,7 +171,7 @@ export async function refreshAllInboxes() {
   retryDisconnectedHosts();
   const tasks: Promise<void>[] = [];
   for (const host of inboxHosts.values()) {
-    host.watch?.retry();
+    host.stopWatch?.retry();
     const task = enqueueInbox(host, null);
     if (task) tasks.push(task);
   }
@@ -325,7 +325,7 @@ export function startInboxStore() {
   initialized = true;
 
   onWatchAvailability((available) => {
-    for (const host of inboxHosts.values()) host.watch?.setAvailable(available);
+    for (const host of inboxHosts.values()) host.stopWatch?.setAvailable(available);
   });
 
   effect(() => {
@@ -336,7 +336,7 @@ export function startInboxStore() {
     for (const [rootId, host] of inboxHosts) {
       if (roots.get(rootId) === host.connectionGeneration) continue;
       inboxHosts.delete(rootId);
-      host.watch?.stop();
+      host.stopWatch?.();
       itemsByHost.update((prev) => {
         const next = { ...prev };
         delete next[rootId];

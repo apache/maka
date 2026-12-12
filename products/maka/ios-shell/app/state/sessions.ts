@@ -126,9 +126,9 @@ const showArchived = signal(false);
 
 interface SessionSubscription {
   connectionGeneration: number;
-  catalog?: HostWatch;
+  stopCatalog?: HostWatch;
   catalogWatchError: Signal<string | null>;
-  bot: HostWatch;
+  stopBot: HostWatch;
   headRequest?: { watchRevision?: string };
   botRequest?: object;
 }
@@ -340,7 +340,7 @@ export function watchRelatedSessions(
       console.warn('Could not load related conversations', kind, cause);
       error.set(kind === 'children' ? errorMessage(cause) : tr('Could not load side questions'));
     };
-    const watch = watchHost<AgentSessionPage>(
+    const stop = watchHost<AgentSessionPage>(
       rootId,
       generation,
       kind + ':' + rootId + ':' + ++subSeq,
@@ -381,10 +381,10 @@ export function watchRelatedSessions(
         report(cause);
       },
     );
-    onWatchAvailability(watch.setAvailable, active);
+    onWatchAvailability(stop.setAvailable, active);
     cleanup(() => {
       epoch++;
-      watch.stop();
+      stop();
     });
   });
   return { sessions, error };
@@ -501,7 +501,7 @@ export function retryHostSessions(rootId: string) {
   const window = sessionsByHost()[rootId];
   if (window?.kind === 'failed' || window?.kind === 'interrupted')
     void refreshHostSessions(rootId, host.hostName, 'retry');
-  else sub.catalog?.retry();
+  else sub.stopCatalog?.retry();
 }
 
 function holdsCatalog(rootId: string) {
@@ -535,7 +535,7 @@ function receiveCatalogHead(rootId: string, hostName: string, page: AgentSession
 }
 
 function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubscription) {
-  sub.catalog = watchHost<AgentSessionPage>(
+  sub.stopCatalog = watchHost<AgentSessionPage>(
     rootId,
     sub.connectionGeneration,
     'catalog:' + rootId + ':' + ++subSeq,
@@ -570,7 +570,7 @@ export async function refreshHostSessions(
   const sub = activeSubscriptions.get(rootId);
   if (!sub) return;
   const retry = reason === 'retry';
-  if (retry) sub.catalog?.retry();
+  if (retry) sub.stopCatalog?.retry();
   const request: NonNullable<SessionSubscription['headRequest']> = {};
   sub.headRequest = request;
   sub.botRequest = request;
@@ -946,8 +946,8 @@ export function startSessionsStore() {
 
   onWatchAvailability((available) => {
     for (const sub of activeSubscriptions.values()) {
-      sub.catalog?.setAvailable(available);
-      sub.bot.setAvailable(available);
+      sub.stopCatalog?.setAvailable(available);
+      sub.stopBot.setAvailable(available);
     }
   });
 
@@ -959,8 +959,8 @@ export function startSessionsStore() {
     for (const [rootId, sub] of activeSubscriptions) {
       if (roots.has(rootId) && roots.get(rootId) === sub.connectionGeneration) continue;
       activeSubscriptions.delete(rootId);
-      sub.catalog?.stop();
-      sub.bot.stop();
+      sub.stopCatalog?.();
+      sub.stopBot();
       const window = untracked(() => sessionsByHost()[rootId]);
       if (window?.kind === 'extending' || window?.kind === 'loadingHead') {
         setWindow(rootId, {
@@ -984,7 +984,7 @@ export function startSessionsStore() {
       const sub: SessionSubscription = {
         connectionGeneration: generation,
         catalogWatchError: signal<string | null>(null),
-        bot: watchHost<BotOutbox>(
+        stopBot: watchHost<BotOutbox>(
           rootId,
           generation,
           'bot:' + rootId + ':' + ++subSeq,
