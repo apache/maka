@@ -95,10 +95,10 @@ export function VideoViewCard(props: {
     return props.images().map((ref, index) => {
       const read = toolImageRead(props.sessionId, through, ref);
       const uri = host.assetUri(immutableAsset('tool-image', read));
-      const ts = info.frameTimestamps[index];
-      const timeLabel = ts !== undefined ? formatVideoTimecode(ts, true) : `#${index + 1}`;
+      const ts = info.frameTimestamps[index] ?? null;
+      const timeLabel = ts !== null ? formatVideoTimecode(ts, true) : `#${index + 1}`;
       const viewerTitle =
-        ts !== undefined
+        ts !== null
           ? info.target
             ? `${tr('Frame @{time}', { time: timeLabel })} · ${info.target}`
             : tr('Frame @{time}', { time: timeLabel })

@@ -328,7 +328,7 @@ export type ParsedVideoView = {
   width: number | null;
   height: number | null;
   frameCount: number | null;
-  frameTimestamps: number[];
+  frameTimestamps: (number | null)[];
   audioStatus: string | null;
   hasMore: boolean;
   backend: string | null;
@@ -412,8 +412,10 @@ export function parseVideoView(argsValue: unknown, resultValue: unknown): Parsed
     typeof res?.frame_count === 'number' && Number.isFinite(res.frame_count)
       ? res.frame_count
       : null;
-  const frameTimestamps = Array.isArray(res?.frame_timestamps)
-    ? res.frame_timestamps.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+  const frameTimestamps: (number | null)[] = Array.isArray(res?.frame_timestamps)
+    ? res.frame_timestamps.map((v) =>
+        typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null,
+      )
     : [];
   const audioStatus = typeof res?.audio_status === 'string' ? res.audio_status : null;
   const hasMore = typeof res?.next_cursor === 'string' && res.next_cursor.length > 0;
