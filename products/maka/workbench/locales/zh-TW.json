@@ -4521,10 +4521,8 @@
   "This Word document is too large to preview safely.": "此 Word 文件過大，無法安全預覽。",
   "This Word document appears to be corrupted or unreadable.": "此 Word 文件可能已損毀或無法讀取。",
   "Move to Trash": "丟到垃圾桶",
-  "Move to Recycle Bin": "移至資源回收筒",
-  "Uninstall in Settings": "在設定中解除安裝",
-  "Move {app} to the Trash? You can restore it from the Trash later.": "將「{app}」丟到垃圾桶？你稍後可以從垃圾桶還原。",
-  "Quit {app} and move it to the Trash? You can restore it from the Trash later.": "結束「{app}」並將其丟到垃圾桶？你稍後可以從垃圾桶還原。",
-  "Move {name} ({path}) to the Trash? You can restore it from the Trash later.": "將「{name}」（{path}）丟到垃圾桶？你稍後可以從垃圾桶還原。",
-  "Move {name} ({path}) to the Recycle Bin? You can restore it from the Recycle Bin later.": "將「{name}」（{path}）移至資源回收筒？你稍後可以從資源回收筒還原。"
+  "Moving to Trash…": "正在丟到垃圾桶…",
+  "Move {app} to the Trash?": "將「{app}」丟到垃圾桶？",
+  "Quit {app} and move it to the Trash?": "結束「{app}」並將其丟到垃圾桶？",
+  "Move {name} ({path}) to the Trash?": "將「{name}」（{path}）丟到垃圾桶？"
 }

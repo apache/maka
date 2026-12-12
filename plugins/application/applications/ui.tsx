@@ -161,14 +161,23 @@ function macItems(input: QuickToolInput, host: ApplicationHost) {
       (a.localizedName ?? null) === (b.localizedName ?? null) &&
       a.removable === b.removable,
   );
+  const trashing = signal<ReadonlySet<string>>(new Set());
+  const setTrashing = (path: string, busy: boolean) => {
+    const next = new Set(trashing());
+    if (busy) next.add(path);
+    else next.delete(path);
+    trashing.set(next);
+  };
   const iconOf = applicationIcons(host);
   return computed(() =>
     search(list.items(), input.query(), keywords(), applicationSearchTerms, true).map(
       ({ item: app, match }): QuickItem => {
         const title = applicationDisplayName(app);
+        const busy = trashing().has(app.path);
         return {
           id: app.path,
           title,
+          detail: busy ? tr('Moving to Trash…') : undefined,
           icon: 'app',
           image: () => iconOf(app.path),
           source: tr('Application'),
@@ -176,7 +185,9 @@ function macItems(input: QuickToolInput, host: ApplicationHost) {
           async actions(): Promise<readonly QuickAction[]> {
             const pid = await host.applicationInstance(app.path);
             const run = (task: Promise<unknown>) => void task.then(input.close, input.report);
-            const trash = macApplicationTrashDescriptor(app, pid != null, tr);
+            const trash = trashing().has(app.path)
+              ? null
+              : macApplicationTrashDescriptor(app, pid != null, tr);
             return [
               {
                 title: tr('Reveal in Finder'),
@@ -201,11 +212,23 @@ function macItems(input: QuickToolInput, host: ApplicationHost) {
                       icon: 'trash' as const,
                       startsGroup: true,
                       confirm: trash.confirm,
-                      run: () =>
-                        void host.applicationAction(app.path, pid ?? 0, 'trash').then(() => {
-                          list.remove((entry) => entry.path === app.path);
-                          list.refresh(true);
-                        }, input.report),
+                      run: () => {
+                        if (trashing().has(app.path)) return;
+                        setTrashing(app.path, true);
+                        // Dismiss the launcher when quitting a running app so any unsaved-document
+                        // save sheet from the target app is not obscured during the terminate wait.
+                        if (pid != null) input.close();
+                        void host
+                          .applicationAction(app.path, pid ?? 0, 'trash')
+                          .then(
+                            () => {
+                              list.remove((entry) => entry.path === app.path);
+                              list.refresh(true);
+                            },
+                            (error) => input.report(error),
+                          )
+                          .finally(() => setTrashing(app.path, false));
+                      },
                     },
                   ]),
             ];
@@ -254,12 +277,6 @@ function windowsItems(input: QuickToolInput, host: ApplicationHost) {
               : runningActions(item.name, 'minimize', (action) =>
                   run(host.startMenuAction(item.id, action, instance)),
                 )),
-            {
-              title: tr('Uninstall in Settings'),
-              icon: 'trash',
-              startsGroup: true,
-              run: () => run(host.startMenuAction(item.id, 'uninstall', null)),
-            },
           ];
         },
         match,

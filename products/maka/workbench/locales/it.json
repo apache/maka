@@ -4521,10 +4521,8 @@
   "This Word document is too large to preview safely.": "Questo documento Word è troppo grande per un’anteprima sicura.",
   "This Word document appears to be corrupted or unreadable.": "Questo documento Word sembra danneggiato o illeggibile.",
   "Move to Trash": "Sposta nel Cestino",
-  "Move to Recycle Bin": "Sposta nel Cestino",
-  "Uninstall in Settings": "Disinstalla nelle Impostazioni",
-  "Move {app} to the Trash? You can restore it from the Trash later.": "Spostare {app} nel Cestino? Potrai ripristinarla dal Cestino in seguito.",
-  "Quit {app} and move it to the Trash? You can restore it from the Trash later.": "Uscire da {app} e spostarla nel Cestino? Potrai ripristinarla dal Cestino in seguito.",
-  "Move {name} ({path}) to the Trash? You can restore it from the Trash later.": "Spostare {name} ({path}) nel Cestino? Potrai ripristinarlo dal Cestino in seguito.",
-  "Move {name} ({path}) to the Recycle Bin? You can restore it from the Recycle Bin later.": "Spostare {name} ({path}) nel Cestino? Potrai ripristinarlo dal Cestino in seguito."
+  "Moving to Trash…": "Spostamento nel Cestino…",
+  "Move {app} to the Trash?": "Spostare {app} nel Cestino?",
+  "Quit {app} and move it to the Trash?": "Uscire da {app} e spostarla nel Cestino?",
+  "Move {name} ({path}) to the Trash?": "Spostare {name} ({path}) nel Cestino?"
 }

@@ -4521,10 +4521,8 @@
   "This Word document is too large to preview safely.": "Ce document Word est trop volumineux pour un aperçu sécurisé.",
   "This Word document appears to be corrupted or unreadable.": "Ce document Word semble corrompu ou illisible.",
   "Move to Trash": "Placer dans la Corbeille",
-  "Move to Recycle Bin": "Placer dans la Corbeille",
-  "Uninstall in Settings": "Désinstaller dans les Paramètres",
-  "Move {app} to the Trash? You can restore it from the Trash later.": "Placer « {app} » dans la Corbeille ? Vous pourrez la restaurer depuis la Corbeille ultérieurement.",
-  "Quit {app} and move it to the Trash? You can restore it from the Trash later.": "Quitter « {app} » et la placer dans la Corbeille ? Vous pourrez la restaurer depuis la Corbeille ultérieurement.",
-  "Move {name} ({path}) to the Trash? You can restore it from the Trash later.": "Placer « {name} » ({path}) dans la Corbeille ? Vous pourrez le restaurer depuis la Corbeille ultérieurement.",
-  "Move {name} ({path}) to the Recycle Bin? You can restore it from the Recycle Bin later.": "Placer « {name} » ({path}) dans la Corbeille ? Vous pourrez le restaurer depuis la Corbeille ultérieurement."
+  "Moving to Trash…": "Déplacement vers la Corbeille…",
+  "Move {app} to the Trash?": "Placer « {app} » dans la Corbeille ?",
+  "Quit {app} and move it to the Trash?": "Quitter « {app} » et la placer dans la Corbeille ?",
+  "Move {name} ({path}) to the Trash?": "Placer « {name} » ({path}) dans la Corbeille ?"
 }

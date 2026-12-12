@@ -59,23 +59,15 @@ export function fileTrashDescriptor(
   path: string,
   os: string,
   translate: Translate,
-): FileTrashDescriptor {
+): FileTrashDescriptor | null {
+  if (os !== 'macos') return null;
   const { title, detail } = pathLabel(path, os);
   const location = detail || path;
-  if (os === 'windows') {
-    return {
-      title: translate('Move to Recycle Bin'),
-      confirm: translate(
-        'Move {name} ({path}) to the Recycle Bin? You can restore it from the Recycle Bin later.',
-        { name: title, path: location },
-      ),
-    };
-  }
   return {
     title: translate('Move to Trash'),
-    confirm: translate(
-      'Move {name} ({path}) to the Trash? You can restore it from the Trash later.',
-      { name: title, path: location },
-    ),
+    confirm: translate('Move {name} ({path}) to the Trash?', {
+      name: title,
+      path: location,
+    }),
   };
 }

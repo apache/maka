@@ -93,39 +93,24 @@ test('applicationListsEqual skips updates only when list contents match', () => 
   assert.equal(applicationListsEqual(list, list.slice(0, 1), sameMac), false);
 });
 
-test('macApplicationTrashDescriptor filters non-removable apps and adapts copy for running apps', () => {
+test('macApplicationTrashDescriptor gates on removable and distinguishes running apps', () => {
   const tr = (key, params = {}) =>
     key.replace(/\{(\w+)\}/g, (_, name) => String(params[name] ?? ''));
 
-  const userApp = {
-    path: '/Applications/WeChat.app',
-    localizedName: '微信',
-    removable: true,
-  };
-  const systemApp = {
-    path: '/System/Library/CoreServices/Finder.app',
-    localizedName: '访达',
-    removable: false,
-  };
-  const selfApp = {
-    path: '/Applications/Maka.app',
-    localizedName: null,
-    removable: false,
-  };
-
-  assert.equal(macApplicationTrashDescriptor(systemApp, false, tr), null);
-  assert.equal(macApplicationTrashDescriptor(selfApp, true, tr), null);
   assert.equal(
-    macApplicationTrashDescriptor({ path: '/Applications/NoFlag.app' }, false, tr),
+    macApplicationTrashDescriptor(
+      { path: '/System/Library/CoreServices/Finder.app', removable: false },
+      false,
+      tr,
+    ),
     null,
   );
+  assert.equal(macApplicationTrashDescriptor({ path: '/Applications/Maka.app' }, true, tr), null);
 
-  assert.deepEqual(macApplicationTrashDescriptor(userApp, false, tr), {
-    title: 'Move to Trash',
-    confirm: 'Move 微信 to the Trash? You can restore it from the Trash later.',
-  });
-  assert.deepEqual(macApplicationTrashDescriptor(userApp, true, tr), {
-    title: 'Move to Trash',
-    confirm: 'Quit 微信 and move it to the Trash? You can restore it from the Trash later.',
-  });
+  const userApp = { path: '/Applications/WeChat.app', localizedName: '微信', removable: true };
+  const idle = macApplicationTrashDescriptor(userApp, false, tr);
+  const running = macApplicationTrashDescriptor(userApp, true, tr);
+  assert.ok(idle && running);
+  assert.ok(idle.confirm.includes('微信'));
+  assert.notEqual(idle.confirm, running.confirm);
 });

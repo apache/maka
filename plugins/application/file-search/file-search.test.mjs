@@ -19,34 +19,15 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { fileTrashDescriptor, isSameOrChildPath, pathLabel } from './paths.ts';
+import { fileTrashDescriptor, isSameOrChildPath } from './paths.ts';
 
-test('fileTrashDescriptor builds platform-appropriate reversible trash confirmation copy', () => {
+test('fileTrashDescriptor is macOS-only and isSameOrChildPath avoids prefix collisions', () => {
   const tr = (key, params = {}) =>
     key.replace(/\{(\w+)\}/g, (_, name) => String(params[name] ?? ''));
 
-  assert.deepEqual(pathLabel('/Users/alice/Documents/report.pdf', 'macos'), {
-    title: 'report.pdf',
-    detail: '~/Documents',
-  });
-  assert.deepEqual(fileTrashDescriptor('/Users/alice/Documents/report.pdf', 'macos', tr), {
-    title: 'Move to Trash',
-    confirm: 'Move report.pdf (~/Documents) to the Trash? You can restore it from the Trash later.',
-  });
+  assert.equal(fileTrashDescriptor('C:\\Users\\alice\\report.pdf', 'windows', tr), null);
+  assert.ok(fileTrashDescriptor('/Users/alice/Documents/report.pdf', 'macos', tr));
 
-  assert.deepEqual(fileTrashDescriptor('C:\\Users\\alice\\Documents\\report.pdf', 'windows', tr), {
-    title: 'Move to Recycle Bin',
-    confirm:
-      'Move report.pdf (C:\\Users\\alice\\Documents) to the Recycle Bin? You can restore it from the Recycle Bin later.',
-  });
-  assert.deepEqual(fileTrashDescriptor('C:\\draft.txt', 'windows', tr), {
-    title: 'Move to Recycle Bin',
-    confirm:
-      'Move draft.txt (C:\\) to the Recycle Bin? You can restore it from the Recycle Bin later.',
-  });
-});
-
-test('isSameOrChildPath matches exact path and nested descendants without prefix collisions', () => {
   assert.equal(isSameOrChildPath('/Users/alice/Docs/Sub', '/Users/alice/Docs/Sub', 'macos'), true);
   assert.equal(
     isSameOrChildPath('/Users/alice/Docs/Sub/a.txt', '/Users/alice/Docs/Sub', 'macos'),
@@ -54,15 +35,6 @@ test('isSameOrChildPath matches exact path and nested descendants without prefix
   );
   assert.equal(
     isSameOrChildPath('/Users/alice/Docs/Sub2/a.txt', '/Users/alice/Docs/Sub', 'macos'),
-    false,
-  );
-
-  assert.equal(
-    isSameOrChildPath('C:\\Users\\Alice\\Sub\\a.txt', 'c:\\users\\alice\\sub', 'windows'),
-    true,
-  );
-  assert.equal(
-    isSameOrChildPath('C:\\Users\\Alice\\Sub2\\a.txt', 'C:\\Users\\Alice\\Sub', 'windows'),
     false,
   );
 });

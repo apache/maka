@@ -4521,10 +4521,8 @@
   "This Word document is too large to preview safely.": "Этот документ Word слишком велик для безопасного предпросмотра.",
   "This Word document appears to be corrupted or unreadable.": "Этот документ Word повреждён или не читается.",
   "Move to Trash": "Переместить в Корзину",
-  "Move to Recycle Bin": "Переместить в Корзину",
-  "Uninstall in Settings": "Удалить в Параметрах",
-  "Move {app} to the Trash? You can restore it from the Trash later.": "Переместить «{app}» в Корзину? Вы сможете восстановить его из Корзины позже.",
-  "Quit {app} and move it to the Trash? You can restore it from the Trash later.": "Завершить «{app}» и переместить в Корзину? Вы сможете восстановить его из Корзины позже.",
-  "Move {name} ({path}) to the Trash? You can restore it from the Trash later.": "Переместить «{name}» ({path}) в Корзину? Вы сможете восстановить этот объект из Корзины позже.",
-  "Move {name} ({path}) to the Recycle Bin? You can restore it from the Recycle Bin later.": "Переместить «{name}» ({path}) в Корзину? Вы сможете восстановить этот объект из Корзины позже."
+  "Moving to Trash…": "Перемещение в Корзину…",
+  "Move {app} to the Trash?": "Переместить «{app}» в Корзину?",
+  "Quit {app} and move it to the Trash?": "Завершить «{app}» и переместить в Корзину?",
+  "Move {name} ({path}) to the Trash?": "Переместить «{name}» ({path}) в Корзину?"
 }

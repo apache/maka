@@ -4521,10 +4521,8 @@
   "This Word document is too large to preview safely.": "This Word document is too large to preview safely.",
   "This Word document appears to be corrupted or unreadable.": "This Word document appears to be corrupted or unreadable.",
   "Move to Trash": "Move to Trash",
-  "Move to Recycle Bin": "Move to Recycle Bin",
-  "Uninstall in Settings": "Uninstall in Settings",
-  "Move {app} to the Trash? You can restore it from the Trash later.": "Move {app} to the Trash? You can restore it from the Trash later.",
-  "Quit {app} and move it to the Trash? You can restore it from the Trash later.": "Quit {app} and move it to the Trash? You can restore it from the Trash later.",
-  "Move {name} ({path}) to the Trash? You can restore it from the Trash later.": "Move {name} ({path}) to the Trash? You can restore it from the Trash later.",
-  "Move {name} ({path}) to the Recycle Bin? You can restore it from the Recycle Bin later.": "Move {name} ({path}) to the Recycle Bin? You can restore it from the Recycle Bin later."
+  "Moving to Trash…": "Moving to Trash…",
+  "Move {app} to the Trash?": "Move {app} to the Trash?",
+  "Quit {app} and move it to the Trash?": "Quit {app} and move it to the Trash?",
+  "Move {name} ({path}) to the Trash?": "Move {name} ({path}) to the Trash?"
 }

@@ -253,14 +253,6 @@ pub(super) fn act(id: &str, action: &str, token: Option<&str>) -> std::result::R
                 }
             });
         }
-        "uninstall" => {
-            with_folder(|folder| {
-                let _ = resolve(folder, id)?;
-                Ok(())
-            })?;
-            return open::that_detached("ms-settings:appsfeatures")
-                .map_err(|error| format!("Could not open Windows Settings: {error}"));
-        }
         _ => return Err("Unknown Windows application action".into()),
     };
     let instance = targets(id)?

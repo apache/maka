@@ -4521,10 +4521,8 @@
   "This Word document is too large to preview safely.": "この Word ドキュメントは大きすぎるため安全にプレビューできません。",
   "This Word document appears to be corrupted or unreadable.": "この Word ドキュメントは破損しているか読み取れないようです。",
   "Move to Trash": "ゴミ箱に入れる",
-  "Move to Recycle Bin": "ごみ箱に移動",
-  "Uninstall in Settings": "設定でアンインストール",
-  "Move {app} to the Trash? You can restore it from the Trash later.": "「{app}」をゴミ箱に入れますか？後でゴミ箱から戻すことができます。",
-  "Quit {app} and move it to the Trash? You can restore it from the Trash later.": "「{app}」を終了してゴミ箱に入れますか？後でゴミ箱から戻すことができます。",
-  "Move {name} ({path}) to the Trash? You can restore it from the Trash later.": "「{name}」（{path}）をゴミ箱に入れますか？後でゴミ箱から戻すことができます。",
-  "Move {name} ({path}) to the Recycle Bin? You can restore it from the Recycle Bin later.": "「{name}」（{path}）をごみ箱に移動しますか？後でごみ箱から復元できます。"
+  "Moving to Trash…": "ゴミ箱に入れています…",
+  "Move {app} to the Trash?": "「{app}」をゴミ箱に入れますか？",
+  "Quit {app} and move it to the Trash?": "「{app}」を終了してゴミ箱に入れますか？",
+  "Move {name} ({path}) to the Trash?": "「{name}」（{path}）をゴミ箱に入れますか？"
 }

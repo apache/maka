@@ -4521,10 +4521,8 @@
   "This Word document is too large to preview safely.": "Este documento Word é grande demais para visualização segura.",
   "This Word document appears to be corrupted or unreadable.": "Este documento Word parece estar corrompido ou ilegível.",
   "Move to Trash": "Mover para o Lixo",
-  "Move to Recycle Bin": "Mover para a Lixeira",
-  "Uninstall in Settings": "Desinstalar nas Configurações",
-  "Move {app} to the Trash? You can restore it from the Trash later.": "Mover {app} para o Lixo? Você poderá restaurá-lo do Lixo mais tarde.",
-  "Quit {app} and move it to the Trash? You can restore it from the Trash later.": "Encerrar {app} e movê-lo para o Lixo? Você poderá restaurá-lo do Lixo mais tarde.",
-  "Move {name} ({path}) to the Trash? You can restore it from the Trash later.": "Mover {name} ({path}) para o Lixo? Você poderá restaurá-lo do Lixo mais tarde.",
-  "Move {name} ({path}) to the Recycle Bin? You can restore it from the Recycle Bin later.": "Mover {name} ({path}) para a Lixeira? Você poderá restaurá-lo da Lixeira mais tarde."
+  "Moving to Trash…": "Movendo para o Lixo…",
+  "Move {app} to the Trash?": "Mover {app} para o Lixo?",
+  "Quit {app} and move it to the Trash?": "Encerrar {app} e movê-lo para o Lixo?",
+  "Move {name} ({path}) to the Trash?": "Mover {name} ({path}) para o Lixo?"
 }

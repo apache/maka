@@ -42,6 +42,13 @@ function FileSearch(props: {
   const { input, host } = props;
   const found = signal<readonly string[]>([]);
   const hint = signal('');
+  const trashing = signal<ReadonlySet<string>>(new Set());
+  const setTrashing = (path: string, busy: boolean) => {
+    const next = new Set(trashing());
+    if (busy) next.add(path);
+    else next.delete(path);
+    trashing.set(next);
+  };
   let refreshCurrent: (() => void) | null = null;
   effect(() => {
     const text = afterKeyword(input.query(), keywords());
@@ -85,17 +92,20 @@ function FileSearch(props: {
     emptyMessage: () => hint(),
     items: () =>
       found().map((path): QuickItem => {
-        const trash = fileTrashDescriptor(path, platform.os, tr);
+        const label = pathLabel(path, platform.os);
+        const busy = trashing().has(path);
         return {
           id: path,
-          ...pathLabel(path, platform.os),
+          title: label.title,
+          detail: busy ? tr('Moving to Trash…') : label.detail,
           icon: 'file',
           source: tr('File'),
           action: tr('Open'),
           match: 0,
           run: () => void host.openLocalPath(path).then(input.close, input.report),
-          actions: () =>
-            Promise.resolve([
+          actions: () => {
+            const trash = trashing().has(path) ? null : fileTrashDescriptor(path, platform.os, tr);
+            return Promise.resolve([
               {
                 icon: 'folder',
                 title:
@@ -114,20 +124,36 @@ function FileSearch(props: {
                     input.report,
                   ),
               },
-              {
-                icon: 'trash',
-                startsGroup: true,
-                title: trash.title,
-                confirm: trash.confirm,
-                run: () =>
-                  void host.trashLocalPath(path).then(() => {
-                    found.set(
-                      found().filter((entry) => !isSameOrChildPath(entry, path, platform.os)),
-                    );
-                    refreshCurrent?.();
-                  }, input.report),
-              },
-            ]),
+              ...(trash === null
+                ? []
+                : [
+                    {
+                      icon: 'trash' as const,
+                      startsGroup: true,
+                      title: trash.title,
+                      confirm: trash.confirm,
+                      run: () => {
+                        if (trashing().has(path)) return;
+                        setTrashing(path, true);
+                        void host
+                          .trashLocalPath(path)
+                          .then(
+                            () => {
+                              found.set(
+                                found().filter(
+                                  (entry) => !isSameOrChildPath(entry, path, platform.os),
+                                ),
+                              );
+                              refreshCurrent?.();
+                            },
+                            (error) => input.report(error),
+                          )
+                          .finally(() => setTrashing(path, false));
+                      },
+                    },
+                  ]),
+            ]);
+          },
         };
       }),
     entries: () => [

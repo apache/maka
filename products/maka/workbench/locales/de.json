@@ -4521,10 +4521,8 @@
   "This Word document is too large to preview safely.": "Dieses Word-Dokument ist zu groß für eine sichere Vorschau.",
   "This Word document appears to be corrupted or unreadable.": "Dieses Word-Dokument scheint beschädigt oder unlesbar zu sein.",
   "Move to Trash": "In den Papierkorb legen",
-  "Move to Recycle Bin": "In den Papierkorb verschieben",
-  "Uninstall in Settings": "In den Einstellungen deinstallieren",
-  "Move {app} to the Trash? You can restore it from the Trash later.": "„{app}“ in den Papierkorb legen? Sie können sie später aus dem Papierkorb wiederherstellen.",
-  "Quit {app} and move it to the Trash? You can restore it from the Trash later.": "„{app}“ beenden und in den Papierkorb legen? Sie können sie später aus dem Papierkorb wiederherstellen.",
-  "Move {name} ({path}) to the Trash? You can restore it from the Trash later.": "„{name}“ ({path}) in den Papierkorb legen? Sie können das Objekt später aus dem Papierkorb wiederherstellen.",
-  "Move {name} ({path}) to the Recycle Bin? You can restore it from the Recycle Bin later.": "„{name}“ ({path}) in den Papierkorb verschieben? Sie können das Element später aus dem Papierkorb wiederherstellen."
+  "Moving to Trash…": "Wird in den Papierkorb gelegt…",
+  "Move {app} to the Trash?": "„{app}“ in den Papierkorb legen?",
+  "Quit {app} and move it to the Trash?": "„{app}“ beenden und in den Papierkorb legen?",
+  "Move {name} ({path}) to the Trash?": "„{name}“ ({path}) in den Papierkorb legen?"
 }

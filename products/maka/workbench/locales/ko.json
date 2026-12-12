@@ -4521,10 +4521,8 @@
   "This Word document is too large to preview safely.": "이 Word 문서는 너무 커서 안전하게 미리 볼 수 없습니다.",
   "This Word document appears to be corrupted or unreadable.": "이 Word 문서가 손상되었거나 읽을 수 없는 것 같습니다.",
   "Move to Trash": "휴지통으로 이동",
-  "Move to Recycle Bin": "휴지통으로 이동",
-  "Uninstall in Settings": "설정에서 제거",
-  "Move {app} to the Trash? You can restore it from the Trash later.": "“{app}” 앱을 휴지통으로 이동할까요? 나중에 휴지통에서 복원할 수 있습니다.",
-  "Quit {app} and move it to the Trash? You can restore it from the Trash later.": "“{app}” 앱을 종료하고 휴지통으로 이동할까요? 나중에 휴지통에서 복원할 수 있습니다.",
-  "Move {name} ({path}) to the Trash? You can restore it from the Trash later.": "“{name}”({path}) 항목을 휴지통으로 이동할까요? 나중에 휴지통에서 복원할 수 있습니다.",
-  "Move {name} ({path}) to the Recycle Bin? You can restore it from the Recycle Bin later.": "“{name}”({path}) 항목을 휴지통으로 이동할까요? 나중에 휴지통에서 복원할 수 있습니다."
+  "Moving to Trash…": "휴지통으로 이동 중…",
+  "Move {app} to the Trash?": "“{app}” 앱을 휴지통으로 이동할까요?",
+  "Quit {app} and move it to the Trash?": "“{app}” 앱을 종료하고 휴지통으로 이동할까요?",
+  "Move {name} ({path}) to the Trash?": "“{name}”({path}) 항목을 휴지통으로 이동할까요?"
 }

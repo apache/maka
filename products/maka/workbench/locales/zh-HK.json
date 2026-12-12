@@ -580,7 +580,8 @@
   "This spreadsheet archive exceeded safety decompression limits and was not opened.": "此試算表壓縮檔超出安全解壓上限，已阻止開啟。",
   "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "無法解析此試算表，檔案可能已損毀或不完整。",
   "Move to Trash": "移至垃圾桶",
-  "Move {app} to the Trash? You can restore it from the Trash later.": "將「{app}」移至垃圾桶？你稍後可以從垃圾桶還原。",
-  "Quit {app} and move it to the Trash? You can restore it from the Trash later.": "結束「{app}」並將其移至垃圾桶？你稍後可以從垃圾桶還原。",
-  "Move {name} ({path}) to the Trash? You can restore it from the Trash later.": "將「{name}」（{path}）移至垃圾桶？你稍後可以從垃圾桶還原。"
+  "Moving to Trash…": "正在移至垃圾桶…",
+  "Move {app} to the Trash?": "將「{app}」移至垃圾桶？",
+  "Quit {app} and move it to the Trash?": "結束「{app}」並將其移至垃圾桶？",
+  "Move {name} ({path}) to the Trash?": "將「{name}」（{path}）移至垃圾桶？"
 }

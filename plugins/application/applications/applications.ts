@@ -40,12 +40,8 @@ export function macApplicationTrashDescriptor(
   return {
     title: translate('Move to Trash'),
     confirm: running
-      ? translate('Quit {app} and move it to the Trash? You can restore it from the Trash later.', {
-          app: name,
-        })
-      : translate('Move {app} to the Trash? You can restore it from the Trash later.', {
-          app: name,
-        }),
+      ? translate('Quit {app} and move it to the Trash?', { app: name })
+      : translate('Move {app} to the Trash?', { app: name }),
   };
 }
 
