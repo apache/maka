@@ -22,6 +22,7 @@ import {
   hasAgentEndpoint,
   hostMutate,
   hostQuery,
+  MutationNotSubmitted,
   MutationRejected,
   watchHost,
   type AgentBackendPreference,
@@ -242,7 +243,7 @@ export const filteredSessions = computed(() => {
 function chatSection({ session }: ScopedSession) {
   if (session.activity === 'waiting') return 'attention';
   if (session.activity === 'working' || session.hasActiveChildren) return 'working';
-  return session.pinned ? 'pinned' : 'recent';
+  return session.pinned && !session.archived ? 'pinned' : 'recent';
 }
 
 export const needsAttentionSessions = computed(() =>
@@ -651,6 +652,51 @@ export async function refreshAllSessions(
   await Promise.all(
     hosts.map((entry) => refreshHostSessions(entry.host.rootId, entry.host.hostName, reason)),
   );
+}
+
+export async function changeSessionArchive(
+  { rootId, hostName, session }: ScopedSession,
+  generation: number | undefined,
+) {
+  if (generation == null) {
+    showToast(tr('Computer is offline'));
+    return;
+  }
+  const pending = pendingHeads.get(rootId)?.sessions.find((s) => s.id === session.id);
+  if (pending && session.revision !== pending.revision) {
+    showToast(tr('Refresh and try again.'));
+    await refreshHostSessions(rootId, hostName, 'mutation');
+    return;
+  }
+
+  type Change = ServiceMethods['agent']['changeSession'];
+  try {
+    const result = await hostMutate<Change['output']>(
+      'agent',
+      'changeSession',
+      {
+        sessionId: session.id,
+        expectedRevision: session.revision,
+        action: session.archived ? 'restore' : 'archive',
+      } satisfies Change['input'],
+      { rootId, generation },
+    );
+    if (result.kind === 'changed') hapticNotification('success');
+    else {
+      hapticNotification('error');
+      showToast(
+        result.kind === 'revision_conflict'
+          ? tr('Refresh and try again.')
+          : tr('Could not update the conversation.'),
+      );
+      if (result.kind === 'rejected' && result.reason !== 'session_unavailable') return;
+    }
+  } catch (cause) {
+    hapticNotification('error');
+    showToast(cause instanceof Error ? cause.message : String(cause));
+    if (cause instanceof MutationNotSubmitted) return;
+  }
+  await refreshHostSessions(rootId, hostName, 'mutation');
 }
 
 export async function togglePinSession(item: ScopedSession): Promise<boolean> {
