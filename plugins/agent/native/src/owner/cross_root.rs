@@ -1540,13 +1540,10 @@ impl Owner {
                 let route = match route {
                     Ok(route) => route,
                     Err(error) => {
-                        tracing::warn!(
-                            session = %watch.session,
-                            message = %watch.message,
-                            %error,
-                            "retired undecodable cross-root watch"
-                        );
-                        if let Err(error) = writer
+                        let Some(_producer) = self.producer().await else {
+                            return Ok(());
+                        };
+                        match writer
                             .write(RetireWatch {
                                 owner: self.run_owner(),
                                 session: watch.session.clone(),
@@ -1554,13 +1551,21 @@ impl Owner {
                             })
                             .await
                         {
-                            tracing::error!(
-                                %error,
+                            Ok(()) => tracing::warn!(
                                 session = %watch.session,
                                 message = %watch.message,
-                                "failed to retire undecodable cross-root watch"
-                            );
-                            retire_error.get_or_insert_with(|| error.to_string());
+                                %error,
+                                "retired undecodable cross-root watch"
+                            ),
+                            Err(error) => {
+                                tracing::error!(
+                                    %error,
+                                    session = %watch.session,
+                                    message = %watch.message,
+                                    "failed to retire undecodable cross-root watch"
+                                );
+                                retire_error.get_or_insert_with(|| error.to_string());
+                            }
                         }
                         continue;
                     }

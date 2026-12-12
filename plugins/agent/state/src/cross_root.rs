@@ -539,11 +539,14 @@ impl Query for PendingWatches {
         ])?;
         let mut watches = Vec::new();
         while let Some(row) = rows.next()? {
-            let raw: String = row.get(2)?;
+            let route = row
+                .get::<_, String>(2)
+                .map_err(|error| error.to_string())
+                .and_then(|raw| serde_json::from_str(&raw).map_err(|error| error.to_string()));
             watches.push(PendingWatch {
                 session: row.get(0)?,
                 message: row.get(1)?,
-                route: serde_json::from_str(&raw).map_err(|error| error.to_string()),
+                route,
             });
         }
         Ok(watches)
