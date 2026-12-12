@@ -132,6 +132,20 @@ pub struct Artifact {
 }
 
 impl Artifact {
+    /// Effective media classification for runtime projections, classifying immutable
+    /// pre-Audio/Video `ArtifactKind::File` records from their canonical MIME type.
+    pub fn effective_kind(&self) -> ArtifactKind {
+        if self.kind == ArtifactKind::File
+            && let Some(mime) = self.mime_type.as_deref()
+        {
+            let derived = ArtifactKind::from_mime(mime);
+            if matches!(derived, ArtifactKind::Audio | ArtifactKind::Video) {
+                return derived;
+            }
+        }
+        self.kind
+    }
+
     pub fn validate_attachment(
         &self,
         attachment: &crate::attachment::AttachmentRef,
@@ -144,6 +158,15 @@ impl Artifact {
             return Err("Attachment metadata does not match its canonical Artifact");
         }
         let kind = AttachmentKind::from_metadata(&attachment.mime_type, &self.name);
+        let legacy_media_pair = matches!(kind, AttachmentKind::Audio | AttachmentKind::Video)
+            && self.kind == ArtifactKind::File
+            && matches!(
+                attachment.kind,
+                AttachmentKind::Other | AttachmentKind::Code | AttachmentKind::Doc
+            );
+        if legacy_media_pair {
+            return Ok(());
+        }
         let matches_kind = match kind {
             AttachmentKind::Image => self.kind == ArtifactKind::Image,
             AttachmentKind::Audio => self.kind == ArtifactKind::Audio,

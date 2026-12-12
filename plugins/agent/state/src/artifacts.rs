@@ -284,7 +284,7 @@ pub struct SessionArtifactWrite {
     scope: SessionScope,
     operation: String,
     artifact: Artifact,
-    bytes: Arc<Vec<u8>>,
+    payload: UploadPayload,
     provenance: crate::ContentBlob,
 }
 impl SessionArtifactWrite {
@@ -299,7 +299,22 @@ impl SessionArtifactWrite {
             scope,
             operation,
             artifact,
-            bytes: Arc::new(bytes),
+            payload: UploadPayload::Memory(Arc::new(bytes)),
+            provenance,
+        }
+    }
+    pub fn from_prepared_stream(
+        scope: SessionScope,
+        operation: String,
+        artifact: Artifact,
+        prepared: maka_event_log::content::PreparedStreamContent,
+        provenance: crate::ContentBlob,
+    ) -> Self {
+        Self {
+            scope,
+            operation,
+            artifact,
+            payload: UploadPayload::Stream(Arc::new(std::sync::Mutex::new(prepared))),
             provenance,
         }
     }
@@ -366,11 +381,24 @@ impl ArtifactStore {
         run: RunId,
         image: maka_agent_facts::tool_output::ImageOutput,
     ) -> Result<(), StoreError> {
+        self.verify_cell_media(run, image, maka_agent_facts::artifact::ArtifactKind::Image)
+            .await
+    }
+    pub async fn verify_cell_media(
+        &self,
+        run: RunId,
+        image: maka_agent_facts::tool_output::ImageOutput,
+        expected_kind: maka_agent_facts::artifact::ArtifactKind,
+    ) -> Result<(), StoreError> {
         crate::cold_archive::query_run_or_thaw(
             &self.data,
             run,
             false,
-            cell::VerifyImage { run, image },
+            cell::VerifyImage {
+                run,
+                image,
+                expected_kind,
+            },
         )
         .await
     }

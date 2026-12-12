@@ -159,19 +159,12 @@ impl Drop for SpoolFile {
 
 enum ResourceBuffer {
     Memory(Box<[u8]>),
-    File(SpoolFile),
+    PendingFile(usize),
+    File(Arc<SpoolFile>),
 }
 
-impl ResourceBuffer {
-    fn create(length: usize) -> Result<Self> {
-        if length <= INLINE_RESOURCE_LIMIT {
-            let mut buffer = Vec::new();
-            buffer
-                .try_reserve_exact(length)
-                .map_err(|_| "Host resource allocation failed")?;
-            buffer.resize(length, 0);
-            return Ok(Self::Memory(buffer.into_boxed_slice()));
-        }
+impl SpoolFile {
+    fn open(length: usize) -> Result<Arc<Self>> {
         let path = std::env::temp_dir().join(format!("maka-ingress-{}.tmp", uuid::Uuid::new_v4()));
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true).write(true).create_new(true);
@@ -191,37 +184,62 @@ impl ResourceBuffer {
         };
         #[cfg(not(unix))]
         let keep_path = Some(path);
-        Ok(Self::File(SpoolFile {
+        Ok(Arc::new(Self {
             file: std::sync::Mutex::new(file),
             len: length,
             path: keep_path,
         }))
     }
 
+    fn write_chunk(&self, chunk: &[u8]) -> Result<()> {
+        use std::io::Write;
+        let mut guard = self
+            .file
+            .lock()
+            .map_err(|_| "Host resource spool lock poisoned")?;
+        guard
+            .write_all(chunk)
+            .map_err(|_| "Host resource spool write failed")?;
+        Ok(())
+    }
+}
+
+impl ResourceBuffer {
+    fn create(length: usize) -> Result<Self> {
+        if length <= INLINE_RESOURCE_LIMIT {
+            let mut buffer = Vec::new();
+            buffer
+                .try_reserve_exact(length)
+                .map_err(|_| "Host resource allocation failed")?;
+            buffer.resize(length, 0);
+            return Ok(Self::Memory(buffer.into_boxed_slice()));
+        }
+        Ok(Self::PendingFile(length))
+    }
+
+    fn is_file_backed(&self) -> bool {
+        matches!(self, Self::PendingFile(_) | Self::File(_))
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::Memory(buf) => buf.len(),
+            Self::PendingFile(len) => *len,
             Self::File(spool) => spool.len,
         }
     }
 
     fn write_at(&mut self, offset: usize, chunk: &[u8]) -> Result<()> {
+        if let Self::PendingFile(len) = *self {
+            *self = Self::File(SpoolFile::open(len)?);
+        }
         match self {
             Self::Memory(buf) => {
                 buf[offset..offset + chunk.len()].copy_from_slice(chunk);
                 Ok(())
             }
-            Self::File(spool) => {
-                use std::io::Write;
-                let mut guard = spool
-                    .file
-                    .lock()
-                    .map_err(|_| "Host resource spool lock poisoned")?;
-                guard
-                    .write_all(chunk)
-                    .map_err(|_| "Host resource spool write failed")?;
-                Ok(())
-            }
+            Self::File(spool) => spool.write_chunk(chunk),
+            Self::PendingFile(_) => unreachable!(),
         }
     }
 
@@ -231,6 +249,7 @@ impl ResourceBuffer {
                 std::str::from_utf8(buf).map_err(|_| "captured text is not UTF-8")?;
                 Ok(())
             }
+            Self::PendingFile(_) => Err("resource capture is incomplete".into()),
             Self::File(spool) => {
                 use std::io::{Read, Seek, SeekFrom};
                 let mut guard = spool
@@ -283,6 +302,7 @@ impl ResourceBuffer {
                 }
                 Ok(buf[range].to_vec())
             }
+            Self::PendingFile(_) => Err("resource capture is incomplete".into()),
             Self::File(spool) => {
                 use std::io::{Read, Seek, SeekFrom};
                 let mut guard = spool
@@ -462,12 +482,77 @@ impl ResourceCapture {
         resource.written = end;
         Ok(())
     }
+    /// Async write path that keeps small <=2 MiB buffers on the fast in-memory path
+    /// while offloading file-backed spool creation and writes to the blocking pool.
+    pub async fn write_async(&mut self, slot: &str, offset: u64, chunk: &[u8]) -> Result<()> {
+        self.check_open()?;
+        if chunk.is_empty() || chunk.len() > RESOURCE_CHUNK_LIMIT {
+            return Err("invalid resource chunk size".into());
+        }
+        let resource = self
+            .receiving
+            .get_mut(slot)
+            .ok_or("unknown resource slot")?;
+        let offset = usize::try_from(offset).map_err(|_| "invalid resource offset")?;
+        let end = offset
+            .checked_add(chunk.len())
+            .filter(|&n| n <= resource.buffer.len())
+            .ok_or("resource chunk exceeds declared length")?;
+        if offset != resource.written {
+            return Err("resource chunk is not contiguous".into());
+        }
+        match &mut resource.buffer {
+            ResourceBuffer::Memory(buf) => {
+                buf[offset..end].copy_from_slice(chunk);
+                resource.written = end;
+                Ok(())
+            }
+            ResourceBuffer::PendingFile(len) => {
+                let len = *len;
+                let data = chunk.to_vec();
+                let spool = tokio::task::spawn_blocking(move || {
+                    let spool = SpoolFile::open(len)?;
+                    spool.write_chunk(&data)?;
+                    Ok::<_, String>(spool)
+                })
+                .await
+                .map_err(|e| format!("Host resource spool worker failed: {e}"))??;
+                resource.buffer = ResourceBuffer::File(spool);
+                resource.written = end;
+                Ok(())
+            }
+            ResourceBuffer::File(spool) => {
+                let spool = Arc::clone(spool);
+                let data = chunk.to_vec();
+                tokio::task::spawn_blocking(move || spool.write_chunk(&data))
+                    .await
+                    .map_err(|e| format!("Host resource spool worker failed: {e}"))??;
+                resource.written = end;
+                Ok(())
+            }
+        }
+    }
+
     /// Moves the original buffers and reservations. No socket reader, writable
     /// alias or whole-payload copy escapes this transition.
     pub fn finish(self) -> Result<CallResources> {
         Ok(CallResources(ResourceInput::Captured(Box::new(
             self.finish_reserved()?,
         ))))
+    }
+
+    /// Async finish path that offloads file-backed UTF-8 validation to the blocking pool.
+    pub async fn finish_async(self) -> Result<CallResources> {
+        let has_file_utf8 = self
+            .receiving
+            .values()
+            .any(|r| r.descriptor.encoding == ResourceEncoding::Utf8 && r.buffer.is_file_backed());
+        if !has_file_utf8 {
+            return self.finish();
+        }
+        tokio::task::spawn_blocking(move || self.finish())
+            .await
+            .map_err(|e| format!("Host resource finish worker failed: {e}"))?
     }
 
     /// Freeze resources while keeping their original budgets and Scope ticket.

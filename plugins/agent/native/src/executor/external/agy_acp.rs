@@ -488,6 +488,8 @@ async fn prompt_blocks(
     supports_embedded: bool,
 ) -> Result<Vec<Value>, Error> {
     let mut text = message.to_owned();
+    let mut remaining_frame_bytes =
+        attachments::MAX_ACP_INLINE_FRAME_BYTES.saturating_sub(text.len() as u64);
     let mut media_blocks = Vec::new();
     let mut fallback_files = Vec::new();
 
@@ -497,7 +499,9 @@ async fn prompt_blocks(
         let meta = tokio::fs::metadata(path)
             .await
             .map_err(|error| Error::Provider(format!("Cannot stat agy ACP image: {error}")))?;
-        if supports_image && meta.len() <= attachments::MAX_ACP_INLINE_MEDIA_BYTES {
+        let frame_cost = attachments::inline_media_frame_cost(meta.len());
+        if supports_image && frame_cost <= remaining_frame_bytes {
+            remaining_frame_bytes = remaining_frame_bytes.saturating_sub(frame_cost);
             let bytes = tokio::fs::read(path)
                 .await
                 .map_err(|error| Error::Provider(format!("Cannot read agy ACP image: {error}")))?;
@@ -530,8 +534,10 @@ async fn prompt_blocks(
             .get("bytes")
             .and_then(Value::as_u64)
             .unwrap_or(u64::MAX);
-        let within_budget = bytes_len <= attachments::MAX_ACP_INLINE_MEDIA_BYTES;
+        let frame_cost = attachments::inline_media_frame_cost(bytes_len);
+        let within_budget = frame_cost <= remaining_frame_bytes;
         if mime.starts_with("audio/") && within_budget && (supports_audio || supports_embedded) {
+            remaining_frame_bytes = remaining_frame_bytes.saturating_sub(frame_cost);
             let bytes = tokio::fs::read(path)
                 .await
                 .map_err(|error| Error::Provider(format!("Cannot read agy ACP audio: {error}")))?;
@@ -555,6 +561,7 @@ async fn prompt_blocks(
             && within_budget
             && supports_embedded
         {
+            remaining_frame_bytes = remaining_frame_bytes.saturating_sub(frame_cost);
             let bytes = tokio::fs::read(path)
                 .await
                 .map_err(|error| Error::Provider(format!("Cannot read agy ACP media: {error}")))?;

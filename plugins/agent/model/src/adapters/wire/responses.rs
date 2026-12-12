@@ -947,6 +947,7 @@ pub(in crate::adapters) fn open_staged_cursor(
         pending_items: std::collections::VecDeque<SourceItem>,
         active_seq: Option<source::FragmentSequence>,
         item_start: bool,
+        buffered: Option<(Bytes, bool)>,
     }
     impl maka_agent_facts::model::prompt_source::WireCursor for StagedWireCursor {
         fn next(&mut self) -> maka_agent_facts::model::prompt_source::NextWire<'_> {
@@ -959,18 +960,72 @@ pub(in crate::adapters) fn open_staged_cursor(
                             .await
                             .map_err(failure)?;
                         buf.truncate(written);
-                        let item_start = self.item_start;
-                        self.item_start = false;
                         if done {
                             self.active_seq = None;
                         }
-                        if written == 0 && !done {
+                        if written == 0 {
+                            if done {
+                                if let Some((prev_bytes, prev_start)) = self.buffered.take() {
+                                    return Ok(Some(
+                                        maka_agent_facts::model::prompt_source::WireChunk {
+                                            bytes: prev_bytes,
+                                            item_start: prev_start,
+                                            item_end: true,
+                                            message_index: self.active_message_index,
+                                            metadata: None,
+                                        },
+                                    ));
+                                }
+                            }
                             continue;
                         }
+                        let chunk_bytes = Bytes::from(buf);
+                        if done {
+                            if let Some((prev_bytes, prev_start)) = self.buffered.take() {
+                                self.buffered = Some((chunk_bytes, false));
+                                return Ok(Some(
+                                    maka_agent_facts::model::prompt_source::WireChunk {
+                                        bytes: prev_bytes,
+                                        item_start: prev_start,
+                                        item_end: false,
+                                        message_index: self.active_message_index,
+                                        metadata: None,
+                                    },
+                                ));
+                            }
+                            let item_start = self.item_start;
+                            self.item_start = false;
+                            return Ok(Some(maka_agent_facts::model::prompt_source::WireChunk {
+                                bytes: chunk_bytes,
+                                item_start,
+                                item_end: true,
+                                message_index: self.active_message_index,
+                                metadata: None,
+                            }));
+                        }
+                        if let Some((prev_bytes, prev_start)) =
+                            self.buffered.replace((chunk_bytes, false))
+                        {
+                            return Ok(Some(maka_agent_facts::model::prompt_source::WireChunk {
+                                bytes: prev_bytes,
+                                item_start: prev_start,
+                                item_end: false,
+                                message_index: self.active_message_index,
+                                metadata: None,
+                            }));
+                        }
+                        let item_start = self.item_start;
+                        self.item_start = false;
+                        if let Some((_, start)) = self.buffered.as_mut() {
+                            *start = item_start;
+                        }
+                        continue;
+                    }
+                    if let Some((prev_bytes, prev_start)) = self.buffered.take() {
                         return Ok(Some(maka_agent_facts::model::prompt_source::WireChunk {
-                            bytes: Bytes::from(buf),
-                            item_start,
-                            item_end: done,
+                            bytes: prev_bytes,
+                            item_start: prev_start,
+                            item_end: true,
                             message_index: self.active_message_index,
                             metadata: None,
                         }));
@@ -1016,6 +1071,7 @@ pub(in crate::adapters) fn open_staged_cursor(
         pending_items: std::collections::VecDeque::new(),
         active_seq: None,
         item_start: false,
+        buffered: None,
     })
 }
 async fn replay_text(

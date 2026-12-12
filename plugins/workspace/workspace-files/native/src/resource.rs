@@ -64,6 +64,7 @@ pub async fn read_attachment(
     session_id: String,
     mut attachment_id: String,
     mut request: ReadRequest,
+    allow_direct_ref: bool,
     stop: &CancellationToken,
 ) -> Result<Output, ToolError> {
     let scope = SessionScope {
@@ -85,7 +86,15 @@ pub async fn read_attachment(
             })
             .map_err(failed)?;
     }
-    attachments::read(&artifacts, scope, attachment_id, request, false, stop).await
+    attachments::read(
+        &artifacts,
+        scope,
+        attachment_id,
+        request,
+        allow_direct_ref,
+        stop,
+    )
+    .await
 }
 
 /// Read a tool result after the calling endpoint has authorized the Session.

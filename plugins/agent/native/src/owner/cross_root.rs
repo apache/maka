@@ -712,6 +712,7 @@ impl Owner {
                 session_id,
                 attachment_id,
                 request,
+                false,
                 &scope.cancellation,
             )
             .await

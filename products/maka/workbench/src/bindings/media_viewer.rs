@@ -177,9 +177,9 @@ impl MediaServer {
                     .as_str()
                     .ok_or("Missing media file version")?
                     .to_owned();
-                if !is_playable_mime(&mime) {
+                let Some(mime) = sanitize_playable_mime(&mime) else {
                     return Err(format!("Unsupported media MIME type: {mime}"));
-                }
+                };
                 (
                     MediaSource::File {
                         session_id,
@@ -216,9 +216,9 @@ impl MediaServer {
                     .as_u64()
                     .filter(|n| *n > 0)
                     .ok_or("Empty or invalid media attachment")?;
-                if !is_playable_mime(&mime) {
+                let Some(mime) = sanitize_playable_mime(&mime) else {
                     return Err(format!("Unsupported attachment media MIME type: {mime}"));
-                }
+                };
                 (MediaSource::Attachment { session_id, source }, mime, total)
             }
         };
@@ -254,12 +254,13 @@ impl MediaServer {
     }
 }
 
-fn is_playable_mime(mime: &str) -> bool {
+fn sanitize_playable_mime(mime: &str) -> Option<String> {
     let base = mime.split(';').next().unwrap_or(mime).trim();
-    (base.starts_with("audio/") || base.starts_with("video/"))
+    let valid = (base.starts_with("audio/") || base.starts_with("video/"))
         && !base
             .bytes()
-            .any(|b| b < 32 || b == 127 || b == b'"' || b == b'\'' || b == b'<')
+            .any(|b| b < 32 || b == 127 || b == b'"' || b == b'\'' || b == b'<' || b == b'>');
+    valid.then(|| base.to_ascii_lowercase())
 }
 
 fn player_html(mime_type: &str) -> String {
@@ -426,18 +427,25 @@ async fn handle_connection(
 
     let mut cursor = start;
     while cursor <= end {
-        if server_cancel.is_cancelled() || entry.cancel.is_cancelled() {
-            return Ok(());
-        }
         let want = end - cursor + 1;
-        let chunk = match read_chunk(&entry, cursor, want).await {
-            Ok(bytes) if !bytes.is_empty() => bytes,
-            _ => return Ok(()),
+        let chunk = tokio::select! {
+            biased;
+            _ = server_cancel.cancelled() => return Ok(()),
+            _ = entry.cancel.cancelled() => return Ok(()),
+            res = read_chunk(&entry, cursor, want) => match res {
+                Ok(bytes) if !bytes.is_empty() => bytes,
+                _ => return Ok(()),
+            },
         };
         let take = chunk
             .len()
             .min(usize::try_from(want).unwrap_or(chunk.len()));
-        stream.write_all(&chunk[..take]).await?;
+        tokio::select! {
+            biased;
+            _ = server_cancel.cancelled() => return Ok(()),
+            _ = entry.cancel.cancelled() => return Ok(()),
+            res = stream.write_all(&chunk[..take]) => res?,
+        }
         cursor += take as u64;
     }
     Ok(())

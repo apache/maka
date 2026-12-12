@@ -1245,10 +1245,18 @@ impl ToolExecutor for Nested {
             }
             match &returned.output {
                 ToolOutput::Audio(audio) => {
-                    context.authorize_media(&audio.reference, &audio.mime_type);
+                    context.authorize_media(
+                        &audio.reference,
+                        &audio.mime_type,
+                        maka_agent_facts::artifact::ArtifactKind::Audio,
+                    );
                 }
                 ToolOutput::Video(video) => {
-                    context.authorize_media(&video.reference, &video.mime_type);
+                    context.authorize_media(
+                        &video.reference,
+                        &video.mime_type,
+                        maka_agent_facts::artifact::ArtifactKind::Video,
+                    );
                 }
                 _ => {}
             }

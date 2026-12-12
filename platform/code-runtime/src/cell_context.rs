@@ -74,6 +74,16 @@ struct AuthorizedImageKey {
     session_id: String,
     relative_path: String,
     mime_type: String,
+    kind: u8,
+}
+
+fn kind_tag(kind: maka_agent_facts::artifact::ArtifactKind) -> u8 {
+    match kind {
+        maka_agent_facts::artifact::ArtifactKind::Image => 1,
+        maka_agent_facts::artifact::ArtifactKind::Audio => 2,
+        maka_agent_facts::artifact::ArtifactKind::Video => 3,
+        _ => 0,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,6 +96,20 @@ pub enum ImageAuthorizationError {
 /// dedicated interpreter or blocking threads.
 pub trait ImageAuthorizer: Send + Sync {
     fn verify(&self, image: &ImageOutput) -> Result<(), ImageAuthorizationError>;
+
+    fn verify_media(
+        &self,
+        image: &ImageOutput,
+        expected_kind: maka_agent_facts::artifact::ArtifactKind,
+    ) -> Result<(), ImageAuthorizationError> {
+        if maka_agent_facts::artifact::ArtifactKind::from_mime(&image.mime_type) != expected_kind {
+            return Err(ImageAuthorizationError::Rejected(format!(
+                "Cell media MIME {} does not match requested output kind",
+                image.mime_type
+            )));
+        }
+        self.verify(image)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -103,10 +127,19 @@ impl AuthorizedImages {
     }
 
     pub fn authorize(&self, image: &ImageOutput) {
-        self.authorize_media(&image.reference, &image.mime_type);
+        self.authorize_media(
+            &image.reference,
+            &image.mime_type,
+            maka_agent_facts::artifact::ArtifactKind::Image,
+        );
     }
 
-    pub fn authorize_media(&self, reference: &StorageRef, mime_type: &str) {
+    pub fn authorize_media(
+        &self,
+        reference: &StorageRef,
+        mime_type: &str,
+        kind: maka_agent_facts::artifact::ArtifactKind,
+    ) {
         if let StorageRef::SessionFile {
             session_id,
             relative_path,
@@ -115,16 +148,26 @@ impl AuthorizedImages {
             self.cache.lock().unwrap().insert(AuthorizedImageKey {
                 session_id: session_id.clone(),
                 relative_path: relative_path.clone(),
-                mime_type: mime_type.to_owned(),
+                mime_type: maka_agent_facts::attachment::normalize_media_mime(mime_type),
+                kind: kind_tag(kind),
             });
         }
     }
 
     pub fn contains(&self, image: &ImageOutput) -> bool {
-        self.contains_media(&image.reference, &image.mime_type)
+        self.contains_media(
+            &image.reference,
+            &image.mime_type,
+            maka_agent_facts::artifact::ArtifactKind::Image,
+        )
     }
 
-    pub fn contains_media(&self, reference: &StorageRef, mime_type: &str) -> bool {
+    pub fn contains_media(
+        &self,
+        reference: &StorageRef,
+        mime_type: &str,
+        kind: maka_agent_facts::artifact::ArtifactKind,
+    ) -> bool {
         let StorageRef::SessionFile {
             session_id,
             relative_path,
@@ -135,21 +178,28 @@ impl AuthorizedImages {
         self.cache.lock().unwrap().contains(&AuthorizedImageKey {
             session_id: session_id.clone(),
             relative_path: relative_path.clone(),
-            mime_type: mime_type.to_owned(),
+            mime_type: maka_agent_facts::attachment::normalize_media_mime(mime_type),
+            kind: kind_tag(kind),
         })
     }
 
     pub fn verify(&self, image: &ImageOutput) -> Result<(), ImageAuthorizationError> {
-        self.verify_media(&image.reference, &image.mime_type, "image")
+        self.verify_media(
+            &image.reference,
+            &image.mime_type,
+            maka_agent_facts::artifact::ArtifactKind::Image,
+            "image",
+        )
     }
 
     pub fn verify_media(
         &self,
         reference: &StorageRef,
         mime_type: &str,
+        expected_kind: maka_agent_facts::artifact::ArtifactKind,
         kind_label: &str,
     ) -> Result<(), ImageAuthorizationError> {
-        if self.contains_media(reference, mime_type) {
+        if self.contains_media(reference, mime_type, expected_kind) {
             return Ok(());
         }
         let Some(verifier) = &self.verifier else {
@@ -162,8 +212,8 @@ impl AuthorizedImages {
             reference: reference.clone(),
             detail: None,
         };
-        verifier.verify(&probe)?;
-        self.authorize_media(reference, mime_type);
+        verifier.verify_media(&probe, expected_kind)?;
+        self.authorize_media(reference, mime_type, expected_kind);
         Ok(())
     }
 }
@@ -269,10 +319,15 @@ impl CellContext {
         self.0.authorized_images.authorize(image);
     }
 
-    pub fn authorize_media(&self, reference: &StorageRef, mime_type: &str) {
+    pub fn authorize_media(
+        &self,
+        reference: &StorageRef,
+        mime_type: &str,
+        kind: maka_agent_facts::artifact::ArtifactKind,
+    ) {
         self.0
             .authorized_images
-            .authorize_media(reference, mime_type);
+            .authorize_media(reference, mime_type, kind);
     }
 
     pub fn metadata(&self) -> &[ToolMetadata] {
@@ -380,11 +435,13 @@ impl CellContext {
             CellOutput::Audio { audio } => Some(self.0.authorized_images.verify_media(
                 &audio.reference,
                 &audio.mime_type,
+                maka_agent_facts::artifact::ArtifactKind::Audio,
                 "audio",
             )),
             CellOutput::Video { video } => Some(self.0.authorized_images.verify_media(
                 &video.reference,
                 &video.mime_type,
+                maka_agent_facts::artifact::ArtifactKind::Video,
                 "video",
             )),
             CellOutput::Text { .. } | CellOutput::Media { .. } => None,

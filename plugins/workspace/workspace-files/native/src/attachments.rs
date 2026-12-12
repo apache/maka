@@ -40,11 +40,12 @@ pub async fn read(
             .map_err(failed)?
     {
         let record = &chunk.record.artifact;
-        if record.kind == ArtifactKind::Pdf {
+        let kind = record.effective_kind();
+        if kind == ArtifactKind::Pdf {
             return Err(failed("PDF attachments cannot be decoded by Read"));
         }
         if matches!(
-            record.kind,
+            kind,
             ArtifactKind::Image | ArtifactKind::Audio | ArtifactKind::Video
         ) {
             let mime_type = record
@@ -52,7 +53,7 @@ pub async fn read(
                 .as_deref()
                 .ok_or_else(|| failed("Attachment has no media type"))?;
             let normalized = maka_agent_facts::attachment::normalize_media_mime(mime_type);
-            if record.kind == ArtifactKind::Image
+            if kind == ArtifactKind::Image
                 && !matches!(
                     normalized.as_str(),
                     "image/png" | "image/jpeg" | "image/gif" | "image/webp"
@@ -60,7 +61,7 @@ pub async fn read(
             {
                 return Err(failed("Read supports PNG, JPEG, GIF and WebP images"));
             }
-            if matches!(record.kind, ArtifactKind::Audio | ArtifactKind::Video)
+            if matches!(kind, ArtifactKind::Audio | ArtifactKind::Video)
                 && request.has_explicit_line_range()
             {
                 return Err(failed(
@@ -112,7 +113,10 @@ pub async fn read(
                     bytes,
                     mime_type: mime_type.to_owned(),
                 })
-            } else if matches!(record.kind, ArtifactKind::Audio | ArtifactKind::Video) {
+            } else if matches!(
+                record.effective_kind(),
+                ArtifactKind::Audio | ArtifactKind::Video
+            ) {
                 Err(failed(
                     "Cross-session audio/video attachment read requires same-session reference",
                 ))

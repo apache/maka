@@ -28,9 +28,13 @@ use maka_agent_facts::{
 use maka_agent_state::artifacts::{ArtifactStore, SessionScope};
 use std::{collections::BTreeSet, io::Write};
 
-/// Raw byte cap for inline base64 ACP media blocks (~16 MiB base64 JSON-RPC frame).
-/// Larger media stays on disk and is delivered as a read-only local path reference.
-pub(super) const MAX_ACP_INLINE_MEDIA_BYTES: u64 = 12 * 1024 * 1024;
+/// Cumulative JSON-RPC payload budget for inline base64 ACP media blocks within
+/// Maka ACP's 8 MiB line-delimited frame limit (reserving 256 KiB for JSON-RPC envelope & text).
+pub(super) const MAX_ACP_INLINE_FRAME_BYTES: u64 = 8 * 1024 * 1024 - 256 * 1024;
+
+pub(super) fn inline_media_frame_cost(raw_bytes: u64) -> u64 {
+    raw_bytes.div_ceil(3).saturating_mul(4).saturating_add(512)
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

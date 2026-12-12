@@ -205,8 +205,13 @@ struct MaterializedFile {
     path: String,
 }
 
-/// Raw byte cap for inline base64 ACP media blocks (~16 MiB base64 JSON-RPC frame).
-const MAX_ACP_INLINE_MEDIA_BYTES: usize = 12 * 1024 * 1024;
+/// Cumulative JSON-RPC payload budget for inline base64 ACP media blocks within
+/// Maka ACP's 8 MiB line-delimited frame limit (reserving 256 KiB for envelope & text).
+const MAX_ACP_INLINE_FRAME_BYTES: usize = 8 * 1024 * 1024 - 256 * 1024;
+
+fn inline_media_frame_cost(raw_bytes: usize) -> usize {
+    raw_bytes.div_ceil(3).saturating_mul(4).saturating_add(512)
+}
 
 #[allow(clippy::too_many_arguments)]
 fn blocks(
@@ -221,6 +226,9 @@ fn blocks(
 ) -> Result<(Vec<Value>, Option<PathBuf>), Error> {
     let mut staging_dir: Option<PathBuf> = None;
     let result = (|| {
+        let initial_text_bytes: usize = text.iter().map(String::len).sum();
+        let mut remaining_frame_bytes =
+            MAX_ACP_INLINE_FRAME_BYTES.saturating_sub(initial_text_bytes);
         let mut blocks: Vec<_> = text
             .into_iter()
             .map(|text| json!({"type":"text","text":text}))
@@ -240,12 +248,15 @@ fn blocks(
             let is_audio = attachment.mime_type.starts_with("audio/");
             let is_embedded_media = attachment.mime_type.starts_with("video/")
                 || attachment.mime_type == "application/pdf";
-            let within_inline_budget = total_bytes <= MAX_ACP_INLINE_MEDIA_BYTES;
+            let frame_cost = inline_media_frame_cost(total_bytes);
+            let within_inline_budget = frame_cost <= remaining_frame_bytes;
             let is_small_text = (attachment.mime_type.starts_with("text/")
                 || attachment.mime_type == "application/json")
-                && total_bytes <= MAX_INLINE_EXTERNAL_TEXT_BYTES;
+                && total_bytes <= MAX_INLINE_EXTERNAL_TEXT_BYTES
+                && total_bytes <= remaining_frame_bytes;
 
             if is_native_image && image && within_inline_budget {
+                remaining_frame_bytes = remaining_frame_bytes.saturating_sub(frame_cost);
                 let bytes = read_all(resource.as_ref(), cancellation)?;
                 let uri = format!("maka-attachment:{index}");
                 let label = maka_agent_facts::i18n::history::acp_attachment_prefix(language);
@@ -257,6 +268,7 @@ fn blocks(
                     "uri":uri
                 }));
             } else if is_audio && within_inline_budget && (audio || embedded) {
+                remaining_frame_bytes = remaining_frame_bytes.saturating_sub(frame_cost);
                 let bytes = read_all(resource.as_ref(), cancellation)?;
                 let uri = format!("maka-attachment:{index}");
                 let label = maka_agent_facts::i18n::history::acp_attachment_prefix(language);
@@ -275,6 +287,7 @@ fn blocks(
                     }));
                 }
             } else if is_embedded_media && within_inline_budget && embedded {
+                remaining_frame_bytes = remaining_frame_bytes.saturating_sub(frame_cost);
                 let bytes = read_all(resource.as_ref(), cancellation)?;
                 let uri = format!("maka-attachment:{index}");
                 let label = maka_agent_facts::i18n::history::acp_attachment_prefix(language);

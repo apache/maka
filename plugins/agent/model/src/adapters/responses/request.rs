@@ -226,6 +226,29 @@ fn project(
     media_transport: MediaTransportCapabilities,
     staged: Option<&StagedFiles>,
 ) -> Result<Vec<Input>> {
+    project_at(
+        message,
+        message_index,
+        0,
+        language,
+        plaintext,
+        options,
+        media_transport,
+        staged,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_at(
+    message: &Message,
+    message_index: usize,
+    user_sub_index: usize,
+    language: Language,
+    plaintext: Option<PlaintextResponses>,
+    options: &Value,
+    media_transport: MediaTransportCapabilities,
+    staged: Option<&StagedFiles>,
+) -> Result<Vec<Input>> {
     let mut input = Vec::new();
     let namespace = namespace(plaintext);
     match message {
@@ -235,7 +258,7 @@ fn project(
             media_transport,
             staged,
             message_index,
-            0,
+            user_sub_index,
         )?)),
         Message::Assistant { content, .. } => {
             for part in content {
@@ -368,9 +391,10 @@ fn project(
                         }],
                         language,
                     ) {
-                        input.extend(project(
+                        input.extend(project_at(
                             &message,
                             message_index,
+                            sub_index,
                             language,
                             plaintext,
                             options,
@@ -517,12 +541,14 @@ pub fn wire_codec(
     options: &Value,
     media_transport: MediaTransportCapabilities,
 ) -> String {
-    json!({
+    let mut payload = json!({
         "responses": 1,
         "language": language,
         "plaintext": plaintext,
         "store": options[namespace(plaintext)]["store"] != false,
-        "mediaTransport": media_transport,
-    })
-    .to_string()
+    });
+    if media_transport != MediaTransportCapabilities::default() {
+        payload["mediaTransport"] = json!(media_transport);
+    }
+    payload.to_string()
 }

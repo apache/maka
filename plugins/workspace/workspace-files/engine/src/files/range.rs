@@ -190,7 +190,7 @@ fn read_range_and_mime<F: Read + Seek>(
         let Some(header) = read_exact_bounded(file, sniff_len, cancel)? else {
             return Ok(None);
         };
-        let mime_type = sniff_range_mime(&header).to_owned();
+        let mime_type = probe_range_mime(file, total_bytes, &header, cancel)?.to_owned();
         return Ok(Some((Vec::new(), mime_type)));
     }
     let to_read = (total_bytes - offset).min(limit as u64) as usize;
@@ -204,7 +204,7 @@ fn read_range_and_mime<F: Read + Seek>(
     let Some(header) = read_exact_bounded(file, sniff_len, cancel)? else {
         return Ok(None);
     };
-    let mime_type = sniff_range_mime(&header).to_owned();
+    let mime_type = probe_range_mime(file, total_bytes, &header, cancel)?.to_owned();
     let end = offset.saturating_add(to_read as u64);
     if end <= sniff_len as u64 {
         let start = offset as usize;
@@ -217,8 +217,16 @@ fn read_range_and_mime<F: Read + Seek>(
     Ok(Some((data, mime_type)))
 }
 
-fn sniff_range_mime(header: &[u8]) -> &'static str {
-    maka_agent_facts::attachment::sniff_mime(header).unwrap_or(DEFAULT_BINARY_MIME)
+fn probe_range_mime<F: Read + Seek>(
+    file: &mut F,
+    total_bytes: u64,
+    header: &[u8],
+    cancel: &AtomicBool,
+) -> io::Result<&'static str> {
+    if header.len() >= 12 && &header[4..8] == b"ftyp" {
+        return probe_head_mime(file, total_bytes, header, cancel);
+    }
+    Ok(maka_agent_facts::attachment::sniff_mime(header).unwrap_or(DEFAULT_BINARY_MIME))
 }
 
 fn probe_head_mime<F: Read + Seek>(

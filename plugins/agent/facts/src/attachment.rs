@@ -359,6 +359,109 @@ fn scan_isobmff_hdlr(buf: &[u8]) -> Option<(bool, bool)> {
     (has_video || has_audio).then_some((has_video, has_audio))
 }
 
+fn read_box_header<F>(
+    offset: u64,
+    parent_end: u64,
+    head: &[u8],
+    read_at: &mut F,
+) -> std::io::Result<Option<([u8; 4], u64, u64)>>
+where
+    F: FnMut(u64, usize) -> std::io::Result<Vec<u8>>,
+{
+    if offset + 8 > parent_end {
+        return Ok(None);
+    }
+    let hdr = if offset + 16 <= head.len() as u64 {
+        head[offset as usize..(offset as usize + 16).min(head.len())].to_vec()
+    } else {
+        read_at(offset, 16)?
+    };
+    if hdr.len() < 8 {
+        return Ok(None);
+    }
+    let raw_size = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+    let box_type: [u8; 4] = hdr[4..8].try_into().unwrap();
+    let (box_size, header_len) = match raw_size {
+        0 => (parent_end - offset, 8u64),
+        1 => {
+            if hdr.len() < 16 {
+                return Ok(None);
+            }
+            (u64::from_be_bytes(hdr[8..16].try_into().unwrap()), 16u64)
+        }
+        n if n < 8 => return Ok(None),
+        n => (n, 8u64),
+    };
+    if box_size < header_len || offset.saturating_add(box_size) > parent_end {
+        return Ok(None);
+    }
+    Ok(Some((box_type, box_size, header_len)))
+}
+
+fn probe_moov_tracks<F>(
+    moov_body_start: u64,
+    moov_end: u64,
+    head: &[u8],
+    read_at: &mut F,
+) -> std::io::Result<(bool, bool)>
+where
+    F: FnMut(u64, usize) -> std::io::Result<Vec<u8>>,
+{
+    let mut has_video = false;
+    let mut has_audio = false;
+    let mut off = moov_body_start;
+    for _ in 0..128 {
+        let Some((btype, bsize, hlen)) = read_box_header(off, moov_end, head, read_at)? else {
+            break;
+        };
+        let child_end = off + bsize;
+        if &btype == b"trak" {
+            let mut toff = off + hlen;
+            for _ in 0..64 {
+                let Some((ttype, tsize, thlen)) = read_box_header(toff, child_end, head, read_at)?
+                else {
+                    break;
+                };
+                let t_end = toff + tsize;
+                if &ttype == b"mdia" {
+                    let mut moff = toff + thlen;
+                    for _ in 0..64 {
+                        let Some((mtype, msize, mhlen)) =
+                            read_box_header(moff, t_end, head, read_at)?
+                        else {
+                            break;
+                        };
+                        if &mtype == b"hdlr" && msize >= mhlen + 12 {
+                            let payload_off = moff + mhlen;
+                            let hdlr = if payload_off + 12 <= head.len() as u64 {
+                                head[payload_off as usize..payload_off as usize + 12].to_vec()
+                            } else {
+                                read_at(payload_off, 12)?
+                            };
+                            if hdlr.len() >= 12 {
+                                match &hdlr[8..12] {
+                                    b"vide" => has_video = true,
+                                    b"soun" => has_audio = true,
+                                    _ => {}
+                                }
+                            }
+                            break;
+                        }
+                        moff += msize;
+                    }
+                    break;
+                }
+                toff += tsize;
+            }
+            if has_video {
+                break;
+            }
+        }
+        off = child_end;
+    }
+    Ok((has_video, has_audio))
+}
+
 fn probe_isobmff_tracks<F>(
     len: u64,
     head: &[u8],
@@ -367,68 +470,50 @@ fn probe_isobmff_tracks<F>(
 where
     F: FnMut(u64, usize) -> std::io::Result<Vec<u8>>,
 {
+    let video_mime = if head.len() >= 12 && &head[8..12] == b"qt  " {
+        "video/quicktime"
+    } else {
+        "video/mp4"
+    };
+    let mut offset = 0u64;
+    for _ in 0..64 {
+        let Some((box_type, box_size, header_len)) = read_box_header(offset, len, head, read_at)?
+        else {
+            break;
+        };
+        if &box_type == b"moov" {
+            let moov_end = offset + box_size;
+            let (mut has_video, mut has_audio) =
+                probe_moov_tracks(offset + header_len, moov_end, head, read_at)?;
+            if !has_video && !has_audio {
+                let moov_read = usize::try_from(box_size.min(512 * 1024)).unwrap_or(512 * 1024);
+                let moov = if offset + moov_read as u64 <= head.len() as u64 {
+                    head[offset as usize..offset as usize + moov_read].to_vec()
+                } else {
+                    read_at(offset, moov_read)?
+                };
+                if let Some((v, a)) = scan_isobmff_hdlr(&moov) {
+                    has_video = v;
+                    has_audio = a;
+                }
+            }
+            if has_video {
+                return Ok(Some(video_mime));
+            }
+            if has_audio {
+                return Ok(Some("audio/mp4"));
+            }
+            break;
+        }
+        offset += box_size;
+    }
     if let Some((has_video, has_audio)) = scan_isobmff_hdlr(head) {
         if has_video {
-            return Ok(Some(if &head[8..12] == b"qt  " {
-                "video/quicktime"
-            } else {
-                "video/mp4"
-            }));
+            return Ok(Some(video_mime));
         }
         if has_audio {
             return Ok(Some("audio/mp4"));
         }
-    }
-    let mut offset = 0u64;
-    for _ in 0..64 {
-        if offset + 8 > len {
-            break;
-        }
-        let hdr = if offset + 16 <= head.len() as u64 {
-            head[offset as usize..(offset as usize + 16).min(head.len())].to_vec()
-        } else {
-            read_at(offset, 16)?
-        };
-        if hdr.len() < 8 {
-            break;
-        }
-        let raw_size = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
-        let box_type = &hdr[4..8];
-        let (box_size, header_len) = match raw_size {
-            0 => (len - offset, 8u64),
-            1 => {
-                if hdr.len() < 16 {
-                    break;
-                }
-                (u64::from_be_bytes(hdr[8..16].try_into().unwrap()), 16u64)
-            }
-            n if n < 8 => break,
-            n => (n, 8u64),
-        };
-        if box_type == b"moov" {
-            let moov_read = usize::try_from(box_size.min(512 * 1024)).unwrap_or(512 * 1024);
-            let moov = read_at(offset, moov_read)?;
-            if let Some((has_video, has_audio)) = scan_isobmff_hdlr(&moov) {
-                if has_video {
-                    return Ok(Some(if &head[8..12] == b"qt  " {
-                        "video/quicktime"
-                    } else {
-                        "video/mp4"
-                    }));
-                }
-                if has_audio {
-                    return Ok(Some("audio/mp4"));
-                }
-            }
-            break;
-        }
-        if box_size < header_len {
-            break;
-        }
-        offset = match offset.checked_add(box_size) {
-            Some(next) if next > offset => next,
-            _ => break,
-        };
     }
     Ok(None)
 }
@@ -472,12 +557,51 @@ fn sniff_ebml(bytes: &[u8]) -> Option<&'static str> {
     })
 }
 
+fn parse_ebml_vint(bytes: &[u8]) -> Option<(usize, Option<usize>)> {
+    let first = *bytes.first()?;
+    if first == 0 {
+        return None;
+    }
+    let width = first.leading_zeros() as usize + 1;
+    if width > 8 || bytes.len() < width {
+        return None;
+    }
+    let mask = 0xFFu8.checked_shr(width as u32).unwrap_or(0);
+    let mut val = (first & mask) as u64;
+    let mut all_ones = (first & mask) == mask;
+    for &b in &bytes[1..width] {
+        val = (val << 8) | u64::from(b);
+        all_ones &= b == 0xFF;
+    }
+    let size = if all_ones {
+        None
+    } else {
+        usize::try_from(val).ok()
+    };
+    Some((width, size))
+}
+
 fn scan_ebml_track_types(buf: &[u8]) -> (bool, bool) {
-    // EBML Tracks element ID: 0x16 0x54 0xAE 0x6B; TrackType element ID: 0x83, 1-byte VINT 0x81, value 1=video / 2=audio.
+    // EBML Tracks element ID: 0x16 0x54 0xAE 0x6B; Cluster ID: 0x1F 0x43 0xB6 0x75;
+    // TrackType element ID: 0x83, 1-byte VINT 0x81, value 1=video / 2=audio.
     let Some(pos) = buf.windows(4).position(|w| w == [0x16, 0x54, 0xAE, 0x6B]) else {
         return (false, false);
     };
-    let tracks = &buf[pos + 4..];
+    let after_id = &buf[pos + 4..];
+    let mut tracks = match parse_ebml_vint(after_id) {
+        Some((vint_len, Some(size))) => {
+            let end = vint_len.saturating_add(size).min(after_id.len());
+            &after_id[vint_len..end]
+        }
+        Some((vint_len, None)) => &after_id[vint_len..],
+        None => after_id,
+    };
+    if let Some(cluster_pos) = tracks
+        .windows(4)
+        .position(|w| w == [0x1F, 0x43, 0xB6, 0x75])
+    {
+        tracks = &tracks[..cluster_pos];
+    }
     let mut has_video = false;
     let mut has_audio = false;
     for w in tracks.windows(3) {
@@ -795,17 +919,83 @@ mod tests {
         mp4_video.extend(box_atom(b"moov", &box_atom(b"hdlr", &hdlr_vide)));
         assert_eq!(sniff_mime(&mp4_video), Some("video/mp4"));
 
-        // EBML WebM audio-only vs video
+        // EBML WebM audio-only (even if Cluster payload contains 0x83 0x81 0x01) vs video
         let webm_audio = [
             0x1A, 0x45, 0xDF, 0xA3, 0x42, 0x82, 0x84, b'w', b'e', b'b', b'm', 0x16, 0x54, 0xAE,
-            0x6B, 0x83, 0x81, 0x02,
+            0x6B, 0x83, 0x83, 0x81, 0x02, 0x1F, 0x43, 0xB6, 0x75, 0x83, 0x83, 0x81, 0x01,
         ];
         assert_eq!(sniff_mime(&webm_audio), Some("audio/webm"));
         let webm_video = [
             0x1A, 0x45, 0xDF, 0xA3, 0x42, 0x82, 0x84, b'w', b'e', b'b', b'm', 0x16, 0x54, 0xAE,
-            0x6B, 0x83, 0x81, 0x01, 0x83, 0x81, 0x02,
+            0x6B, 0x86, 0x83, 0x81, 0x01, 0x83, 0x81, 0x02,
         ];
         assert_eq!(sniff_mime(&webm_video), Some("video/webm"));
+    }
+
+    #[test]
+    fn probe_media_mime_detects_video_track_after_large_audio_track() {
+        let mut hdlr_soun = vec![0u8; 8];
+        hdlr_soun.extend_from_slice(b"soun");
+        let mut hdlr_vide = vec![0u8; 8];
+        hdlr_vide.extend_from_slice(b"vide");
+        let mut audio_mdia = box_atom(b"hdlr", &hdlr_soun);
+        audio_mdia.extend(box_atom(b"minf", &vec![0u8; 80 * 1024]));
+        let audio_trak = box_atom(b"trak", &box_atom(b"mdia", &audio_mdia));
+        let video_trak = box_atom(b"trak", &box_atom(b"mdia", &box_atom(b"hdlr", &hdlr_vide)));
+        let mut moov_body = audio_trak;
+        moov_body.extend(video_trak);
+        let mut file = box_atom(b"ftyp", b"mp42    ");
+        file.extend(box_atom(b"moov", &moov_body));
+        let probed = probe_media_mime(file.len() as u64, |off, len| {
+            let start = off as usize;
+            let end = (start + len).min(file.len());
+            Ok(file[start..end].to_vec())
+        })
+        .unwrap();
+        assert_eq!(probed, Some("video/mp4"));
+    }
+
+    #[test]
+    fn artifact_effective_kind_and_legacy_immutable_pair_validation() {
+        use crate::artifact::{Artifact, ArtifactKind, ArtifactSource};
+        let legacy_audio_art = Artifact {
+            id: "a1".into(),
+            session_id: "s1".into(),
+            turn_id: "t1".into(),
+            created_at: 1,
+            name: "clip.ts".into(),
+            kind: ArtifactKind::File,
+            size_bytes: 128,
+            mime_type: Some("video/mp2t".into()),
+            source: ArtifactSource::UserUpload,
+            summary: None,
+        };
+        assert_eq!(legacy_audio_art.effective_kind(), ArtifactKind::Video);
+        let legacy_code_ref = AttachmentRef {
+            kind: AttachmentKind::Code,
+            name: "clip.ts".into(),
+            mime_type: "video/mp2t".into(),
+            bytes: 128,
+            storage_ref: StorageRef::SessionFile {
+                session_id: "s1".into(),
+                relative_path: "a1".into(),
+            },
+        };
+        assert!(
+            legacy_audio_art
+                .validate_attachment(&legacy_code_ref)
+                .is_ok()
+        );
+        // Mismatched new Audio/Video ref against legacy File artifact must still fail.
+        let forged_video_ref = AttachmentRef {
+            kind: AttachmentKind::Video,
+            ..legacy_code_ref.clone()
+        };
+        assert!(
+            legacy_audio_art
+                .validate_attachment(&forged_video_ref)
+                .is_err()
+        );
     }
 
     #[test]

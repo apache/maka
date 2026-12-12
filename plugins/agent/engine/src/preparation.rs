@@ -976,9 +976,21 @@ async fn stage_media_source(
 pub fn route_identity(provider: &maka_model::ProviderConfig) -> Result<String, RunError> {
     // Credential refresh and lossless HTTP content coding must not change replay
     // identity; the caller reauthorizes and encodes transport separately.
-    digest(
-        &serde_json::json!({"adapter":provider.adapter,"kind":provider.kind,"model":provider.model,"baseUrl":provider.base_url,"headers":provider.headers,"imageInput":provider.image_input,"bodyOverlay":provider.body_overlay}),
-    )
+    let mut payload = serde_json::json!({
+        "adapter": provider.adapter,
+        "kind": provider.kind,
+        "model": provider.model,
+        "baseUrl": provider.base_url,
+        "headers": provider.headers,
+        "imageInput": provider.image_input,
+        "bodyOverlay": provider.body_overlay,
+    });
+    if provider.media_transport
+        != maka_agent_facts::configuration::MediaTransportCapabilities::default()
+    {
+        payload["mediaTransport"] = serde_json::json!(provider.media_transport);
+    }
+    digest(&payload)
 }
 
 mod cell_notification;

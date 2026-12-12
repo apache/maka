@@ -44,7 +44,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 /// Raw audio byte threshold above which OpenAI Files API routes stage audio via file_id
@@ -64,7 +64,7 @@ pub(super) struct CacheKey {
 }
 
 enum CacheEntry {
-    Uploading(Arc<Notify>),
+    Uploading(Arc<watch::Sender<bool>>),
     Ready(String),
 }
 
@@ -87,7 +87,7 @@ impl FileStageCache {
 struct InflightGuard<'a> {
     cache: &'a FileStageCache,
     key: CacheKey,
-    notify: Arc<Notify>,
+    done: Arc<watch::Sender<bool>>,
     committed: bool,
 }
 
@@ -95,12 +95,12 @@ impl Drop for InflightGuard<'_> {
     fn drop(&mut self) {
         if !self.committed {
             let mut entries = self.cache.entries.lock().unwrap();
-            if matches!(entries.get(&self.key), Some(CacheEntry::Uploading(n)) if Arc::ptr_eq(n, &self.notify))
+            if matches!(entries.get(&self.key), Some(CacheEntry::Uploading(tx)) if Arc::ptr_eq(tx, &self.done))
             {
                 entries.remove(&self.key);
             }
         }
-        self.notify.notify_waiters();
+        let _ = self.done.send(true);
     }
 }
 
@@ -535,37 +535,33 @@ async fn upload_or_reuse(
         if cancellation.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
-        let waiter = {
+        let slot = {
             let mut entries = cache.entries.lock().unwrap();
             match entries.get(&key) {
                 Some(CacheEntry::Ready(id)) => return Ok((id.clone(), key, true)),
-                Some(CacheEntry::Uploading(notify)) => Some(notify.clone()),
+                Some(CacheEntry::Uploading(tx)) => Err(tx.subscribe()),
                 None => {
-                    let notify = Arc::new(Notify::new());
-                    entries.insert(key.clone(), CacheEntry::Uploading(notify.clone()));
-                    None
+                    let (tx, _rx) = watch::channel(false);
+                    let tx = Arc::new(tx);
+                    entries.insert(key.clone(), CacheEntry::Uploading(tx.clone()));
+                    Ok(tx)
                 }
             }
         };
-        if let Some(notify) = waiter {
-            tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => return Err(ModelError::Cancelled),
-                _ = notify.notified() => continue,
-            }
-        }
-        let notify = {
-            let entries = cache.entries.lock().unwrap();
-            match entries.get(&key) {
-                Some(CacheEntry::Uploading(n)) => n.clone(),
-                Some(CacheEntry::Ready(id)) => return Ok((id.clone(), key, true)),
-                None => continue,
+        let done = match slot {
+            Ok(tx) => tx,
+            Err(mut rx) => {
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(ModelError::Cancelled),
+                    _ = rx.wait_for(|finished| *finished) => continue,
+                }
             }
         };
         let mut guard = InflightGuard {
             cache,
             key: key.clone(),
-            notify,
+            done,
             committed: false,
         };
         let file_id = upload_file(
@@ -590,6 +586,7 @@ async fn upload_or_reuse(
 
 pub(super) async fn stage_request(
     request: &ModelRequest,
+    skip: usize,
     cache: &FileStageCache,
     network: &dyn Transport,
     idle_timeout: Duration,
@@ -611,8 +608,8 @@ pub(super) async fn stage_request(
     let mut any_reused_from_cache = false;
 
     if let Some(recipes) = request.prompt.recipes() {
-        let mut messages = recipes.open(0);
-        let mut msg_idx = 0usize;
+        let mut messages = recipes.open(skip);
+        let mut msg_idx = skip;
         while let Some(message) = messages
             .next()
             .await
@@ -704,7 +701,7 @@ pub(super) async fn stage_request(
             msg_idx += 1;
         }
     } else if let Some(messages) = request.prompt.memory_messages() {
-        for (msg_idx, message) in messages.iter().enumerate() {
+        for (msg_idx, message) in messages.iter().enumerate().skip(skip) {
             match message {
                 Message::User { content, .. } => {
                     let mut media_ord = 0usize;

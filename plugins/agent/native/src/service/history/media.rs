@@ -45,7 +45,7 @@ fn supported_media(artifact: &Artifact) -> bool {
     if supported_image(artifact) {
         return true;
     }
-    match (artifact.kind, artifact.mime_type.as_deref()) {
+    match (artifact.effective_kind(), artifact.mime_type.as_deref()) {
         (ArtifactKind::Audio, Some(mime)) => mime.starts_with("audio/"),
         (ArtifactKind::Video, Some(mime)) => mime.starts_with("video/"),
         _ => false,

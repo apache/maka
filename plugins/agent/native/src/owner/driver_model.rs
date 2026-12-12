@@ -2662,17 +2662,17 @@ impl DriverModel {
             let source = self.request_source(&frozen)?;
             async move { source.capture().await }
         });
-        let model = original
+        let mut model = original
             .await
             .map_err(|error| RunError::Internal(error.to_string()))??;
+        let provenance: Value = self.decode(view.run, &request.provenance).await?;
+        validate_model_input_policy(&provenance, &mut model)?;
         let binding = self.executor.binding(&model.provider)?;
         if !same_adapter(binding.source(), &frozen.adapter)
             || preparation::route_identity(&model.provider)? != frozen.route_identity
         {
             return Err(unsupported("frozen-tool-model-route-changed"));
         }
-        let provenance: Value = self.decode(view.run, &request.provenance).await?;
-        validate_model_input_policy(&provenance, &model)?;
         let surface: CompositionSurface =
             self.decode(view.run, &request.composition.surface).await?;
         let recovery: FrozenRecovery = self
@@ -4672,11 +4672,11 @@ impl DriverModel {
                 if cancellation.is_cancelled() {
                     return Err(RunError::Cancelled);
                 }
-                let prepared = match live_model {
+                let mut prepared = match live_model {
                     Some(prepared) => prepared,
                     None => source.capture().await?,
                 };
-                validate_model_input_policy(&provenance, &prepared)?;
+                validate_model_input_policy(&provenance, &mut prepared)?;
                 let binding = executor.binding(&prepared.provider)?;
                 if !same_adapter(binding.source(), &frozen.adapter) {
                     return Err(unsupported("model-adapter-changed"));
@@ -5570,18 +5570,33 @@ async fn flush_assistant(
 
 fn validate_model_input_policy(
     provenance: &Value,
-    model: &maka_agent_engine::PreparedModel,
+    model: &mut maka_agent_engine::PreparedModel,
 ) -> Result<(), RunError> {
     let original = provenance
         .get("modelInputPolicy")
         .ok_or_else(|| unsupported("original-model-input-policy"))?;
+    if original.get("modalities").is_some() {
+        if original
+            != &json!({"modalities": model.input_modalities(), "imageInput": model.provider.image_input})
+        {
+            return Err(super::driver::source_authority_changed(
+                "original model input policy changed",
+            ));
+        }
+        return Ok(());
+    }
+    // Pre-audio/video frozen requests recorded {"vision": bool, "imageInput": ...}; preserve their
+    // exact original authority without granting audio/video modalities or Files API transport.
     if original
-        != &json!({"modalities": model.input_modalities(), "imageInput": model.provider.image_input})
+        != &json!({"vision": model.input_modalities().image, "imageInput": model.provider.image_input})
     {
         return Err(super::driver::source_authority_changed(
             "original model input policy changed",
         ));
     }
+    model.provider.input_modalities.audio = false;
+    model.provider.input_modalities.video = false;
+    model.provider.media_transport = Default::default();
     Ok(())
 }
 

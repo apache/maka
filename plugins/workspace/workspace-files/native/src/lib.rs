@@ -432,6 +432,7 @@ async fn execute(
                     attachment_id,
                 } => {
                     access.authorize_session_read(&session_id, context).await?;
+                    let allow_direct_ref = session_id == tool_context.execution.session_id;
                     let writer = root
                         .data_writer_for_work(custody.as_ref(), &tool_context.execution.session_id)
                         .map_err(failed)?;
@@ -441,6 +442,7 @@ async fn execute(
                         session_id,
                         attachment_id,
                         request,
+                        allow_direct_ref,
                         cancellation,
                     )
                     .await;
@@ -683,8 +685,8 @@ async fn execute(
             }
             maka_fs_tools::MediaReadOutput::Media((meta, prepared)) => {
                 let session_id = tool_context.execution.session_id.clone();
-                let logical_id = format!("read-media-{}", tool_context.operation_id);
-                let id = maka_agent_facts::artifact::upload_artifact_id(&session_id, &logical_id);
+                let operation = format!("read-media-{}", tool_context.operation_id);
+                let id = maka_agent_facts::artifact::upload_artifact_id(&session_id, &operation);
                 let created_at = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64)
@@ -698,10 +700,19 @@ async fn execute(
                     kind: maka_agent_facts::artifact::ArtifactKind::from_mime(&meta.mime_type),
                     size_bytes: prepared.logical_bytes(),
                     mime_type: Some(meta.mime_type.clone()),
-                    source: maka_agent_facts::artifact::ArtifactSource::ToolResult,
+                    source: maka_agent_facts::artifact::ArtifactSource::SessionEffect,
                     summary: None,
                 };
                 artifact.validate().map_err(failed)?;
+                let provenance = maka_agent_state::ContentBlob::json(&serde_json::json!({
+                    "kind": "workspace_read_media",
+                    "execution": tool_context.execution,
+                    "call": tool_context.call,
+                    "operationId": tool_context.operation_id,
+                    "name": meta.name,
+                    "mimeType": meta.mime_type,
+                }))
+                .map_err(failed)?;
                 let scope = maka_agent_state::artifacts::SessionScope {
                     owner: access.run_owner().clone(),
                     session: session_id.clone(),
@@ -710,14 +721,10 @@ async fn execute(
                     root.data_writer_for_work(custody.as_ref(), &session_id)
                         .map_err(failed)?,
                 );
-                let upload = maka_agent_state::artifacts::Upload::from_prepared_stream(
-                    scope,
-                    logical_id.clone(),
-                    logical_id,
-                    artifact,
-                    prepared,
+                let write = maka_agent_state::artifacts::SessionArtifactWrite::from_prepared_stream(
+                    scope, operation, artifact, prepared, provenance,
                 );
-                let published = artifacts.upload(upload).await.map_err(failed)?;
+                let published = artifacts.register(write).await.map_err(failed)?;
                 Ok(Output::MediaRef {
                     mime_type: meta.mime_type,
                     reference: maka_agent_facts::attachment::StorageRef::SessionFile {

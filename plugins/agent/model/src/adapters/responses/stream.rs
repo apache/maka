@@ -160,6 +160,7 @@ async fn run(
     };
     let mut staged = super::files::stage_request(
         &request,
+        skip,
         &transport.files,
         network.as_ref(),
         idle_timeout,
@@ -190,6 +191,11 @@ async fn run(
     }
     let request_compression = request.provider.request_compression;
     let retry_request = staged.any_reused_from_cache.then_some(request);
+    let frozen_for_retry = retry_request
+        .as_ref()
+        .and_then(|_| source.as_ref().map(|s| s.frozen.clone()));
+    let mut source = source;
+    let mut retried_missing_file = false;
     if let Some(lane) = lane {
         let exchange = Exchange::new(
             lane,
@@ -212,38 +218,81 @@ async fn run(
         })? {
             Some(full) => body = full,
             None => {
-                if let Some(source) = &source {
-                    source.cleanup.close().await.map_err(|error| {
+                if let Some(active_source) = source.take() {
+                    active_source.cleanup.close().await.map_err(|error| {
                         tracing::error!(stage = "responses_websocket_source_close", %error, "cleanup unconfirmed");
                         ModelError::CleanupUnconfirmed
                     })?;
                 }
-                while let Some(frame) = wait(idle_timeout, &decoder, &cancellation, exchange.next())
-                    .await?
-                    .map_err(|error| match error {
-                        super::Error::Interrupted(message) => {
-                            interruption(&decoder, ProviderFailureReason::StreamTruncated, message)
-                        }
-                        error => failure(error, quota_scope),
-                    })?
-                {
-                    sender.progress();
-                    let value = serde_json::from_str(&frame).map_err(|_| {
-                        ModelError::Adapter("invalid Responses WebSocket JSON".into())
-                    })?;
-                    emit(&mut decoder, value, quota_scope, &sender, &cancellation).await?;
+                let ws_result: Result<(), ModelError> = async {
+                    while let Some(frame) =
+                        wait(idle_timeout, &decoder, &cancellation, exchange.next())
+                            .await?
+                            .map_err(|error| match error {
+                                super::Error::Interrupted(message) => interruption(
+                                    &decoder,
+                                    ProviderFailureReason::StreamTruncated,
+                                    message,
+                                ),
+                                error => failure(error, quota_scope),
+                            })?
+                    {
+                        sender.progress();
+                        let value = serde_json::from_str(&frame).map_err(|_| {
+                            ModelError::Adapter("invalid Responses WebSocket JSON".into())
+                        })?;
+                        emit(&mut decoder, value, quota_scope, &sender, &cancellation).await?;
+                    }
+                    decoder.end().map_err(|error| failure(error, quota_scope))
                 }
-                return decoder.end().map_err(|error| failure(error, quota_scope));
+                .await;
+                match ws_result {
+                    Ok(()) => return Ok(()),
+                    Err(err)
+                        if !decoder.observed_output
+                            && staged.any_reused_from_cache
+                            && super::files::is_missing_file_error(&err) =>
+                    {
+                        transport.files.evict(&staged.used_cache_keys);
+                        let Some(retry_req) = retry_request.as_ref() else {
+                            return Err(err);
+                        };
+                        retried_missing_file = true;
+                        let mut reopened_request = retry_req.clone();
+                        if let Some(frozen) = frozen_for_retry.as_ref() {
+                            let reopened = frozen.open(cancellation.clone()).await?;
+                            reopened_request.prompt = reopened.prompt;
+                            source = Some(maka_agent_ports::model::RequestSource {
+                                frozen: frozen.clone(),
+                                cleanup: reopened.cleanup,
+                            });
+                        }
+                        staged = super::files::stage_request(
+                            &reopened_request,
+                            skip,
+                            &transport.files,
+                            network.as_ref(),
+                            idle_timeout,
+                            &cancellation,
+                        )
+                        .await?;
+                        body = super::body::RequestBody::new(
+                            &reopened_request,
+                            plaintext,
+                            skip,
+                            staged.clone(),
+                        )
+                        .map_err(|error| failure(error, quota_scope))?;
+                        decoder = Decoder::new(plaintext, &reopened_request.tools)
+                            .operation(reopened_request.operation);
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         }
     }
     let mut headers = headers;
     super::super::compress::apply_header(&mut headers, request_compression)?;
-    let frozen_for_retry = retry_request
-        .as_ref()
-        .and_then(|_| source.as_ref().map(|s| s.frozen.clone()));
-    let mut source = source;
-    let mut retried_missing_file = false;
     loop {
         let response = request_http(
             network.as_ref(),
@@ -296,24 +345,33 @@ async fn run(
                 };
                 retried_missing_file = true;
                 transport.files.evict(&staged.used_cache_keys);
+                let mut reopened_request = retry_req.clone();
+                if let Some(frozen) = frozen_for_retry.as_ref() {
+                    let reopened = frozen.open(cancellation.clone()).await?;
+                    reopened_request.prompt = reopened.prompt;
+                    source = Some(maka_agent_ports::model::RequestSource {
+                        frozen: frozen.clone(),
+                        cleanup: reopened.cleanup,
+                    });
+                }
                 staged = super::files::stage_request(
-                    retry_req,
+                    &reopened_request,
+                    skip,
                     &transport.files,
                     network.as_ref(),
                     idle_timeout,
                     &cancellation,
                 )
                 .await?;
-                body = super::body::RequestBody::new(retry_req, plaintext, skip, staged.clone())
-                    .map_err(|error| failure(error, quota_scope))?;
-                decoder = Decoder::new(plaintext, &retry_req.tools).operation(retry_req.operation);
-                if let Some(frozen) = frozen_for_retry.as_ref() {
-                    let reopened = frozen.open(cancellation.clone()).await?;
-                    source = Some(maka_agent_ports::model::RequestSource {
-                        frozen: frozen.clone(),
-                        cleanup: reopened.cleanup,
-                    });
-                }
+                body = super::body::RequestBody::new(
+                    &reopened_request,
+                    plaintext,
+                    skip,
+                    staged.clone(),
+                )
+                .map_err(|error| failure(error, quota_scope))?;
+                decoder = Decoder::new(plaintext, &reopened_request.tools)
+                    .operation(reopened_request.operation);
             }
             other => return other,
         }

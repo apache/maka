@@ -18,7 +18,7 @@
  */
 use super::*;
 use crate::ContentBlob;
-use maka_agent_facts::artifact::{ArtifactSource, content_digest, upload_artifact_id};
+use maka_agent_facts::artifact::{ArtifactSource, upload_artifact_id};
 use maka_event_log::writeback::{Notification, Prepared, Statement};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -264,12 +264,10 @@ impl Statement for Write {
                 })
             }
             Self::Produced(write) => {
+                let (digest, bytes) = write.payload.digest_and_len();
                 let record = PublishedArtifact {
                     artifact: write.artifact,
-                    payload: ContentRef {
-                        digest: content_digest(&write.bytes),
-                        bytes: write.bytes.len() as u64,
-                    },
+                    payload: ContentRef { digest, bytes },
                 };
                 let registration = Registration {
                     schema_version: SCHEMA_VERSION,
@@ -286,7 +284,7 @@ impl Statement for Write {
                     scope: write.scope,
                     registration,
                     body,
-                    payload: UploadPayload::Memory(write.bytes),
+                    payload: write.payload,
                     provenance: Some(write.provenance),
                 })
             }
