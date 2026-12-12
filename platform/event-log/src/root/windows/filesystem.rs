@@ -22,7 +22,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io,
     os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
+        fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle},
     },
     path::Path,
@@ -30,9 +30,9 @@ use std::{
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    GetFileInformationByHandle, MOVEFILE_WRITE_THROUGH, MoveFileExW, READ_CONTROL, WRITE_DAC,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, READ_CONTROL, WRITE_DAC,
 };
 
 /// Exclusive creation with an explicit account owner, including under elevated
@@ -88,25 +88,46 @@ pub fn file_identity(file: &File) -> io::Result<FileIdentity> {
     })
 }
 
-fn reject_reparse(file: &File) -> io::Result<()> {
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+fn reject_reparse(file: &File) -> io::Result<maka_sandbox::windows::ReparsePointKind> {
+    let kind = maka_sandbox::windows::inspect_reparse_point(file)?;
+    if matches!(kind, maka_sandbox::windows::ReparsePointKind::Disallowed(_)) {
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "reparse points are not authority objects",
         ))
     } else {
-        Ok(())
+        Ok(kind)
     }
 }
 
-/// Opens the named entry itself, including directories, refusing reparse points.
+/// Opens the named entry itself, including directories, refusing non-transparent reparse points.
 pub fn open_nofollow(path: &Path, write: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(write)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
-    reject_reparse(&file)?;
+    let kind = reject_reparse(&file)?;
+    if matches!(
+        kind,
+        maka_sandbox::windows::ReparsePointKind::Transparent(_)
+    ) && !file.metadata()?.is_dir()
+    {
+        // Reopen regular files without FILE_FLAG_OPEN_REPARSE_POINT so transparent
+        // storage/sync filters (WOF/Cloud/Dedup/ProjFS) attach for data I/O.
+        let reopened = OpenOptions::new()
+            .read(true)
+            .write(write)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        if file_identity(&reopened)? != file_identity(&file)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "authority object changed while reopening transparent reparse point",
+            ));
+        }
+        return Ok(reopened);
+    }
     Ok(file)
 }
 

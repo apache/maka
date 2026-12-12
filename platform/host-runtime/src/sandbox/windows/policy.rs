@@ -28,7 +28,7 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
 };
 
 // Native targets include deny descendants, not just caller-supplied rules.
@@ -130,8 +130,11 @@ impl Plan {
                         Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                         Err(error) => return Err(error),
                     };
-                    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                        continue;
+                    match is_disallowed_reparse_entry(&path, &metadata) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(error),
                     }
                     if !publicly_readable(&path)? {
                         continue;
@@ -174,7 +177,7 @@ impl Plan {
                     continue;
                 }
                 let metadata = entry.metadata()?;
-                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                if is_disallowed_reparse_entry(&path, &metadata)? {
                     return Err(unsupported(
                         "Windows denied subtree contains a reparse point",
                     ));
@@ -282,6 +285,17 @@ impl Plan {
             disable_read_group,
         })
     }
+}
+fn is_disallowed_reparse_entry(path: &Path, metadata: &std::fs::Metadata) -> io::Result<bool> {
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(false);
+    }
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    maka_sandbox::windows::is_disallowed_reparse_point(&file)
 }
 fn publicly_readable(path: &Path) -> io::Result<bool> {
     let file = match OpenOptions::new()

@@ -29,7 +29,6 @@ use std::{
     mem::{offset_of, size_of, size_of_val},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
-        fs::MetadataExt,
         io::{AsRawHandle, FromRawHandle},
     },
     path::Path,
@@ -119,13 +118,54 @@ fn open_at(
     })?;
     // SAFETY: successful NtCreateFile transferred ownership of one file handle.
     let file = unsafe { File::from_raw_handle(handle) };
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::new(
+    match maka_sandbox::windows::inspect_reparse_point(&file)? {
+        maka_sandbox::windows::ReparsePointKind::None => Ok(file),
+        maka_sandbox::windows::ReparsePointKind::Disallowed(_) => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "reparse point in task resource",
-        ));
+        )),
+        maka_sandbox::windows::ReparsePointKind::Transparent(_) => {
+            if file.metadata()?.is_dir() {
+                return Ok(file);
+            }
+            // Reopen regular files without FILE_OPEN_REPARSE_POINT so transparent
+            // storage/sync filters (WOF/Cloud/Dedup/ProjFS) attach for data I/O,
+            // while holding `file` open and verifying identical file identity.
+            let mut reopened_handle = ptr::null_mut();
+            let reopen_attributes = OBJECT_ATTRIBUTES {
+                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: parent.as_raw_handle(),
+                ObjectName: &name,
+                Attributes: OBJ_CASE_INSENSITIVE,
+                ..Default::default()
+            };
+            // SAFETY: parent, name and out parameters live through synchronous open.
+            status(unsafe {
+                nt::NtCreateFile(
+                    &mut reopened_handle,
+                    access | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    &reopen_attributes,
+                    &mut IO_STATUS_BLOCK::default(),
+                    ptr::null(),
+                    FILE_ATTRIBUTE_NORMAL,
+                    share,
+                    nt::FILE_OPEN,
+                    (options & !nt::FILE_OPEN_REPARSE_POINT) | nt::FILE_SYNCHRONOUS_IO_NONALERT,
+                    ptr::null(),
+                    0,
+                )
+            })?;
+            // SAFETY: successful NtCreateFile transferred ownership of one file handle.
+            let reopened = unsafe { File::from_raw_handle(reopened_handle) };
+            if identity(&reopened)? != identity(&file)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "task resource changed while reopening transparent reparse point",
+                ));
+            }
+            Ok(reopened)
+        }
     }
-    Ok(file)
 }
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 

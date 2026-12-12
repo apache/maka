@@ -93,3 +93,150 @@ pub fn file_identity(
     }
     Ok(identity)
 }
+
+const IO_REPARSE_TAG_DEDUP: u32 = 0x8000_0013;
+const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
+const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0x0000_F000;
+const IO_REPARSE_TAG_PROJFS: u32 = 0x9000_001C;
+
+/// Classification of a Windows handle's reparse-point state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReparsePointKind {
+    /// Ordinary object without `FILE_ATTRIBUTE_REPARSE_POINT`.
+    None,
+    /// Transparent Microsoft storage/sync filter (`CLOUD*`, `WOF`, `DEDUP`,
+    /// `PROJFS`) that does not redirect path resolution to another target.
+    Transparent(u32),
+    /// Any other reparse point (symlinks, junctions, mount points,
+    /// `AppExecLink`, DFS, WSL special files, or unknown tags).
+    Disallowed(u32),
+}
+
+/// Fail-closed allowlist for Microsoft non-surrogate filesystem storage/sync
+/// filters that do not redirect namespace resolution.
+pub fn is_transparent_reparse_tag(tag: u32) -> bool {
+    matches!(
+        tag,
+        IO_REPARSE_TAG_WOF | IO_REPARSE_TAG_DEDUP | IO_REPARSE_TAG_PROJFS
+    ) || (tag & !IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD
+}
+
+/// Inspects a held Windows `File` handle (carrying `FILE_READ_ATTRIBUTES`) to
+/// distinguish transparent storage/sync filters from disallowed reparse points.
+pub fn inspect_reparse_point(file: &std::fs::File) -> io::Result<ReparsePointKind> {
+    use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo,
+        GetFileInformationByHandleEx,
+    };
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(ReparsePointKind::None);
+    }
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: the held handle remains live and the output matches FileAttributeTagInfo.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(ReparsePointKind::None);
+    }
+    if is_transparent_reparse_tag(info.ReparseTag) {
+        Ok(ReparsePointKind::Transparent(info.ReparseTag))
+    } else {
+        Ok(ReparsePointKind::Disallowed(info.ReparseTag))
+    }
+}
+
+/// Returns `true` when `file` is a reparse point outside the transparent
+/// storage/sync filter allowlist.
+pub fn is_disallowed_reparse_point(file: &std::fs::File) -> io::Result<bool> {
+    Ok(matches!(
+        inspect_reparse_point(file)?,
+        ReparsePointKind::Disallowed(_)
+    ))
+}
+
+#[cfg(test)]
+mod reparse_tests {
+    use super::*;
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    #[test]
+    fn transparent_reparse_tag_allowlist_is_fail_closed() {
+        assert!(is_transparent_reparse_tag(IO_REPARSE_TAG_WOF));
+        assert!(is_transparent_reparse_tag(IO_REPARSE_TAG_DEDUP));
+        assert!(is_transparent_reparse_tag(IO_REPARSE_TAG_PROJFS));
+        for nibble in 0u32..=0xF {
+            assert!(is_transparent_reparse_tag(
+                IO_REPARSE_TAG_CLOUD | (nibble << 12)
+            ));
+        }
+
+        // Name surrogates (symlinks, junctions, WSL symlinks) must be rejected.
+        assert!(!is_transparent_reparse_tag(0xA000_0003)); // IO_REPARSE_TAG_MOUNT_POINT
+        assert!(!is_transparent_reparse_tag(0xA000_000C)); // IO_REPARSE_TAG_SYMLINK
+        assert!(!is_transparent_reparse_tag(0xA000_001D)); // IO_REPARSE_TAG_LX_SYMLINK
+
+        // Non-surrogate redirectors, special files, and unknown/third-party tags must be rejected.
+        assert!(!is_transparent_reparse_tag(0x8000_001B)); // IO_REPARSE_TAG_APPEXECLINK
+        assert!(!is_transparent_reparse_tag(0x8000_000A)); // IO_REPARSE_TAG_DFS
+        assert!(!is_transparent_reparse_tag(0x8000_0012)); // IO_REPARSE_TAG_DFSR
+        assert!(!is_transparent_reparse_tag(0x8000_0023)); // IO_REPARSE_TAG_AF_UNIX
+        assert!(!is_transparent_reparse_tag(0x8000_0024)); // IO_REPARSE_TAG_LX_FIFO
+        assert!(!is_transparent_reparse_tag(0x8000_0018)); // IO_REPARSE_TAG_WCI
+        assert!(!is_transparent_reparse_tag(0x0000_0000));
+        assert!(!is_transparent_reparse_tag(0x0000_0042)); // non-Microsoft tag
+    }
+
+    #[test]
+    fn inspect_reparse_point_distinguishes_ordinary_directories_and_junctions() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let junction = dir.path().join("link");
+        std::fs::create_dir(&target).unwrap();
+
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let open_pin = |path: &std::path::Path| {
+            OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+                .unwrap()
+        };
+
+        let ordinary = open_pin(&target);
+        assert_eq!(
+            inspect_reparse_point(&ordinary).unwrap(),
+            ReparsePointKind::None
+        );
+        assert!(!is_disallowed_reparse_point(&ordinary).unwrap());
+
+        let link = open_pin(&junction);
+        assert_eq!(
+            inspect_reparse_point(&link).unwrap(),
+            ReparsePointKind::Disallowed(0xA000_0003)
+        );
+        assert!(is_disallowed_reparse_point(&link).unwrap());
+    }
+}

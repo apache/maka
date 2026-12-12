@@ -202,15 +202,14 @@ fn open(path: &Path, create: bool) -> io::Result<Option<File>> {
 fn append(path: &Path) -> io::Result<File> {
     use maka_event_log::root::windows::PrivateSecurity;
     use std::{
-        os::windows::{ffi::OsStrExt, fs::MetadataExt, io::FromRawHandle},
+        os::windows::{ffi::OsStrExt, io::FromRawHandle},
         ptr,
     };
     use windows_sys::Win32::{
         Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE},
         Storage::FileSystem::{
-            CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            OPEN_ALWAYS,
+            CreateFileW, FILE_APPEND_DATA, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS, OPEN_EXISTING,
         },
     };
     let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -233,8 +232,35 @@ fn append(path: &Path) -> io::Result<File> {
     }
     // SAFETY: successful CreateFileW transfers one owned handle.
     let file = unsafe { File::from_raw_handle(handle) };
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(denied());
+    match maka_sandbox::windows::inspect_reparse_point(&file)? {
+        maka_sandbox::windows::ReparsePointKind::None => Ok(file),
+        maka_sandbox::windows::ReparsePointKind::Disallowed(_) => Err(denied()),
+        maka_sandbox::windows::ReparsePointKind::Transparent(_) => {
+            // Reopen without FILE_FLAG_OPEN_REPARSE_POINT so transparent storage/sync
+            // filters attach for append I/O while confirming identical file identity.
+            // SAFETY: owned pathname remains live for CreateFileW.
+            let reopened_handle = unsafe {
+                CreateFileW(
+                    name.as_ptr(),
+                    GENERIC_READ | FILE_APPEND_DATA,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    ptr::null_mut(),
+                )
+            };
+            if reopened_handle == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: successful CreateFileW transfers one owned handle.
+            let reopened = unsafe { File::from_raw_handle(reopened_handle) };
+            if maka_event_log::root::windows::file_identity(&reopened)?
+                != maka_event_log::root::windows::file_identity(&file)?
+            {
+                return Err(denied());
+            }
+            Ok(reopened)
+        }
     }
-    Ok(file)
 }
