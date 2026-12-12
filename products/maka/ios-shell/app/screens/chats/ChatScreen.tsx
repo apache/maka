@@ -144,6 +144,7 @@ import {
 import { ChatDetails } from './ChatDetails';
 import { UserMessageBody } from './UserMessageBody';
 import { PredictionRow } from './PredictionRow';
+import { ComputerPreview } from './ComputerPreview';
 import { ThinkingSlider } from './ThinkingSlider';
 import { navigationTriggers } from '../../../../../../plugins/agent/conversations/navigationTriggers';
 import {
@@ -2292,6 +2293,7 @@ export function ChatScreen(
               <If when={hasLivePreview()}>
                 <View style={{ width: '100%', gap: 4 }}>
                   <CollapsibleActivity activity={liveActivity()} live />
+                  <ComputerPreview active={props.active() && !pending} run={ctrl.runTarget()} />
                   <If when={ctrl.livePreview().body.trim().length > 0}>
                     <TextView
                       markdown={ctrl.livePreview().body}

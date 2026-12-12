@@ -674,6 +674,7 @@
   "“{title}” on {computer} will be permanently deleted.": "{computer} 上の「{title}」を完全に削除します。",
   "Close image preview": "画像プレビューを閉じる",
   "Could not load image": "画像を読み込めませんでした",
+  "Computer preview": "コンピュータのプレビュー",
   "Image preview": "画像プレビュー",
   "Loading image…": "画像を読み込み中…",
   "Preview {name}": "{name}をプレビュー",

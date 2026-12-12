@@ -674,6 +674,7 @@
   "“{title}” on {computer} will be permanently deleted.": "“{title}” en {computer} se eliminará permanentemente.",
   "Close image preview": "Cerrar vista previa de la imagen",
   "Could not load image": "No se pudo cargar la imagen",
+  "Computer preview": "Vista previa del equipo",
   "Image preview": "Vista previa de la imagen",
   "Loading image…": "Cargando imagen…",
   "Preview {name}": "Vista previa de {name}",

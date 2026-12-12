@@ -482,6 +482,7 @@ export function watchHost<T>(
   onItem: (item: T) => void,
   onError: (cause: unknown) => void,
   onOpen?: () => void,
+  endpoint: 'agent' | 'computer' = 'agent',
 ): () => void {
   let handle: SubscriptionHandle | undefined;
   let stopped = false;
@@ -508,7 +509,7 @@ export function watchHost<T>(
   subscriptionRoutes.set(subscriptionId, receive);
   const cancel = (opened: SubscriptionHandle) =>
     void unsubscribe(opened).catch((cause) => console.warn('Could not stop Host watch', cause));
-  void subscribe(subscriptionId, 'agent', method, input, rootId, connectionGeneration).then(
+  void subscribe(subscriptionId, endpoint, method, input, rootId, connectionGeneration).then(
     (opened) => {
       if (!current()) {
         detach();

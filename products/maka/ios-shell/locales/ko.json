@@ -674,6 +674,7 @@
   "“{title}” on {computer} will be permanently deleted.": "{computer}의 “{title}”이(가) 영구적으로 삭제됩니다.",
   "Close image preview": "이미지 미리보기 닫기",
   "Could not load image": "이미지를 불러올 수 없습니다",
+  "Computer preview": "컴퓨터 미리보기",
   "Image preview": "이미지 미리보기",
   "Loading image…": "이미지 불러오는 중…",
   "Preview {name}": "{name} 미리보기",
