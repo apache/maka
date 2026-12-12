@@ -773,6 +773,7 @@
   "No skills match this search.": "この検索に一致するスキルはありません。",
   "Selected": "選択済み",
   "Failed": "失敗",
+  "Group by project": "プロジェクト別に表示",
   "All projects": "すべてのプロジェクト",
   "Clear project filter": "プロジェクトの絞り込みを解除",
   "No projects in loaded chats": "読み込んだチャットにプロジェクトはありません"

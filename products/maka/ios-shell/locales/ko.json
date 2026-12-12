@@ -773,6 +773,7 @@
   "No skills match this search.": "이 검색과 일치하는 스킬이 없습니다.",
   "Selected": "선택됨",
   "Failed": "실패",
+  "Group by project": "프로젝트별로 그룹화",
   "All projects": "모든 프로젝트",
   "Clear project filter": "프로젝트 필터 해제",
   "No projects in loaded chats": "불러온 채팅에 프로젝트가 없습니다"
