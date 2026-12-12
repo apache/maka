@@ -1179,6 +1179,36 @@ fn macos_props_apply_on_macos_through_the_mount() {
     assert!(linux.iter().any(|style| style.glass_interactive));
 }
 
+const GLASS_APP: &str = r#"import { mount, View } from "nsh";
+
+mount(() => (
+  <View>
+    <View style={{ backdropFilter: "blur(20px)", glassEffect: "clear interactive" }} />
+    <View style={{ backdropFilter: "blur(20px)", glassEffect: "regular" }} />
+  </View>
+));
+"#;
+
+/// The iOS backend gets each glass's material and whether it reacts to
+/// presses (it then holds the view's children inside the glass).
+#[test]
+fn interactive_glass_reaches_ios_through_the_mount() {
+    use nsh_core::GlassEffect;
+    let glass = first_frame_of(GLASS_APP, "ios-glass", Os::Ios, Idiom::Phone)
+        .into_iter()
+        .filter_map(|item| match item {
+            MountItem::ViewStyle { style, .. } => Some(*style),
+            _ => None,
+        })
+        .filter(|style| style.glass_effect != GlassEffect::None)
+        .map(|style| (style.glass_effect, style.glass_interactive))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        glass,
+        [(GlassEffect::Clear, true), (GlassEffect::Regular, false)]
+    );
+}
+
 const CLASS_PLATFORM_APP: &str = r#"import { mount, View } from "nsh";
 
 mount(() => (

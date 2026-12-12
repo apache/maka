@@ -40,3 +40,18 @@ test("hidesBottomBarWhenPushed survives cancelled edge swipe and restores on set
   await app.press("id:tap-tab-stats");
   await app.waitFor("depth=1 selected=1 hits=2");
 });
+
+// A bar the stack moved out of sight is also hidden once the slide ends; a pop
+// has to find it and bring it back, or the root page is left with no tab bar.
+test("a pop brings back the TabBar that a push hid", async () => {
+  const app = await open("./BottomBar.tsx");
+  await app.waitFor("depth=1 selected=0 hits=0");
+  await app.press("id:push-hiding");
+  await app.waitFor("depth=2 selected=0 hits=0");
+  await app.wait(600);
+  await app.press("id:pop-page");
+  await app.waitFor("depth=1 selected=0 hits=0");
+  await app.wait(600);
+  await app.press("id:tap-tab-stats");
+  await app.waitFor("depth=1 selected=1 hits=0");
+});
