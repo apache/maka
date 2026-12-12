@@ -854,3 +854,116 @@ async fn pending_session_count_dedups_and_respects_prefix_archive_and_child_sess
         .unwrap();
     assert_eq!(archived_page.pending_session_count, 1);
 }
+
+#[tokio::test]
+async fn catalog_revision_ignores_activity_only_run_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, _store, owner) = open_test_root(dir.path()).await;
+    for index in 0..4 {
+        create_session(&root, &format!("agent:test:s{index}"), None).await;
+    }
+    let catalog = SessionCatalog::new(root.clone(), owner.clone(), "agent:test:".into());
+    let first = catalog
+        .page(CatalogScope::All, None, Position::Start, root_filter(), 2)
+        .await
+        .unwrap();
+    let cursor = first.next_cursor.clone().expect("expected second page");
+
+    let db = root.database();
+    db.write(|c| {
+        c.execute(
+            "INSERT INTO agent_catalog_runs (
+                owner, session, run, admission_sequence, live, terminal, stopped,
+                blocked, unknown_effects, cleanup_pending, terminal_sequence, late_sequence
+            ) VALUES (?1, 'agent:test:s0', 'run-1', 1, 1, 0, 0, 0, 0, 0, 0, 0)",
+            [&owner.key],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // After a structural insert, get a fresh page 1 and then perform activity-only updates.
+    let page1 = catalog
+        .page(CatalogScope::All, None, Position::Start, root_filter(), 2)
+        .await
+        .unwrap();
+    let page1_cursor = page1.next_cursor.clone().expect("expected second page");
+
+    // Repeated activity-only updates must not invalidate the structural cursor.
+    for seq in 1..=3 {
+        db.write(move |c| {
+            c.execute(
+                "UPDATE agent_catalog_runs
+                 SET live = ?1, terminal = ?2, stopped = ?2, blocked = ?1,
+                     unknown_effects = ?1, cleanup_pending = ?1,
+                     terminal_sequence = ?3, late_sequence = ?4
+                 WHERE run = 'run-1'",
+                rusqlite::params![seq % 2, (seq + 1) % 2, seq * 5, seq * 6],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let page2 = catalog
+            .page(
+                CatalogScope::All,
+                Some(page1.revision.clone()),
+                Position::After(page1_cursor.clone()),
+                root_filter(),
+                2,
+            )
+            .await
+            .expect("activity-only run updates must not invalidate catalog continuation");
+        assert_eq!(page2.sessions.len(), 2);
+    }
+
+    // No-op structural update (same values) must not invalidate the structural cursor.
+    db.write(|c| {
+        c.execute(
+            "UPDATE agent_catalog_runs
+             SET owner = owner, session = session, admission_sequence = admission_sequence
+             WHERE run = 'run-1'",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let page2_noop = catalog
+        .page(
+            CatalogScope::All,
+            Some(page1.revision.clone()),
+            Position::After(page1_cursor.clone()),
+            root_filter(),
+            2,
+        )
+        .await
+        .expect("unchanged structural columns must not invalidate catalog continuation");
+    assert_eq!(page2_noop.sessions.len(), 2);
+
+    // Structural ordering column update (admission_sequence) must still invalidate.
+    db.write(|c| {
+        c.execute(
+            "UPDATE agent_catalog_runs SET admission_sequence = 2 WHERE run = 'run-1'",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let err = catalog
+        .page(
+            CatalogScope::All,
+            Some(page1.revision),
+            Position::After(cursor),
+            root_filter(),
+            2,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::RevisionConflict { .. }));
+}

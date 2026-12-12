@@ -615,6 +615,13 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         configure: Some(maka_event_log::content::register_sql_functions),
         data: Some(migrate_v96::migrate_artifact_media_kinds),
     },
+    maka_event_log::migration::Migration {
+        version: 98,
+        description: "narrow agent_catalog_runs_update trigger to structural columns",
+        sql: include_str!("../migrations/0098_narrow_catalog_runs_update_trigger.sql"),
+        configure: None,
+        data: None,
+    },
 ];
 
 fn v87_session_is_quiescent(
