@@ -2737,3 +2737,475 @@ async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
         "restored former Bot must receive direct-reply guidance; got: {restored_sys}"
     );
 }
+
+struct BytesAttachment {
+    bytes: Vec<u8>,
+}
+impl maka_capabilities::call::ReadResource for BytesAttachment {
+    fn resource_type(&self) -> ResourceType {
+        maka_plugin_core::contract::binary_resource_type()
+    }
+    fn bytes(&self) -> usize {
+        self.bytes.len()
+    }
+    fn metadata(&self) -> Value {
+        json!({})
+    }
+    fn read(&self, range: Range<usize>) -> Result<Vec<u8>, String> {
+        self.bytes
+            .get(range)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| "invalid attachment range".into())
+    }
+}
+
+const PNG_1X1_BYTES: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N',
+    b'D', 0xAE, 0x42, 0x60, 0x82,
+];
+
+fn tiny_wav_bytes() -> Vec<u8> {
+    let sample_rate: u32 = 8000;
+    let num_samples: u32 = 80;
+    let data_bytes: u32 = num_samples * 2;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    out.resize(44 + data_bytes as usize, 0);
+    out
+}
+
+async fn upload_bytes(client: &Client, session: &str, name: &str, bytes: Vec<u8>) -> String {
+    let digest = maka_agent_facts::artifact::content_digest(&bytes);
+    let len = bytes.len();
+    let payload: Arc<dyn maka_capabilities::call::ReadResource> =
+        Arc::new(BytesAttachment { bytes });
+    let upload = call(
+        client,
+        "agent",
+        "uploadAttachment",
+        json!({
+            "sessionId": session,
+            "name": name,
+            "bytes": len,
+            "digest": digest,
+        }),
+        [("file".into(), payload)].into(),
+    )
+    .await;
+    assert_eq!(upload["kind"], "uploaded", "{upload}");
+    upload["attachment"]["id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_multimodal_ax_foundation_end_to_end() {
+    let nonce = format!("bot-mm-ax-{}", std::process::id());
+    let shared_worker: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let shared_bot_att: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let shared_worker_audio_uri: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let observed_bot_tools: Arc<Mutex<Option<Vec<(String, String)>>>> = Arc::new(Mutex::new(None));
+    let observed_local_read_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let observed_local_video_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let observed_wake_artifacts: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let observed_cross_read_ok: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+    let observed_audio_read_ok: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+
+    let sw = shared_worker.clone();
+    let sba = shared_bot_att.clone();
+    let swau = shared_worker_audio_uri.clone();
+    let obt = observed_bot_tools.clone();
+    let olre = observed_local_read_err.clone();
+    let olve = observed_local_video_err.clone();
+    let owa = observed_wake_artifacts.clone();
+    let ocro = observed_cross_read_ok.clone();
+    let oaro = observed_audio_read_ok.clone();
+    let nonce_h = nonce.clone();
+
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("gpt-4.1")],
+            ..Default::default()
+        })
+        .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
+            let user_text = message_text(request);
+            let tool_outputs: Vec<(&str, &str)> = request
+                .messages
+                .iter()
+                .filter(|m| m.role == NormalizedRole::Tool)
+                .map(|m| (m.tool_call_id.as_deref().unwrap_or(""), m.text.as_str()))
+                .collect();
+
+            // Worker turn: read local workspace PNG to produce a Run tool artifact, then finish.
+            if user_text.contains(&format!("worker-inspect-{nonce_h}")) {
+                if tool_outputs.is_empty() {
+                    return TurnPlan::new()
+                        .push_tool_call("w-read", "Read", json!({ "path": "worker-chart.png" }))
+                        .finish(FinishReason::ToolCalls)
+                        .with_usage(Usage::new(10, 5));
+                }
+                return TurnPlan::text("Worker produced chart artifact.")
+                    .finish(FinishReason::Stop)
+                    .with_usage(Usage::new(10, 5));
+            }
+
+            // Bot second turn: verify cross-session audio Read.
+            if user_text.contains(&format!("bot-read-audio-{nonce_h}")) {
+                let audio_uri = swau
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("worker audio URI must be populated");
+                if !tool_outputs.iter().any(|(id, _)| *id == "b-read-audio") {
+                    return TurnPlan::new()
+                        .push_tool_call("b-read-audio", "Read", json!({ "path": audio_uri }))
+                        .finish(FinishReason::ToolCalls)
+                        .with_usage(Usage::new(10, 5));
+                }
+                if let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "b-read-audio") {
+                    if !body.contains("Cross-session audio") && !body.contains("failed") {
+                        *oaro.lock().unwrap() = true;
+                    }
+                }
+                if !tool_outputs.iter().any(|(id, _)| *id == "b-sleep-audio") {
+                    return TurnPlan::new()
+                        .push_tool_call("b-sleep-audio", "sleep", json!({}))
+                        .finish(FinishReason::ToolCalls)
+                        .with_usage(Usage::new(10, 5));
+                }
+                return TurnPlan::new().finish(FinishReason::Stop);
+            }
+
+            // Bot wake turn from worker completion: verify <worker_artifacts>, then Read cross-session worker image!
+            if user_text.contains("<worker_artifacts>") {
+                *owa.lock().unwrap() = Some(user_text.clone());
+                let uri = user_text
+                    .split_whitespace()
+                    .find(|tok| tok.starts_with("maka://session/") && tok.contains("/attachments/"))
+                    .map(|tok| tok.trim_end_matches(|c: char| matches!(c, ')' | ',' | '.' | '<')))
+                    .expect("worker_artifacts must contain canonical maka:// URI")
+                    .to_owned();
+                if !tool_outputs.iter().any(|(id, _)| *id == "b-read-chart") {
+                    return TurnPlan::new()
+                        .push_tool_call("b-read-chart", "Read", json!({ "path": uri }))
+                        .finish(FinishReason::ToolCalls)
+                        .with_usage(Usage::new(10, 5));
+                }
+                if let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "b-read-chart") {
+                    if !body.contains("failed") && !body.contains("error") {
+                        *ocro.lock().unwrap() = true;
+                    }
+                }
+                if !tool_outputs.iter().any(|(id, _)| *id == "b-send-wake") {
+                    return TurnPlan::new()
+                        .push_tool_call(
+                            "b-send-wake",
+                            "SendUser",
+                            json!({
+                                "messageId": format!("wake-{nonce_h}"),
+                                "messages": [{ "text": "Verified worker chart." }]
+                            }),
+                        )
+                        .finish(FinishReason::ToolCalls)
+                        .with_usage(Usage::new(10, 5));
+                }
+                return TurnPlan::new()
+                    .push_tool_call("b-sleep-wake", "sleep", json!({}))
+                    .finish(FinishReason::ToolCalls)
+                    .with_usage(Usage::new(10, 5));
+            }
+
+            // Bot first turn: load SessionCreate/SessionSend/Read via tool_search if deferred,
+            // then record tool definitions, test ResourcesOnly rejections, create worker, and forward Bot attachment.
+            if !request.tools.iter().any(|t| t.name == "SessionCreate")
+                || !request.tools.iter().any(|t| t.name == "SessionSend")
+            {
+                return TurnPlan::new()
+                    .push_tool_call(
+                        "b-search",
+                        "tool_search",
+                        json!({ "query": "SessionCreate SessionSend Read", "limit": 5 }),
+                    )
+                    .finish(FinishReason::ToolCalls)
+                    .with_usage(Usage::new(10, 5));
+            }
+            if obt.lock().unwrap().is_none() {
+                let defs: Vec<(String, String)> = request
+                    .tools
+                    .iter()
+                    .map(|t| {
+                        let desc = t
+                            .parameters
+                            .as_ref()
+                            .and_then(|p| p.pointer("/properties/path/description"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        (t.name.clone(), desc)
+                    })
+                    .collect();
+                *obt.lock().unwrap() = Some(defs);
+            }
+
+            if !tool_outputs.iter().any(|(id, _)| *id == "b-local-read") {
+                return TurnPlan::new()
+                    .push_tool_call("b-local-read", "Read", json!({ "path": "secret.txt" }))
+                    .push_tool_call("b-local-video", "VideoView", json!({ "path": "clip.mp4" }))
+                    .push_tool_call("b-create", "SessionCreate", json!({ "title": "mm-worker" }))
+                    .finish(FinishReason::ToolCalls)
+                    .with_usage(Usage::new(10, 5));
+            }
+
+            if olre.lock().unwrap().is_none() {
+                if let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "b-local-read") {
+                    *olre.lock().unwrap() = Some((*body).to_owned());
+                }
+            }
+            if olve.lock().unwrap().is_none() {
+                if let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "b-local-video")
+                {
+                    *olve.lock().unwrap() = Some((*body).to_owned());
+                }
+            }
+
+            if sw.lock().unwrap().is_none() {
+                if let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "b-create") {
+                    let parsed: Value = serde_json::from_str(body).expect("SessionCreate JSON");
+                    if let Some(id) = session_id(&parsed) {
+                        *sw.lock().unwrap() = Some(id);
+                    }
+                }
+            }
+
+            if !tool_outputs.iter().any(|(id, _)| *id == "b-dispatch") {
+                let worker_id = sw
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("worker created before SessionSend");
+                let att_id = sba
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("bot attachment id must exist");
+                return TurnPlan::new()
+                    .push_tool_call(
+                        "b-dispatch",
+                        "SessionSend",
+                        json!({
+                            "sessionId": worker_id,
+                            "message": format!("worker-inspect-{nonce_h}"),
+                            "attachments": [format!("attachment:{att_id}")],
+                            "delivery": "queue",
+                        }),
+                    )
+                    .finish(FinishReason::ToolCalls)
+                    .with_usage(Usage::new(10, 5));
+            }
+
+            if !tool_outputs.iter().any(|(id, _)| *id == "b-sleep-1") {
+                return TurnPlan::new()
+                    .push_tool_call("b-sleep-1", "sleep", json!({}))
+                    .finish(FinishReason::ToolCalls)
+                    .with_usage(Usage::new(10, 5));
+            }
+            TurnPlan::new().finish(FinishReason::Stop)
+        })
+        .start()
+        .await
+        .unwrap();
+
+    let sandbox = Sandbox::new().await.unwrap();
+    for dir in [&sandbox.workspace, &sandbox.home] {
+        std::fs::write(dir.join("secret.txt"), b"TOP-SECRET-DATA").unwrap();
+        std::fs::write(dir.join("worker-chart.png"), PNG_1X1_BYTES).unwrap();
+    }
+
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let connection = save_connection(&client, &server.base_url()).await;
+    let backend = json!({
+        "kind": "model",
+        "connectionId": connection,
+        "modelId": "gpt-4.1",
+        "thinkingLevel": null,
+    });
+
+    let open = call(
+        &client,
+        "agent",
+        "openBot",
+        json!({ "title": "Bot MM AX" }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(open["kind"], "opened", "{open}");
+    let bot = open["sessionId"].as_str().unwrap().to_owned();
+
+    // Upload a PNG attachment into the Bot session.
+    let bot_att_id = upload_bytes(&client, &bot, "user-shot.png", PNG_1X1_BYTES.to_vec()).await;
+    *shared_bot_att.lock().unwrap() = Some(bot_att_id.clone());
+
+    let sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": bot,
+            "message": format!("bot-start-{nonce}"),
+            "attachments": [bot_att_id],
+            "delivery": "queue",
+            "backend": backend,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(sent["kind"], "queued", "{sent}");
+    wait_completed(&client, &bot, &sent["messageId"]).await;
+
+    // 1. Verify Bot tool surface has ResourcesOnly Read & VideoView, and no Write/Edit/Shell.
+    let defs = observed_bot_tools
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("bot tools observed");
+    let read_def = defs
+        .iter()
+        .find(|(name, _)| name == "Read")
+        .expect("Bot must expose Read");
+    assert!(
+        read_def.1.contains("Maka resource URI only"),
+        "Bot Read path schema must advertise ResourcesOnly scope: {}",
+        read_def.1
+    );
+    let vv_def = defs
+        .iter()
+        .find(|(name, _)| name == "VideoView")
+        .expect("Bot must expose VideoView for non-native-video image model");
+    assert!(
+        vv_def.1.contains("Session video attachment URI only"),
+        "Bot VideoView path schema must advertise ResourcesOnly scope: {}",
+        vv_def.1
+    );
+    assert!(
+        !defs
+            .iter()
+            .any(|(name, _)| matches!(name.as_str(), "Write" | "Edit" | "Shell")),
+        "Bot must never expose local workspace mutation/shell tools: {defs:?}"
+    );
+
+    // 2. Verify Bot local disk Read & VideoView calls were rejected.
+    let local_read_err = observed_local_read_err
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("local Read result recorded");
+    assert!(
+        local_read_err.contains("only read Maka resources")
+            && !local_read_err.contains("TOP-SECRET-DATA"),
+        "Bot Read must block local workspace files: {local_read_err}"
+    );
+    let local_video_err = observed_local_video_err
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("local VideoView result recorded");
+    assert!(
+        local_video_err.contains("only inspect Maka session video attachments"),
+        "Bot VideoView must block local workspace videos: {local_video_err}"
+    );
+
+    // 3. Wait for Bot wake turn after worker finishes and delivers <worker_artifacts>.
+    for _ in 0..200 {
+        if *observed_cross_read_ok.lock().unwrap() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let wake_text = observed_wake_artifacts
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("Bot must receive <worker_artifacts> in worker completion notice");
+    assert!(
+        wake_text.contains("<worker_artifacts>") && wake_text.contains("maka://session/"),
+        "completion notice must list canonical worker artifact URIs: {wake_text}"
+    );
+    assert!(
+        *observed_cross_read_ok.lock().unwrap(),
+        "Bot must be able to Read worker-produced image attachment across sessions"
+    );
+
+    // 4. Verify SessionRead(worker) exposes both forwarded user attachments AND run.artifacts.
+    let worker_id = shared_worker.lock().unwrap().clone().expect("worker id");
+    let worker_read = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({ "sessionId": worker_id }),
+        Attachments::new(),
+    )
+    .await;
+    let run_artifacts = worker_read["run"]["artifacts"]
+        .as_array()
+        .expect("SessionRead(worker) must expose run.artifacts");
+    assert!(
+        !run_artifacts.is_empty()
+            && run_artifacts[0]["resourcePath"]
+                .as_str()
+                .is_some_and(|p| p.starts_with("maka://session/") && p.contains("/attachments/")),
+        "SessionRead(worker).run.artifacts must contain canonical resourcePath: {worker_read}"
+    );
+    let transcript_items = worker_read["transcript"]["items"]
+        .as_array()
+        .expect("worker transcript items");
+    assert!(
+        transcript_items.iter().any(|item| {
+            item["role"] == "user"
+                && item["attachments"]
+                    .as_array()
+                    .is_some_and(|atts| atts.iter().any(|a| a["name"] == "user-shot.png"))
+        }),
+        "SessionRead(worker) must show forwarded user-shot.png on user entry: {worker_read}"
+    );
+
+    // 5. Upload a WAV audio clip to the worker and verify Bot can Read it across sessions.
+    let wav_id = upload_bytes(&client, &worker_id, "clip.wav", tiny_wav_bytes()).await;
+    *shared_worker_audio_uri.lock().unwrap() =
+        Some(format!("maka://session/{worker_id}/attachments/{wav_id}"));
+    let sent_audio = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": bot,
+            "message": format!("bot-read-audio-{nonce}"),
+            "delivery": "queue",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(sent_audio["kind"], "queued", "{sent_audio}");
+    wait_completed(&client, &bot, &sent_audio["messageId"]).await;
+    assert!(
+        *observed_audio_read_ok.lock().unwrap(),
+        "Bot must be able to Read bounded cross-session WAV audio attachment"
+    );
+
+    server.assert_no_panics();
+    host.cleanup().await.unwrap();
+    server.shutdown().await;
+}

@@ -482,6 +482,7 @@ impl Owner {
                         conversation: Default::default(),
                         replay_cache: Default::default(),
                         handoffs: self.prompt_handoffs.clone(),
+                        video_view_enabled: catalog.contains(super::video_view::NAME),
                         preview: preview_sender,
                         };
                         driver::NativeBackend::Model { model, cells: cells.clone() }

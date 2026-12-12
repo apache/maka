@@ -394,12 +394,14 @@ struct PreparedServiceTool {
     computer: bool,
     network_ceiling: bool,
     file_ceiling: bool,
+    is_workspace_read: bool,
     error_contract: ResultErrorContract,
     input_projection: Projection,
     title_kind: Option<title::Kind>,
     presentation: Option<String>,
     mode: MethodMode,
     shell_input: Option<Arc<Value>>,
+    read_input: Option<Arc<Value>>,
 }
 
 /// Pre-validated, pre-compiled Host tool catalog reused across Runs without
@@ -461,6 +463,7 @@ impl PreparedCatalog {
         let mut web_bindings = std::collections::BTreeMap::<ServiceTarget, Vec<Service>>::new();
         let mut shell_bindings = Vec::new();
         let mut skill_bindings = Vec::new();
+        let mut read_bindings = Vec::new();
         let mut handlers = Vec::with_capacity(self.services.len());
         for template in &self.services {
             let service = Service {
@@ -501,6 +504,17 @@ impl PreparedCatalog {
                     .entry(template.selected.selection.target.clone())
                     .or_default()
                     .push(service.clone()),
+                ToolInput::Json if template.is_workspace_read => read_bindings.push((
+                    template.selected.selection.name.clone(),
+                    Arc::new(ReadResourceBinding {
+                        service: service.clone(),
+                        access: access.clone(),
+                        input: template
+                            .read_input
+                            .clone()
+                            .expect("workspace read tool captures input schema"),
+                    }),
+                )),
                 ToolInput::Json => {}
             }
             handlers.push((
@@ -537,6 +551,11 @@ impl PreparedCatalog {
             catalog = catalog
                 .with_request_binding([name].into(), binding)
                 .map_err(|_| "agent_shell_binding_invalid")?;
+        }
+        for (name, binding) in read_bindings {
+            catalog = catalog
+                .with_request_binding([name].into(), binding)
+                .map_err(|_| "agent_read_binding_invalid")?;
         }
         Ok(catalog)
     }
@@ -781,6 +800,7 @@ pub(crate) fn catalog(
                     .remote_target()
                     .map_or("local", |target| target.deployment.as_str())
             );
+            let is_workspace_read = contract == &file_contract && selection.method == "read";
             prepared_services.push(PreparedServiceTool {
                 services: selected.services(&services)?,
                 selected: selected.clone(),
@@ -791,6 +811,7 @@ pub(crate) fn catalog(
                 file_ceiling: contract == &file_contract
                     || (contract == &process_contract
                         && matches!(selection.method.as_str(), "execute" | "writeStdin")),
+                is_workspace_read,
                 error_contract: ResultErrorContract::for_contract(
                     contract,
                     &file_contract,
@@ -803,6 +824,7 @@ pub(crate) fn catalog(
                 mode: method.mode,
                 shell_input: (selection.input == ToolInput::Shell)
                     .then(|| Arc::new(method.input.as_ref().clone())),
+                read_input: is_workspace_read.then(|| Arc::new(input_schema.clone())),
             });
             basis.push(selected);
             let mut description = selection.description.clone();
@@ -1372,6 +1394,49 @@ impl maka_tools::request::RequestBinding for SkillBinding {
                 name,
                 maka_tools::request::BoundTool::Prepared(Arc::new(service) as Arc<dyn ToolPreparer>),
             )]))
+        })
+    }
+}
+
+const RESOURCES_ONLY_READ_DESCRIPTION: &str = "Read a Maka resource by URI (no local workspace file access). Supported URIs: maka://session/<id> or session:<id> (Conversation or Room transcript), maka://session/<id>/tool-results/<event-id>, maka://session/<id>/attachments/<id>, attachment:<id>, and archive:<event-id> (short unique ID prefixes are accepted for attachment/archive). Returns UTF-8 text pages, images (PNG/JPEG/GIF/WebP), or bounded audio attachments. Pass page.next unchanged to continue reading.";
+
+struct ReadResourceBinding {
+    service: Service,
+    access: Arc<RunAccess>,
+    input: Arc<Value>,
+}
+impl maka_tools::request::RequestBinding for ReadResourceBinding {
+    fn bind(
+        &self,
+        _request: maka_tools::request::BindingRequest,
+    ) -> maka_tools::request::BindingFuture {
+        let service = self.service.clone();
+        let name = service.selection.name.clone();
+        let resources_only = self.access.resources_only();
+        let input = self.input.clone();
+        Box::pin(async move {
+            let bound = if resources_only {
+                let mut schema = (*input).clone();
+                if let Some(path_desc) = schema
+                    .pointer_mut("/properties/path")
+                    .and_then(Value::as_object_mut)
+                {
+                    path_desc.insert(
+                        "description".into(),
+                        Value::String(
+                            "Maka resource URI only: maka://session/<id>, maka://session/<id>/tool-results/<event-id>, maka://session/<id>/attachments/<id>, attachment:<id>, archive:<event-id>, or page.next.".into(),
+                        ),
+                    );
+                }
+                maka_tools::request::BoundTool::Input {
+                    handler: Arc::new(service) as Arc<dyn ToolPreparer>,
+                    schema,
+                    description: Some(RESOURCES_ONLY_READ_DESCRIPTION.into()),
+                }
+            } else {
+                maka_tools::request::BoundTool::Prepared(Arc::new(service) as Arc<dyn ToolPreparer>)
+            };
+            Ok(std::collections::BTreeMap::from([(name, bound)]))
         })
     }
 }

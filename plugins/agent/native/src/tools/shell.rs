@@ -119,6 +119,7 @@ impl RequestBinding for Binding {
                 BoundTool::Input {
                     handler: Arc::new(service),
                     schema: input,
+                    description: None,
                 },
             )]))
         })

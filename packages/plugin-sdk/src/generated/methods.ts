@@ -3518,6 +3518,14 @@ export type AgentSessionReadOutput_AgentWorkspaceAccess =
   | 'workspace_write'
   | 'danger_full_access';
 export type AgentSessionReadOutput_RunId = string;
+export type AgentSessionReadOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
 export type AgentSessionReadOutput_InteractionRequest =
   | {
       kind: 'session_approval';
@@ -3853,14 +3861,6 @@ export type AgentSessionReadOutput_AgentRoomAuthor =
       rootId: string;
       sessionId: string;
     };
-export type AgentSessionReadOutput_AttachmentKind =
-  | 'image'
-  | 'audio'
-  | 'video'
-  | 'pdf'
-  | 'doc'
-  | 'code'
-  | 'other';
 export type AgentSessionReadOutput_RoomDelivery =
   | {
       kind: 'accepted';
@@ -6281,6 +6281,11 @@ export interface ServiceMethods {
           }
         | {
             kind: 'image';
+            mimeType: string;
+            data: string;
+          }
+        | {
+            kind: 'audio';
             mimeType: string;
             data: string;
           };
@@ -10839,6 +10844,20 @@ export interface AgentSessionReadOutput_AgentSessionRunOverview {
    */
   replyPreview?: string | null;
   blockers?: string[];
+  /**
+   * Artifacts produced by tools or cells during this Run (with canonical maka:// URIs).
+   */
+  artifacts?: AgentSessionReadOutput_AgentSessionAttachmentEntry[];
+}
+export interface AgentSessionReadOutput_AgentSessionAttachmentEntry {
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: AgentSessionReadOutput_AttachmentKind;
+  /**
+   * Pass directly to Read({ path }), VideoView({ path }), or SessionSend({ attachments }).
+   */
+  resourcePath?: string | null;
 }
 export interface AgentSessionReadOutput_InteractionRecord {
   execution: AgentSessionReadOutput_ExecutionIdentity;
@@ -10986,6 +11005,7 @@ export interface AgentSessionReadOutput_AgentTranscriptEntry {
   offset?: number | null;
   totalBytes?: number | null;
   sourceCitation?: boolean;
+  attachments?: AgentSessionReadOutput_AgentSessionAttachmentEntry[];
   text: string;
 }
 export interface AgentSessionReadOutput_AgentRoomPostEntry {

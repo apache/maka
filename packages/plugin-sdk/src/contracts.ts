@@ -44555,6 +44555,23 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['kind', 'mimeType', 'data'],
               },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'audio',
+                  },
+                  mimeType: {
+                    type: 'string',
+                  },
+                  data: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'mimeType', 'data'],
+              },
             ],
           },
           resources: {},
@@ -62361,6 +62378,14 @@ export const contracts: {
                       type: 'string',
                     },
                   },
+                  artifacts: {
+                    description:
+                      'Artifacts produced by tools or cells during this Run (with canonical maka:// URIs).',
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentSessionAttachmentEntry',
+                    },
+                  },
                 },
                 additionalProperties: false,
                 required: ['runId', 'state', 'stopped'],
@@ -62368,6 +62393,37 @@ export const contracts: {
               RunId: {
                 type: 'string',
                 format: 'uuid',
+              },
+              AgentSessionAttachmentEntry: {
+                type: 'object',
+                properties: {
+                  name: {
+                    type: 'string',
+                  },
+                  mimeType: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  kind: {
+                    $ref: '#/$defs/AttachmentKind',
+                  },
+                  resourcePath: {
+                    description:
+                      'Pass directly to Read({ path }), VideoView({ path }), or SessionSend({ attachments }).',
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['name', 'mimeType', 'bytes', 'kind'],
+              },
+              AttachmentKind: {
+                type: 'string',
+                enum: ['image', 'audio', 'video', 'pdf', 'doc', 'code', 'other'],
               },
               InteractionRecord: {
                 type: 'object',
@@ -63910,6 +63966,12 @@ export const contracts: {
                   sourceCitation: {
                     type: 'boolean',
                   },
+                  attachments: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentSessionAttachmentEntry',
+                    },
+                  },
                   text: {
                     type: 'string',
                   },
@@ -64072,10 +64134,6 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['name', 'mimeType', 'bytes', 'kind'],
-              },
-              AttachmentKind: {
-                type: 'string',
-                enum: ['image', 'audio', 'video', 'pdf', 'doc', 'code', 'other'],
               },
               RoomDelivery: {
                 oneOf: [
@@ -79361,6 +79419,9 @@ export const contracts: {
                 $ref: '#/$defs/AgentToolImageFrame',
               },
               {
+                $ref: '#/$defs/WorkspaceAudioFrame',
+              },
+              {
                 $ref: '#/$defs/WorkspaceFileResult',
               },
             ],
@@ -79528,6 +79589,48 @@ export const contracts: {
                 ],
                 description:
                   'Bounded image bytes from a selected subscription. Complete is a producer\nreturn value, never an emitted item or an executor-cleanup acknowledgement.',
+              },
+              WorkspaceAudioFrame: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'audio_chunk',
+                      },
+                      mimeType: {
+                        type: 'string',
+                      },
+                      totalBytes: {
+                        type: 'integer',
+                        format: 'uint',
+                        minimum: 0,
+                      },
+                      offset: {
+                        type: 'integer',
+                        format: 'uint',
+                        minimum: 0,
+                      },
+                      data: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'mimeType', 'totalBytes', 'offset', 'data'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'audio_complete',
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                ],
               },
               WorkspaceFileResult: {
                 oneOf: [
