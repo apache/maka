@@ -131,6 +131,7 @@
   "Diff truncated; {count} binary or large files omitted.": "差異已截斷，省略了 {count} 個二進制或超大檔案。",
   "Disable Host plugin": "停用 Host 插件",
   "Disable plugin": "停用插件",
+  "Discovery: {title}": "主動發現任務：{title}",
   "Discovery existing schedule": "保留此計劃原有的排程方式。",
   "Discovery external tool scope": "已選的{tools}也可能讀寫檔案或存取網絡。",
   "Discovery no history": "尚無調查記錄",

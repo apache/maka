@@ -80,6 +80,10 @@ pub enum MessageOrigin {
     DiscoveryReport {
         session_id: String,
     },
+    Discovery {
+        task_id: String,
+        title: String,
+    },
 }
 impl MessageOrigin {
     pub fn prompt_header(&self, language: crate::language::Language) -> String {
@@ -164,7 +168,8 @@ impl MessageOrigin {
             Self::SessionCompletion { .. }
             | Self::CrossRoot { .. }
             | Self::BotWorker { .. }
-            | Self::DiscoveryReport { .. } => {}
+            | Self::DiscoveryReport { .. }
+            | Self::Discovery { .. } => {}
         }
         header
     }
@@ -246,6 +251,13 @@ impl MessageOrigin {
                 crate::interaction::entity_id(automation_id)?;
                 if title.trim().is_empty() {
                     return Err("Automation title is empty");
+                }
+                Ok(())
+            }
+            Self::Discovery { task_id, title } => {
+                crate::interaction::entity_id(task_id)?;
+                if title.trim().is_empty() {
+                    return Err("Discovery title is empty");
                 }
                 Ok(())
             }
