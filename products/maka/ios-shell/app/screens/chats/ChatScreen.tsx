@@ -158,6 +158,7 @@ import { createDictation, DictationStatus } from './Dictation';
 import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
+import { replyShare, type ReplyShare } from './replyShare';
 import { watchRelatedSessions } from '../../state/sessions';
 
 type ActivityEntry =
@@ -1603,7 +1604,7 @@ export function ChatScreen(
     });
   };
 
-  const AssistantBody = (props: { row: HistoryRow; projected: boolean }) => (
+  const AssistantBody = (props: { row: HistoryRow; projected: boolean; share?: ReplyShare }) => (
     <View style={{ gap: 2 }}>
       <MessageBody
         rootId={rootId}
@@ -1611,6 +1612,7 @@ export function ChatScreen(
         onPreviewImage={(id) =>
           openPreview({ location: { kind: 'remote', source: { kind: 'artifact', id } } })
         }
+        share={props.share}
         limitReached={quoteLimitReached()}
         onQuote={quoteMessage}
         onAskSide={props.projected && canBranch() && rowAnchor(props.row) ? askAboutRow : undefined}
@@ -1674,7 +1676,15 @@ export function ChatScreen(
     </View>
   );
 
+  const active = props.active;
   const AgentTranscriptItem = (props: { turn: DisplayTurn }) => {
+    const hasReply = () =>
+      props.turn.bodies.length && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key);
+    const share = computed(() =>
+      active() && props.turn.role === 'assistant' && hasReply()
+        ? replyShare(props.turn.bodies)
+        : undefined,
+    );
     const detail = () => activityDetail(props.turn.activityKey);
     const expanded = () => expandedTurns().has(props.turn.activityKey);
     const bodies = computed(() =>
@@ -1705,14 +1715,11 @@ export function ChatScreen(
               )}
             />
             <Each of={bodies().tail} key={(row) => row.key}>
-              {(row) => <AssistantBody row={row()} projected />}
+              {(row) => <AssistantBody row={row()} projected share={share()} />}
             </Each>
-            <If
-              when={
-                props.turn.bodies.length && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
-              }
-            >
+            <If when={hasReply()}>
               <ReplyActions
+                share={share()}
                 bodies={props.turn.bodies}
                 loadBodies={props.turn.folded ? () => fullReply(props.turn.folded!) : undefined}
                 limitReached={quoteLimitReached()}
