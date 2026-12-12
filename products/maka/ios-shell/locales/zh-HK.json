@@ -97,14 +97,14 @@
   "Choose a replacement for {name}": "為 {name} 重新選擇文件",
   "Conversation archived": "對話已歸檔",
   "Invalid file": "文件無效",
-  "Preview {name}": "預覽 {name}",
-  "Built-in": "內置",
-  "Project": "項目",
   "Photos and videos": "相片與影片",
   "Could not compress video": "未能壓縮影片",
   "Could not load attachment": "未能載入附件",
   "Could not play video": "未能播放影片",
   "Could not share attachment": "未能分享附件",
   "Record sound when you take a video to send in chat.": "為你在對話中拍攝的影片錄音。",
-  "Save photos and videos you choose to your photo library.": "將你所選的相片及影片儲存至相片圖庫。"
+  "Save photos and videos you choose to your photo library.": "將你所選的相片及影片儲存至相片圖庫。",
+  "Preview {name}": "預覽 {name}",
+  "Built-in": "內置",
+  "Project": "項目"
 }
