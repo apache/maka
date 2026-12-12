@@ -28,6 +28,7 @@
   "pkg.maka.calculator.displayName": "計數機",
   "pkg.maka.channel.discord.description": "透過 Gateway v10 WebSocket 連接 Discord 機械人，支援私訊、伺服器 @Bot 與發送者配對審批。",
   "pkg.maka.channel.feishu.description": "透過長連接接入飛書 / Lark 機器人，支援訊息收發與發送者配對審批。",
+  "pkg.maka.channel.slack.description": "透過 Socket Mode 連接 Slack 應用程式，支援訊息收發與發送者配對審批。",
   "pkg.maka.channel.telegram.description": "透過 Telegram Bot API 長輪詢連接機械人，支援訊息收發與發送者配對審批。",
   "pkg.maka.channel.telegram.displayName": "Telegram 機械人",
   "pkg.maka.channel.wechat.description": "透過 WeChat iLink 掃碼登入連接微信帳戶，支援訊息收發與發送者配對審批。",
