@@ -18,7 +18,7 @@
  */
 
 import { trimHostWhitespace } from '../../hostText';
-import { Clipboard, computed, openUrl, Scroll, signal, Text, token, View, type ViewRef } from 'nsh';
+import { Clipboard, computed, Scroll, signal, Text, token, View, type ViewRef } from 'nsh';
 import { ContextMenu, TextView } from 'nsh/base';
 import type { AgentHistoryChunk } from '../../bridge';
 import { tr } from '../../locale';
@@ -29,7 +29,7 @@ import {
   type DraftQuote,
   type HistoryRow,
 } from '../../state/chat';
-import { showToast } from '../../state/hostPool';
+import { openChatLink, showToast } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, ActionButton, Icon } from '../../ui';
@@ -39,6 +39,7 @@ function isQuotable(row: HistoryRow) {
 }
 
 export function MessageBody(props: {
+  rootId: string;
   row: HistoryRow;
   limitReached: boolean;
   onQuote: (row: HistoryRow, text: string) => boolean;
@@ -110,7 +111,7 @@ export function MessageBody(props: {
               styles={{
                 paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
               }}
-              onLinkPress={({ url }) => void openUrl(url)}
+              onLinkPress={({ url }) => openChatLink(url, props.rootId)}
             />
           }
         >

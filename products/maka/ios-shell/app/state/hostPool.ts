@@ -17,7 +17,17 @@
  * under the License.
  */
 
-import { batch, computed, effect, lifecycle, network, signal, untracked, UrlScheme } from 'nsh';
+import {
+  batch,
+  computed,
+  effect,
+  lifecycle,
+  network,
+  openUrl,
+  signal,
+  untracked,
+  UrlScheme,
+} from 'nsh';
 import {
   beginPairing,
   bootstrap,
@@ -68,7 +78,15 @@ const pairingError = signal<string | null>(null);
 let pairingGeneration = 0;
 let manualWebSocketRoot: string | undefined;
 
+export type SessionLink = {
+  target: 'session';
+  rootId?: string;
+  sessionId: string;
+  inChat: boolean;
+};
+
 type DeepLink =
+  | SessionLink
   | { target: 'chats' | 'pending' | 'settings' | 'scan' }
   | { target: 'server'; invitation: ServerInvite };
 const deepLinkRequest = signal<DeepLink | null>(null);
@@ -338,7 +356,30 @@ export function isValidPairUri(raw: string): boolean {
   return trimmed.startsWith(PAIR_URI_PREFIX) && trimmed.length > PAIR_URI_PREFIX.length;
 }
 
+function sessionLink(url: string, sourceRoot?: string): SessionLink | undefined {
+  const match = /^maka:\/\/(?:root\/([a-f0-9]{64})\/)?session\/([A-Za-z0-9_-]+)$/.exec(url);
+  if (match)
+    return {
+      target: 'session',
+      rootId: match[1] ?? sourceRoot,
+      sessionId: match[2]!,
+      inChat: sourceRoot !== undefined,
+    };
+}
+
+export function openChatLink(url: string, rootId: string) {
+  const link = sessionLink(url, rootId);
+  if (link) deepLinkRequest.set(link);
+  else if (!/^maka:/i.test(url)) void openUrl(url);
+}
+
 export function handleIncomingUrl(url: string) {
+  const link = sessionLink(url);
+  if (link) {
+    deepLinkRequest.set(link);
+    return;
+  }
+  if (currentDeepLink()?.target === 'session') clearDeepLink();
   const trimmed = url.trim();
   if (trimmed.startsWith('maka://pair/')) {
     pairingError.set(null);

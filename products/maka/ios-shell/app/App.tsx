@@ -17,8 +17,9 @@
  * under the License.
  */
 
-import { hostQuery, type AgentObservation, type AgentSession } from './bridge';
+import { hasAgentEndpoint, hostQuery, type AgentObservation, type AgentSession } from './bridge';
 import {
+  cleanup,
   effect,
   Overlay,
   reduceMotion,
@@ -29,7 +30,15 @@ import {
   token,
   untracked,
 } from 'nsh';
-import { createNavStack, Dialog, NavPage, NavStack, Toast, ToastStack } from 'nsh/base';
+import {
+  AlertDialog,
+  createNavStack,
+  Dialog,
+  NavPage,
+  NavStack,
+  Toast,
+  ToastStack,
+} from 'nsh/base';
 import { isAvailable, TabBar, type TabBarItem } from 'nsh/mobile';
 import { formatCount, tr } from './locale';
 import { ChatListScreen } from './screens/chats/ChatListScreen';
@@ -95,6 +104,9 @@ import {
   isPairingModalOpen,
   startHostPool,
   hostById,
+  hostConnectionState,
+  savedHosts,
+  type SessionLink,
 } from './state/hostPool';
 import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbox';
 import { hapticSelection } from './state/preferences';
@@ -165,7 +177,10 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
 
   effect(() => {
     const link = currentDeepLink();
-    if (link?.target === 'server' && !props.isModal) {
+    if (link?.target === 'session' && !props.isModal) {
+      clearDeepLink();
+      showToast(tr('Could not open the conversation.'));
+    } else if (link?.target === 'server' && !props.isModal) {
       clearDeepLink();
       const confirmation = { name: 'server', invitation: link.invitation } as const;
       const routes = nav.routes();
@@ -284,24 +299,8 @@ function MainTabShell() {
     ];
   };
 
-  effect(() => {
-    const link = currentDeepLink();
-    if (!link || link.target === 'scan') return;
-    clearDeepLink();
-    if (link.target === 'server') {
-      untracked(() => {
-        if (isPairingModalOpen()) closeAddComputerFlow();
-        const confirmation = { name: 'server', invitation: link.invitation } as const;
-        if (chatsNav.routes().at(-1)?.name === 'server') chatsNav.replace(confirmation);
-        else chatsNav.push(confirmation);
-        selectTab(0);
-      });
-    } else if (link.target === 'chats') selectTab(0);
-    else if (link.target === 'pending') selectTab(1);
-    else if (link.target === 'settings') selectTab(2);
-  });
-
   const handleTabChange = (index: number) => {
+    if (currentDeepLink()?.target === 'session') clearDeepLink();
     hapticSelection();
     if (index === activeTab()) {
       if (index === 0) chatsNav.popToRoot();
@@ -318,12 +317,16 @@ function MainTabShell() {
     hostName,
     session,
   });
-  const observeSession = async (rootId: string, sessionId: string, hostName: string) =>
-    scoped(
+  const observeSession = async (rootId: string, sessionId: string, hostName: string) => {
+    const { session } = await hostQuery<AgentObservation>(
+      'agent',
+      'observe',
+      { sessionId },
       rootId,
-      hostName,
-      (await hostQuery<AgentObservation>('agent', 'observe', { sessionId }, rootId)).session,
     );
+    if (session.id !== sessionId) throw new Error(tr('Could not open the conversation.'));
+    return scoped(rootId, hostName, session);
+  };
 
   let openRequest = 0;
   const openConversation = (
@@ -331,9 +334,17 @@ function MainTabShell() {
     sessionId: string,
     hostName: string,
     known: ScopedSession | undefined,
-    pending?: InboxRoute,
-    stillSelected?: () => boolean,
-    replaceMirror?: MirrorDetail,
+    {
+      pending,
+      stillSelected,
+      replaceMirror,
+      link,
+    }: {
+      pending?: InboxRoute;
+      stillSelected?: () => boolean;
+      replaceMirror?: MirrorDetail;
+      link?: SessionLink;
+    } = {},
   ) => {
     const request = ++openRequest;
     const routes = chatsNav.routes();
@@ -370,15 +381,133 @@ function MainTabShell() {
       }
       if (!current()) return;
       chatsNav.setRoutes([
-        ...(pending ? routes.slice(0, 1) : replaceMirror ? routes.slice(0, -1) : routes),
+        ...(pending || (link && !link.inChat)
+          ? routes.slice(0, 1)
+          : replaceMirror
+            ? routes.slice(0, -1)
+            : routes),
         ...(main && !replaceMirror ? [{ name: 'chat', item: main } as const] : []),
         { name: 'chat', item, main },
       ]);
       selectTab(0);
-    })().catch((cause) => {
-      if (current()) showToast(cause instanceof Error ? cause.message : String(cause));
+    })()
+      .catch((cause) => {
+        if (current())
+          showToast(
+            link
+              ? tr('Could not open the conversation.')
+              : cause instanceof Error
+                ? cause.message
+                : String(cause),
+          );
+      })
+      .finally(() => {
+        if (link && currentDeepLink() === link) clearDeepLink();
+      });
+  };
+
+  const followSessionLink = (link: SessionLink) => {
+    const request = ++openRequest;
+    const hosts = savedHosts();
+    const paired = hosts.filter((host) => !host.mirrored && !host.ephemeral);
+    const fail = () => {
+      if (currentDeepLink() !== link) return;
+      clearDeepLink();
+      showToast(tr('Could not open the conversation.'));
+    };
+    if (!paired.length || isPairingModalOpen()) return fail();
+    const tab = tabEpoch;
+    const chats = chatsNav.routes();
+    const inbox = inboxNav.routes();
+    const settings = settingsNav.routes();
+    let disposed = false;
+    const unchanged = () =>
+      !disposed &&
+      !isPairingModalOpen() &&
+      tabEpoch === tab &&
+      chatsNav.routes() === chats &&
+      inboxNav.routes() === inbox &&
+      settingsNav.routes() === settings;
+    const implicit = !link.rootId && hosts.length === 1;
+    const selected = signal(implicit ? paired[0]!.rootId : link.rootId);
+    if (!selected()) {
+      void AlertDialog.show({
+        title: tr('Open Conversation'),
+        presentation: 'actionSheet',
+        actions: [
+          ...paired.map(({ rootId, hostName }) => ({
+            id: rootId,
+            label: hostName + ' · ' + rootId.slice(0, 8),
+          })),
+          { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+        ],
+      }).then(({ action }) => {
+        if (currentDeepLink() !== link) return;
+        if (action && action !== 'cancel') selected.set(action);
+        else clearDeepLink();
+      }, fail);
+    }
+    let openingGeneration: number | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    cleanup(() => {
+      disposed = true;
+      clearTimeout(timer);
+    });
+    effect(() => {
+      if (currentDeepLink() !== link) return;
+      if (!unchanged() || (openingGeneration === undefined && request !== openRequest))
+        return clearDeepLink();
+      const rootId = selected();
+      if (!rootId) return;
+      const host = hostById(rootId);
+      if (
+        (implicit && savedHosts().length !== 1) ||
+        !host ||
+        host.mirrored ||
+        host.ephemeral ||
+        !paired.some((h) => h.rootId === rootId && h.peerId === host.peerId)
+      )
+        return fail();
+      timer ??= setTimeout(fail, 15_000);
+      const state = hostConnectionState(rootId);
+      if (openingGeneration !== undefined) {
+        if (state.status !== 'connected' || state.connection.generation !== openingGeneration)
+          fail();
+        return;
+      }
+      if (
+        state.status === 'connecting' ||
+        (state.status === 'offline' && state.autoReconnect !== false)
+      )
+        return;
+      if (state.status !== 'connected' || !hasAgentEndpoint(state.connection)) return fail();
+      openingGeneration = state.connection.generation;
+      untracked(() =>
+        openConversation(rootId, link.sessionId, host.hostName, undefined, {
+          link,
+          stillSelected: () => currentDeepLink() === link && unchanged(),
+        }),
+      );
     });
   };
+
+  effect(() => {
+    const link = currentDeepLink();
+    if (!link || link.target === 'scan') return;
+    if (link.target === 'session') return untracked(() => followSessionLink(link));
+    clearDeepLink();
+    if (link.target === 'server') {
+      untracked(() => {
+        if (isPairingModalOpen()) closeAddComputerFlow();
+        const confirmation = { name: 'server', invitation: link.invitation } as const;
+        if (chatsNav.routes().at(-1)?.name === 'server') chatsNav.replace(confirmation);
+        else chatsNav.push(confirmation);
+        selectTab(0);
+      });
+    } else if (link.target === 'chats') selectTab(0);
+    else if (link.target === 'pending') selectTab(1);
+    else if (link.target === 'settings') selectTab(2);
+  });
 
   const openMirrorSession = (ref: SessionRef, replace?: MirrorDetail) => {
     if (activeHostInfo(ref.rootId)) {
@@ -387,9 +516,10 @@ function MainTabShell() {
         ref.sessionId,
         hostById(ref.rootId)?.hostName ?? ref.rootId,
         undefined,
-        undefined,
-        replace && (() => chatsNav.routes().at(-1) === replace),
-        replace,
+        {
+          stillSelected: replace && (() => chatsNav.routes().at(-1) === replace),
+          replaceMirror: replace,
+        },
       );
     } else if (!replace) {
       chatsNav.push({ name: 'mirrorDetail', ref });
@@ -554,14 +684,9 @@ function MainTabShell() {
               <ChatListScreen
                 onOpenMirror={(rootId) => chatsNav.push({ name: 'mirror', rootId })}
                 onOpenSession={(item, stillSelected) =>
-                  openConversation(
-                    item.rootId,
-                    item.session.id,
-                    item.hostName,
-                    item,
-                    undefined,
+                  openConversation(item.rootId, item.session.id, item.hostName, item, {
                     stillSelected,
-                  )
+                  })
                 }
               />
             );
@@ -593,7 +718,7 @@ function MainTabShell() {
                       sessionId,
                       hostName,
                       findScopedSession(rootId, sessionId),
-                      route,
+                      { pending: route },
                     )
                   }
                 />
