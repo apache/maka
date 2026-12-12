@@ -156,6 +156,7 @@ import { ChatSheet } from './ChatSheet';
 import { ChatContextLabel, GoalContinuation, GoalSheet } from './GoalSheet';
 import { createDictation, DictationStatus } from './Dictation';
 import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
+import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
 import { watchRelatedSessions } from '../../state/sessions';
@@ -808,6 +809,13 @@ export function ChatScreen(
   const composing = signal(false);
   const hasContent = () => ctrl.hasDraftEdits() || composing();
   const generation = computed(() => activeHostInfo(rootId)?.generation);
+  const moving = signal<number | null>(null);
+  const canMove = () => !pending && canMoveToGroup(ctrl.observation()?.session);
+  effect(() => {
+    const target = moving();
+    if (target !== null && (!props.active() || target !== generation() || !canMove()))
+      moving.set(null);
+  });
   const dictation = createDictation(
     () =>
       props.active() && !sideDraft && !ctrl.isRoom() && !ctrl.sending() ? generation() : undefined,
@@ -1753,6 +1761,7 @@ export function ChatScreen(
               },
             ]
           : []),
+        ...(canMove() ? [{ id: 'move-group', label: tr('Move to group'), icon: 'folder' }] : []),
         ...(ctrl.goal.showEntry()
           ? [
               {
@@ -1804,6 +1813,12 @@ export function ChatScreen(
         return openThinking();
       case 'usage':
         return openDetails();
+      case 'move-group':
+        if (canMove()) {
+          inputRef?.blur();
+          moving.set(generation() ?? null);
+        }
+        return;
       case 'goal':
         if (ctrl.goal.showEntry()) {
           hapticSelection();
@@ -2930,6 +2945,15 @@ export function ChatScreen(
           </InputAccessoryView>
         </If>
 
+        <If when={moving() !== null}>
+          <MoveToGroupSheet
+            rootId={rootId}
+            hostName={hostName()}
+            sessionId={sessionId}
+            generation={moving()!}
+            onClose={() => moving.set(null)}
+          />
+        </If>
         <If when={familyOpen() && familyEnabled()}>
           <ChatFamily
             rootId={rootId}
