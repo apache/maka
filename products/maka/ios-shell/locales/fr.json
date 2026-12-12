@@ -700,6 +700,7 @@
   "{used} tokens used": "Jetons utilisés : {used}",
   "{window} token window": "Fenêtre de {window} jetons",
   "“{title}” on {computer} will be permanently deleted.": "« {title} » sur {computer} sera supprimé définitivement.",
+  "Computer preview": "Aperçu de l’ordinateur",
   "Preview {name}": "Aperçu de {name}",
   "Adjust sheet height": "Ajuster la hauteur du panneau",
   "Add attachments": "Ajouter des pièces jointes",

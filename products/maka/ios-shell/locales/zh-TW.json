@@ -700,6 +700,7 @@
   "{used} tokens used": "已用 {used} tokens",
   "{window} token window": "上下文視窗：{window} tokens",
   "“{title}” on {computer} will be permanently deleted.": "將永久刪除 {computer} 上的「{title}」。",
+  "Computer preview": "電腦操作預覽",
   "Preview {name}": "預覽{name}",
   "Adjust sheet height": "調整面板高度",
   "Add attachments": "加入附件",

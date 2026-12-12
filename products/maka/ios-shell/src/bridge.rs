@@ -18,6 +18,8 @@
  */
 
 mod operation;
+#[cfg(target_os = "ios")]
+pub(crate) mod preview;
 
 use maka_remote_client::{
     DeviceIdentity, FleetRouter, HostProfile, MirrorRequest, PairingNameError,
