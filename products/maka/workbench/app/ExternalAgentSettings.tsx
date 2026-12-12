@@ -59,11 +59,7 @@ function attention(value: AgentExternalRuntime) {
   return tr('Models unavailable');
 }
 
-function runtimeDescription(
-  owner: ExternalAgentSettingsOwner,
-  id: string,
-  enabled: boolean,
-) {
+function runtimeDescription(owner: ExternalAgentSettingsOwner, id: string, enabled: boolean) {
   if (!enabled) return tr('Disabled');
   const status = owner.status(id);
   if (!status) {
@@ -125,8 +121,7 @@ export function ExternalAgentSection(props: {
   );
   const showSection = computed(
     () =>
-      filtered().length > 0 ||
-      (!props.runtimeId && !props.query.trim() && owner.basis() !== null),
+      filtered().length > 0 || (!props.runtimeId && !props.query.trim() && owner.basis() !== null),
   );
   return (
     <>
@@ -175,9 +170,7 @@ export function ExternalAgentSection(props: {
                     }
                     detail={
                       <If
-                        when={
-                          runtime().enabled && owner.checking() && !owner.status(runtime().id)
-                        }
+                        when={runtime().enabled && owner.checking() && !owner.status(runtime().id)}
                       >
                         <InlineSkeletonLine width={148} label={tr('Checking external agents…')} />
                       </If>
@@ -394,7 +387,9 @@ export function ExternalAgentRemoval(props: { owner: ExternalAgentSettingsOwner 
     <SettingsConfirm
       title={tr('Remove {name}?', { name: target().name })}
       titleIcon={<BrandIcon agent id={target().id} />}
-      body={tr('Existing conversations will stay in history, but you will no longer be able to send new messages with this ACP agent.')}
+      body={tr(
+        'Existing conversations will stay in history, but you will no longer be able to send new messages with this ACP agent.',
+      )}
       confirm={tr('Remove')}
       destructive
       disabled={owner.writeBlocked()}
