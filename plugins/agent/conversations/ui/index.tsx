@@ -285,7 +285,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                       blocked: side.blocked,
                       connectionLost: () => false,
                       openSession: side.openSession,
-                      openSettings: () => side.openSettings(),
+                      openSettings: (model, page) => side.openSettings(model, page),
                       sidebarShown: () => true,
                       sidebarDocked: () => true,
                       previewDocked: () => false,
