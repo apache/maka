@@ -873,14 +873,14 @@ impl ConfigurationStore {
                 );
             }
 
-            if !by_kind.is_empty() {
+            if by_kind.values().any(|entry| entry.enabled_count > 0) {
                 let mut pairings_stmt = tx.prepare_cached(
                     "SELECT a.channel_kind,
                             COALESCE(SUM(CASE WHEN p.decision = 'pending' THEN 1 ELSE 0 END), 0),
                             COALESCE(SUM(CASE WHEN p.decision = 'approved' THEN 1 ELSE 0 END), 0)
                      FROM channel_accounts a
                      INNER JOIN channel_pairings p ON p.account_id = a.id
-                     WHERE a.deployment = ? AND a.deleted = 0
+                     WHERE a.deployment = ? AND a.deleted = 0 AND a.enabled = 1
                      GROUP BY a.channel_kind",
                 )?;
                 let mut pairing_rows = pairings_stmt.query([&deployment])?;

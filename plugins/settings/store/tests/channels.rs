@@ -2662,6 +2662,7 @@ async fn channels_summary_aggregates_counts_and_redacts_secrets_and_pii() {
     assert!(empty.by_kind.is_empty());
 
     let tg_connected = Uuid::new_v4();
+    let tg_second_enabled = Uuid::new_v4();
     let tg_disabled = Uuid::new_v4();
     let wechat_connecting = Uuid::new_v4();
     let deleted_slack = Uuid::new_v4();
@@ -2791,16 +2792,19 @@ async fn channels_summary_aggregates_counts_and_redacts_secrets_and_pii() {
         Admission::PairingRequired
     ));
 
-    let Updated::Applied { .. } = store
+    let Updated::Applied {
+        revision: tg2_rev,
+        generation: tg2_gen,
+    } = store
         .save_channel(
             dep,
             Save {
-                id: tg_disabled,
+                id: tg_second_enabled,
                 expected_revision: 0,
                 installation_id: inst.clone(),
                 provider_package: PROVIDER_A.into(),
                 channel_kind: "telegram".into(),
-                enabled: false,
+                enabled: true,
                 config: sensitive_config.clone(),
                 credential: CredentialAction::Keep,
                 reset_generation: false,
@@ -2811,8 +2815,149 @@ async fn channels_summary_aggregates_counts_and_redacts_secrets_and_pii() {
         .await
         .unwrap()
     else {
-        panic!("expected applied save for telegram disabled");
+        panic!("expected applied save for second telegram account");
     };
+    let Updated::Applied {
+        revision: tg2_rev, ..
+    } = store
+        .pair_channel(
+            dep,
+            Pair {
+                id: tg_second_enabled,
+                expected_revision: tg2_rev,
+                conversation_id: "conv-tg2-approved".into(),
+                sender_id: "sender-tg2-approved-pii".into(),
+                decision: PairingDecision::Approved,
+                proactive_enabled: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected applied approved pairing for second telegram account");
+    };
+    assert!(matches!(
+        store
+            .pair_channel(
+                dep,
+                Pair {
+                    id: tg_second_enabled,
+                    expected_revision: tg2_rev,
+                    conversation_id: "conv-tg2-denied".into(),
+                    sender_id: "sender-tg2-denied-pii".into(),
+                    decision: PairingDecision::Denied,
+                    proactive_enabled: None,
+                },
+            )
+            .await
+            .unwrap(),
+        Updated::Applied { .. }
+    ));
+    assert!(matches!(
+        store
+            .channel_admit(
+                dep,
+                PROVIDER_A.into(),
+                tg_second_enabled,
+                tg2_gen,
+                Incoming {
+                    conversation_id: "conv-tg2-pending".into(),
+                    sender_id: "sender-tg2-pending-pii".into(),
+                    external_message_id: "ext-tg2-pending".into(),
+                    text: "ping".into(),
+                    reply_target: json!({}),
+                },
+            )
+            .await
+            .unwrap(),
+        Admission::PairingRequired
+    ));
+
+    let Updated::Applied {
+        revision: dis_rev,
+        generation: dis_gen,
+    } = store
+        .save_channel(
+            dep,
+            Save {
+                id: tg_disabled,
+                expected_revision: 0,
+                installation_id: inst.clone(),
+                provider_package: PROVIDER_A.into(),
+                channel_kind: "telegram".into(),
+                enabled: true,
+                config: sensitive_config.clone(),
+                credential: CredentialAction::Keep,
+                reset_generation: false,
+                reset_pairings: false,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected applied initial save for telegram disabled");
+    };
+    let Updated::Applied {
+        revision: dis_rev, ..
+    } = store
+        .pair_channel(
+            dep,
+            Pair {
+                id: tg_disabled,
+                expected_revision: dis_rev,
+                conversation_id: "conv-disabled-approved".into(),
+                sender_id: "sender-disabled-approved-pii".into(),
+                decision: PairingDecision::Approved,
+                proactive_enabled: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected applied approved pairing before disable");
+    };
+    assert!(matches!(
+        store
+            .channel_admit(
+                dep,
+                PROVIDER_A.into(),
+                tg_disabled,
+                dis_gen,
+                Incoming {
+                    conversation_id: "conv-disabled-pending".into(),
+                    sender_id: "sender-disabled-pending-pii".into(),
+                    external_message_id: "ext-disabled-pending".into(),
+                    text: "hi".into(),
+                    reply_target: json!({}),
+                },
+            )
+            .await
+            .unwrap(),
+        Admission::PairingRequired
+    ));
+    assert!(matches!(
+        store
+            .save_channel(
+                dep,
+                Save {
+                    id: tg_disabled,
+                    expected_revision: dis_rev,
+                    installation_id: inst.clone(),
+                    provider_package: PROVIDER_A.into(),
+                    channel_kind: "telegram".into(),
+                    enabled: false,
+                    config: sensitive_config.clone(),
+                    credential: CredentialAction::Keep,
+                    reset_generation: false,
+                    reset_pairings: false,
+                },
+                None,
+            )
+            .await
+            .unwrap(),
+        Updated::Applied { .. }
+    ));
 
     let Updated::Applied {
         generation: wc_gen, ..
@@ -2873,7 +3018,8 @@ async fn channels_summary_aggregates_counts_and_redacts_secrets_and_pii() {
     ));
 
     let Updated::Applied {
-        revision: del_rev, ..
+        revision: del_rev,
+        generation: del_gen,
     } = store
         .save_channel(
             dep,
@@ -2896,6 +3042,44 @@ async fn channels_summary_aggregates_counts_and_redacts_secrets_and_pii() {
     else {
         panic!("expected applied save for deleted slack");
     };
+    let Updated::Applied {
+        revision: del_rev, ..
+    } = store
+        .pair_channel(
+            dep,
+            Pair {
+                id: deleted_slack,
+                expected_revision: del_rev,
+                conversation_id: "conv-deleted-approved".into(),
+                sender_id: "sender-deleted-approved-pii".into(),
+                decision: PairingDecision::Approved,
+                proactive_enabled: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected applied pairing for deleted slack");
+    };
+    assert!(matches!(
+        store
+            .channel_admit(
+                dep,
+                PROVIDER_A.into(),
+                deleted_slack,
+                del_gen,
+                Incoming {
+                    conversation_id: "conv-deleted-pending".into(),
+                    sender_id: "sender-deleted-pending-pii".into(),
+                    external_message_id: "ext-del-pending".into(),
+                    text: "hi".into(),
+                    reply_target: json!({}),
+                },
+            )
+            .await
+            .unwrap(),
+        Admission::PairingRequired
+    ));
     assert!(matches!(
         store
             .remove_channel(
@@ -2910,44 +3094,83 @@ async fn channels_summary_aggregates_counts_and_redacts_secrets_and_pii() {
         Updated::Applied { .. }
     ));
 
+    let Updated::Applied {
+        revision: other_rev,
+        generation: other_gen,
+    } = store
+        .save_channel(
+            other_dep,
+            Save {
+                id: other_dep_feishu,
+                expected_revision: 0,
+                installation_id: inst,
+                provider_package: PROVIDER_A.into(),
+                channel_kind: "feishu".into(),
+                enabled: true,
+                config: json!({}),
+                credential: CredentialAction::Keep,
+                reset_generation: false,
+                reset_pairings: false,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected applied save for other deployment feishu");
+    };
     assert!(matches!(
         store
-            .save_channel(
+            .pair_channel(
                 other_dep,
-                Save {
+                Pair {
                     id: other_dep_feishu,
-                    expected_revision: 0,
-                    installation_id: inst,
-                    provider_package: PROVIDER_A.into(),
-                    channel_kind: "feishu".into(),
-                    enabled: true,
-                    config: json!({}),
-                    credential: CredentialAction::Keep,
-                    reset_generation: false,
-                    reset_pairings: false,
+                    expected_revision: other_rev,
+                    conversation_id: "conv-other-approved".into(),
+                    sender_id: "sender-other-approved-pii".into(),
+                    decision: PairingDecision::Approved,
+                    proactive_enabled: None,
                 },
-                None,
             )
             .await
             .unwrap(),
         Updated::Applied { .. }
     ));
+    assert!(matches!(
+        store
+            .channel_admit(
+                other_dep,
+                PROVIDER_A.into(),
+                other_dep_feishu,
+                other_gen,
+                Incoming {
+                    conversation_id: "conv-other-pending".into(),
+                    sender_id: "sender-other-pending-pii".into(),
+                    external_message_id: "ext-other-pending".into(),
+                    text: "hi".into(),
+                    reply_target: json!({}),
+                },
+            )
+            .await
+            .unwrap(),
+        Admission::PairingRequired
+    ));
 
     let summary = store.channels_summary(dep).await.unwrap();
     assert!(summary.configured);
-    assert_eq!(summary.total_accounts, 3);
-    assert_eq!(summary.enabled_accounts, 2);
+    assert_eq!(summary.total_accounts, 4);
+    assert_eq!(summary.enabled_accounts, 3);
     assert_eq!(summary.connected_accounts, 1);
-    assert_eq!(summary.pending_pairings, 2);
-    assert_eq!(summary.approved_pairings, 2);
+    assert_eq!(summary.pending_pairings, 3);
+    assert_eq!(summary.approved_pairings, 3);
     assert_eq!(summary.by_kind.len(), 2);
 
     assert_eq!(summary.by_kind[0].channel_kind, "telegram");
-    assert_eq!(summary.by_kind[0].account_count, 2);
-    assert_eq!(summary.by_kind[0].enabled_count, 1);
+    assert_eq!(summary.by_kind[0].account_count, 3);
+    assert_eq!(summary.by_kind[0].enabled_count, 2);
     assert_eq!(summary.by_kind[0].connected_count, 1);
-    assert_eq!(summary.by_kind[0].pending_pairings_count, 1);
-    assert_eq!(summary.by_kind[0].approved_pairings_count, 2);
+    assert_eq!(summary.by_kind[0].pending_pairings_count, 2);
+    assert_eq!(summary.by_kind[0].approved_pairings_count, 3);
 
     assert_eq!(summary.by_kind[1].channel_kind, "wechat.ilink");
     assert_eq!(summary.by_kind[1].account_count, 1);

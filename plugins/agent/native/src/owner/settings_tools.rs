@@ -1221,7 +1221,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn settings_get_includes_redacted_channels_summary_and_degrades_gracefully() {
+    async fn settings_get_wires_channels_summary_and_degrades_gracefully() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root_path = temp.path().join("root");
         let root = Arc::new(
@@ -1245,31 +1245,26 @@ mod tests {
         assert_eq!(empty["revision"], 0);
         assert!(empty["settings"].is_object());
         assert_eq!(empty["channelsSummary"]["configured"], false);
-        assert_eq!(empty["channelsSummary"]["totalAccounts"], 0);
         assert_eq!(empty["channelsSummary"]["byKind"], json!([]));
 
-        let feishu_id = Uuid::new_v4();
-        let discord_id = Uuid::new_v4();
+        let channel_id = Uuid::new_v4();
         let Updated::Applied {
-            revision: feishu_rev,
-            generation: feishu_gen,
+            revision,
+            generation,
         } = store
             .save_channel(
                 deployment,
                 Save {
-                    id: feishu_id,
+                    id: channel_id,
                     expected_revision: 0,
                     installation_id: InstanceId(vec![AGENT_KEY]),
                     provider_package: "maka.channel.feishu".into(),
                     channel_kind: "feishu".into(),
                     enabled: true,
                     config: json!({
-                        "token": "feishu-inline-token",
-                        "secret": "feishu-inline-secret",
                         "apiBaseUrl": "https://intranet.feishu.local/open-apis",
                         "webhookUrl": "https://hooks.intranet.local/feishu",
-                        "accountName": "Corp Feishu Bot",
-                        "displayName": "Private User Name"
+                        "accountName": "Corp Feishu Bot"
                     }),
                     credential: CredentialAction::Replace,
                     reset_generation: false,
@@ -1287,135 +1282,51 @@ mod tests {
                 .channel_status_report(
                     deployment,
                     "maka.channel.feishu".into(),
-                    feishu_id,
-                    feishu_gen,
+                    channel_id,
+                    generation,
                     "connected".into(),
-                    Some("https://debug.internal/feishu".into()),
+                    None,
                 )
                 .await
                 .expect("report feishu connected"),
             maka_config::channels::FenceResult::Applied
         );
-        let Updated::Applied { .. } = store
-            .pair_channel(
-                deployment,
-                Pair {
-                    id: feishu_id,
-                    expected_revision: feishu_rev,
-                    conversation_id: "oc_private_chat_1".into(),
-                    sender_id: "ou_private_sender_1".into(),
-                    decision: PairingDecision::Approved,
-                    proactive_enabled: None,
-                },
-            )
-            .await
-            .expect("approve feishu pairing")
-        else {
-            panic!("expected applied feishu pairing");
-        };
         assert!(matches!(
             store
-                .channel_admit(
+                .pair_channel(
                     deployment,
-                    "maka.channel.feishu".into(),
-                    feishu_id,
-                    feishu_gen,
-                    Incoming {
-                        conversation_id: "oc_pending_chat_2".into(),
-                        sender_id: "ou_pending_sender_2".into(),
-                        external_message_id: "msg-feishu-pending".into(),
-                        text: "hello".into(),
-                        reply_target: json!({}),
+                    Pair {
+                        id: channel_id,
+                        expected_revision: revision,
+                        conversation_id: "oc_private_chat_1".into(),
+                        sender_id: "ou_private_sender_1".into(),
+                        decision: PairingDecision::Approved,
+                        proactive_enabled: None,
                     },
                 )
                 .await
-                .expect("admit pending feishu sender"),
-            Admission::PairingRequired
+                .expect("approve feishu pairing"),
+            Updated::Applied { .. }
         ));
-
-        let Updated::Applied { .. } = store
-            .save_channel(
-                deployment,
-                Save {
-                    id: discord_id,
-                    expected_revision: 0,
-                    installation_id: InstanceId(vec![AGENT_KEY]),
-                    provider_package: "maka.channel.discord".into(),
-                    channel_kind: "discord".into(),
-                    enabled: false,
-                    config: json!({ "accountName": "Disabled Discord Bot" }),
-                    credential: CredentialAction::Keep,
-                    reset_generation: false,
-                    reset_pairings: false,
-                },
-                None,
-            )
-            .await
-            .expect("save disabled discord channel")
-        else {
-            panic!("expected applied discord save");
-        };
 
         let populated = read_non_sensitive_settings(&store, deployment)
             .await
             .expect("populated SettingsGet");
-        let summary = &populated["channelsSummary"];
-        assert_eq!(summary["configured"], true);
-        assert_eq!(summary["totalAccounts"], 2);
-        assert_eq!(summary["enabledAccounts"], 1);
-        assert_eq!(summary["connectedAccounts"], 1);
-        assert_eq!(summary["pendingPairings"], 1);
-        assert_eq!(summary["approvedPairings"], 1);
-        assert_eq!(
-            summary["byKind"],
-            json!([
-                {
-                    "channelKind": "discord",
-                    "accountCount": 1,
-                    "enabledCount": 0,
-                    "connectedCount": 0,
-                    "pendingPairingsCount": 0,
-                    "approvedPairingsCount": 0
-                },
-                {
-                    "channelKind": "feishu",
-                    "accountCount": 1,
-                    "enabledCount": 1,
-                    "connectedCount": 1,
-                    "pendingPairingsCount": 1,
-                    "approvedPairingsCount": 1
-                }
-            ])
-        );
-
-        let serialized_summary = serde_json::to_string(summary).expect("serialize channelsSummary");
+        assert_eq!(populated["revision"], 0);
+        assert!(populated["settings"].is_object());
+        assert_eq!(populated["channelsSummary"]["configured"], true);
+        assert_eq!(populated["channelsSummary"]["connectedAccounts"], 1);
+        assert_eq!(populated["channelsSummary"]["approvedPairings"], 1);
+        let summary_json = serde_json::to_string(&populated["channelsSummary"]).unwrap();
         for forbidden in [
-            "token",
-            "secret",
-            "webhook",
-            "apiBaseUrl",
-            "senderId",
-            "conversationId",
-            "accountName",
-            "displayName",
-            "statusDetail",
-            "feishu-inline",
-            "vault-feishu",
+            "vault-feishu-app-secret-42",
             "intranet.feishu.local",
             "hooks.intranet.local",
-            "debug.internal",
             "Corp Feishu Bot",
-            "Disabled Discord Bot",
-            "Private User Name",
             "ou_private_sender_1",
-            "ou_pending_sender_2",
             "oc_private_chat_1",
-            "oc_pending_chat_2",
         ] {
-            assert!(
-                !serialized_summary.contains(forbidden),
-                "SettingsGet channelsSummary leaked {forbidden:?}: {serialized_summary}"
-            );
+            assert!(!summary_json.contains(forbidden), "{summary_json}");
         }
 
         let conn = rusqlite::Connection::open(root_path.join("configuration-rust.sqlite"))

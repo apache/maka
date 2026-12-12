@@ -1357,7 +1357,7 @@ pub(super) fn bot_prompt(language: Language, held: &[String]) -> String {
     if schedules {
         text.push_str(maka_agent_facts::i18n::bot::prompt_schedules(language));
     }
-    if !settings_read.is_empty() {
+    if has(&[settings_tools::GET]) {
         let read_tools = settings_read.join(" / ");
         if !settings_update.is_empty() {
             let update_tools = settings_update.join(" / ");
@@ -1416,14 +1416,26 @@ mod prompt_tests {
             "{en}"
         );
         assert!(en.contains("Settings → Channels"), "{en}");
+        assert!(!en.contains("scheduled tasks"), "{en}");
+        assert!(!en.contains("themes"), "{en}");
 
         let zh = bot_prompt(Language::ZH_CN, &full);
-        assert!(zh.contains("SettingsGet / QuickToolsSettingsGet"), "{zh}");
+        let zh_guide = zh
+            .split("\n\n")
+            .find(|section| section.contains("设置 → 通道"))
+            .expect("zh settings guide section");
         assert!(
-            zh.contains("SettingsUpdate / QuickToolsSettingsUpdate"),
-            "{zh}"
+            zh_guide.contains("SettingsGet / QuickToolsSettingsGet"),
+            "{zh_guide}"
         );
-        assert!(zh.contains("设置 → 通道"), "{zh}");
+        assert!(
+            zh_guide.contains("SettingsUpdate / QuickToolsSettingsUpdate"),
+            "{zh_guide}"
+        );
+        assert!(zh_guide.contains("IM 通道"), "{zh_guide}");
+        assert!(!zh_guide.contains("IM 渠道"), "{zh_guide}");
+        assert!(!zh_guide.contains("定时任务"), "{zh_guide}");
+        assert!(!zh_guide.contains("主题"), "{zh_guide}");
 
         let readonly = bot_prompt(Language::EN, &held(&[settings_tools::GET]));
         assert!(readonly.contains("SettingsGet"), "{readonly}");
@@ -1431,6 +1443,25 @@ mod prompt_tests {
         assert!(!readonly.contains("SettingsUpdate"), "{readonly}");
         assert!(!readonly.contains("QuickToolsSettingsGet"), "{readonly}");
         assert!(!readonly.contains("QuickToolsSettingsUpdate"), "{readonly}");
+
+        let quick_tools_only =
+            bot_prompt(Language::EN, &held(&[super::super::quick_tools_tools::GET]));
+        assert!(
+            quick_tools_only.contains("QuickToolsSettingsGet"),
+            "{quick_tools_only}"
+        );
+        assert!(
+            !quick_tools_only.contains("Settings → Channels"),
+            "{quick_tools_only}"
+        );
+        assert!(
+            !quick_tools_only.contains("live state"),
+            "{quick_tools_only}"
+        );
+        assert!(
+            !quick_tools_only.contains("SettingsUpdate"),
+            "{quick_tools_only}"
+        );
 
         let without_settings = bot_prompt(Language::EN, &held(&["ScheduledTask"]));
         assert!(
