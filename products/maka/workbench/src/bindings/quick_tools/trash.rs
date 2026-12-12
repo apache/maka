@@ -598,7 +598,7 @@ mod tests {
 
         let en = NSArray::from_retained_slice(&[NSString::from_str("en-US")]);
         let cache = std::sync::Mutex::new(LocalizedNameCache::default());
-        let policy = RemovableAppPolicy::new(&[apps.clone()], Some(&maka_app));
+        let policy = RemovableAppPolicy::new(std::slice::from_ref(&apps), Some(&maka_app));
 
         let listed =
             installed_applications_in_roots_cached(&[(apps.clone(), 1)], &[], &policy, &en, &cache);
@@ -728,7 +728,7 @@ mod tests {
 
         let canonical_mixed = fs::canonicalize(&mixed_app).unwrap();
         let en = NSArray::from_retained_slice(&[NSString::from_str("en-US")]);
-        let app_policy = RemovableAppPolicy::new(&[docs.clone()], None);
+        let app_policy = RemovableAppPolicy::new(std::slice::from_ref(&docs), None);
         let _ = installed_applications_in_roots_cached(
             &[(docs.clone(), 1)],
             &[],
