@@ -207,6 +207,8 @@ impl Policy {
             .no_proxy()
             .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(15))
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .http2_keep_alive_timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::custom(
                 |attempt| match redirect_allowed(
                     attempt.previous().first().unwrap_or(attempt.url()),

@@ -156,7 +156,9 @@ impl MakaServerClient {
         local_override: Option<std::net::SocketAddr>,
     ) -> Result<Self> {
         let origin = origin_with_policy(server_url, allow_insecure_http)?;
+        // web_host_upgrade() uses HTTP/1.1 Connection/Upgrade headers, which HTTP/2 strips.
         let mut builder = Client::builder()
+            .http1_only()
             .redirect(Policy::none())
             .no_proxy()
             .timeout(Duration::from_secs(5));
