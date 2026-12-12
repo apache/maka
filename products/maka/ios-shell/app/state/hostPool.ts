@@ -700,8 +700,9 @@ function refreshDirectory() {
 }
 
 export function retryDisconnectedHosts(scopeRootId: string | null = null) {
-  let refreshMirrors = false;
-  for (const { rootId, mirrored, ephemeral } of savedHosts()) {
+  const hosts = savedHosts();
+  let refreshMirrors = scopeRootId === null && !hosts.some((host) => host.mirrored);
+  for (const { rootId, mirrored, ephemeral } of hosts) {
     if (ephemeral || (scopeRootId !== null && scopeRootId !== rootId)) continue;
     const state = hostConnectionState(rootId);
     if (state.status !== 'offline' && state.status !== 'error') continue;
