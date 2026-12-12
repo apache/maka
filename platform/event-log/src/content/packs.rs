@@ -20,9 +20,9 @@
 use crate::StoreError;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub const ENCODING_PACKED: i64 = 4;
 pub const PACK_POINTER_BYTES: usize = 20;
@@ -35,28 +35,64 @@ pub const PACK_MIN_LOGICAL_BACKGROUND: usize = 512 * 1024;
 pub const PACK_MIN_ROWS_COMPACT: usize = 16;
 pub const PACK_MIN_LOGICAL_COMPACT: usize = 16 * 1024;
 
-const PACK_CACHE_MAX_ENTRIES: usize = 8;
-const PACK_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const PACK_CACHE_MAX_ENTRIES: usize = 64;
+const PACK_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+type PackCacheKey = (i64, u32);
 
 struct CachedPack {
-    key: (i64, u32),
+    key: PackCacheKey,
     bytes: Arc<[u8]>,
 }
 
-struct PackCache {
-    entries: VecDeque<CachedPack>,
-    total_bytes: usize,
+struct InFlightPack {
+    result: Mutex<Option<Option<Arc<[u8]>>>>,
+    ready: Condvar,
 }
 
-impl PackCache {
+impl InFlightPack {
     fn new() -> Self {
         Self {
-            entries: VecDeque::with_capacity(PACK_CACHE_MAX_ENTRIES),
-            total_bytes: 0,
+            result: Mutex::new(None),
+            ready: Condvar::new(),
         }
     }
 
-    fn get(&mut self, key: (i64, u32)) -> Option<Arc<[u8]>> {
+    fn wait(&self) -> Option<Arc<[u8]>> {
+        let mut guard = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.is_none() {
+            guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard.as_ref().and_then(|v| v.as_ref().map(Arc::clone))
+    }
+
+    fn finish(&self, bytes: Option<Arc<[u8]>>) {
+        let mut guard = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(bytes);
+        self.ready.notify_all();
+    }
+}
+
+struct PackCacheState {
+    entries: VecDeque<CachedPack>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    in_flight: HashMap<PackCacheKey, Arc<InFlightPack>>,
+}
+
+impl PackCacheState {
+    fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: VecDeque::with_capacity(max_entries),
+            total_bytes: 0,
+            max_entries,
+            max_bytes,
+            in_flight: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: PackCacheKey) -> Option<Arc<[u8]>> {
         let pos = self.entries.iter().position(|e| e.key == key)?;
         let entry = self.entries.remove(pos)?;
         let bytes = Arc::clone(&entry.bytes);
@@ -64,18 +100,18 @@ impl PackCache {
         Some(bytes)
     }
 
-    fn insert(&mut self, key: (i64, u32), bytes: Arc<[u8]>) {
-        if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
-            if let Some(old) = self.entries.remove(pos) {
-                self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len());
-            }
+    fn insert(&mut self, key: PackCacheKey, bytes: Arc<[u8]>) {
+        if let Some(pos) = self.entries.iter().position(|e| e.key == key)
+            && let Some(old) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len());
         }
         let len = bytes.len();
-        if len > PACK_CACHE_MAX_BYTES {
+        if self.max_entries == 0 || len > self.max_bytes {
             return;
         }
-        while self.entries.len() >= PACK_CACHE_MAX_ENTRIES
-            || self.total_bytes.saturating_add(len) > PACK_CACHE_MAX_BYTES
+        while self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(len) > self.max_bytes
         {
             let Some(evicted) = self.entries.pop_front() else {
                 break;
@@ -87,10 +123,112 @@ impl PackCache {
     }
 }
 
-static PACK_CACHE: OnceLock<Mutex<PackCache>> = OnceLock::new();
+struct PackCache {
+    state: Mutex<PackCacheState>,
+}
 
-fn pack_cache() -> &'static Mutex<PackCache> {
-    PACK_CACHE.get_or_init(|| Mutex::new(PackCache::new()))
+struct InFlightGuard<'a> {
+    cache: &'a PackCache,
+    key: PackCacheKey,
+    flight: Arc<InFlightPack>,
+    settled: bool,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        {
+            let mut state = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state
+                .in_flight
+                .get(&self.key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+            {
+                state.in_flight.remove(&self.key);
+            }
+        }
+        self.flight.finish(None);
+    }
+}
+
+impl PackCache {
+    fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(PackCacheState::with_limits(max_entries, max_bytes)),
+        }
+    }
+
+    fn get(&self, key: PackCacheKey) -> Option<Arc<[u8]>> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+    }
+
+    fn get_or_load<F>(&self, key: PackCacheKey, load: F) -> io::Result<Arc<[u8]>>
+    where
+        F: FnOnce() -> io::Result<Arc<[u8]>>,
+    {
+        let flight = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = state.get(key) {
+                return Ok(hit);
+            }
+            if let Some(existing) = state.in_flight.get(&key) {
+                Err(Arc::clone(existing))
+            } else {
+                let created = Arc::new(InFlightPack::new());
+                state.in_flight.insert(key, Arc::clone(&created));
+                Ok(created)
+            }
+        };
+
+        let flight = match flight {
+            Ok(leader) => leader,
+            Err(waiter) => {
+                if let Some(bytes) = waiter.wait() {
+                    return Ok(bytes);
+                }
+                // Leader failed or panicked; evaluate on this caller's snapshot without looping.
+                let bytes = load()?;
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, Arc::clone(&bytes));
+                return Ok(bytes);
+            }
+        };
+
+        let mut guard = InFlightGuard {
+            cache: self,
+            key,
+            flight: Arc::clone(&flight),
+            settled: false,
+        };
+        let bytes = load()?;
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.insert(key, Arc::clone(&bytes));
+            if state
+                .in_flight
+                .get(&key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &flight))
+            {
+                state.in_flight.remove(&key);
+            }
+        }
+        flight.finish(Some(Arc::clone(&bytes)));
+        guard.settled = true;
+        Ok(bytes)
+    }
+}
+
+static PACK_CACHE: OnceLock<PackCache> = OnceLock::new();
+
+fn pack_cache() -> &'static PackCache {
+    PACK_CACHE.get_or_init(|| PackCache::with_limits(PACK_CACHE_MAX_ENTRIES, PACK_CACHE_MAX_BYTES))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,36 +326,42 @@ fn slice_pack(pack: &[u8], ptr: PackPointer) -> io::Result<Vec<u8>> {
     Ok(pack[ptr.offset..end].to_vec())
 }
 
-fn load_pack_from_conn(conn: &Connection, ptr: PackPointer) -> io::Result<Arc<[u8]>> {
-    if let Ok(mut guard) = pack_cache().lock()
-        && let Some(hit) = guard.get((ptr.pack_id, ptr.tag))
-    {
-        return Ok(hit);
-    }
-    let (logical_bytes, compressed): (i64, Vec<u8>) = conn
-        .prepare_cached("SELECT logical_bytes, payload FROM content_packs WHERE id = ?1")
-        .map_err(io::Error::other)?
-        .query_row([ptr.pack_id], |row| Ok((row.get(0)?, row.get(1)?)))
-        .optional()
-        .map_err(io::Error::other)?
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("content pack {} missing", ptr.pack_id),
-            )
-        })?;
-    let pack = decompress_pack(&compressed, logical_bytes, ptr.tag)?;
-    if let Ok(mut guard) = pack_cache().lock() {
-        guard.insert((ptr.pack_id, ptr.tag), Arc::clone(&pack));
-    }
-    Ok(pack)
+fn fetch_pack_row(conn: &Connection, pack_id: i64, cache_stmt: bool) -> io::Result<(i64, Vec<u8>)> {
+    const SQL: &str = "SELECT logical_bytes, payload FROM content_packs WHERE id = ?1";
+    let row = if cache_stmt {
+        conn.prepare_cached(SQL)
+            .map_err(io::Error::other)?
+            .query_row([pack_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .map_err(io::Error::other)?
+    } else {
+        let mut stmt = conn.prepare(SQL).map_err(io::Error::other)?;
+        stmt.query_row([pack_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .map_err(io::Error::other)?
+    };
+    row.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("content pack {pack_id} missing"),
+        )
+    })
+}
+
+fn load_pack_from_conn(
+    conn: &Connection,
+    ptr: PackPointer,
+    cache_stmt: bool,
+) -> io::Result<Arc<[u8]>> {
+    pack_cache().get_or_load((ptr.pack_id, ptr.tag), || {
+        let (logical_bytes, compressed) = fetch_pack_row(conn, ptr.pack_id, cache_stmt)?;
+        decompress_pack(&compressed, logical_bytes, ptr.tag)
+    })
 }
 
 pub(crate) fn decode_packed_from_cache(pointer_bytes: &[u8]) -> io::Result<Option<Vec<u8>>> {
     let ptr = PackPointer::decode(pointer_bytes)?;
-    if let Ok(mut guard) = pack_cache().lock()
-        && let Some(hit) = guard.get((ptr.pack_id, ptr.tag))
-    {
+    if let Some(hit) = pack_cache().get((ptr.pack_id, ptr.tag)) {
         return slice_pack(&hit, ptr).map(Some);
     }
     Ok(None)
@@ -228,23 +372,8 @@ pub(crate) fn decode_packed_from_ctx_conn(
     pointer_bytes: &[u8],
 ) -> io::Result<Vec<u8>> {
     let ptr = PackPointer::decode(pointer_bytes)?;
-    let mut stmt = conn
-        .prepare("SELECT logical_bytes, payload FROM content_packs WHERE id = ?1")
-        .map_err(io::Error::other)?;
-    let (logical_bytes, compressed): (i64, Vec<u8>) = stmt
-        .query_row([ptr.pack_id], |row| Ok((row.get(0)?, row.get(1)?)))
-        .optional()
-        .map_err(io::Error::other)?
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("content pack {} missing", ptr.pack_id),
-            )
-        })?;
-    let pack = decompress_pack(&compressed, logical_bytes, ptr.tag)?;
-    if let Ok(mut guard) = pack_cache().lock() {
-        guard.insert((ptr.pack_id, ptr.tag), Arc::clone(&pack));
-    }
+    // SQLite UDF Context::get_connection() returns a borrowed ConnectionRef; do not retain cached statements.
+    let pack = load_pack_from_conn(conn, ptr, false)?;
     slice_pack(&pack, ptr)
 }
 
@@ -262,7 +391,7 @@ pub(crate) fn decode_packed_with_conn(
             ptr.len
         )));
     }
-    let pack = load_pack_from_conn(conn, ptr)?;
+    let pack = load_pack_from_conn(conn, ptr, true)?;
     Ok(slice_pack(&pack, ptr)?)
 }
 
@@ -282,29 +411,19 @@ pub(crate) fn decode_packed_from_pack_payload(
             ptr.len
         )));
     }
-    let key = (ptr.pack_id, ptr.tag);
-    if let Some(cached) = pack_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(key)
-    {
-        return Ok(slice_pack(&cached, ptr)?);
-    }
-    let (compressed, logical_bytes) = match (pack_payload, pack_logical) {
-        (Some(c), Some(lb)) => (c, lb),
-        _ => {
-            return Err(StoreError::Io(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("content pack {} missing", ptr.pack_id),
-            )));
-        }
-    };
-    let bytes = decompress_pack(compressed, logical_bytes, ptr.tag)?;
-    pack_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, Arc::clone(&bytes));
-    Ok(slice_pack(&bytes, ptr)?)
+    let pack = pack_cache().get_or_load((ptr.pack_id, ptr.tag), || {
+        let (compressed, logical_bytes) = match (pack_payload, pack_logical) {
+            (Some(c), Some(lb)) => (c, lb),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("content pack {} missing", ptr.pack_id),
+                ));
+            }
+        };
+        decompress_pack(compressed, logical_bytes, ptr.tag)
+    })?;
+    Ok(slice_pack(&pack, ptr)?)
 }
 
 pub(crate) struct PackCandidateRow {
@@ -1844,5 +1963,162 @@ mod tests {
             crate::content::read(&conn, tail_sha).unwrap().unwrap(),
             *tail_body
         );
+    }
+
+    #[test]
+    fn pack_cache_singleflight_deduplicates_concurrent_misses() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = Arc::new(PackCache::with_limits(8, 1024 * 1024));
+        let loads = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(8));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let cache = Arc::clone(&cache);
+            let loads = Arc::clone(&loads);
+            let start = Arc::clone(&start);
+            let release = Arc::clone(&release);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                cache
+                    .get_or_load((42, 7), || {
+                        loads.fetch_add(1, Ordering::SeqCst);
+                        let (lock, cv) = &*release;
+                        let mut open = lock.lock().unwrap();
+                        while !*open {
+                            open = cv.wait(open).unwrap();
+                        }
+                        Ok(Arc::from(b"decompressed-pack".as_slice()))
+                    })
+                    .unwrap()
+            }));
+        }
+
+        // Wait until the leader has entered the loader, then release it.
+        while loads.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+
+        for h in handles {
+            assert_eq!(h.join().unwrap().as_ref(), b"decompressed-pack");
+        }
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pack_cache_singleflight_recovers_after_leader_error_and_panic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = Arc::new(PackCache::with_limits(8, 1024));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let proceed = Arc::new((Mutex::new(false), Condvar::new()));
+
+        // 1. Leader fails with io::Error; waiter wakes and loads successfully.
+        let leader = {
+            let cache = Arc::clone(&cache);
+            let entered = Arc::clone(&entered);
+            let proceed = Arc::clone(&proceed);
+            std::thread::spawn(move || {
+                cache.get_or_load((1, 1), || {
+                    {
+                        let (l, cv) = &*entered;
+                        *l.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                    let (l, cv) = &*proceed;
+                    let mut go = l.lock().unwrap();
+                    while !*go {
+                        go = cv.wait(go).unwrap();
+                    }
+                    Err(io::Error::new(io::ErrorKind::NotFound, "boom"))
+                })
+            })
+        };
+        {
+            let (l, cv) = &*entered;
+            let mut g = l.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+        let waiter_loads = Arc::new(AtomicUsize::new(0));
+        let waiter = {
+            let cache = Arc::clone(&cache);
+            let waiter_loads = Arc::clone(&waiter_loads);
+            std::thread::spawn(move || {
+                cache.get_or_load((1, 1), || {
+                    waiter_loads.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::from(b"recovered".as_slice()))
+                })
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        {
+            let (l, cv) = &*proceed;
+            *l.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert_eq!(
+            leader.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(waiter.join().unwrap().unwrap().as_ref(), b"recovered");
+        assert_eq!(waiter_loads.load(Ordering::SeqCst), 1);
+
+        // 2. Leader panics; InFlightGuard cleans up and next caller succeeds.
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = cache.get_or_load((2, 2), || -> io::Result<Arc<[u8]>> {
+                panic!("simulated loader panic");
+            });
+        }));
+        assert!(panic_res.is_err());
+        let after_panic = cache
+            .get_or_load((2, 2), || Ok(Arc::from(b"after-panic".as_slice())))
+            .unwrap();
+        assert_eq!(after_panic.as_ref(), b"after-panic");
+    }
+
+    #[test]
+    fn pack_cache_evicts_lru_within_entry_and_byte_budgets() {
+        let cache = PackCache::with_limits(2, 10);
+        cache
+            .get_or_load((1, 1), || Ok(Arc::from([1u8; 4].as_slice())))
+            .unwrap();
+        cache
+            .get_or_load((2, 2), || Ok(Arc::from([2u8; 4].as_slice())))
+            .unwrap();
+        // Promote (1, 1) so (2, 2) is LRU.
+        assert!(cache.get((1, 1)).is_some());
+        cache
+            .get_or_load((3, 3), || Ok(Arc::from([3u8; 4].as_slice())))
+            .unwrap();
+        assert!(cache.get((1, 1)).is_some());
+        assert!(cache.get((2, 2)).is_none());
+        assert!(cache.get((3, 3)).is_some());
+
+        // Byte cap (10): inserting 8 bytes evicts older entries until <= 10.
+        cache
+            .get_or_load((4, 4), || Ok(Arc::from([4u8; 8].as_slice())))
+            .unwrap();
+        assert!(cache.get((4, 4)).is_some());
+        assert!(cache.get((1, 1)).is_none());
+        assert!(cache.get((3, 3)).is_none());
+
+        // Entry larger than max_bytes is returned to caller without poisoning cache.
+        let huge = cache
+            .get_or_load((5, 5), || Ok(Arc::from([5u8; 16].as_slice())))
+            .unwrap();
+        assert_eq!(huge.len(), 16);
+        assert!(cache.get((5, 5)).is_none());
+        assert!(cache.get((4, 4)).is_some());
     }
 }

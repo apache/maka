@@ -35,6 +35,7 @@ use maka_remote_transport::maka_server::{
     MirrorDelta, MirrorHistory, MirrorMessage, MirrorMessagePart, MirrorSession, MirrorSessionKind,
 };
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -42,32 +43,46 @@ use std::collections::BTreeMap;
 const BODY_PART_BYTES: usize = 64 * 1024;
 const PUSH_PARTS: usize = 8;
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "state",
+    rename_all = "camelCase",
+    deny_unknown_fields
+)]
 pub(super) enum HistoryState {
     Agent(AgentHistory),
     Room(RoomHistory),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct AgentHistory {
-    cut: HistoryCut,
-    checkpoints: BTreeMap<u64, Checkpoint>,
+    pub(super) cut: HistoryCut,
+    pub(super) checkpoints: BTreeMap<u64, Checkpoint>,
 }
 
-struct Checkpoint {
-    cursor: Cursor,
-    count: u64,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Checkpoint {
+    pub(super) cursor: Cursor,
+    pub(super) count: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct RoomHistory {
-    cut: RoomCut,
-    tail: Option<String>,
-    count: u64,
+    pub(super) cut: RoomCut,
+    pub(super) tail: Option<String>,
+    pub(super) count: u64,
 }
 
-#[derive(Clone, Copy)]
-struct RoomCut {
-    through: u64,
-    revision: u64,
-    amendments: [u8; 32],
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct RoomCut {
+    pub(super) through: u64,
+    pub(super) revision: u64,
+    pub(super) amendments: [u8; 32],
 }
 
 pub(super) enum HistoryUpdate {
@@ -80,6 +95,7 @@ impl Publisher<'_> {
     pub(super) async fn history(
         &mut self,
         source: &Source<'_>,
+        agent_client: &mut Option<Client>,
         session: &MirrorSession,
         old: Option<&mut HistoryState>,
     ) -> Result<HistoryUpdate, HostError> {
@@ -90,7 +106,7 @@ impl Publisher<'_> {
                     Some(HistoryState::Agent(old)) => Some(old),
                     _ => None,
                 };
-                self.agent_history(source, id, old).await
+                self.agent_history(source, agent_client, id, old).await
             }
             MirrorSessionKind::Room => {
                 let old = match old {
@@ -180,6 +196,7 @@ impl Publisher<'_> {
     async fn agent_history(
         &mut self,
         source: &Source<'_>,
+        agent_client: &mut Option<Client>,
         id: &str,
         old: Option<&mut AgentHistory>,
     ) -> Result<HistoryUpdate, HostError> {
@@ -206,11 +223,16 @@ impl Publisher<'_> {
             cursor: point.cursor.clone(),
         });
         let mut checkpoints = BTreeMap::new();
-        let mut client = Client::connect_internal(source.socket, source.epoch).await?;
+        if agent_client.is_none() {
+            *agent_client = Some(Client::connect_internal(source.socket, source.epoch).await?);
+        }
         let published = async {
             loop {
+                let client = agent_client
+                    .as_ref()
+                    .expect("internal mirror Agent client connected");
                 let page: HistoryPage = query(
-                    &client,
+                    client,
                     "history",
                     json!({
                         "sessionId": id, "through": cut.through_sequence, "position": position,
@@ -267,9 +289,16 @@ impl Publisher<'_> {
             Ok::<_, HostError>(true)
         }
         .await;
-        let closed = client.close().await;
-        let published = published?;
-        closed?;
+        let published = match published {
+            Ok(published) => published,
+            Err(error) => {
+                // Drop the shared internal client on query/push error so the next attempt reconnects cleanly.
+                if let Some(mut client) = agent_client.take() {
+                    let _ = client.close().await;
+                }
+                return Err(error);
+            }
+        };
         if !published {
             return Ok(HistoryUpdate::Excluded);
         }

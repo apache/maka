@@ -55,8 +55,8 @@ pub(super) struct Cache {
     source: Option<maka_agent_state::session_history::RunSource>,
     timing: Option<wire::TurnTiming>,
     final_attempt: Option<maka_agent_facts::durable::ModelAttemptId>,
-    executor: Option<maka_agent_state::session_history::ExecutorTranscript>,
-    views: std::collections::BTreeMap<RunId, maka_agent_state::fold::RunView>,
+    executor: Option<std::sync::Arc<maka_agent_state::session_history::ExecutorTranscript>>,
+    views: std::collections::BTreeMap<RunId, std::sync::Arc<maka_agent_state::fold::RunView>>,
     tools: std::collections::BTreeMap<ToolScope, Option<(wire::Tool, Option<wire::HistoryOrder>)>>,
     step_groups: Vec<(Option<TurnKey>, StepGroupExtent)>,
     completed: std::collections::BTreeMap<RunId, Option<CompletedWork>>,
@@ -213,7 +213,7 @@ async fn project_item(
                 &mut cache.views,
                 projection::RunProjection {
                     source: cache.source.as_ref().expect("current original Run"),
-                    executor: cache.executor.as_ref(),
+                    executor: cache.executor.as_deref(),
                     final_attempt: cache.final_attempt,
                     terminated: cache
                         .timing

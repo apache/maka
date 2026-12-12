@@ -2113,6 +2113,92 @@ pub(super) fn view_at(
     view_through(c, history, run, cut.through_sequence, observe)
 }
 
+pub(super) fn executor_view_at(
+    c: &Connection,
+    store_id: Option<u64>,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+    run: RunId,
+) -> Result<
+    (
+        std::sync::Arc<crate::fold::RunView>,
+        std::sync::Arc<ExecutorTranscript>,
+    ),
+    StoreError,
+> {
+    check_cut(c, history, cut)?;
+    let owner_key = scope_key(history)?;
+    let run_str = run.to_string();
+    let owned: Option<i64> = c
+        .prepare_cached("SELECT 1 FROM agent_run_specs WHERE owner=?1 AND session=?2 AND run=?3")?
+        .query_row(params![&owner_key, &history.session, &run_str], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if owned.is_none() {
+        return Err(invalid("Run is not owned by this session namespace"));
+    }
+    let cold_load = || -> Result<
+        (std::sync::Arc<crate::fold::RunView>, std::sync::Arc<ExecutorTranscript>),
+        StoreError,
+    > {
+        let mut transcript = ExecutorTranscript::default();
+        let view = view_through(c, history, run, cut.through_sequence, |sequence, record| {
+            transcript.observe(sequence, record);
+        })?;
+        Ok((std::sync::Arc::new(view), std::sync::Arc::new(transcript)))
+    };
+    let Some(store_id) = store_id else {
+        return cold_load();
+    };
+    let Some((_, target_revision)) = run_fact_through(c, &run_str, cut.through_sequence)? else {
+        return cold_load();
+    };
+    let key = super::executor_cache::ExecutorRunKey {
+        store_id,
+        owner_key,
+        session: history.session.clone(),
+        run,
+    };
+    super::executor_cache::executor_view_cache().get_or_load(key, target_revision, |prefix| {
+        if let Some((prev_revision, (prev_view, prev_transcript))) = prefix
+            && prev_revision < target_revision
+            && prev_view.revision == prev_revision
+        {
+            let mut view = (*prev_view).clone();
+            let mut transcript = (*prev_transcript).clone();
+            let mut statement = c.prepare_cached(
+                "SELECT f.schema_version,maka_content_bytes(b.payload,b.encoding),b.content_sha256,f.sequence                  FROM agent_facts f JOIN contents b ON b.id=f.body_content_id                  WHERE f.run=?1 AND f.revision>?2 AND f.revision<=?3 ORDER BY f.revision",
+            )?;
+            let mut rows = statement.query(params![
+                &run_str,
+                bind_u64(prev_revision)?,
+                bind_u64(target_revision)?,
+            ])?;
+            let mut out_of_cut = false;
+            while let Some(row) = rows.next()? {
+                let row_sequence = read_u64(row, 3)?;
+                if row_sequence > cut.through_sequence {
+                    out_of_cut = true;
+                    break;
+                }
+                let bytes: Vec<u8> = row.get(1)?;
+                let digest: String = row.get(2)?;
+                if content_digest(&bytes) != digest {
+                    return Err(invalid("canonical history bytes corrupt"));
+                }
+                let record = decode_record(row.get(0)?, &bytes)?;
+                view.apply(&record)?;
+                transcript.observe(row_sequence, &record);
+            }
+            if !out_of_cut && view.revision == target_revision {
+                return Ok((std::sync::Arc::new(view), std::sync::Arc::new(transcript)));
+            }
+        }
+        cold_load()
+    })
+}
+
 pub(super) fn preview_evidence(
     c: &Connection,
     preview: &PreviewEvidence,

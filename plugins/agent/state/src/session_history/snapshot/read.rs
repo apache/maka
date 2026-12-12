@@ -1095,13 +1095,16 @@ pub(super) fn view_with_late(
 
 pub(super) struct ExecutorView(pub Snapshot, pub RunId);
 impl Query for ExecutorView {
-    type Output = (crate::fold::RunView, ExecutorTranscript);
+    type Output = (
+        std::sync::Arc<crate::fold::RunView>,
+        std::sync::Arc<ExecutorTranscript>,
+    );
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         let mut transcript = ExecutorTranscript::default();
         let (view, _) = read_view(c, &self.0, self.1, None, |sequence, record| {
             transcript.observe(sequence, record);
         })?;
-        Ok((view, transcript))
+        Ok((std::sync::Arc::new(view), std::sync::Arc::new(transcript)))
     }
 }
 

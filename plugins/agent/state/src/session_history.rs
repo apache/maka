@@ -30,6 +30,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 mod continuation;
+mod executor_cache;
 mod fork;
 pub mod inspection;
 mod metrics;
@@ -86,10 +87,11 @@ pub struct ToolResultMetadata {
     pub external_settlement: Option<maka_agent_facts::tool_call::ToolSettlement>,
 }
 /// Read-time projection of native assistant text at a captured history cut.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExecutorTranscript {
     messages: std::collections::BTreeMap<(String, bool), ExecutorText>,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutorText {
     pub sequence: u64,
     pub fact: FactId,
@@ -134,6 +136,17 @@ impl ExecutorTranscript {
             .body
             .inserted(piece_start, text)
             .expect("append at text end");
+    }
+
+    pub(super) fn estimated_bytes(&self) -> usize {
+        self.messages
+            .iter()
+            .map(|((id, _), entry)| {
+                id.len()
+                    .saturating_add(entry.body.len_bytes())
+                    .saturating_add(96)
+            })
+            .sum()
     }
 }
 
@@ -1102,13 +1115,18 @@ impl Query for PreviewEvidence {
 }
 struct ExecutorViewAt(SessionHistory, HistoryCut, RunId);
 impl Query for ExecutorViewAt {
-    type Output = (crate::fold::RunView, ExecutorTranscript);
+    type Output = (
+        std::sync::Arc<crate::fold::RunView>,
+        std::sync::Arc<ExecutorTranscript>,
+    );
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        let mut transcript = ExecutorTranscript::default();
-        let view = sql::view_at(c, &self.0.namespace, &self.1, self.2, |sequence, record| {
-            transcript.observe(sequence, record);
-        })?;
-        Ok((view, transcript))
+        sql::executor_view_at(
+            c,
+            self.0.data.store_instance_id(),
+            &self.0.namespace,
+            &self.1,
+            self.2,
+        )
     }
 }
 struct ToolCall(SessionHistory, HistoryCut, RunId, ToolKey);

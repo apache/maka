@@ -61,7 +61,13 @@ impl HistoryDataSource {
     pub async fn executor_view(
         &self,
         run: RunId,
-    ) -> Result<(crate::fold::RunView, ExecutorTranscript), StoreError> {
+    ) -> Result<
+        (
+            std::sync::Arc<crate::fold::RunView>,
+            std::sync::Arc<ExecutorTranscript>,
+        ),
+        StoreError,
+    > {
         match self {
             Self::Live { history, cut } => {
                 history
