@@ -47,10 +47,3 @@ export function roomVisitPlan(
   const target = rows.find((row) => row.sequence > plan.readSeq && row.author.kind !== 'human');
   return { kind: 'line', target: target?.id } as const;
 }
-
-// Native list visibility includes the area underneath the floating composer.
-// For a row taller than the viewport require its ending, not just its first lines.
-export function roomTailExposed(top: number, bottom: number, rowTop: number, rowHeight: number) {
-  const end = rowTop + rowHeight;
-  return rowHeight > 0 && end <= bottom && end - Math.min(rowHeight, 44) >= top;
-}

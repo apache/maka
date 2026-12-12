@@ -238,7 +238,6 @@ export function RoomTranscriptItem(props: {
   replyName: (reply: RoomReply) => string;
   onJump: (id: string) => void;
   onReply: (message: AgentRoomMessage) => void;
-  onMenuChange(open: boolean): void;
   change: (action: RoomAction) => void;
   onPreview: OnAttachmentPreview;
   expanded: boolean;
@@ -369,8 +368,6 @@ export function RoomTranscriptItem(props: {
               )}
             </If>
             <ContextMenu
-              onOpen={() => props.onMenuChange(true)}
-              onClose={() => props.onMenuChange(false)}
               items={menu()}
               onSelect={select}
               trigger={

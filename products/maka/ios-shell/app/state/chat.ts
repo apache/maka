@@ -1691,36 +1691,6 @@ export function createConversationController(
     return found;
   };
 
-  let attemptedRead: { generation: number; sequence: number } | undefined;
-  const markRoomRead = async (generation: number, messageId: string) => {
-    const tail = roomMessages()?.at(-1);
-    const session = observation()?.session;
-    if (
-      !active() ||
-      !isCurrent(generation) ||
-      historyFence()?.generation !== generation ||
-      roomWindow() ||
-      tail?.id !== messageId ||
-      !session ||
-      session.lastReadMessageId === messageId ||
-      (session.tailMessageId === messageId && !session.hasUnread) ||
-      (attemptedRead?.generation === generation && attemptedRead.sequence >= tail.sequence)
-    )
-      return;
-    attemptedRead = { generation, sequence: tail.sequence };
-    try {
-      const result = await hostMutate<AgentOutput<'markRead'>>(
-        'agent',
-        'markRead',
-        { sessionId, messageId },
-        { rootId, generation },
-      );
-      if (result.kind === 'rejected') throw new Error(result.reason);
-    } catch (cause) {
-      if (isCurrent(generation)) console.warn('Room read position not confirmed', cause);
-    }
-  };
-
   const syncIdleTail = (snapshot: AgentObservation) => {
     const fence = historyFence();
     if (
@@ -3045,7 +3015,6 @@ export function createConversationController(
     roomWindow,
     jumping,
     beginRoomVisit,
-    markRoomRead,
     openRoomWindow,
     leaveRoomWindow,
     historyLoaded: () => chunks() !== null || roomMessages() !== null,

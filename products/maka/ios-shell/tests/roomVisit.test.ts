@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { roomTailExposed, roomVisitPlan } from '../app/state/roomVisit.ts';
+import { roomVisitPlan } from '../app/state/roomVisit.ts';
 
 const rows = [
   { id: 'read', sequence: 3, author: { kind: 'session' } },
@@ -37,7 +37,6 @@ test('the visit keeps the first incoming message across a read acknowledgement',
   assert.equal(opening.kind, 'place');
   assert.equal(opening.target, 'first');
   assert.equal(roomVisitPlan(observed, rows, false, true).kind, 'none');
-  assert.equal(roomVisitPlan(session, rows.slice(0, 2), false, true).kind, 'none');
 });
 
 test('a drag keeps a loaded divider without navigating or requesting an older boundary', () => {
@@ -58,11 +57,10 @@ test('an unread Room without a cursor needs the true beginning, not the first ro
   assert.equal(opening.target, 'first');
 });
 
-test('seeing a prefetched row or the beginning of a tall message cannot clear unread', () => {
-  assert.equal(roomTailExposed(100, 600, 610, 40), false);
-  assert.equal(roomTailExposed(100, 600, 540, 80), false);
-  assert.equal(roomTailExposed(100, 600, 110, 800), false);
-  assert.equal(roomTailExposed(100, 600, 150, 0), false);
-  assert.equal(roomTailExposed(100, 600, -200, 800), true);
-  assert.equal(roomTailExposed(100, 600, 150, 32), true);
+test('an older anchor page cannot invent an incoming row across a gap in history', () => {
+  const around = rows.slice(0, 2);
+  assert.equal(roomVisitPlan(session, around, false, true).kind, 'none');
+  const found = roomVisitPlan(session, rows.slice(0, 3), false, true);
+  assert.equal(found.kind, 'place');
+  assert.equal(found.target, 'first');
 });
