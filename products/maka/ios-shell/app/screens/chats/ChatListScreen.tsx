@@ -53,6 +53,7 @@ import {
   selectScope,
 } from '../../state/hostPool';
 import {
+  changeSessionArchive,
   deleteSession,
   needsAttentionSessions,
   pinnedSessions,
@@ -153,6 +154,33 @@ function SessionRow(props: {
       });
   });
 
+  const generation = computed(() => activeHostInfo(rootId)?.generation);
+  // UIKit can deliver a selection after dismissal, when the mounted row has already changed.
+  const archiveId = () => `${s().archived ? 'restore' : 'archive'}:${s().revision}:${generation()}`;
+  const actions = computed(() => {
+    const { archived, pinned } = s();
+    const items = archived
+      ? [{ id: archiveId(), label: tr('Restore'), icon: 'arrow.uturn.backward' }]
+      : [
+          {
+            id: 'pin',
+            label: pinned ? tr('Unpin') : tr('Pin'),
+            icon: pinned ? 'pin.slash' : 'pin',
+          },
+          { id: 'rename', label: tr('Rename'), icon: 'pencil' },
+          { id: archiveId(), label: tr('Archive'), icon: 'archivebox' },
+        ];
+    return [...items, { id: 'delete', label: tr('Delete'), icon: 'trash', destructive: true }];
+  });
+
+  const selectAction = (id: string) => {
+    if (id === 'pin') void togglePinSession(props.item);
+    else if (id === 'rename') props.onRequestRename(props.item);
+    else if (id === 'delete') void confirmDelete();
+    else if (id === archiveId()) void changeSessionArchive(props.item, generation());
+    else showToast(tr('Refresh and try again.'));
+  };
+
   const statusKind = () => {
     if (s().activity === 'waiting') return 'waiting' as const;
     return null;
@@ -179,6 +207,8 @@ function SessionRow(props: {
     <View
       role="button"
       accessibilityLabel={tr('Conversation: {title}', { title: s().title })}
+      accessibilityActions={actions().map(({ id, label }) => ({ name: id, label }))}
+      onAccessibilityAction={({ actionName }) => selectAction(actionName)}
       onPress={() => props.onOpen(props.item)}
       class="active:bg-row-pressed transition-colors duration-150"
       style={{
@@ -201,7 +231,7 @@ function SessionRow(props: {
           <If when={s().activity === 'working' || workerRunning()}>
             <ThinkingMark size={14} />
           </If>
-          <If when={s().pinned && s().activity === 'idle'}>
+          <If when={!s().archived && s().pinned && s().activity === 'idle'}>
             <Icon name="pin" color={token('primary')} size={13} />
           </If>
           <Text
@@ -270,29 +300,8 @@ function SessionRow(props: {
     <View>
       <ContextMenu
         title={s().title}
-        items={[
-          {
-            id: 'pin',
-            label: s().pinned ? tr('Unpin') : tr('Pin'),
-            icon: s().pinned ? 'pin.slash' : 'pin',
-          },
-          {
-            id: 'rename',
-            label: tr('Rename'),
-            icon: 'pencil',
-          },
-          {
-            id: 'delete',
-            label: tr('Delete'),
-            icon: 'trash',
-            destructive: true,
-          },
-        ]}
-        onSelect={({ id }) => {
-          if (id === 'pin') void togglePinSession(props.item);
-          else if (id === 'rename') props.onRequestRename(props.item);
-          else if (id === 'delete') void confirmDelete();
-        }}
+        items={actions()}
+        onSelect={({ id }) => selectAction(id)}
         trigger={rowTrigger}
       />
       <If when={props.divider}>
