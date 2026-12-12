@@ -20,12 +20,14 @@
 import { Scroll, Text, View, token } from 'nsh';
 import { formatCount } from '../locale';
 import { spacing, type } from '../theme/tokens';
+import { Button } from './Button';
 import { StatusDot, type StatusKind } from './StatusDot';
 
 export interface ScopePillItem {
   id: string;
   label: string;
   status?: StatusKind;
+  statusLabel?: string;
   count?: number;
 }
 
@@ -52,9 +54,13 @@ export function ScopePills(props: {
           {(item) => {
             const active = () => props.selectedId === item().id;
             return (
-              <View
-                role="button"
-                accessibilityLabel={item().label}
+              <Button
+                bare
+                accessibilityLabel={
+                  item().statusLabel ? `${item().label}, ${item().statusLabel}` : item().label
+                }
+                accessibilityState={{ selected: active() }}
+                hitSlop={{ top: 4, bottom: 4 }}
                 onPress={() => props.onSelect(item().id)}
                 class="active:opacity-75 transition-colors duration-150"
                 style={{
@@ -92,7 +98,7 @@ export function ScopePills(props: {
                     {formatCount(item().count!)}
                   </Text>
                 </If>
-              </View>
+              </Button>
             );
           }}
         </Each>

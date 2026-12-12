@@ -63,6 +63,19 @@ export function BannerNotice(props: {
     }
   };
 
+  const actionColor = () => {
+    switch (tone()) {
+      case 'warning':
+        return token('warning-ink');
+      case 'destructive':
+        return token('destructive');
+      case 'success':
+        return token('approval-accepted');
+      default:
+        return token('primary');
+    }
+  };
+
   return (
     <View
       style={{
@@ -105,6 +118,7 @@ export function BannerNotice(props: {
       <If when={props.actionLabel && props.onAction}>
         <Button
           accessibilityLabel={props.actionLabel}
+          hitSlop={{ top: 5, bottom: 5, left: 4, right: 4 }}
           onPress={props.onAction}
           style={{
             minHeight: 34,
@@ -120,7 +134,7 @@ export function BannerNotice(props: {
             style={{
               ...type.footnote,
               fontWeight: '600',
-              color: accent(),
+              color: actionColor(),
             }}
           >
             {props.actionLabel}
