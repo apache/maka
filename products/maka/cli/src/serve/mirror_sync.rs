@@ -128,7 +128,10 @@ struct CheckpointStore {
 
 enum CheckpointLoad {
     Missing,
-    Loaded(MirrorSyncCheckpoint),
+    Loaded {
+        checkpoint: MirrorSyncCheckpoint,
+        trimmed: bool,
+    },
     Corrupt(String),
     Io(io::Error),
 }
@@ -149,7 +152,18 @@ impl CheckpointStore {
         let path = self.path.clone();
         let outcome = match tokio::task::spawn_blocking(move || match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<MirrorSyncCheckpoint>(&bytes) {
-                Ok(checkpoint) => CheckpointLoad::Loaded(checkpoint),
+                Ok(mut checkpoint) => {
+                    let mut trimmed = false;
+                    for known in checkpoint.sessions.values_mut().flatten() {
+                        if let Some(HistoryState::Agent(history)) = known.history.as_mut() {
+                            trimmed |= history.trim_to_anchors();
+                        }
+                    }
+                    CheckpointLoad::Loaded {
+                        checkpoint,
+                        trimmed,
+                    }
+                }
                 Err(error) => CheckpointLoad::Corrupt(error.to_string()),
             },
             Err(error) if error.kind() == io::ErrorKind::NotFound => CheckpointLoad::Missing,
@@ -169,20 +183,24 @@ impl CheckpointStore {
                 log::debug!("could not read derived mirror sync checkpoint: {error}");
                 None
             }
-            CheckpointLoad::Loaded(checkpoint)
-                if checkpoint.version == CHECKPOINT_VERSION
-                    && (checkpoint.server_key == self.server_key
-                        || (membership.config_sync_key.is_none()
-                            && membership
-                                .server_urls
-                                .iter()
-                                .any(|url| url == &checkpoint.server_key))) =>
+            CheckpointLoad::Loaded {
+                checkpoint,
+                trimmed,
+            } if checkpoint.version == CHECKPOINT_VERSION
+                && (checkpoint.server_key == self.server_key
+                    || (membership.config_sync_key.is_none()
+                        && membership
+                            .server_urls
+                            .iter()
+                            .any(|url| url == &checkpoint.server_key))) =>
             {
-                self.persisted_cursor = Some(checkpoint.cursor);
-                self.last_persisted = Some(Instant::now());
+                if !trimmed {
+                    self.persisted_cursor = Some(checkpoint.cursor);
+                    self.last_persisted = Some(Instant::now());
+                }
                 Some(checkpoint)
             }
-            CheckpointLoad::Loaded(_) => {
+            CheckpointLoad::Loaded { .. } => {
                 log::debug!("discarding mirror sync checkpoint with mismatched version or server");
                 self.clear().await;
                 None
@@ -1277,6 +1295,46 @@ mod tests {
         assert_eq!(cp.projects, projects);
         assert_eq!(cp.sessions, sessions);
         assert_eq!(reloaded.persisted_cursor, Some(cursor2));
+
+        // Oversized legacy checkpoints (>2 anchors) are trimmed on load and flushed on next save.
+        let mut bloated_sessions = sample_sessions();
+        if let Some(Some(known)) = bloated_sessions.get_mut("agent-1")
+            && let Some(HistoryState::Agent(history)) = known.history.as_mut()
+        {
+            let base = history.checkpoints.values().next().unwrap().clone();
+            for seq in 10u64..20 {
+                history.checkpoints.insert(seq, base.clone());
+            }
+            assert!(history.checkpoints.len() > 2);
+        }
+        let bloated_arc = wrap_sessions(&bloated_sessions);
+        let mut writer = CheckpointStore::new(root.clone(), server_key.clone());
+        writer
+            .save(Some(cursor2), &projects_arc, &bloated_arc, true)
+            .await;
+
+        let mut trimmed_loader = CheckpointStore::new(root.clone(), server_key.clone());
+        let trimmed = trimmed_loader
+            .load(&membership)
+            .await
+            .expect("expected trimmed legacy checkpoint");
+        assert_eq!(trimmed_loader.persisted_cursor, None);
+        let Some(Some(known)) = trimmed.sessions.get("agent-1") else {
+            panic!("missing agent-1");
+        };
+        let Some(HistoryState::Agent(history)) = known.history.as_ref() else {
+            panic!("missing agent history");
+        };
+        assert_eq!(history.checkpoints.len(), 2);
+        assert_eq!(
+            history.checkpoints.keys().copied().collect::<Vec<_>>(),
+            vec![19, 42]
+        );
+        let trimmed_arc = wrap_sessions(&trimmed.sessions);
+        trimmed_loader
+            .save(Some(cursor2), &projects_arc, &trimmed_arc, false)
+            .await;
+        assert_eq!(trimmed_loader.persisted_cursor, Some(cursor2));
 
         let mut other_server = CheckpointStore::new(root.clone(), "https://other.example".into());
         let other_membership = test_membership("https://other.example", None);

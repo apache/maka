@@ -41,7 +41,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 const BODY_PART_BYTES: usize = 64 * 1024;
-const PUSH_PARTS: usize = 8;
+const PUSH_PARTS: usize = 512;
+const PUSH_BODY_BYTES: usize = 1024 * 1024;
+const PUSH_WIRE_BUDGET_BYTES: usize = 3 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -60,6 +62,24 @@ pub(super) enum HistoryState {
 pub(super) struct AgentHistory {
     pub(super) cut: HistoryCut,
     pub(super) checkpoints: BTreeMap<u64, Checkpoint>,
+}
+
+impl AgentHistory {
+    /// Retains at most the two newest anchors when loading oversized legacy checkpoints.
+    pub(super) fn trim_to_anchors(&mut self) -> bool {
+        if self.checkpoints.len() <= 2 {
+            return false;
+        }
+        let keep: Vec<(u64, Checkpoint)> = self
+            .checkpoints
+            .iter()
+            .rev()
+            .take(2)
+            .map(|(&seq, cp)| (seq, cp.clone()))
+            .collect();
+        self.checkpoints = keep.into_iter().collect();
+        true
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +109,104 @@ pub(super) enum HistoryUpdate {
     Unchanged,
     Published(HistoryState),
     Excluded,
+}
+
+struct HistoryBatcher<'a, 'b> {
+    publisher: &'a mut Publisher<'b>,
+    source: &'a Source<'a>,
+    session_id: &'a str,
+    pending: Vec<MirrorMessagePart>,
+    pending_body_bytes: usize,
+    pending_wire_bytes: usize,
+}
+
+impl<'a, 'b> HistoryBatcher<'a, 'b> {
+    fn new(publisher: &'a mut Publisher<'b>, source: &'a Source<'a>, session_id: &'a str) -> Self {
+        Self {
+            publisher,
+            source,
+            session_id,
+            pending: Vec::new(),
+            pending_body_bytes: 0,
+            pending_wire_bytes: 0,
+        }
+    }
+
+    async fn push(&mut self, part: MirrorMessagePart, count: &mut u64) -> Result<bool, HostError> {
+        for mut sub in split_body(part) {
+            let sub_body = sub.message.body_text.len();
+            let sub_wire = part_json_bytes(&sub);
+            if !self.pending.is_empty()
+                && (self.pending.len() >= PUSH_PARTS
+                    || self.pending_body_bytes.saturating_add(sub_body) > PUSH_BODY_BYTES
+                    || self.pending_wire_bytes.saturating_add(sub_wire) > PUSH_WIRE_BUDGET_BYTES)
+                && !self.flush(None).await?
+            {
+                return Ok(false);
+            }
+            *count += 1;
+            sub.message.sequence = *count;
+            self.pending_body_bytes = self.pending_body_bytes.saturating_add(sub_body);
+            self.pending_wire_bytes = self.pending_wire_bytes.saturating_add(sub_wire);
+            self.pending.push(sub);
+        }
+        Ok(true)
+    }
+
+    async fn finish(mut self, count: u64) -> Result<bool, HostError> {
+        self.flush(Some(count)).await
+    }
+
+    async fn flush(&mut self, truncate_after: Option<u64>) -> Result<bool, HostError> {
+        if !self.source.permits(self.session_id).await? {
+            return Ok(false);
+        }
+        let messages = std::mem::take(&mut self.pending);
+        self.pending_body_bytes = 0;
+        self.pending_wire_bytes = 0;
+        self.publisher
+            .send(MirrorDelta {
+                history: Some(MirrorHistory {
+                    session_id: self.session_id.to_owned(),
+                    messages,
+                    truncate_after,
+                }),
+                ..Default::default()
+            })
+            .await?;
+        Ok(true)
+    }
+}
+
+fn json_str_bytes(value: &str) -> usize {
+    let mut bytes = 2; // surrounding quotes
+    for byte in value.bytes() {
+        bytes += match byte {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        };
+    }
+    bytes
+}
+
+fn part_json_bytes(part: &MirrorMessagePart) -> usize {
+    // Fixed overhead covers JSON keys, sequence/offset/timestamp integers, and role string.
+    160 + json_str_bytes(&part.message.message_id) + json_str_bytes(&part.message.body_text)
+}
+
+fn build_anchors(
+    before_latest_run: Option<(u64, Checkpoint)>,
+    tail: Option<(u64, Checkpoint)>,
+) -> BTreeMap<u64, Checkpoint> {
+    let mut checkpoints = BTreeMap::new();
+    if let Some((seq, cp)) = before_latest_run {
+        checkpoints.insert(seq, cp);
+    }
+    if let Some((seq, cp)) = tail {
+        checkpoints.insert(seq, cp);
+    }
+    checkpoints
 }
 
 impl Publisher<'_> {
@@ -149,42 +267,43 @@ impl Publisher<'_> {
                 .map_or(RoomPosition::Start, |message_id| RoomPosition::After {
                     message_id,
                 });
+        let mut batcher = HistoryBatcher::new(self, source, id);
         loop {
             let page = rooms
-                .page(id.to_owned(), Some(through), position, 8)
+                .page(id.to_owned(), Some(through), position, 64)
                 .await?;
             if let Some(last) = page.items.last() {
                 // Deleted messages still provide a Room cursor.
                 tail = Some(last.id.clone());
             }
-            let rows = page
+            for message in page
                 .items
                 .into_iter()
                 .filter(|message| message.deleted_at.is_none())
-                .map(|message| {
-                    let role = match message.author {
-                        RoomAuthor::Human => "user",
-                        RoomAuthor::Session { .. } | RoomAuthor::Remote { .. } => "assistant",
-                    };
-                    MirrorMessagePart {
-                        message: MirrorMessage {
-                            message_id: message.id,
-                            sequence: 0,
-                            role: role.to_owned(),
-                            body_text: message.content.display_text.unwrap_or(message.content.text),
-                            created_at_ms: Some(message.at),
-                        },
-                        offset: 0,
-                    }
-                });
-            if !self
-                .publish_history(source, id, &mut count, rows, page.after.is_none())
-                .await?
             {
-                return Ok(HistoryUpdate::Excluded);
+                let role = match message.author {
+                    RoomAuthor::Human => "user",
+                    RoomAuthor::Session { .. } | RoomAuthor::Remote { .. } => "assistant",
+                };
+                let part = MirrorMessagePart {
+                    message: MirrorMessage {
+                        message_id: message.id,
+                        sequence: 0,
+                        role: role.to_owned(),
+                        body_text: message.content.display_text.unwrap_or(message.content.text),
+                        created_at_ms: Some(message.at),
+                    },
+                    offset: 0,
+                };
+                if !batcher.push(part, &mut count).await? {
+                    return Ok(HistoryUpdate::Excluded);
+                }
             }
             let Some(message_id) = page.after else { break };
             position = RoomPosition::After { message_id };
+        }
+        if !batcher.finish(count).await? {
+            return Ok(HistoryUpdate::Excluded);
         }
         Ok(HistoryUpdate::Published(HistoryState::Room(RoomHistory {
             cut,
@@ -205,28 +324,45 @@ impl Publisher<'_> {
         if old.as_ref().is_some_and(|history| history.cut == cut) {
             return Ok(HistoryUpdate::Unchanged);
         }
-        let prefix = if let Some(old) = old.as_ref().filter(|old| !old.checkpoints.is_empty()) {
-            let earliest = source
-                .data
-                .query(AgentChange {
-                    previous: old.cut.clone(),
-                    through: cut.through_sequence,
-                })
-                .await?;
-            earliest.and_then(|sequence| old.checkpoints.range(..sequence).next_back())
-        } else {
-            None
-        };
-        let keep = prefix.map(|(&sequence, _)| sequence);
-        let mut count = prefix.map_or(0, |(_, point)| point.count);
-        let mut position = prefix.map_or(Position::Start, |(_, point)| Position::After {
-            cursor: point.cursor.clone(),
+        let plan = source
+            .data
+            .query(AgentSyncPlan {
+                owner: source.owner.clone(),
+                session: id.to_owned(),
+                through: cut.through_sequence,
+                previous: old
+                    .as_ref()
+                    .filter(|old| !old.checkpoints.is_empty())
+                    .map(|old| old.cut.clone()),
+            })
+            .await?;
+        let prefix = old.as_ref().and_then(|old| {
+            plan.earliest
+                .and_then(|sequence| old.checkpoints.range(..sequence).next_back())
+                .map(|(&sequence, point)| (sequence, point.clone()))
         });
-        let mut checkpoints = BTreeMap::new();
+        let keep = prefix.as_ref().map(|(sequence, _)| *sequence);
+        let mut count = prefix.as_ref().map_or(0, |(_, point)| point.count);
+        let mut position = prefix
+            .as_ref()
+            .map_or(Position::Start, |(_, point)| Position::After {
+                cursor: point.cursor.clone(),
+            });
+        let mut before_latest_run = match (plan.latest_run, keep, old.as_ref()) {
+            (Some(run_seq), Some(keep_seq), Some(old)) => old
+                .checkpoints
+                .range(..=keep_seq.min(run_seq.saturating_sub(1)))
+                .next_back()
+                .filter(|&(&seq, _)| seq < run_seq)
+                .map(|(&seq, cp)| (seq, cp.clone())),
+            _ => None,
+        };
+        let mut tail = prefix;
         if agent_client.is_none() {
             *agent_client = Some(Client::connect_internal(source.socket, source.epoch).await?);
         }
         let published = async {
+            let mut batcher = HistoryBatcher::new(self, source, id);
             loop {
                 let client = agent_client
                     .as_ref()
@@ -243,8 +379,6 @@ impl Publisher<'_> {
                 let HistoryPage::Ready { chunks, after, .. } = page else {
                     return Err("unexpected Agent history page".into());
                 };
-                let mut rows = Vec::with_capacity(chunks.len());
-                let mut last = None;
                 for chunk in chunks
                     .into_iter()
                     .filter(|chunk| chunk.field == HistoryField::Body)
@@ -262,7 +396,7 @@ impl Publisher<'_> {
                         position: chunk.position,
                         offset: chunk.offset + chunk.text.len() as u64,
                     };
-                    rows.push(MirrorMessagePart {
+                    let part = MirrorMessagePart {
                         message: MirrorMessage {
                             message_id,
                             sequence: 0,
@@ -271,22 +405,20 @@ impl Publisher<'_> {
                             created_at_ms: chunk.timestamp,
                         },
                         offset: chunk.offset,
-                    });
-                    last = Some((sequence, cursor));
-                }
-                if !self
-                    .publish_history(source, id, &mut count, rows, after.is_none())
-                    .await?
-                {
-                    return Ok(false);
-                }
-                if let Some((sequence, cursor)) = last {
-                    checkpoints.insert(sequence, Checkpoint { cursor, count });
+                    };
+                    if !batcher.push(part, &mut count).await? {
+                        return Ok(false);
+                    }
+                    let point = Checkpoint { cursor, count };
+                    if plan.latest_run.is_some_and(|run_seq| sequence < run_seq) {
+                        before_latest_run = Some((sequence, point.clone()));
+                    }
+                    tail = Some((sequence, point));
                 }
                 let Some(cursor) = after else { break };
                 position = Position::After { cursor };
             }
-            Ok::<_, HostError>(true)
+            batcher.finish(count).await
         }
         .await;
         let published = match published {
@@ -302,54 +434,10 @@ impl Publisher<'_> {
         if !published {
             return Ok(HistoryUpdate::Excluded);
         }
-        if let (Some(old), Some(sequence)) = (old, keep) {
-            let mut prefix = std::mem::take(&mut old.checkpoints);
-            prefix.split_off(&(sequence + 1));
-            prefix.append(&mut checkpoints);
-            checkpoints = prefix;
-        }
+        let checkpoints = build_anchors(before_latest_run, tail);
         Ok(HistoryUpdate::Published(HistoryState::Agent(
             AgentHistory { cut, checkpoints },
         )))
-    }
-
-    async fn publish_history(
-        &mut self,
-        source: &Source<'_>,
-        id: &str,
-        count: &mut u64,
-        rows: impl IntoIterator<Item = MirrorMessagePart>,
-        final_page: bool,
-    ) -> Result<bool, HostError> {
-        let mut parts = rows.into_iter().flat_map(split_body).peekable();
-        while final_page || parts.peek().is_some() {
-            if !source.permits(id).await? {
-                return Ok(false);
-            }
-            let messages = parts
-                .by_ref()
-                .take(PUSH_PARTS)
-                .map(|mut part| {
-                    *count += 1;
-                    part.message.sequence = *count;
-                    part
-                })
-                .collect();
-            let last_batch = parts.peek().is_none();
-            self.send(MirrorDelta {
-                history: Some(MirrorHistory {
-                    session_id: id.to_owned(),
-                    messages,
-                    truncate_after: (final_page && last_batch).then_some(*count),
-                }),
-                ..Default::default()
-            })
-            .await?;
-            if last_batch {
-                break;
-            }
-        }
-        Ok(true)
     }
 }
 
@@ -417,15 +505,19 @@ impl Query for RoomChange {
         let mut prefix = None;
         while let Some(row) = rows.next()? {
             let sequence: u64 = row.get(0)?;
-            if prefix.is_none() && self.previous.is_some_and(|old| sequence > old.through) {
+            if self
+                .previous
+                .is_some_and(|old| prefix.is_none() && sequence > old.through)
+            {
                 prefix = Some(digest.clone().finalize().into());
             }
-            let body: Option<&str> = row
-                .get_ref(1)?
-                .as_str_or_null()
-                .map_err(rusqlite::Error::from)?;
+            let body: Option<String> = row.get(1)?;
             digest.update(sequence.to_le_bytes());
-            digest.update(body.map_or(0, |body| body.len() as u64 + 1).to_le_bytes());
+            digest.update(
+                body.as_ref()
+                    .map_or(0, |body| body.len() as u64 + 1)
+                    .to_le_bytes(),
+            );
             if let Some(body) = body {
                 digest.update(body.as_bytes());
             }
@@ -445,46 +537,82 @@ impl Query for RoomChange {
     }
 }
 
-struct AgentChange {
-    previous: HistoryCut,
+struct AgentSyncPlan {
+    owner: RunOwner,
+    session: String,
     through: u64,
+    previous: Option<HistoryCut>,
 }
 
-impl Query for AgentChange {
-    type Output = Option<u64>;
+struct AgentSyncPlanResult {
+    earliest: Option<u64>,
+    latest_run: Option<u64>,
+}
+
+impl Query for AgentSyncPlan {
+    type Output = AgentSyncPlanResult;
 
     fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
-        let previous = self.previous;
-        let owner = serde_json::to_string(&previous.owner)?;
-        let Some((namespace, prefix)) = db
+        let owner = serde_json::to_string(&self.owner)?;
+        let Some(namespace): Option<i64> = db
             .query_row(
-                "SELECT n.id,h.prefix_digest FROM agent_namespaces n
-             JOIN agent_session_history h ON h.namespace_id=n.id AND h.sequence=?3
-             WHERE n.owner=?1 AND n.session=?2",
-                params![owner, previous.session, previous.through_sequence],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        maka_agent_state::session_history::decode_prefix_digest(row.get_ref(1)?)?,
-                    ))
-                },
+                "SELECT id FROM agent_namespaces WHERE owner=?1 AND session=?2",
+                params![owner, self.session],
+                |row| row.get(0),
             )
             .optional()?
         else {
-            return Ok(None);
+            return Ok(AgentSyncPlanResult {
+                earliest: None,
+                latest_run: None,
+            });
         };
-        if prefix != previous.digest || self.through <= previous.through_sequence {
-            return Ok(None);
-        }
-        // New facts can change the projection of their existing Run's earlier rows.
-        // Historical adoptions replace the visible source tree and invalidate its addresses.
-        let (earliest, replaced): (Option<u64>, bool) = db.query_row(
-            "SELECT MIN(admission_sequence),COALESCE(MAX(historical),0) FROM agent_session_history
-             WHERE namespace_id=?1 AND sequence>?2 AND sequence<=?3",
-            params![namespace, previous.through_sequence, self.through],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        Ok(earliest.filter(|_| !replaced))
+        // Repeats the partial index predicate from 0090_normalize_runtime_storage.sql so SQLite
+        // can satisfy INDEXED BY agent_session_history_kind.
+        let latest_run: Option<u64> = db
+            .prepare_cached(
+                "SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_kind
+                 WHERE namespace_id=?1 AND kind='run_admitted'
+                   AND kind NOT IN ('cell','external_task_observed','external_effect')
+                   AND sequence<=?2
+                 ORDER BY sequence DESC LIMIT 1",
+            )?
+            .query_row(params![namespace, self.through], |row| row.get(0))
+            .optional()?;
+
+        let earliest = match self.previous {
+            Some(previous) if self.through > previous.through_sequence => {
+                let prefix = db
+                    .query_row(
+                        "SELECT prefix_digest FROM agent_session_history
+                         WHERE namespace_id=?1 AND sequence=?2",
+                        params![namespace, previous.through_sequence],
+                        |row| {
+                            maka_agent_state::session_history::decode_prefix_digest(row.get_ref(0)?)
+                        },
+                    )
+                    .optional()?;
+                if prefix.as_ref() == Some(&previous.digest) {
+                    // New facts can change the projection of their existing Run's earlier rows.
+                    // Historical adoptions replace the visible source tree and invalidate its addresses.
+                    let (earliest, replaced): (Option<u64>, bool) = db.query_row(
+                        "SELECT MIN(admission_sequence),COALESCE(MAX(historical),0)
+                         FROM agent_session_history
+                         WHERE namespace_id=?1 AND sequence>?2 AND sequence<=?3",
+                        params![namespace, previous.through_sequence, self.through],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    earliest.filter(|_| !replaced)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        Ok(AgentSyncPlanResult {
+            earliest,
+            latest_run,
+        })
     }
 }
 

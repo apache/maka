@@ -24,7 +24,7 @@ use crate::maka_server::{
 use maka_event_log::content;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 
 const BLOCK_TARGET_RAW_BYTES: usize = 1024 * 1024;
 const BLOCK_MAX_PARTS: usize = 512;
@@ -123,8 +123,6 @@ pub(super) fn upsert_history_parts(
     let min_touched_i64 = i64::try_from(min_touched)
         .map_err(|_| Error::Invalid("mirror message sequence out of range"))?;
 
-    // Determine start_first_seq: include the overlapping block, or the tail block if we are
-    // appending strictly past the end and the tail block still has room to coalesce.
     let mut start_first_seq: Option<i64> = db
         .prepare_cached(
             "SELECT first_seq FROM mirror_message_blocks
@@ -134,8 +132,11 @@ pub(super) fn upsert_history_parts(
         .query_row(params![session_row_id, min_touched_i64], |r| r.get(0))
         .optional()?;
 
-    if start_first_seq.is_none()
-        && let Some((tail_first, tail_parts, tail_bytes)) = db
+    if start_first_seq.is_none() {
+        if parts.is_empty() {
+            return Ok(false);
+        }
+        if let Some((tail_first, tail_parts, tail_bytes)) = db
             .prepare_cached(
                 "SELECT first_seq, part_count, body_bytes FROM mirror_message_blocks
                  WHERE session_row_id=?1
@@ -149,70 +150,109 @@ pub(super) fn upsert_history_parts(
                 ))
             })
             .optional()?
-        && tail_parts < BLOCK_MAX_PARTS
-        && tail_bytes < BLOCK_TARGET_RAW_BYTES
-    {
-        start_first_seq = Some(tail_first);
+            && tail_parts < BLOCK_MAX_PARTS
+            && tail_bytes < BLOCK_TARGET_RAW_BYTES
+        {
+            start_first_seq = Some(tail_first);
+        }
     }
 
+    if start_first_seq.is_none() {
+        let kept: Vec<StoredPart> = parts
+            .into_iter()
+            .filter(|part| truncate_after.is_none_or(|cut| part.message.sequence <= cut))
+            .map(StoredPart::from)
+            .collect();
+        if kept.is_empty() {
+            return Ok(false);
+        }
+        if kept.windows(2).all(|w| w[0].sequence() < w[1].sequence()) {
+            insert_blocks(db, session_row_id, kept)?;
+        } else {
+            let mut ordered = BTreeMap::<u64, StoredPart>::new();
+            for part in kept {
+                ordered.insert(part.sequence(), part);
+            }
+            insert_blocks(db, session_row_id, ordered.into_values())?;
+        }
+        refresh_session_stats(db, session_row_id)?;
+        return Ok(true);
+    }
+
+    let start_seq = start_first_seq.expect("checked Some above");
     let mut loaded_block_ids = Vec::new();
-    let mut tail_drop_block_ids = Vec::new();
-    let mut before = BTreeMap::<u64, StoredPart>::new();
+    let mut parts_map = BTreeMap::<u64, StoredPart>::new();
 
-    if let Some(start_seq) = start_first_seq {
-        // Only decode blocks overlapping incoming parts or the truncation boundary;
-        // blocks strictly past truncate_after are deleted directly by id without decompressing.
-        let max_decode_seq = match (max_part_seq, truncate_after) {
-            (Some(_), Some(cut)) => cut,
-            (Some(m), None) => m,
-            (None, Some(cut)) => cut,
-            (None, None) => min_touched,
-        };
-        let max_decode_i64 = i64::try_from(max_decode_seq)
+    // Only decode blocks overlapping incoming parts or the truncation boundary;
+    // blocks strictly past truncate_after are deleted directly by id without decompressing.
+    let max_decode_seq = match (max_part_seq, truncate_after) {
+        (Some(_), Some(cut)) => cut,
+        (Some(m), None) => m,
+        (None, Some(cut)) => cut,
+        (None, None) => min_touched,
+    };
+    let max_decode_i64 = i64::try_from(max_decode_seq)
+        .map_err(|_| Error::Invalid("mirror message sequence out of range"))?;
+
+    let rows: Vec<(i64, i64, Option<i64>, Vec<u8>)> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT id, encoding, logical_bytes, payload FROM mirror_message_blocks
+             WHERE session_row_id=?1 AND first_seq>=?2 AND first_seq<=?3
+             ORDER BY first_seq",
+        )?;
+        stmt.query_map(params![session_row_id, start_seq, max_decode_i64], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+
+    for (block_id, encoding, logical_bytes, payload) in rows {
+        loaded_block_ids.push(block_id);
+        for part in decode_block(payload, encoding, logical_bytes)? {
+            parts_map.insert(part.sequence(), part);
+        }
+    }
+
+    let tail_drop_block_ids = if let Some(cut) = truncate_after {
+        let cut_i64 = i64::try_from(cut)
             .map_err(|_| Error::Invalid("mirror message sequence out of range"))?;
+        let mut stmt = db.prepare_cached(
+            "SELECT id FROM mirror_message_blocks
+             WHERE session_row_id=?1 AND first_seq>?2",
+        )?;
+        stmt.query_map(params![session_row_id, cut_i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?
+    } else {
+        Vec::new()
+    };
 
-        let rows: Vec<(i64, i64, Option<i64>, Vec<u8>)> = {
-            let mut stmt = db.prepare_cached(
-                "SELECT id, encoding, logical_bytes, payload FROM mirror_message_blocks
-                 WHERE session_row_id=?1 AND first_seq>=?2 AND first_seq<=?3
-                 ORDER BY first_seq",
-            )?;
-            stmt.query_map(params![session_row_id, start_seq, max_decode_i64], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?
-        };
-
-        for (block_id, encoding, logical_bytes, payload) in rows {
-            loaded_block_ids.push(block_id);
-            for part in decode_block(payload, encoding, logical_bytes)? {
-                before.insert(part.sequence(), part);
+    let mut changed = !tail_drop_block_ids.is_empty();
+    for part in parts {
+        if truncate_after.is_some_and(|cut| part.message.sequence > cut) {
+            continue;
+        }
+        let stored = StoredPart::from(part);
+        match parts_map.entry(stored.sequence()) {
+            Entry::Occupied(mut entry) => {
+                if *entry.get() != stored {
+                    entry.insert(stored);
+                    changed = true;
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(stored);
+                changed = true;
             }
         }
-
-        if let Some(cut) = truncate_after {
-            let cut_i64 = i64::try_from(cut)
-                .map_err(|_| Error::Invalid("mirror message sequence out of range"))?;
-            let mut stmt = db.prepare_cached(
-                "SELECT id FROM mirror_message_blocks
-                 WHERE session_row_id=?1 AND first_seq>?2",
-            )?;
-            tail_drop_block_ids = stmt
-                .query_map(params![session_row_id, cut_i64], |r| r.get(0))?
-                .collect::<rusqlite::Result<Vec<i64>>>()?;
+    }
+    if let Some(cut) = truncate_after {
+        let dropped = parts_map.split_off(&cut.saturating_add(1));
+        if !dropped.is_empty() {
+            changed = true;
         }
     }
 
-    let mut after = before.clone();
-    for part in parts {
-        let stored = StoredPart::from(part);
-        after.insert(stored.sequence(), stored);
-    }
-    if let Some(cut) = truncate_after {
-        after.split_off(&cut.saturating_add(1));
-    }
-
-    if before == after && tail_drop_block_ids.is_empty() {
+    if !changed {
         return Ok(false);
     }
 
@@ -230,9 +270,19 @@ pub(super) fn upsert_history_parts(
             .execute([block_id])?;
     }
 
+    insert_blocks(db, session_row_id, parts_map.into_values())?;
+    refresh_session_stats(db, session_row_id)?;
+    Ok(true)
+}
+
+fn insert_blocks(
+    db: &Connection,
+    session_row_id: i64,
+    parts: impl IntoIterator<Item = StoredPart>,
+) -> DbResult<()> {
     let mut chunk = Vec::<StoredPart>::new();
     let mut chunk_bytes = 0usize;
-    for part in after.into_values() {
+    for part in parts {
         let part_bytes = part.body_text().len();
         if !chunk.is_empty()
             && (chunk.len() >= BLOCK_MAX_PARTS
@@ -248,9 +298,7 @@ pub(super) fn upsert_history_parts(
     if !chunk.is_empty() {
         insert_block(db, session_row_id, &chunk)?;
     }
-
-    refresh_session_stats(db, session_row_id)?;
-    Ok(true)
+    Ok(())
 }
 
 fn insert_block(db: &Connection, session_row_id: i64, parts: &[StoredPart]) -> DbResult<()> {
@@ -643,4 +691,146 @@ pub(super) fn query_terms(query: &str) -> Vec<String> {
         .filter(|w| !w.is_empty())
         .map(|w| w.to_lowercase())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn test_db() -> (Connection, i64) {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute(
+            "INSERT INTO mirror_roots (root_id, synced_cursor, last_synced_at_ms, mirror_enabled, list_revision)
+             VALUES ('root-1', '00000000-0000-0000-0000-000000000001', 1, 1, 'rev-1')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO mirror_sessions
+             (root_id, session_id, title, kind, activity, archived, pending_approvals_count, updated_at_ms)
+             VALUES ('root-1', 'sess-1', 'Test', 0, 0, 0, 0, 1)",
+            [],
+        )
+        .unwrap();
+        let sid = db.last_insert_rowid();
+        (db, sid)
+    }
+
+    fn part(seq: u64, body: &str) -> MirrorMessagePart {
+        MirrorMessagePart {
+            message: MirrorMessage {
+                message_id: format!("m-{seq}"),
+                sequence: seq,
+                role: "assistant".into(),
+                body_text: body.into(),
+                created_at_ms: Some(seq * 10),
+            },
+            offset: 0,
+        }
+    }
+
+    fn all_parts(db: &Connection, sid: i64) -> Vec<(i64, Vec<StoredPart>)> {
+        let mut stmt = db
+            .prepare(
+                "SELECT id, encoding, logical_bytes, payload FROM mirror_message_blocks
+                 WHERE session_row_id=?1 ORDER BY first_seq",
+            )
+            .unwrap();
+        stmt.query_map([sid], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+            ))
+        })
+        .unwrap()
+        .map(|row| {
+            let (id, enc, logical, payload) = row.unwrap();
+            (id, decode_block(payload, enc, logical).unwrap())
+        })
+        .collect()
+    }
+
+    #[test]
+    fn upsert_history_parts_preserves_split_message_fts_idempotency_and_truncate() {
+        let (db, sid) = test_db();
+
+        // Seed a 1-part underfilled tail block.
+        let seed = || vec![part(1, "seedone")];
+        assert!(upsert_history_parts(&db, sid, seed(), None).unwrap());
+        let first_block_id = all_parts(&db, sid)[0].0;
+
+        // Identical re-push is a no-op without rewriting blocks.
+        assert!(!upsert_history_parts(&db, sid, seed(), None).unwrap());
+        assert_eq!(all_parts(&db, sid)[0].0, first_block_id);
+
+        // Offline batch: 511 short messages plus one 2-part logical message split across 64 KiB.
+        // Coalescing into the underfilled tail block keeps both parts of the split message together
+        // in block 2 so multi-term FTS queries match both halves.
+        let mut batch: Vec<_> = (2..=512u64)
+            .map(|seq| part(seq, &format!("shortmsg{seq}")))
+            .collect();
+        batch.push(MirrorMessagePart {
+            message: MirrorMessage {
+                message_id: "m-long".into(),
+                sequence: 513,
+                role: "assistant".into(),
+                body_text: "longprefixalpha ".to_owned() + &"x".repeat(64 * 1024 - 17) + " ",
+                created_at_ms: Some(5130),
+            },
+            offset: 0,
+        });
+        batch.push(MirrorMessagePart {
+            message: MirrorMessage {
+                message_id: "m-long".into(),
+                sequence: 514,
+                role: "assistant".into(),
+                body_text: "longsuffixbeta ".to_owned() + &"y".repeat(16 * 1024),
+                created_at_ms: Some(5130),
+            },
+            offset: 64 * 1024,
+        });
+        assert!(upsert_history_parts(&db, sid, batch, Some(514)).unwrap());
+
+        let blocks = all_parts(&db, sid);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].1.len(), BLOCK_MAX_PARTS);
+        assert_eq!(blocks[1].1.len(), 2);
+        let both_terms: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM mirror_messages_fts WHERE mirror_messages_fts MATCH 'longprefixalpha AND longsuffixbeta'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(both_terms, 1);
+
+        // Appending after an already-full tail block takes the fast path without rewriting block 1.
+        let block1_id = blocks[0].0;
+        let full_next: Vec<_> = (515..=(514 + BLOCK_MAX_PARTS as u64))
+            .map(|seq| part(seq, &format!("needle{seq}")))
+            .collect();
+        assert!(
+            upsert_history_parts(&db, sid, full_next, Some(514 + BLOCK_MAX_PARTS as u64)).unwrap()
+        );
+        assert_eq!(all_parts(&db, sid)[0].0, block1_id);
+
+        // Overwrite one part and truncate trailing blocks cleanly.
+        assert!(upsert_history_parts(&db, sid, vec![part(2, "editedtwo")], Some(2)).unwrap());
+        let after = all_parts(&db, sid);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].1.len(), 2);
+        assert_eq!(after[0].1[1].body_text(), "editedtwo");
+        let old_hits: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM mirror_messages_fts WHERE mirror_messages_fts MATCH 'longprefixalpha'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_hits, 0);
+    }
 }
