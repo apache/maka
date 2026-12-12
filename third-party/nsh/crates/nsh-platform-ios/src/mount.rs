@@ -3633,19 +3633,24 @@ impl Mounter {
             .dispatch_event(id, EventKind::ContextMenu, EventPayload::ContextMenu(event));
     }
 
-    /// A drag of files entered (`entered`) or left listener `id`
+    /// A drag of files entered (with its bounded item count, zero for URL
+    /// drops) or left listener `id`
     /// ([`crate::file_drop`]): its URLs are not known before the drop.
-    pub(crate) fn file_drag(&mut self, id: NodeId, entered: bool) {
-        let kind = if entered {
+    pub(crate) fn file_drag(&mut self, id: NodeId, count: Option<usize>) {
+        let kind = if count.is_some() {
             EventKind::FileDragEnter
         } else {
             EventKind::FileDragLeave
         };
         if self.slot(id).is_some_and(|s| s.events.contains(kind)) {
-            let payload = if entered {
-                EventPayload::FileDrop(Vec::new())
-            } else {
-                EventPayload::None
+            let payload = match count {
+                Some(0) => EventPayload::FileDrop(Vec::new()),
+                Some(n) => EventPayload::FileContents(Box::new(nsh_core::FileContents::new(
+                    Vec::new(),
+                    vec![String::new(); n],
+                    None,
+                ))),
+                None => EventPayload::None,
             };
             self.control.dispatch_event(id, kind, payload);
         }
@@ -3655,7 +3660,7 @@ impl Mounter {
         &mut self,
         id: NodeId,
         in_window: CGPoint,
-        token: std::sync::Weak<()>,
+        token: std::sync::Weak<crate::file_drop::Pending>,
         files: Vec<nsh_core::picker::PickedFile>,
     ) {
         let Some(view) = self.slot(id).and_then(|s| s.native.nsh()) else {
@@ -3664,20 +3669,17 @@ impl Mounter {
         if !view.finish_drop(&token) {
             return;
         }
-        if !files.is_empty() {
-            let (_, at) = self.pointer_positions(view, in_window);
-            let types = files.iter().map(|file| file.mime.clone()).collect();
-            self.control.dispatch_event(
-                id,
-                EventKind::FileDrop,
-                EventPayload::FileContents(Box::new(nsh_core::FileContents::new(
-                    files,
-                    types,
-                    Some(at),
-                ))),
-            );
-        }
-        self.file_drag(id, false);
+        let (_, at) = self.pointer_positions(view, in_window);
+        let types = files.iter().map(|file| file.mime.clone()).collect();
+        self.control.dispatch_event(
+            id,
+            EventKind::FileDrop,
+            EventPayload::FileContents(Box::new(nsh_core::FileContents::new(
+                files,
+                types,
+                Some(at),
+            ))),
+        );
     }
 
     /// Files `uris` were dropped on listener `id` at `in_window` (the
@@ -3698,7 +3700,7 @@ impl Mounter {
                 },
             );
         }
-        self.file_drag(id, false);
+        self.file_drag(id, None);
     }
 
     /// Text (`text`, and `html` when the drag had some) was dropped on view

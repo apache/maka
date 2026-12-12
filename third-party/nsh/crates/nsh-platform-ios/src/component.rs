@@ -141,15 +141,18 @@ impl Components {
     /// Deliver drops on views with this `nativeID` as `onFileDrop.files` instead
     /// of temporary URLs. Register before mounting the view. Reject the whole
     /// drag above `limit` items; files over `max_size` deliver only metadata
-    /// (`tooLarge`). Both limits are capped as for the file picker.
+    /// (`tooLarge`). Both limits are capped as for the file picker, but zero
+    /// slots rejects all files. External drags report one unknown MIME per
+    /// offered item on entry (capped at limit + 1 for a forbidden proposal).
+    /// A failed or timed-out read delivers empty files, never a partial batch.
     pub fn register_file_drop_contents(
         &self,
         native_id: &str,
-        limit: std::num::NonZeroU32,
+        limit: u32,
         max_size: nsh_core::ByteSize,
     ) {
-        let request =
-            nsh_core::picker::FilePickRequest::new(true, limit.get()).max_size(max_size.bytes());
+        let mut request = nsh_core::picker::FilePickRequest::default().max_size(max_size.bytes());
+        request.limit = limit.min(nsh_core::picker::MAX_PICKED);
         self.file_drops
             .borrow_mut()
             .insert(native_id.into(), Arc::new(request));

@@ -199,6 +199,7 @@ fn has_text(provider: &AnyObject) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Offer {
     Files,
+    Contents { count: usize, allowed: bool },
     Text,
 }
 
@@ -280,20 +281,26 @@ fn file_name(suggested: &str, written: &std::path::Path) -> String {
 
 pub(crate) struct Destination {
     pub(crate) request: Arc<FilePickRequest>,
-    pub(crate) pending: Option<Arc<()>>,
+    pub(crate) pending: Option<Arc<Pending>>,
 }
 
-impl Destination {
-    pub(crate) fn accepts(&self, count: usize) -> bool {
-        self.pending.is_none() && count <= self.request.limit as usize
+pub(crate) fn external_count(session: &AnyObject, limit: usize) -> Option<usize> {
+    // SAFETY: UIDropSession.localDragSession is nil for inter-app drags.
+    let local: Option<Retained<AnyObject>> = unsafe { msg_send![session, localDragSession] };
+    if local.is_some() {
+        return None;
     }
+    let items = items(session);
+    let count = items.len();
+    (count > limit || providers(&items).all(|p| file_type(&p).is_some())).then_some(count)
 }
 
-pub(crate) fn item_count(session: &AnyObject) -> usize {
-    items(session).len()
-}
-
-fn read_file(path: &Path, name: String, limit: u64) -> io::Result<PickedFile> {
+fn read_file(
+    path: &Path,
+    name: String,
+    limit: u64,
+    active: impl Fn() -> bool,
+) -> io::Result<PickedFile> {
     if !path.is_absolute() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -312,7 +319,12 @@ fn read_file(path: &Path, name: String, limit: u64) -> io::Result<PickedFile> {
     // A provider can change the file after fstat. Never follow its growth
     // or deliver a prefix as if it were the full file.
     let mut bytes = vec![0; len as usize];
-    file.read_exact(&mut bytes)?;
+    for chunk in bytes.chunks_mut(256 * 1024) {
+        if !active() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        file.read_exact(chunk)?;
+    }
     if file.read(&mut [0])? != 0 {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -330,28 +342,79 @@ fn files(items: &NSArray<AnyObject>) -> Vec<Provider> {
         .collect()
 }
 
+// Only the mounted view owns a contents batch. A stalled provider must
+// not keep completed siblings alive after timeout, detach or rebinding.
+pub(crate) type Pending = Mutex<Reading<PickedFile>>;
+
+pub(crate) struct Reading<T> {
+    results: Vec<Option<T>>,
+    left: usize,
+}
+
+impl<T> Reading<T> {
+    pub(crate) fn new(count: usize) -> Self {
+        Self {
+            results: (0..count).map(|_| None).collect(),
+            left: count,
+        }
+    }
+
+    fn record(&mut self, index: usize, result: Option<T>) -> Option<Vec<T>> {
+        self.results[index] = result;
+        self.left -= 1;
+        (self.left == 0).then(|| {
+            std::mem::take(&mut self.results)
+                .into_iter()
+                .flatten()
+                .collect()
+        })
+    }
+}
+
 pub(crate) fn read_contents(
     session: &AnyObject,
+    count: usize,
     request: Arc<FilePickRequest>,
-    token: Weak<()>,
-    done: impl FnOnce(Weak<()>, Vec<PickedFile>) + Send + 'static,
+    token: Weak<Pending>,
+    done: impl Fn(Weak<Pending>, Vec<PickedFile>) + Send + Sync + 'static,
 ) {
     let items = items(session);
-    if items.len() > request.limit as usize {
+    if items.len() != count || count > request.limit as usize {
+        done(token, Vec::new());
+        return;
+    }
+    let providers = files(&items);
+    if providers.len() != count {
         done(token, Vec::new());
         return;
     }
     let limit = request.size_limit();
     let active = token.clone();
     load(
-        files(&items),
+        providers,
         move |_, name, path| {
+            // The representation expires when this callback returns. Do
+            // not defer the path, or synchronously wait for a worker on UI.
+            if objc2::MainThreadMarker::new().is_some() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
             if active.upgrade().is_none() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            read_file(path, name, limit)
+            read_file(path, name, limit, || active.strong_count() != 0)
         },
-        move |files| done(token, nsh_core::picker::finish_files(&request, files)),
+        move |index, file| {
+            let Some(batch) = token.upgrade() else { return };
+            let ready = batch.lock().expect("drop batch").record(index, file);
+            if let Some(files) = ready {
+                let files = if files.len() == count {
+                    nsh_core::picker::finish_files(&request, files)
+                } else {
+                    Vec::new()
+                };
+                done(token.clone(), files);
+            }
+        },
     );
 }
 
@@ -361,6 +424,7 @@ pub(crate) fn read(session: &AnyObject, done: impl FnOnce(Vec<String>) + Send + 
         done(Vec::new());
         return;
     };
+    let reading = Mutex::new((Reading::new(files.len()), Some(done)));
     load(
         files,
         move |index, name, written| {
@@ -371,35 +435,29 @@ pub(crate) fn read(session: &AnyObject, done: impl FnOnce(Vec<String>) + Send + 
             let path = NSString::from_str(&to.to_string_lossy());
             Ok(NSURL::fileURLWithPath(&path).absoluteString().to_string())
         },
-        done,
+        move |index, file| {
+            let mut state = reading.lock().expect("drop copies");
+            if let Some(files) = state.0.record(index, file) {
+                let done = state.1.take().expect("one completion per provider");
+                drop(state);
+                done(files);
+            }
+        },
     );
 }
 
 fn load<T: Send + 'static>(
     files: Vec<Provider>,
     read: impl Fn(usize, String, &Path) -> io::Result<T> + Clone + Send + Sync + 'static,
-    done: impl FnOnce(Vec<T>) + Send + 'static,
+    record: impl Fn(usize, Option<T>) + Send + Sync + 'static,
 ) {
-    if files.is_empty() {
-        done(Vec::new());
-        return;
-    }
-    struct Reading<T, F> {
-        results: Vec<Option<T>>,
-        left: usize,
-        done: Option<F>,
-    }
-    let reading = Arc::new(Mutex::new(Reading {
-        results: (0..files.len()).map(|_| None).collect(),
-        left: files.len(),
-        done: Some(done),
-    }));
+    let record = Arc::new(record);
     for (index, (provider, kind)) in files.into_iter().enumerate() {
         // SAFETY: NSItemProvider's `suggestedName` (iOS 11).
         let suggested: Option<Retained<NSString>> = unsafe { msg_send![&provider, suggestedName] };
         let suggested = suggested.map(|n| n.to_string()).unwrap_or_default();
         let read = read.clone();
-        let reading = reading.clone();
+        let record = record.clone();
         let handler = RcBlock::new(move |url: *mut NSURL, _error: *mut NSError| {
             // SAFETY: the URL of the file the provider wrote, valid until
             // this returns (null on failure).
@@ -416,16 +474,7 @@ fn load<T: Send + 'static>(
                     None
                 }
             };
-            let mut state = reading.lock().unwrap_or_else(|e| e.into_inner());
-            state.results[index] = result;
-            state.left -= 1;
-            if state.left == 0
-                && let Some(done) = state.done.take()
-            {
-                let results = std::mem::take(&mut state.results);
-                drop(state);
-                done(results.into_iter().flatten().collect());
-            }
+            record(index, result);
         });
         // SAFETY: NSItemProvider's documented API (iOS 11); the handler runs
         // once on a queue of the provider's.
@@ -538,8 +587,10 @@ mod tests {
         let link = dir.join("link");
         symlink(&path, &link).unwrap();
 
-        let read = |path: &Path, limit| read_file(path, "test.bin".into(), limit);
+        let read = |path: &Path, limit| read_file(path, "test.bin".into(), limit, || true);
         assert_eq!(read(&path, 4).unwrap().data.bytes(), b"abcd");
+        let interrupted = read_file(&path, "test.bin".into(), 4, || false).unwrap_err();
+        assert_eq!(interrupted.kind(), std::io::ErrorKind::Interrupted);
         let rejected = read(&path, 3).unwrap();
         assert_eq!(rejected.status, PickedStatus::TooLarge);
         assert_eq!(rejected.len, 4);

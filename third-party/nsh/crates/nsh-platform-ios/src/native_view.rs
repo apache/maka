@@ -649,28 +649,36 @@ impl NshView {
     ) -> Option<crate::file_drop::Offer> {
         let offer = crate::file_drop::offer(session, self.events())?;
         if offer == crate::file_drop::Offer::Files
-            && self
-                .ivars()
-                .drop_contents
-                .borrow()
-                .as_ref()
-                .is_some_and(|d| !d.accepts(crate::file_drop::item_count(session)))
+            && let Some(d) = self.ivars().drop_contents.borrow().as_ref()
         {
-            return None;
+            if d.pending.is_some() {
+                return None;
+            }
+            let limit = d.request.limit as usize;
+            let count = crate::file_drop::external_count(session, limit)?;
+            return Some(crate::file_drop::Offer::Contents {
+                count: count.min(limit + 1),
+                allowed: count <= limit,
+            });
         }
         Some(offer)
     }
 
     pub(crate) fn begin_drop(
         &self,
-    ) -> Option<(Arc<nsh_core::picker::FilePickRequest>, SyncWeak<()>)> {
+        count: usize,
+    ) -> (
+        Arc<nsh_core::picker::FilePickRequest>,
+        SyncWeak<crate::file_drop::Pending>,
+    ) {
         let mut current = self.ivars().drop_contents.borrow_mut();
-        let drop = current.as_mut()?;
-        let token = Arc::downgrade(drop.pending.insert(Arc::new(())));
-        Some((drop.request.clone(), token))
+        let drop = current.as_mut().expect("registered contents destination");
+        let batch = std::sync::Mutex::new(crate::file_drop::Reading::new(count));
+        let token = Arc::downgrade(drop.pending.insert(Arc::new(batch)));
+        (drop.request.clone(), token)
     }
 
-    pub(crate) fn finish_drop(&self, token: &SyncWeak<()>) -> bool {
+    pub(crate) fn finish_drop(&self, token: &SyncWeak<crate::file_drop::Pending>) -> bool {
         let mut current = self.ivars().drop_contents.borrow_mut();
         let Some(drop) = current.as_mut() else {
             return false;

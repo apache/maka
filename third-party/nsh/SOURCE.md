@@ -96,7 +96,10 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
 - **iOS file drops:** Hosts can opt a view's `nativeID` into bounded
   `onFileDrop.files` via `Components::register_file_drop_contents`. This uses
   NSH's picker limits and existing `FileContents` event instead of making
-  another temporary copy or granting a path. Other views still receive URLs.
+  another temporary copy or granting a path. Only external files qualify.
+  Entry reports unknown MIME slots up to the limit plus one (forbidden);
+  leave fires at release. Failed or timed-out batches deliver empty files.
+  Other views still receive URLs.
 - **Terminal transport:** `crates/nsh-terminal` and `third-party/icy_sixel`
   provide Kitty, Sixel and iTerm2 pixel transport, shared with the AppKit and
   Direct2D offscreen terminal surfaces and the TUI image store. GPUI and its

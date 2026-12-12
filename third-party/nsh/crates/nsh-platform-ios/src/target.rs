@@ -2,7 +2,7 @@
 //! gesture actions, pull-to-refresh, scroll view and text input delegate
 //! calls and display link ticks. Views are identified by their `tag` (the node id).
 
-use dispatch2::{DispatchQueue, MainThreadBound};
+use dispatch2::{DispatchQueue, DispatchTime, MainThreadBound};
 use nsh_core::{
     EventKind, EventMask, EventPayload, KeyboardTaps, NodeId, SubmitBehavior,
     geometry::{point, px},
@@ -57,7 +57,7 @@ pub(crate) struct TargetIvars {
     state_words: std::cell::Cell<&'static crate::state_words::StateWords>,
     /// The file drop listeners a drag of files is over (entered, not yet
     /// left or dropped on): each hears `onFileDragLeave` once.
-    file_drags: std::cell::RefCell<Vec<NodeId>>,
+    file_drags: std::cell::RefCell<Vec<(NodeId, usize)>>,
 }
 
 define_class!(
@@ -135,15 +135,10 @@ define_class!(
         #[unsafe(method(dropInteraction:sessionDidEnter:))]
         fn drop_entered(&self, interaction: &AnyObject, session: &AnyObject) {
             let Some(view) = drop_listener(interaction) else { return };
-            let id = view.id();
-            if view.drop_offer(session) != Some(crate::file_drop::Offer::Files) {
-                return;
-            }
-            let mut drags = self.ivars().file_drags.borrow_mut();
-            if !drags.contains(&id) {
-                drags.push(id);
-                drop(drags);
-                self.with_mounter(move |m| m.file_drag(id, true));
+            match view.drop_offer(session) {
+                Some(crate::file_drop::Offer::Files) => self.file_drag_entered(view.id(), 0),
+                Some(crate::file_drop::Offer::Contents { count, .. }) => self.file_drag_entered(view.id(), count),
+                _ => {}
             }
         }
 
@@ -154,7 +149,17 @@ define_class!(
             session: &AnyObject,
         ) -> Option<Retained<AnyObject>> {
             let offered = drop_listener(interaction)
-                .is_some_and(|view| view.drop_offer(session).is_some());
+                .is_some_and(|view| match view.drop_offer(session) {
+                    Some(crate::file_drop::Offer::Contents { count, allowed }) => {
+                        self.file_drag_entered(view.id(), count);
+                        allowed
+                    }
+                    Some(_) => true,
+                    None => {
+                        self.file_drag_left(view.id());
+                        false
+                    }
+                });
             crate::file_drop::proposal(offered)
         }
 
@@ -185,10 +190,16 @@ define_class!(
                 self.file_drag_left(id);
                 return;
             };
-            // A file drop's leave follows the drop, once its files are read.
-            self.ivars().file_drags.borrow_mut().retain(|&d| d != id);
+            // Contents listeners stop highlighting immediately, even when
+            // iCloud takes time to materialize a representation.
+            if matches!(offer, crate::file_drop::Offer::Contents { .. }) {
+                self.file_drag_left(id);
+            } else {
+                self.ivars().file_drags.borrow_mut().retain(|&(d, _)| d != id);
+            }
             let shared = self.ivars().mounter.clone();
             let on_main = move |f: Box<dyn FnOnce(&mut crate::mount::Mounter) + Send>| {
+                let shared = shared.clone();
                 DispatchQueue::main().exec_async(move || {
                     let mtm = MainThreadMarker::new().expect("main queue");
                     if let Some(m) = shared.get(mtm).borrow_mut().as_mut() {
@@ -197,16 +208,31 @@ define_class!(
                 });
             };
             match offer {
-                crate::file_drop::Offer::Files => {
-                    if let Some((request, token)) = view.begin_drop() {
-                        crate::file_drop::read_contents(session, request, token, move |token, files| {
-                            on_main(Box::new(move |m| m.contents_dropped(id, in_window, token, files)));
-                        });
-                    } else {
-                        crate::file_drop::read(session, move |uris| {
-                            on_main(Box::new(move |m| m.files_dropped(id, in_window, uris)));
-                        });
+                crate::file_drop::Offer::Contents { count, allowed } => {
+                    if !allowed { return; }
+                    let (request, token) = view.begin_drop(count);
+                    let timeout = token.clone();
+                    let surface = std::sync::Arc::downgrade(&self.ivars().mounter);
+                    let when = DispatchTime::NOW.time(60_000_000_000);
+                    if let Err(error) = DispatchQueue::main().after(when, move || {
+                        let Some(shared) = surface.upgrade() else { return };
+                        let mtm = MainThreadMarker::new().expect("main queue");
+                        if let Some(m) = shared.get(mtm).borrow_mut().as_mut() {
+                            m.contents_dropped(id, in_window, timeout, Vec::new());
+                        }
+                    }) {
+                        log::warn!("cannot schedule file drop deadline: {error:?}");
+                        self.with_mounter(move |m| m.contents_dropped(id, in_window, token, Vec::new()));
+                        return;
                     }
+                    crate::file_drop::read_contents(session, count, request, token, move |token, files| {
+                        on_main(Box::new(move |m| m.contents_dropped(id, in_window, token, files)));
+                    });
+                }
+                crate::file_drop::Offer::Files => {
+                    crate::file_drop::read(session, move |uris| {
+                        on_main(Box::new(move |m| m.files_dropped(id, in_window, uris)));
+                    });
                 }
                 crate::file_drop::Offer::Text => {
                     crate::file_drop::read_text(session, move |text, html| {
@@ -1144,13 +1170,27 @@ impl EventTarget {
         );
     }
 
-    /// A drag of files left listener `id`, if it was over it.
+    // UIKit can add files to an existing drag without another entry.
+    fn file_drag_entered(&self, id: NodeId, count: usize) {
+        let mut drags = self.ivars().file_drags.borrow_mut();
+        if let Some((_, previous)) = drags.iter_mut().find(|(d, _)| *d == id) {
+            if *previous == count {
+                return;
+            }
+            *previous = count;
+        } else {
+            drags.push((id, count));
+        }
+        drop(drags);
+        self.with_mounter(move |m| m.file_drag(id, Some(count)));
+    }
+
     fn file_drag_left(&self, id: NodeId) {
         let mut drags = self.ivars().file_drags.borrow_mut();
-        if let Some(at) = drags.iter().position(|&d| d == id) {
+        if let Some(at) = drags.iter().position(|&(d, _)| d == id) {
             drags.remove(at);
             drop(drags);
-            self.with_mounter(move |m| m.file_drag(id, false));
+            self.with_mounter(move |m| m.file_drag(id, None));
         }
     }
 
