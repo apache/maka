@@ -17,7 +17,10 @@
  * under the License.
  */
 
-use crate::bridge::AttachmentHost;
+use crate::{
+    bridge::AttachmentHost,
+    media::{self, MediaPick, Playback},
+};
 use bytes::Bytes;
 use maka_remote_client::{Attachments, ReadResource, RemoteClientError};
 use nsh_core::{
@@ -35,7 +38,7 @@ use std::{
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct PickedBlob(ImageData);
@@ -142,6 +145,18 @@ struct UploadRequest {
 
 #[nsh_core::element::class]
 impl IosAttachments {
+    pub fn pick_media(&self, camera: bool, limit: u32) -> Later<Vec<Instance<MediaPick>>> {
+        Later::new(media::pick(camera, limit))
+    }
+
+    pub fn playback(&self, blob: PickedBlob, mime_type: String) -> Later<Instance<Playback>> {
+        Later::new(media::playback(blob.0, mime_type))
+    }
+
+    pub fn share(&self, blob: PickedBlob, name: String) -> Later<()> {
+        Later::new(media::share(blob.0, name))
+    }
+
     pub fn upload(
         &self,
         root_id: String,
