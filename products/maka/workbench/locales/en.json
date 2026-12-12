@@ -4520,9 +4520,15 @@
   "This Word document is password-protected or encrypted and cannot be previewed.": "This Word document is password-protected or encrypted and cannot be previewed.",
   "This Word document is too large to preview safely.": "This Word document is too large to preview safely.",
   "This Word document appears to be corrupted or unreadable.": "This Word document appears to be corrupted or unreadable.",
+  "Message image export theme": "Message image export theme",
+  "Follow app": "Follow app",
+  "launcher.keywords.calculator": "calc,calculator",
+  "Ask Maka Bot": "Ask Maka Bot",
+  "Type an expression, e.g. 24 * 7 or 10 km to mi": "Type an expression, e.g. 24 * 7 or 10 km to mi",
+  "Type a query to search {name}": "Type a query to search {name}",
+  "Alias cannot contain spaces": "Alias cannot contain spaces",
+  "The alias is too long": "The alias is too long",
   "Ask": "Ask",
-  "Ask about this file": "Ask about this file",
   "Ask about selection": "Ask about selection",
-  "Attachment": "Attachment",
-  "Could not open link in browser.": "Could not open link in browser."
+  "Ask about this file": "Ask about this file"
 }

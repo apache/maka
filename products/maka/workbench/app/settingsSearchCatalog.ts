@@ -41,6 +41,11 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['text-size', 'Text size', 'font font-size 字体 字号'],
     ['text-weight', 'Text weight', 'font font-weight weight bold light 字体 字重 粗细'],
     ['chat-line-spacing', 'Chat body line spacing', 'line height 行高 行距'],
+    [
+      'export-image-theme',
+      'Message image export theme',
+      'screenshot image export picture theme light dark 截图 截屏 消息截图 导出 图片 浅色 深色 主题',
+    ],
     ['language', 'Language', '语言 中文 英文'],
     ['dictation', 'Dictation', '听写 语音'],
     ['enable-dictation', 'Enable dictation', '开启听写 voice'],

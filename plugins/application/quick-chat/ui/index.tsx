@@ -41,6 +41,7 @@ import {
 } from '../../../../products/maka/workbench/app/roleSettingsState';
 import { roomResult } from '../../../../products/maka/workbench/app/roomMessage';
 
+const botKeywords = () => localizedKeywords(['bot', 'Maka Bot'], 'launcher.keywords.bot');
 const sessionKeywords = () => localizedKeywords(['session', 'chat'], 'launcher.keywords.session');
 
 function watchUnread(
@@ -306,6 +307,8 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
     effect(() => unread.set(current()));
   });
 
+  const inBot = () => input.visible() && input.activeEntry() === 'bot';
+  const botQuery = () => (inBot() ? (afterKeyword(input.query(), botKeywords()) ?? '') : null);
   const inSessions = () => input.visible() && input.activeEntry() === 'sessions';
   const sessionQuery = () =>
     inSessions() ? (afterKeyword(input.query(), sessionKeywords()) ?? '') : null;
@@ -361,7 +364,9 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
         id: 'bot',
         title: 'Maka Bot',
         icon: 'maka',
-        keywords: localizedKeywords(['bot', 'Maka Bot'], 'launcher.keywords.bot'),
+        keywords: botKeywords(),
+        placeholder: tr('Ask Maka Bot'),
+        scopeable: true,
         detail: unread()?.preview,
         unread: unread() !== null,
         trailing: unread() ? messageTime(unread()!.at) : undefined,
@@ -383,6 +388,22 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
       },
     ],
     items(): readonly QuickItem[] {
+      const prompt = botQuery();
+      if (prompt !== null) {
+        const trimmed = prompt.trim();
+        return [
+          {
+            id: trimmed ? 'ask-bot' : 'open-bot',
+            title: trimmed || 'Maka Bot',
+            detail: trimmed ? undefined : unread()?.preview,
+            icon: 'maka',
+            source: '',
+            action: trimmed ? tr('Ask Maka') : tr('Open'),
+            match: 0,
+            run: () => void askBot(trimmed),
+          },
+        ];
+      }
       const text = sessionQuery();
       if (text === null) return home() ? unreadItems() : [];
       const roleItems: QuickItem[] = roles().map((role) => ({

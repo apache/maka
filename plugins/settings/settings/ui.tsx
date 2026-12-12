@@ -490,7 +490,11 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               item.id === 'microphone'
             )
               return supportsDictation();
-            if (['appearance', 'theme', 'text-size', 'text-weight'].includes(item.id))
+            if (
+              ['appearance', 'theme', 'text-size', 'text-weight', 'export-image-theme'].includes(
+                item.id,
+              )
+            )
               return appearance.supported;
             if (['context-usage', 'usage-limits', 'role-picker', 'composer'].includes(item.id))
               return composerToolbar.supported;

@@ -4520,9 +4520,15 @@
   "This Word document is password-protected or encrypted and cannot be previewed.": "Этот документ Word защищён паролем или зашифрован и не может быть показан в предпросмотре.",
   "This Word document is too large to preview safely.": "Этот документ Word слишком велик для безопасного предпросмотра.",
   "This Word document appears to be corrupted or unreadable.": "Этот документ Word повреждён или не читается.",
+  "Message image export theme": "Тема при экспорте изображения",
+  "Follow app": "Как в приложении",
+  "launcher.keywords.calculator": "калькулятор,посчитать",
+  "Ask Maka Bot": "Спросить Maka Bot",
+  "Type an expression, e.g. 24 * 7 or 10 km to mi": "Введите выражение, например 24 * 7 или 10 km to mi",
+  "Type a query to search {name}": "Введите запрос для поиска в {name}",
+  "Alias cannot contain spaces": "Псевдоним не может содержать пробелы",
+  "The alias is too long": "Псевдоним слишком длинный",
   "Ask": "Спросить",
-  "Ask about this file": "Спросить об этом файле",
   "Ask about selection": "Спросить о выделении",
-  "Attachment": "Вложение",
-  "Could not open link in browser.": "Не удалось открыть ссылку в браузере."
+  "Ask about this file": "Спросить об этом файле"
 }

@@ -46,5 +46,6 @@
   "title.Network": "網絡",
   "title.Plugins": "插件",
   "title.Remote Access": "遙距存取",
-  "title.Start a conversation in another folder": "在其他檔案夾中開始對話"
+  "title.Start a conversation in another folder": "在其他檔案夾中開始對話",
+  "pkg.maka.channel.dingtalk.description": "透過 Stream 模式連接釘釘機械人，支援訊息收發與發送者配對審批。"
 }

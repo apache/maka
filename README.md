@@ -20,7 +20,7 @@
 <h1 align="center"><img src="assets/logo.png" alt="Maka" width="72" align="absmiddle" /> Apache Maka (Incubating)</h1>
 
 <p align="center">
-  <a href="https://maka.apache.org/en/downloads/"><img src="https://img.shields.io/badge/Apache%20Release-0.2.2%20(incubating)-blue" alt="Apache Release 0.2.2 (incubating)" /></a>
+  <a href="https://maka.apache.org/en/downloads/"><img src="https://img.shields.io/badge/Apache%20Release-0.3.0%20(incubating)-blue" alt="Apache Release 0.3.0 (incubating)" /></a>
 </p>
 
 [简体中文](README.zh-CN.md)
@@ -81,7 +81,7 @@ Run `just --list` to see common development recipes. Further reading: [Architect
 
 ## Distribution
 
-**Apache Releases**: The latest approved release is Apache Maka `0.2.2` (incubating). The signed source archive is the official release; see the [downloads page](https://maka.apache.org/en/downloads/) and [`.github/ASF_SOURCE_RELEASE.md`](.github/ASF_SOURCE_RELEASE.md) for verification instructions.
+**Apache Releases**: The latest approved release is Apache Maka `0.3.0` (incubating). The signed source archive is the official release; see the [downloads page](https://maka.apache.org/en/downloads/) and [`.github/ASF_SOURCE_RELEASE.md`](.github/ASF_SOURCE_RELEASE.md) for verification instructions.
 
 **Convenience builds**: `@maka-agent/cli` is a thin npm wrapper that dispatches to a platform-specific native binary package built from a single verified source archive; see [packages/cli](packages/cli/README.md).
 
