@@ -600,6 +600,13 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         configure: None,
         data: None,
     },
+    maka_event_log::migration::Migration {
+        version: 95,
+        description: "narrow agent_catalog_revision triggers to catalog projection tables",
+        sql: include_str!("../migrations/0095_narrow_catalog_revision_triggers.sql"),
+        configure: None,
+        data: None,
+    },
 ];
 
 fn v87_session_is_quiescent(

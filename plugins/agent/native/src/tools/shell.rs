@@ -22,17 +22,32 @@ use maka_agent_facts::display::Text;
 use maka_tools::request::{BindingRequest, BoundTool, RequestBinding};
 use std::collections::BTreeMap;
 
-pub(super) fn schema(mut input: Value, titles: bool) -> Value {
-    input["properties"]
+pub(crate) fn schema(mut input: Value, titles: bool) -> Value {
+    let properties = input["properties"]
         .as_object_mut()
-        .expect("shell input properties")
-        .remove("shell");
+        .expect("shell input properties");
+    properties.remove("shell");
     if titles {
-        input["properties"]["title"] = serde_json::json!({
-            "type": "string",
-            "description": "Short, user-facing description of what this command does, in the user's language. Describe the action, not an assumed result."
-        });
+        properties.insert(
+            "title".into(),
+            serde_json::json!({
+                "type": "string",
+                "description": "Short, user-facing description of what this command does, in the user's language. Describe the action, not an assumed result."
+            }),
+        );
+    } else {
+        properties.remove("title");
     }
+    input
+}
+
+pub(crate) fn apply_policy(
+    input: Value,
+    shell: &maka_agent_facts::configuration::policy::ShellPolicy,
+    available: bool,
+) -> Value {
+    let mut input = schema(input, shell.titles);
+    guidance(&mut input, shell, available);
     input
 }
 
@@ -85,8 +100,6 @@ impl RequestBinding for Binding {
                 .policy
                 .shell;
             service.shell = Some(shell.clone());
-            let titles = shell.titles;
-            let mut input = schema((*input).clone(), titles);
             #[cfg(windows)]
             let available = if shell.preference
                 == maka_agent_facts::configuration::policy::ShellPreference::GitBash
@@ -100,7 +113,7 @@ impl RequestBinding for Binding {
             };
             #[cfg(not(windows))]
             let available = true;
-            guidance(&mut input, &shell, available);
+            let input = apply_policy((*input).clone(), &shell, available);
             Ok(BTreeMap::from([(
                 service.selection.name.clone(),
                 BoundTool::Input {

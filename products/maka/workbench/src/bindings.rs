@@ -31,6 +31,7 @@ mod links;
 mod message_export;
 mod mutation;
 pub(crate) mod note_assets;
+mod pdf_viewer;
 mod permission_settings;
 mod permission_window;
 mod plugins;
@@ -188,6 +189,7 @@ struct Owner {
     initial_wsl_distro: StdMutex<Option<String>>,
     permission_windows:
         StdMutex<Option<tokio::sync::mpsc::UnboundedSender<SystemPermissionWindow>>>,
+    pdf_viewer_url: tokio::sync::OnceCell<String>,
 }
 struct Scope {
     owner: Arc<Owner>,
@@ -357,6 +359,7 @@ impl Bindings {
                 desktop_owner: None,
                 initial_wsl_distro: StdMutex::new(None),
                 permission_windows: Default::default(),
+                pdf_viewer_url: tokio::sync::OnceCell::new(),
             }),
         }
     }
@@ -2309,6 +2312,33 @@ impl ApplicationHost {
         execute(owner.clone(), async move {
             let client = source.resolve(&owner).await?;
             note_assets::materialize_note_asset(&client, asset_id).await
+        })
+        .await
+    }
+
+    /// Return the read-only loopback URL serving offline bundled PDF.js viewer assets.
+    pub async fn pdf_viewer_url(this: Instance<Self>) -> Result<String, String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        let desktop = owner
+            .desktop_owner
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or(owner);
+        execute(desktop.clone(), async move {
+            desktop
+                .pdf_viewer_url
+                .get_or_try_init(|| async {
+                    let server = pdf_viewer::LoopbackServer::bind().await?;
+                    let url = server.index_url.clone();
+                    let cancel = desktop.stopping.clone();
+                    desktop
+                        .spawn(server.serve(cancel))
+                        .map_err(|_| "Workbench host is shutting down.".to_owned())?;
+                    Ok(url)
+                })
+                .await
+                .cloned()
         })
         .await
     }

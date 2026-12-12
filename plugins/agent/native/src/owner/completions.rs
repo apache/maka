@@ -421,16 +421,16 @@ impl Owner {
     pub(super) async fn retire_caller_completions(&self, recipient: &str) -> Result<(), String> {
         let mut after = None;
         loop {
-            let entries = self
+            let page = self
                 .store
                 .message_completions(&self.prefix, after.as_deref())
                 .await
                 .map_err(|error| error.to_string())?;
-            if entries.is_empty() {
+            let Some(last) = page.last else {
                 return Ok(());
-            }
-            for entry in entries {
-                after = Some(entry.key.clone());
+            };
+            after = Some(last);
+            for entry in page.entries {
                 if entry.recipient == recipient {
                     self.retire_completion(&entry).await?;
                 }
@@ -515,11 +515,11 @@ impl Owner {
                     )
                     .await
                     .map_err(|error| error.to_string())?;
-                if page.is_empty() {
+                let Some(last) = page.last else {
                     break;
-                }
-                after = page.last().map(|entry| entry.key.clone());
-                entries.extend(page);
+                };
+                after = Some(last);
+                entries.extend(page.entries);
             }
             if !entries.is_empty() {
                 self.deliver_completion_batch(entries, now()).await?;
@@ -595,18 +595,32 @@ impl Owner {
         let mut after = None;
         let mut carry: Vec<Completion> = Vec::new();
         loop {
-            let entries = self
+            let page = self
                 .store
                 .message_completions(&self.prefix, after.as_deref())
                 .await
                 .map_err(|e| e.to_string())?;
-            let eof = entries.is_empty();
-            if let Some(last) = entries.last() {
-                after = Some(last.key.clone());
+            for (key, error) in &page.invalid {
+                tracing::warn!(%key, %error, "Retiring an undecodable completion row");
+                if let Err(error) = self
+                    .store
+                    .settle_message_completion(&self.prefix, key, None)
+                    .await
+                {
+                    tracing::warn!(%key, %error, "Retiring an undecodable completion row failed");
+                }
             }
-            carry.extend(entries);
+            let eof = page.last.is_none();
+            if let Some(last) = page.last {
+                after = Some(last);
+            }
+            carry.extend(page.entries);
             if carry.is_empty() {
-                return Ok(after.is_some());
+                if eof {
+                    return Ok(after.is_some());
+                }
+                // A page of only undecodable rows is not EOF: later keys still need delivery.
+                continue;
             }
             // Watches for the same (worker, recipient) are contiguous in key order; hold the
             // trailing pair until the next page confirms it is complete so pagination never
@@ -643,31 +657,40 @@ impl Owner {
         let mut groups: BTreeMap<(String, String), CompletionGroup> = BTreeMap::new();
         let mut runs = BTreeSet::new();
         for entry in entries {
-            let prepare = async {
-                let request = CompletionRequest::deserialize(&entry.request)
-                    .map_err(|error| error.to_string())?;
-                let resolution = self
-                    .durable
-                    .queue()
-                    .resolve_message(entry.session_id.clone(), entry.message_id.clone())
-                    .await
-                    .map_err(|error| error.to_string())?;
-                Ok::<_, String>((request, resolution))
-            }
-            .await;
-            match prepare {
-                Ok((request, resolution)) => {
-                    runs.insert(request.source.run_id);
-                    if let MessageResolution::Delivered { run, .. } = &resolution {
-                        runs.insert(*run);
+            let request = match CompletionRequest::deserialize(&entry.request) {
+                Ok(request) => request,
+                Err(error) => {
+                    tracing::warn!(key = %entry.key, %error, "Retiring an undecodable completion request");
+                    if let Err(error) = self
+                        .store
+                        .settle_message_completion(&self.prefix, &entry.key, None)
+                        .await
+                    {
+                        tracing::warn!(key = %entry.key, %error, "Retiring an undecodable completion request failed");
                     }
-                    groups
-                        .entry((entry.session_id.clone(), entry.recipient.clone()))
-                        .or_default()
-                        .push((entry, request, resolution));
+                    continue;
                 }
-                Err(error) => tracing::warn!(%error, "Session completion delivery deferred"),
+            };
+            let resolution = match self
+                .durable
+                .queue()
+                .resolve_message(entry.session_id.clone(), entry.message_id.clone())
+                .await
+            {
+                Ok(resolution) => resolution,
+                Err(error) => {
+                    tracing::warn!(%error, "Session completion delivery deferred");
+                    continue;
+                }
+            };
+            runs.insert(request.source.run_id);
+            if let MessageResolution::Delivered { run, .. } = &resolution {
+                runs.insert(*run);
             }
+            groups
+                .entry((entry.session_id.clone(), entry.recipient.clone()))
+                .or_default()
+                .push((entry, request, resolution));
         }
         let states = self
             .durable
@@ -751,8 +774,20 @@ impl Owner {
                 )
             };
             if let Some(frozen) = entry.notification.as_ref() {
-                let notification: maka_agent_state::queue::PreparedRequest =
-                    serde_json::from_value(frozen.clone()).map_err(|e| e.to_string())?;
+                let notification = match serde_json::from_value::<
+                    maka_agent_state::queue::PreparedRequest,
+                >(frozen.clone())
+                {
+                    Ok(notification) => notification,
+                    Err(error) => {
+                        tracing::warn!(key = %entry.key, %error, "Retiring an undecodable frozen completion notification");
+                        self.store
+                            .settle_message_completion(&self.prefix, &entry.key, None)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        continue;
+                    }
+                };
                 self.settle_watch(&entry, &notification, false).await?;
                 continue;
             }
@@ -1087,8 +1122,20 @@ impl Owner {
                 .map_err(|error| error.to_string())?
                 .is_some()
         {
-            let notification: maka_agent_state::queue::PreparedRequest =
-                serde_json::from_value(notification.clone()).map_err(|e| e.to_string())?;
+            let notification = match serde_json::from_value::<
+                maka_agent_state::queue::PreparedRequest,
+            >(notification.clone())
+            {
+                Ok(notification) => notification,
+                Err(error) => {
+                    tracing::warn!(key = %entry.key, %error, "Retiring an undecodable frozen completion notification");
+                    return self
+                        .store
+                        .settle_message_completion(&self.prefix, &entry.key, None)
+                        .await
+                        .map_err(|error| error.to_string());
+                }
+            };
             if !matches!(
                 self.durable
                     .queue()
