@@ -124,6 +124,18 @@ function formatRelativeTime(timestampMs: number): string {
   }
 }
 
+async function confirmDelete(title: string, computer: string) {
+  const { action } = await AlertDialog.show({
+    title: tr('Delete conversation?'),
+    description: tr('“{title}” on {computer} will be permanently deleted.', { title, computer }),
+    actions: [
+      { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+      { id: 'delete', label: tr('Delete'), role: 'destructive' },
+    ],
+  });
+  return action === 'delete';
+}
+
 function SessionRow(props: {
   item: ScopedSession;
   divider: boolean;
@@ -156,7 +168,9 @@ function SessionRow(props: {
 
   const generation = computed(() => activeHostInfo(rootId)?.generation);
   // UIKit can deliver a selection after dismissal, when the mounted row has already changed.
-  const archiveId = () => `${s().archived ? 'restore' : 'archive'}:${s().revision}:${generation()}`;
+  const actionId = (action: 'archive' | 'restore' | 'delete') =>
+    `${action}:${s().revision}:${generation()}`;
+  const archiveId = () => actionId(s().archived ? 'restore' : 'archive');
   const actions = computed(() => {
     const { archived, pinned } = s();
     const items = archived
@@ -170,13 +184,16 @@ function SessionRow(props: {
           { id: 'rename', label: tr('Rename'), icon: 'pencil' },
           { id: archiveId(), label: tr('Archive'), icon: 'archivebox' },
         ];
-    return [...items, { id: 'delete', label: tr('Delete'), icon: 'trash', destructive: true }];
+    return [
+      ...items,
+      { id: actionId('delete'), label: tr('Delete'), icon: 'trash', destructive: true },
+    ];
   });
 
   const selectAction = (id: string) => {
     if (id === 'pin') void togglePinSession(props.item);
     else if (id === 'rename') props.onRequestRename(props.item);
-    else if (id === 'delete') void confirmDelete();
+    else if (id === actionId('delete')) void deleteSession(props.item, confirmDelete);
     else if (id === archiveId()) void changeSessionArchive(props.item, generation());
     else showToast(tr('Refresh and try again.'));
   };
@@ -184,23 +201,6 @@ function SessionRow(props: {
   const statusKind = () => {
     if (s().activity === 'waiting') return 'waiting' as const;
     return null;
-  };
-
-  const confirmDelete = async () => {
-    const { action } = await AlertDialog.show({
-      title: tr('Delete conversation?'),
-      description: tr('“{title}” on {computer} will be permanently deleted.', {
-        title: s().title,
-        computer: props.item.hostName,
-      }),
-      actions: [
-        { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
-        { id: 'delete', label: tr('Delete'), role: 'destructive' },
-      ],
-    });
-    if (action === 'delete') {
-      await deleteSession(props.item);
-    }
   };
 
   const rowTrigger = (
