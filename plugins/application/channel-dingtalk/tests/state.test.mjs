@@ -265,3 +265,53 @@ test('saveForm writes atomic Vault attachment, supports pairings/proactive toggl
     store.dispose();
   }
 });
+
+test('saveForm sets resetGeneration true when saving an account in error status and false when healthy', async () => {
+  const mutations = [];
+  const errored = makeAccount('acc-err', { status: 'error', statusDetail: 'StreamNotEnabled' });
+  const healthy = makeAccount('acc-ok', { status: 'connected' });
+
+  const settings = {
+    async query() {
+      return {
+        channels: [errored, healthy],
+        installations: [{ id: ['bot'], name: 'Bot' }],
+      };
+    },
+    async mutation(method, input) {
+      mutations.push({ method, input });
+      return okReply({ kind: 'applied', revision: 2, generation: 2 });
+    },
+  };
+  const host = {
+    async settingsMutation(_service, method, input) {
+      mutations.push({ method, input });
+      return okReply({ kind: 'applied', revision: 2, generation: 2 });
+    },
+  };
+  const dingtalk = {
+    async query() {
+      return { ok: true };
+    },
+    async mutation() {
+      return okReply({ activeAccounts: 2 });
+    },
+  };
+
+  const store = stateMod.createDingTalkSettingsStore(settings, dingtalk, host);
+  try {
+    await store.load(false);
+
+    store.startEdit(errored);
+    assert.equal(await store.saveForm(), true);
+    assert.equal(mutations[0].method, 'channelSave');
+    assert.equal(mutations[0].input.resetGeneration, true);
+
+    store.startEdit(healthy);
+    assert.equal(await store.saveForm(), true);
+    assert.equal(mutations[1].method, 'channelSave');
+    assert.equal(mutations[1].input.resetGeneration, false);
+  } finally {
+    store.dispose();
+  }
+});

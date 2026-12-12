@@ -221,7 +221,12 @@ export function DingTalkSettings(props: {
               change={(value) => store.chatScopeDraft.set(value as DingTalkChatScope)}
             />
             <SettingsRow
-              label=""
+              label={
+                store.installations().length === 0 && !isEditing()
+                  ? t('account.noInstallation')
+                  : ''
+              }
+              tone={store.installations().length === 0 && !isEditing() ? 'muted' : undefined}
               trailing={
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                   <If when={isEditing()}>

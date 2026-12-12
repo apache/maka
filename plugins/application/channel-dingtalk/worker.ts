@@ -370,7 +370,9 @@ export class DingTalkAccountWorker {
 
   start(): Promise<void> {
     if (this.stopped || this.runPromise) return this.runPromise ?? Promise.resolve();
-    this.runPromise = this.run().catch(() => {});
+    this.runPromise = this.run().catch(() => {
+      this.stop();
+    });
     return this.runPromise;
   }
 
@@ -447,7 +449,18 @@ export class DingTalkAccountWorker {
       return;
     }
 
-    const cred = await this.runtime.readCredential(this.accountId, this.generation);
+    let cred: CredentialReadResult;
+    try {
+      cred = await this.runtime.readCredential(this.accountId, this.generation);
+    } catch (error) {
+      if (this.stopped) return;
+      await this.safeReportStatus(
+        'error',
+        error instanceof Error ? error.message : 'credential_read_failed',
+      );
+      this.stop();
+      return;
+    }
     if (this.stopped) return;
     if (isFenced(cred)) {
       this.stop();

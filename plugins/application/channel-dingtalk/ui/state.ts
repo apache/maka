@@ -418,7 +418,7 @@ export function createDingTalkSettingsStore(
           enabled: existing ? existing.enabled : true,
           config,
           credential: fields.clientSecret ? 'replace' : 'keep',
-          resetGeneration: false,
+          resetGeneration: existing?.status === 'error',
           resetPairings: false,
         },
         fields.clientSecret ? serializeDingTalkCredential(fields.clientSecret) : null,

@@ -778,3 +778,85 @@ test('testConnection fails when openStreamConnection returns api_error or untrus
     await coord.cleanup();
   }
 });
+
+test('transient readCredential failure stops worker cleanly so next reconcileNow recovers without leaving a zombie worker', async () => {
+  const wsHub = createMockWsHub();
+  const statuses = [];
+  let credAttempts = 0;
+
+  const runtime = {
+    async listWorkerAccounts() {
+      return [makeAccount()];
+    },
+    async readCredential() {
+      credAttempts += 1;
+      if (credAttempts === 1) {
+        throw new Error('transient_vault_io_timeout');
+      }
+      return {
+        kind: 'found',
+        secret: protocol.serializeDingTalkCredential(syntheticSecret),
+        generation: 1,
+      };
+    },
+    async reportStatus(_id, _gen, status, detail) {
+      statuses.push({ status, detail: detail ?? null });
+      return { kind: 'applied' };
+    },
+    async submitInbound() {
+      return { outcome: 'accepted', sequence: 1, feedbackStage: 'accepted' };
+    },
+    async pullOutbox() {
+      return { kind: 'ready', items: [], feedback: [] };
+    },
+    async ackOutbox() {
+      return { kind: 'updated', status: 'delivered', attempts: 1 };
+    },
+    async ackFeedback() {
+      return { kind: 'applied' };
+    },
+  };
+
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/v1.0/gateway/connections/open')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({
+            endpoint: 'wss://wss-open-connection.dingtalk.com/connect',
+            ticket: syntheticTicket,
+          }),
+        };
+      }
+      return { status: 404, ok: false, headers: {}, body: '{}' };
+    },
+  };
+
+  const coord = new workerMod.DingTalkRuntimeCoordinator(runtime, http, wsHub.client, {
+    reconcileIntervalMs: 60_000,
+    outboxIdlePollMs: 60_000,
+  });
+
+  try {
+    await coord.reconcileNow();
+    const firstWorker = coord.getWorker('acc-1');
+    assert.ok(firstWorker);
+    await waitFor(() => firstWorker.isStopped());
+    assert.equal(firstWorker.isFatalStopped(), false);
+    assert.ok(
+      statuses.some(
+        (s) => s.status === 'error' && s.detail?.includes('transient_vault_io_timeout'),
+      ),
+    );
+
+    await coord.reconcileNow();
+    await waitFor(() => statuses.some((s) => s.status === 'connected'));
+    assert.equal(credAttempts, 2);
+    assert.notEqual(coord.getWorker('acc-1'), firstWorker);
+    assert.equal(wsHub.connects.length, 1);
+  } finally {
+    await coord.cleanup();
+  }
+});

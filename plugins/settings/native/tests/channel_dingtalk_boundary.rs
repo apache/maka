@@ -597,8 +597,9 @@ async fn handle_stub_connection(
             "robotCode": state.expected_client_id,
             "sessionWebhook": webhook_url,
             "sessionWebhookExpiredTime": 1_000i64,
+            "isInAtList": true,
             "msgtype": "text",
-            "text": { "content": "  @MakaBot approved dingtalk group inbound  " }
+            "text": { "content": "  @reviewer approved dingtalk group inbound  " }
         })
         .to_string();
         let cb2 = json!({
@@ -1144,7 +1145,7 @@ async fn dingtalk_host_js_boundary_vault_stream_pairing_outbox_and_bounded_shutd
             .unwrap()
             .expect("approved inbound in channel_inbox");
         assert_eq!(inbox.sender_id, "staff_boundary_1");
-        assert_eq!(inbox.text, "approved dingtalk group inbound");
+        assert_eq!(inbox.text, "@reviewer approved dingtalk group inbound");
         assert_eq!(inbox.reply_target["chatType"], json!("group"));
 
         assert!(

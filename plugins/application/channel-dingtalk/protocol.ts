@@ -552,12 +552,15 @@ function extractApiError(
   parsed: Record<string, unknown> | null,
   status: number,
 ): { code?: string; message: string } {
+  const strCode = typeof parsed?.code === 'string' ? parsed.code.trim() : '';
   const rawCode =
-    typeof parsed?.code === 'string'
-      ? parsed.code.trim()
-      : typeof parsed?.code === 'number'
+    strCode !== '' && strCode !== '0'
+      ? strCode
+      : typeof parsed?.code === 'number' && Number.isFinite(parsed.code) && parsed.code !== 0
         ? String(parsed.code)
-        : typeof parsed?.errcode === 'number' && parsed.errcode !== 0
+        : typeof parsed?.errcode === 'number' &&
+            Number.isFinite(parsed.errcode) &&
+            parsed.errcode !== 0
           ? String(parsed.errcode)
           : undefined;
   const rawMessage =
@@ -860,11 +863,8 @@ export function buildCallbackAckFrame(messageId: string, data = '{}'): DingTalkS
 }
 
 export function stripGroupBotMention(text: string): string {
-  // DingTalk group callbacks either strip @Bot leaving leading spaces/U+2005 or prefix @BotName.
-  const trimmed = text.replace(/^[\s\u00a0\u2005]+|[\s\u00a0\u2005]+$/g, '');
-  if (!trimmed.startsWith('@')) return trimmed;
-  const stripped = trimmed.replace(/^@[^\s@\u00a0\u2005]+[\s\u00a0\u2005]*/, '');
-  return stripped.replace(/^[\s\u00a0\u2005]+|[\s\u00a0\u2005]+$/g, '');
+  // DingTalk strips the @Bot mention server-side leaving leading spaces/U+2005; preserve user @mentions.
+  return text.replace(/^[\s\u00a0\u2005]+|[\s\u00a0\u2005]+$/g, '');
 }
 
 function extractCallbackText(payload: Record<string, unknown>, chatType: 'p2p' | 'group'): string {
@@ -915,6 +915,9 @@ export function parseDingTalkBotMessage(
   if (!msgId || !conversationId || !chatType) return null;
 
   if (chatType === 'group' && chatScope !== 'p2p_and_group_mentions') {
+    return null;
+  }
+  if (chatType === 'group' && parsed.isInAtList === false) {
     return null;
   }
 
@@ -1130,18 +1133,27 @@ export async function sendDingTalkTextChunk(
       });
     }
     if (res.ok) {
+      const trimmedBody = res.body.trim();
       const parsed = parseJsonBody(res.body);
-      const errcode = typeof parsed?.errcode === 'number' ? parsed.errcode : 0;
-      if (errcode === 0) return 'webhook';
-      if (RATE_LIMIT_CODES.has(String(errcode))) {
-        const retryAfterMs =
-          parseRetryAfterMs(res.headers, getNow()) ?? DEFAULT_RATE_LIMIT_DELAY_MS;
-        throw new DingTalkProtocolError('rate_limited', 'DingTalk sessionWebhook rate limited', {
-          code: String(errcode),
-          status: res.status,
-          retryable: true,
-          retryAfterMs,
-        });
+      if (trimmedBody === '' || (parsed !== null && !hasApiErrorBody(parsed))) {
+        return 'webhook';
+      }
+      if (parsed !== null) {
+        const { code, message } = extractApiError(parsed, res.status);
+        if (code && RATE_LIMIT_CODES.has(code)) {
+          const retryAfterMs =
+            parseRetryAfterMs(res.headers, getNow()) ?? DEFAULT_RATE_LIMIT_DELAY_MS;
+          throw new DingTalkProtocolError(
+            'rate_limited',
+            `DingTalk sessionWebhook rate limited: ${message}`,
+            {
+              code,
+              status: res.status,
+              retryable: true,
+              retryAfterMs,
+            },
+          );
+        }
       }
     } else if (res.status >= 500 || res.status === 408) {
       throw classifyHttpError(res, 'token_api', getNow());
@@ -1208,6 +1220,44 @@ export async function sendDingTalkTextChunk(
         continue;
       }
       throw err;
+    }
+
+    if (replyTarget.chatType === 'p2p' && parsed) {
+      const flowControlled = Array.isArray(parsed.flowControlledStaffIdList)
+        ? parsed.flowControlledStaffIdList.filter(
+            (v): v is string => typeof v === 'string' && v.trim().length > 0,
+          )
+        : [];
+      if (flowControlled.length > 0) {
+        const retryAfterMs =
+          parseRetryAfterMs(res.headers, getNow()) ?? DEFAULT_RATE_LIMIT_DELAY_MS;
+        throw new DingTalkProtocolError(
+          'rate_limited',
+          `DingTalk batchSend flow-controlled target: ${flowControlled.join(',')}`,
+          {
+            code: 'flow_controlled',
+            status: res.status,
+            retryable: true,
+            retryAfterMs,
+          },
+        );
+      }
+      const invalidStaff = Array.isArray(parsed.invalidStaffIdList)
+        ? parsed.invalidStaffIdList.filter(
+            (v): v is string => typeof v === 'string' && v.trim().length > 0,
+          )
+        : [];
+      if (invalidStaff.length > 0) {
+        throw new DingTalkProtocolError(
+          'api_error',
+          `DingTalk batchSend invalid target staff ID: ${invalidStaff.join(',')}`,
+          {
+            code: 'invalid_staff_id',
+            status: res.status,
+            retryable: false,
+          },
+        );
+      }
     }
     return 'openapi';
   }

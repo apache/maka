@@ -254,7 +254,7 @@ test('AccessTokenManager and openStreamConnection classify HTTP 200 numeric errc
   );
 });
 
-test('Stream frame parsing, ping opaque ACK, and group @Bot stripping work cleanly', () => {
+test('Stream frame parsing, ping opaque ACK, isInAtList filtering, and group mention preservation work cleanly', () => {
   const pingFrame = protocol.parseStreamFrame(
     JSON.stringify({
       specVersion: '1.0',
@@ -280,17 +280,46 @@ test('Stream frame parsing, ping opaque ACK, and group @Bot stripping work clean
       senderId: 'raw-001',
       senderNick: 'Alice',
       robotCode: syntheticClientId,
+      isInAtList: true,
       sessionWebhook: 'https://oapi.dingtalk.com/robot/sendBySession?session=s1',
       sessionWebhookExpiredTime: 1_900_000_000_000,
       msgtype: 'text',
-      text: { content: '  @MakaBot\u2005 please ask @Bob to review  ' },
+      text: { content: ' \u2005@Bob please review @README.md  ' },
     }),
     'p2p_and_group_mentions',
   );
   assert.ok(groupMsg);
   assert.equal(groupMsg.chatType, 'group');
   assert.equal(groupMsg.senderId, 'staff-001');
-  assert.equal(groupMsg.text, 'please ask @Bob to review');
+  assert.equal(groupMsg.text, '@Bob please review @README.md');
+
+  const fileOnlyGroupMsg = protocol.parseDingTalkBotMessage(
+    JSON.stringify({
+      msgId: 'msg-group-file',
+      conversationType: '2',
+      conversationId: 'cid-group-1',
+      senderStaffId: 'staff-001',
+      isInAtList: true,
+      msgtype: 'text',
+      text: { content: '  @README.md  ' },
+    }),
+    'p2p_and_group_mentions',
+  );
+  assert.ok(fileOnlyGroupMsg);
+  assert.equal(fileOnlyGroupMsg.text, '@README.md');
+
+  const notInAtListGroup = protocol.parseDingTalkBotMessage(
+    JSON.stringify({
+      msgId: 'msg-group-unmentioned',
+      conversationType: '2',
+      conversationId: 'cid-group-1',
+      senderStaffId: 'staff-001',
+      isInAtList: false,
+      text: { content: ' hello ' },
+    }),
+    'p2p_and_group_mentions',
+  );
+  assert.equal(notInAtListGroup, null);
 
   const droppedGroup = protocol.parseDingTalkBotMessage(
     JSON.stringify({
@@ -298,6 +327,7 @@ test('Stream frame parsing, ping opaque ACK, and group @Bot stripping work clean
       conversationType: '2',
       conversationId: 'cid-group-1',
       senderStaffId: 'staff-001',
+      isInAtList: true,
       text: { content: ' hello ' },
     }),
     'p2p',
@@ -501,4 +531,190 @@ test('splitOutboundText splits cleanly and redactDiagnostic scrubs secrets and t
   );
   assert.ok(!scrubbed.includes(syntheticSecret));
   assert.ok(!scrubbed.includes(syntheticTicket));
+});
+
+test('sendDingTalkTextChunk checks batchSend flowControlledStaffIdList/invalidStaffIdList and webhook non-JSON/code error bodies', async () => {
+  const now = Date.UTC(2026, 11, 12, 12, 0, 0);
+  let batchMode = 'ok';
+  const openApiHits = [];
+
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/v1.0/oauth2/accessToken')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ accessToken: syntheticTokenA, expireIn: 7200 }),
+        };
+      }
+      if (req.url.includes('session=html')) {
+        return { status: 200, ok: true, headers: {}, body: '<html>proxy login</html>' };
+      }
+      if (req.url.includes('session=code_err')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ code: 'InvalidSession', message: 'webhook expired' }),
+        };
+      }
+      if (req.url.includes('session=empty_code_88')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ code: '', errcode: 88, errmsg: 'rate limited' }),
+        };
+      }
+      if (req.url.includes('session=zero_code_88')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ code: 0, errcode: 88, errmsg: 'rate limited' }),
+        };
+      }
+      if (req.url.endsWith('/v1.0/robot/oToMessages/batchSend')) {
+        openApiHits.push(batchMode);
+        if (batchMode === 'flow_controlled') {
+          return {
+            status: 200,
+            ok: true,
+            headers: { 'Retry-After': '4' },
+            body: JSON.stringify({
+              processQueryKey: 'q-fc',
+              flowControlledStaffIdList: ['staff-1'],
+            }),
+          };
+        }
+        if (batchMode === 'invalid_staff') {
+          return {
+            status: 200,
+            ok: true,
+            headers: {},
+            body: JSON.stringify({
+              processQueryKey: 'q-inv',
+              invalidStaffIdList: ['staff-gone'],
+            }),
+          };
+        }
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ processQueryKey: 'q-ok' }),
+        };
+      }
+      return { status: 404, ok: false, headers: {}, body: '{}' };
+    },
+  };
+
+  const tokenMgr = new protocol.AccessTokenManager(
+    http,
+    'https://api.dingtalk.com',
+    syntheticClientId,
+    syntheticSecret,
+    { now: () => now },
+  );
+
+  const htmlFallback = await protocol.sendDingTalkTextChunk(
+    http,
+    'https://api.dingtalk.com',
+    syntheticClientId,
+    tokenMgr,
+    {
+      conversationId: 'cid-1',
+      chatType: 'p2p',
+      senderId: 'staff-1',
+      sessionWebhook: 'https://oapi.dingtalk.com/robot/sendBySession?session=html',
+      sessionWebhookExpiredTime: now + 60_000,
+    },
+    'fallback on html',
+    { now: () => now },
+  );
+  assert.equal(htmlFallback, 'openapi');
+
+  const codeErrFallback = await protocol.sendDingTalkTextChunk(
+    http,
+    'https://api.dingtalk.com',
+    syntheticClientId,
+    tokenMgr,
+    {
+      conversationId: 'cid-1',
+      chatType: 'p2p',
+      senderId: 'staff-1',
+      sessionWebhook: 'https://oapi.dingtalk.com/robot/sendBySession?session=code_err',
+      sessionWebhookExpiredTime: now + 60_000,
+    },
+    'fallback on code error',
+    { now: () => now },
+  );
+  assert.equal(codeErrFallback, 'openapi');
+  assert.equal(openApiHits.length, 2);
+
+  for (const sessionTag of ['empty_code_88', 'zero_code_88']) {
+    await assert.rejects(
+      () =>
+        protocol.sendDingTalkTextChunk(
+          http,
+          'https://api.dingtalk.com',
+          syntheticClientId,
+          tokenMgr,
+          {
+            conversationId: 'cid-1',
+            chatType: 'p2p',
+            senderId: 'staff-1',
+            sessionWebhook: `https://oapi.dingtalk.com/robot/sendBySession?session=${sessionTag}`,
+            sessionWebhookExpiredTime: now + 60_000,
+          },
+          'rate limited webhook',
+          { now: () => now },
+        ),
+      (err) =>
+        err instanceof protocol.DingTalkProtocolError &&
+        err.kind === 'rate_limited' &&
+        err.code === '88' &&
+        err.retryable === true,
+    );
+  }
+
+  batchMode = 'flow_controlled';
+  await assert.rejects(
+    () =>
+      protocol.sendDingTalkTextChunk(
+        http,
+        'https://api.dingtalk.com',
+        syntheticClientId,
+        tokenMgr,
+        { conversationId: 'cid-1', chatType: 'p2p', senderId: 'staff-1' },
+        'flow controlled p2p',
+        { preferOpenApi: true, now: () => now },
+      ),
+    (err) =>
+      err instanceof protocol.DingTalkProtocolError &&
+      err.kind === 'rate_limited' &&
+      err.code === 'flow_controlled' &&
+      err.retryable === true &&
+      err.retryAfterMs === 4_000,
+  );
+
+  batchMode = 'invalid_staff';
+  await assert.rejects(
+    () =>
+      protocol.sendDingTalkTextChunk(
+        http,
+        'https://api.dingtalk.com',
+        syntheticClientId,
+        tokenMgr,
+        { conversationId: 'cid-1', chatType: 'p2p', senderId: 'staff-gone' },
+        'invalid target p2p',
+        { preferOpenApi: true, now: () => now },
+      ),
+    (err) =>
+      err instanceof protocol.DingTalkProtocolError &&
+      err.kind === 'api_error' &&
+      err.code === 'invalid_staff_id' &&
+      err.retryable === false,
+  );
 });
