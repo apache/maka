@@ -1301,13 +1301,14 @@ impl Owner {
         snapshot: &RuntimePolicySnapshot,
         language: Language,
         held: Option<&[String]>,
+        modalities: Option<maka_agent_facts::configuration::InputModalities>,
     ) -> Result<Option<maka_agent_facts::execution::SystemPrompt>, String> {
         if !self.settings.bot {
             return Ok(behavior);
         }
         let text = if self.bot.is(session) {
             // The instructions name only what the Session really holds.
-            bot_prompt(language, held.unwrap_or_default())
+            bot_prompt(language, held.unwrap_or_default(), modalities)
         } else if self.inherits_bot_history(session).await? {
             "Earlier turns in this conversation came from a Bot session that used SendUser and sleep. This session is an ordinary conversation: reply directly to the user in plain text and do not call SendUser or sleep.".to_owned()
         } else {
@@ -1498,6 +1499,22 @@ const ABILITIES: &[Ability] = &[
         },
     },
     Ability {
+        tools: &["Read"],
+        render: |_, members| {
+            format!(
+                "{members} (read Session attachments and maka:// resources only, never workspace disk paths)"
+            )
+        },
+    },
+    Ability {
+        tools: &["VideoView"],
+        render: |_, members| {
+            format!(
+                "{members} (inspect video attachments and maka:// video resources frame-by-frame)"
+            )
+        },
+    },
+    Ability {
         tools: &["AgentRole"],
         render: |language, members| {
             maka_agent_facts::i18n::bot::ability_agent_role(language, members)
@@ -1538,19 +1555,123 @@ const ABILITIES: &[Ability] = &[
     },
 ];
 
+fn bot_video_view_usable(
+    held: &[String],
+    modalities: Option<maka_agent_facts::configuration::InputModalities>,
+) -> bool {
+    held.iter().any(|h| h == "VideoView") && modalities.is_none_or(|m| m.image && !m.video)
+}
+
+fn bot_modality_guidance(
+    held: &[String],
+    modalities: Option<maka_agent_facts::configuration::InputModalities>,
+) -> String {
+    let has = |name: &str| held.iter().any(|h| h == name);
+    let has_read = has("Read");
+    let video_view_usable = bot_video_view_usable(held, modalities);
+    let has_sessions = has("SessionCreate") && has("SessionSend");
+    let has_model_list = has("ModelList");
+    let mut sentences = Vec::new();
+
+    if let Some(m) = modalities {
+        let mut supported = Vec::new();
+        let mut unsupported = Vec::new();
+        for (ok, label) in [
+            (m.image, "images"),
+            (m.audio, "audio"),
+            (m.video, "video"),
+            (m.pdf, "PDF"),
+        ] {
+            if ok {
+                supported.push(label);
+            } else {
+                unsupported.push(label);
+            }
+        }
+        if !supported.is_empty() && !unsupported.is_empty() {
+            sentences.push(format!(
+                "Your current model natively accepts {} inputs, but not {}.",
+                supported.join(", "),
+                unsupported.join(", "),
+            ));
+        } else if supported.is_empty() {
+            sentences.push(
+                "Your current model accepts text only (no native image, audio, video, or PDF input)."
+                    .to_owned(),
+            );
+        }
+        if video_view_usable {
+            let inspection = if m.audio {
+                "timestamped frames and audio"
+            } else {
+                "timestamped frames"
+            };
+            sentences.push(format!(
+                "For video attachments or worker video artifacts, call VideoView with the attachment:<id> or maka://session/<id>/attachments/<id> reference to inspect {inspection}.",
+            ));
+        }
+        let non_video_unsupported: Vec<&str> = [
+            (!m.image, "images"),
+            (!m.audio, "audio"),
+            (!m.pdf, "PDF"),
+            (!m.video && !video_view_usable, "video"),
+        ]
+        .into_iter()
+        .filter_map(|(missing, label)| missing.then_some(label))
+        .collect();
+        if !non_video_unsupported.is_empty() && has_sessions && has_model_list {
+            sentences.push(format!(
+                "When you need to inspect {} that your current model cannot read directly, pick a model with that modality via ModelList and delegate with SessionCreate + SessionSend passing the attachment reference in attachments.",
+                non_video_unsupported.join("/"),
+            ));
+        }
+    }
+
+    if has_sessions {
+        if has_read {
+            sentences.push(
+                "Worker completion notices include produced artifacts (maka://session/<worker>/attachments/<id>); inspect them with Read or deliver them directly to the user via SendUser attachments."
+                    .to_owned(),
+            );
+            sentences.push(
+                "Read is scoped to Session resources only; when the user quotes or references local workspace files (including Stage selections), delegate reading or editing those workspace paths to a worker via SessionCreate + SessionSend."
+                    .to_owned(),
+            );
+        } else {
+            sentences.push(
+                "Worker completion notices include produced artifacts (maka://session/<worker>/attachments/<id>); deliver them directly to the user via SendUser attachments, and delegate local workspace files or Stage file quotes to a worker via SessionCreate + SessionSend."
+                    .to_owned(),
+            );
+        }
+    }
+
+    if sentences.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", sentences.join(" "))
+    }
+}
+
 /// The Bot's standing instructions for the tools the Session actually holds.
 /// `held` is the Session's tool list; `SendUser` and `sleep` come from identity.
-pub(super) fn bot_prompt(language: Language, held: &[String]) -> String {
+pub(super) fn bot_prompt(
+    language: Language,
+    held: &[String],
+    modalities: Option<maka_agent_facts::configuration::InputModalities>,
+) -> String {
     let has = |names: &[&str]| {
         names
             .iter()
             .any(|name| held.iter().any(|held| held == name))
     };
+    let video_view_usable = bot_video_view_usable(held, modalities);
     let mut tools = vec![maka_agent_facts::i18n::bot::ability_send_user(language).to_owned()];
     tools.extend(
         ABILITIES
             .iter()
-            .filter(|ability| has(ability.tools))
+            .filter(|ability| {
+                has(ability.tools) && (ability.tools != ["VideoView"] || video_view_usable)
+            })
             .map(|ability| {
                 let members: Vec<&str> = ability
                     .tools
@@ -1630,6 +1751,7 @@ pub(super) fn bot_prompt(language: Language, held: &[String]) -> String {
             language,
         ));
     }
+    text.push_str(&bot_modality_guidance(held, modalities));
     text.push_str(maka_agent_facts::i18n::bot::prompt_ending(language));
     text
 }
@@ -1662,7 +1784,7 @@ mod prompt_tests {
             super::super::quick_tools_tools::GET,
             super::super::quick_tools_tools::UPDATE,
         ]);
-        let en = bot_prompt(Language::EN, &full);
+        let en = bot_prompt(Language::EN, &full, None);
         assert!(en.contains("Quick Tools"), "{en}");
         assert!(en.contains("SettingsGet / QuickToolsSettingsGet"), "{en}");
         assert!(
@@ -1671,7 +1793,7 @@ mod prompt_tests {
         );
         assert!(en.contains("Settings → Channels"), "{en}");
 
-        let zh = bot_prompt(Language::ZH_CN, &full);
+        let zh = bot_prompt(Language::ZH_CN, &full, None);
         assert!(zh.contains("快捷工具"), "{zh}");
         assert!(zh.contains("SettingsGet / QuickToolsSettingsGet"), "{zh}");
         assert!(
@@ -1680,14 +1802,15 @@ mod prompt_tests {
         );
         assert!(zh.contains("设置 → 通道"), "{zh}");
 
-        let de = bot_prompt(Language::DE, &full);
+        let de = bot_prompt(Language::DE, &full, None);
         assert!(de.contains("Schnelltools"), "{de}");
-        let zh_tw = bot_prompt(Language::ZH_TW, &full);
+        let zh_tw = bot_prompt(Language::ZH_TW, &full, None);
         assert!(zh_tw.contains("快速工具"), "{zh_tw}");
 
         let settings_only = bot_prompt(
             Language::EN,
             &held(&[settings_tools::GET, settings_tools::UPDATE]),
+            None,
         );
         assert!(settings_only.contains("SettingsGet"), "{settings_only}");
         assert!(settings_only.contains("SettingsUpdate"), "{settings_only}");
@@ -1701,7 +1824,7 @@ mod prompt_tests {
             "{settings_only}"
         );
 
-        let readonly = bot_prompt(Language::EN, &held(&[settings_tools::GET]));
+        let readonly = bot_prompt(Language::EN, &held(&[settings_tools::GET]), None);
         assert!(readonly.contains("SettingsGet"), "{readonly}");
         assert!(readonly.contains("Settings → Channels"), "{readonly}");
         assert!(!readonly.contains("Quick Tools"), "{readonly}");
@@ -1711,6 +1834,7 @@ mod prompt_tests {
         let mismatched_update = bot_prompt(
             Language::EN,
             &held(&[settings_tools::GET, super::super::quick_tools_tools::UPDATE]),
+            None,
         );
         assert!(
             mismatched_update.contains("SettingsGet"),
@@ -1729,8 +1853,11 @@ mod prompt_tests {
             "{mismatched_update}"
         );
 
-        let quick_tools_only =
-            bot_prompt(Language::EN, &held(&[super::super::quick_tools_tools::GET]));
+        let quick_tools_only = bot_prompt(
+            Language::EN,
+            &held(&[super::super::quick_tools_tools::GET]),
+            None,
+        );
         assert!(
             quick_tools_only.contains("QuickToolsSettingsGet"),
             "{quick_tools_only}"
@@ -1744,7 +1871,7 @@ mod prompt_tests {
             "{quick_tools_only}"
         );
 
-        let without_settings = bot_prompt(Language::EN, &held(&["ScheduledTask"]));
+        let without_settings = bot_prompt(Language::EN, &held(&["ScheduledTask"]), None);
         assert!(
             !without_settings.contains("Settings → Channels"),
             "{without_settings}"
@@ -1773,5 +1900,91 @@ mod prompt_tests {
             "{}",
             ordinary.text
         );
+    }
+
+    #[test]
+    fn bot_prompt_surfaces_modalities_video_view_and_stage_routing_only_when_relevant() {
+        use maka_agent_facts::configuration::InputModalities;
+        let full_tools = held(&[
+            "Read",
+            "VideoView",
+            "ModelList",
+            "SessionCreate",
+            "SessionSend",
+        ]);
+        let image_only = InputModalities {
+            image: true,
+            audio: false,
+            video: false,
+            pdf: false,
+        };
+        let prompt = bot_prompt(Language::EN, &full_tools, Some(image_only));
+        assert!(
+            prompt.contains("natively accepts images inputs, but not audio, video, PDF"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("call VideoView"), "{prompt}");
+        assert!(prompt.contains("inspect timestamped frames."), "{prompt}");
+        assert!(!prompt.contains("with audio"), "{prompt}");
+        assert!(prompt.contains("inspect audio/PDF"), "{prompt}");
+        assert!(prompt.contains("via ModelList"), "{prompt}");
+        assert!(
+            prompt.contains("Read is scoped to Session resources only"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Stage selections"), "{prompt}");
+
+        let image_and_audio = InputModalities {
+            image: true,
+            audio: true,
+            video: false,
+            pdf: false,
+        };
+        let ia_prompt = bot_prompt(Language::EN, &full_tools, Some(image_and_audio));
+        assert!(
+            ia_prompt.contains("inspect timestamped frames and audio."),
+            "{ia_prompt}"
+        );
+
+        let text_only = InputModalities {
+            image: false,
+            audio: false,
+            video: false,
+            pdf: false,
+        };
+        let text_only_prompt = bot_prompt(Language::EN, &full_tools, Some(text_only));
+        assert!(
+            !text_only_prompt.contains("VideoView"),
+            "text-only model must not be told VideoView is available: {text_only_prompt}"
+        );
+        assert!(
+            text_only_prompt.contains("inspect images/audio/PDF/video"),
+            "text-only model must delegate video too: {text_only_prompt}"
+        );
+
+        let all_modalities = InputModalities {
+            image: true,
+            audio: true,
+            video: true,
+            pdf: true,
+        };
+        let full_modal_prompt = bot_prompt(Language::EN, &full_tools, Some(all_modalities));
+        assert!(
+            !full_modal_prompt.contains("VideoView"),
+            "native-video model must not be advertised VideoView: {full_modal_prompt}"
+        );
+        assert!(
+            !full_modal_prompt.contains("cannot read directly"),
+            "{full_modal_prompt}"
+        );
+        assert!(
+            full_modal_prompt.contains("SendUser attachments"),
+            "{full_modal_prompt}"
+        );
+
+        let minimal = bot_prompt(Language::EN, &held(&["ScheduledTask"]), Some(image_only));
+        assert!(!minimal.contains("VideoView"), "{minimal}");
+        assert!(!minimal.contains("ModelList"), "{minimal}");
+        assert!(!minimal.contains("Stage selections"), "{minimal}");
     }
 }
