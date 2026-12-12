@@ -24,6 +24,7 @@ use futures_util::{SinkExt, StreamExt, future::BoxFuture};
 use maka_agent_facts::model::error::{ProviderFailure, ProviderFailureReason};
 use maka_agent_ports::model::{Error, Frame, Socket, TextStream};
 use maka_capabilities::http::Bytes;
+use std::time::Duration;
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_tungstenite::tungstenite::{
     Error as WireError, Message as Wire,
@@ -35,8 +36,31 @@ use tokio_tungstenite::tungstenite::{
 use tokio_util::sync::CancellationToken;
 
 const FRAGMENT: usize = 16 * 1024;
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15);
+
 type Writer = futures_util::stream::SplitSink<maka_network::Socket, Wire>;
 type Reader = futures_util::stream::SplitStream<maka_network::Socket>;
+
+enum Keepalive {
+    Idle,
+    AwaitingPong,
+}
+
+enum RecvStep {
+    Incoming(Result<Option<Wire>, WireError>),
+    KeepaliveTick,
+}
+
+fn keepalive_timeout_error() -> Error {
+    Error::Provider(ProviderFailure::new(
+        ProviderFailureReason::Network,
+        "model WebSocket keepalive ping timed out",
+        false,
+        None,
+    ))
+}
+
 struct Read {
     socket: Reader,
     // A send may service control frames while the producer waits. If the peer
@@ -48,9 +72,18 @@ pub(super) struct Connection {
     write: Mutex<Option<Writer>>,
     read: Mutex<Option<Read>>,
     cancelled: CancellationToken,
+    keepalive_interval: Duration,
+    keepalive_timeout: Duration,
 }
 impl Connection {
     pub(super) fn new(socket: maka_network::Socket) -> Self {
+        Self::with_keepalive(socket, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT)
+    }
+    fn with_keepalive(
+        socket: maka_network::Socket,
+        keepalive_interval: Duration,
+        keepalive_timeout: Duration,
+    ) -> Self {
         let (write, read) = socket.split();
         Self {
             messages: Mutex::new(()),
@@ -60,6 +93,8 @@ impl Connection {
                 pending: None,
             })),
             cancelled: CancellationToken::new(),
+            keepalive_interval,
+            keepalive_timeout,
         }
     }
     fn retire(&self) {
@@ -371,26 +406,105 @@ impl Socket for Connection {
             if self.cancelled.is_cancelled() {
                 return Err(Error::Cancelled);
             }
+            let mut keepalive = Keepalive::Idle;
+            let timer = tokio::time::sleep(self.keepalive_interval);
+            tokio::pin!(timer);
             loop {
-                let Some(read) = state.as_mut() else {
-                    return Ok(None);
-                };
-                let incoming = if let Some(incoming) = read.pending.take() {
-                    incoming
-                } else {
-                    tokio::select! {
-                        biased;
-                        _ = self.cancelled.cancelled() => { state.take(); return Err(Error::Cancelled); },
-                        incoming = read.socket.next() => incoming.transpose(),
+                let step = {
+                    let Some(read) = state.as_mut() else {
+                        return Ok(None);
+                    };
+                    if let Some(incoming) = read.pending.take() {
+                        RecvStep::Incoming(incoming)
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = self.cancelled.cancelled() => {
+                                state.take();
+                                return Err(Error::Cancelled);
+                            }
+                            incoming = read.socket.next() => RecvStep::Incoming(incoming.transpose()),
+                            () = &mut timer => RecvStep::KeepaliveTick,
+                        }
                     }
+                };
+                let incoming = match step {
+                    RecvStep::Incoming(incoming) => incoming,
+                    RecvStep::KeepaliveTick => match keepalive {
+                        Keepalive::Idle => {
+                            match tokio::time::timeout(
+                                self.keepalive_timeout,
+                                self.write(Wire::Ping(Bytes::new())),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {
+                                    keepalive = Keepalive::AwaitingPong;
+                                    timer.as_mut().reset(
+                                        tokio::time::Instant::now() + self.keepalive_timeout,
+                                    );
+                                    continue;
+                                }
+                                Ok(Err(error)) => {
+                                    if !matches!(error, Error::Cancelled) {
+                                        state.take();
+                                        drop(state);
+                                        self.retire();
+                                    }
+                                    return Err(error);
+                                }
+                                Err(_) => {
+                                    state.take();
+                                    drop(state);
+                                    self.retire();
+                                    return Err(keepalive_timeout_error());
+                                }
+                            }
+                        }
+                        Keepalive::AwaitingPong => {
+                            state.take();
+                            drop(state);
+                            self.retire();
+                            return Err(keepalive_timeout_error());
+                        }
+                    },
                 };
                 match incoming {
                     Ok(Some(Wire::Text(text))) => return Ok(Some(Frame::Text(text.to_string()))),
                     Ok(Some(Wire::Binary(bytes))) => {
                         return Ok(Some(Frame::Binary(bytes.to_vec())));
                     }
-                    Ok(Some(Wire::Ping(_))) => self.flush_control().await?,
-                    Ok(Some(Wire::Pong(_))) => {}
+                    Ok(Some(Wire::Ping(_))) => {
+                        match tokio::time::timeout(self.keepalive_timeout, self.flush_control())
+                            .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                if !matches!(error, Error::Cancelled) {
+                                    state.take();
+                                    drop(state);
+                                    self.retire();
+                                }
+                                return Err(error);
+                            }
+                            Err(_) => {
+                                state.take();
+                                drop(state);
+                                self.retire();
+                                return Err(keepalive_timeout_error());
+                            }
+                        }
+                        keepalive = Keepalive::Idle;
+                        timer
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + self.keepalive_interval);
+                    }
+                    Ok(Some(Wire::Pong(_))) => {
+                        keepalive = Keepalive::Idle;
+                        timer
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + self.keepalive_interval);
+                    }
                     Ok(Some(Wire::Close(close))) => {
                         let interrupted = close.as_ref().is_none_or(|close| {
                             matches!(u16::from(close.code), 1000 | 1001 | 1009 | 1011..=1014)
@@ -433,5 +547,112 @@ impl Socket for Connection {
             self.read.lock().await.take();
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::HeaderMap;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn keepalive_ping_detects_silent_peer_and_retires_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // Hold the upgraded socket open without reading or replying to Ping frames.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let policy = maka_network::Policy::default();
+        let socket = maka_network::connect_websocket(
+            &policy,
+            policy.client_builder(),
+            &format!("http://{addr}/ws"),
+            HeaderMap::new(),
+            usize::MAX,
+        )
+        .await
+        .unwrap();
+        let conn = Connection::with_keepalive(
+            socket,
+            Duration::from_millis(40),
+            Duration::from_millis(60),
+        );
+
+        let started = tokio::time::Instant::now();
+        let Err(err) = conn.receive().await else {
+            panic!("silent peer must time out");
+        };
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "keepalive should fail promptly, elapsed={:?}",
+            started.elapsed()
+        );
+        assert!(matches!(
+            err,
+            Error::Provider(ref failure)
+                if failure.reason() == ProviderFailureReason::Network
+                    && failure.message().contains("keepalive ping timed out")
+        ));
+        assert!(matches!(conn.receive().await, Err(Error::Cancelled)));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn keepalive_pong_keeps_slow_stream_alive_until_next_text_frame() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pings = Arc::new(AtomicUsize::new(0));
+        let server_pings = pings.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Wire::Ping(payload) = msg {
+                    ws.send(Wire::Pong(payload)).await.unwrap();
+                    if server_pings.fetch_add(1, Ordering::SeqCst) + 1 >= 2 {
+                        ws.send(Wire::Text("delayed-reply".into())).await.unwrap();
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let policy = maka_network::Policy::default();
+        let socket = maka_network::connect_websocket(
+            &policy,
+            policy.client_builder(),
+            &format!("http://{addr}/ws"),
+            HeaderMap::new(),
+            usize::MAX,
+        )
+        .await
+        .unwrap();
+        let conn = Connection::with_keepalive(
+            socket,
+            Duration::from_millis(40),
+            Duration::from_millis(500),
+        );
+        let frame = conn
+            .receive()
+            .await
+            .expect("pong must keep connection alive")
+            .expect("delayed text frame");
+        assert!(matches!(frame, Frame::Text(text) if text == "delayed-reply"));
+        assert!(
+            pings.load(Ordering::SeqCst) >= 2,
+            "expected active client pings during slow stream, got {}",
+            pings.load(Ordering::SeqCst)
+        );
+        server.await.unwrap();
     }
 }

@@ -602,12 +602,13 @@ fn failure(error: super::Error, quota_scope: QuotaScope) -> ModelError {
         Error::Cancelled => ModelError::Cancelled,
         Error::CleanupUnconfirmed => ModelError::CleanupUnconfirmed,
         Error::Truncated {
+            message,
             replay_safe,
             retained_output_safe,
         } => ModelError::Provider(
             ProviderFailure::new(
                 ProviderFailureReason::StreamTruncated,
-                "model stream ended without finish",
+                message,
                 replay_safe,
                 None,
             )
@@ -615,17 +616,23 @@ fn failure(error: super::Error, quota_scope: QuotaScope) -> ModelError {
         ),
         Error::Provider {
             error,
+            headers,
             observed_output,
             replay_safe,
             retained_output_safe,
         } => {
+            let retry_at = super::super::retry::at_headers(
+                headers
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            );
             let evidence = super::super::error::Evidence {
                 quota_scope,
                 observed: observed_output,
                 unsafe_replay: !replay_safe,
                 ..Default::default()
             };
-            match evidence.provider(*error, None) {
+            match evidence.provider(*error, retry_at) {
                 ModelError::Provider(failure) => {
                     ModelError::Provider(failure.with_retained_output(retained_output_safe))
                 }
