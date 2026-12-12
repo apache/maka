@@ -145,5 +145,8 @@
   "title.Web search": "ウェブ検索",
   "title.WeChat iLink": "WeChat iLink",
   "title.Write note": "ノートに書き込む",
-  "title.Your persistent Bot conversation, created on first use": "初回利用時に作成される常駐 Bot との会話"
+  "title.Your persistent Bot conversation, created on first use": "初回利用時に作成される常駐 Bot との会話",
+  "pkg.maka.channel.dingtalk.description": "Stream モード経由で DingTalk ボットに接続し、メッセージ送受信と送信者ペアリングを行います。",
+  "pkg.maka.channel.dingtalk.displayName": "DingTalk",
+  "title.DingTalk": "DingTalk"
 }
