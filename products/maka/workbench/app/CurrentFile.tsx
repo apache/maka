@@ -52,7 +52,7 @@ import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import { MarkdownFileEditor } from 'maka/host';
 import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
 import { settingsValue } from './settingsOperations';
-import type { AgentFileChange } from '../../../../packages/plugin-sdk/src/index.js';
+import type { AgentFileChange, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { FileView, Host, Output } from './host';
 import { MermaidView } from './MermaidView';
 import { InlineCallout, RegionEmptyError } from './Feedback';
@@ -112,6 +112,8 @@ import {
   type DocxFileView,
 } from './viewers/DocxDocumentView';
 import { isCsvFileName } from './viewers/csvParser';
+import { buildStageFileQuote, extractEditorSelection } from './stageFileQuote';
+import { isMediaFileName, MediaViewer, workspaceMediaRequest } from './viewers/MediaViewer';
 import { PdfViewer, type PdfFileView } from './viewers/PdfViewer';
 import {
   isPdfFileName,
@@ -130,7 +132,10 @@ import {
   SpreadsheetView,
 } from './viewers/SpreadsheetView';
 import {
+  isAttachmentFilePath,
+  isExternalFilePath,
   isWorkspacePath,
+  type DiskFileReadPath,
   type WorkspaceFileAnchor,
   type WorkspaceFileTarget,
 } from './workspaceFileState';
@@ -246,11 +251,14 @@ const close = async (resource: { stream: { close(): Promise<void> } | null } | n
 };
 
 export function createCurrentFile(host: Host, target: WorkspaceFileTarget): CurrentFileModel {
-  const externalPath = isWorkspacePath(target.path) ? undefined : target.path.absolute;
-  const isExternal = externalPath !== undefined;
+  const externalPath = isExternalFilePath(target.path) ? target.path.absolute : undefined;
+  const isAttachment = isAttachmentFilePath(target.path);
+  const nonWorkspace = !isWorkspacePath(target.path);
   const isDocx = isDocxFileName(target.title);
   const isSpreadsheet = isSpreadsheetFileName(target.title);
   const isPdf = isPdfFileName(target.title);
+  const isMedia = isMediaFileName(target.title);
+  const readOnly = nonWorkspace || isDocx || isMedia;
   const state = signal<FileState>({ kind: 'idle' });
   const buffer = signal<FileBuffer | null>(null);
   const saving = signal(false);
@@ -369,6 +377,44 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
         ) {
           revision.set(revision() + 1);
         }
+        buffer.set(null);
+        stale.set((watch !== null && watch.changes !== changes) || result.kind === 'changed');
+        state.set(result);
+        return;
+      }
+      if (isMedia) {
+        const range = await host.query('agent', 'readFileRange', {
+          sessionId: target.sessionId,
+          path: target.path,
+          offset: 0,
+          limit: 64 * 1024,
+        });
+        if (!ownsRead(request, watch)) return;
+        let result: FileView;
+        switch (range.kind) {
+          case 'ready':
+            if (range.mimeType.startsWith('audio/') || range.mimeType.startsWith('video/')) {
+              result = {
+                kind: 'media',
+                totalBytes: range.totalBytes,
+                version: range.version,
+                mimeType: range.mimeType,
+              };
+            } else {
+              result = { kind: 'binary', bytes: range.totalBytes };
+            }
+            break;
+          case 'version_mismatch':
+            result = { kind: 'changed' };
+            break;
+          case 'absent':
+            result = { kind: 'absent' };
+            break;
+          case 'unsupported':
+            result = { kind: 'unsupported', fileKind: range.fileKind };
+            break;
+        }
+        revision.set(revision() + 1);
         buffer.set(null);
         stale.set((watch !== null && watch.changes !== changes) || result.kind === 'changed');
         state.set(result);
@@ -544,20 +590,20 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     stop();
     const previous = captured(state());
     if (state().kind === 'loading') state.set(previous ?? { kind: 'idle' });
-    if (previous) stale.set(true);
+    if (previous && !isAttachment) stale.set(true);
   };
-  const localDesktop = host.localFolderPicker && platform.idiom === 'desktop';
+  const localDesktop = host.localFolderPicker && platform.idiom === 'desktop' && !isAttachment;
   const model: CurrentFileModel = {
     target,
-    readOnly: isExternal || isDocx,
+    readOnly,
     externalPath,
     anchor,
     reveal: localDesktop
-      ? () => host.revealWorkspaceFile(target.sessionId, target.path)
+      ? () => host.revealWorkspaceFile(target.sessionId, target.path as DiskFileReadPath)
       : undefined,
     openInDefaultApp:
       localDesktop && host.openWorkspaceFile
-        ? () => host.openWorkspaceFile!(target.sessionId, target.path)
+        ? () => host.openWorkspaceFile!(target.sessionId, target.path as DiskFileReadPath)
         : undefined,
     loadSpreadsheetPage: isSpreadsheet
       ? (request) =>
@@ -592,7 +638,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     saveError,
     revision,
     edit(text) {
-      if (isExternal) return;
+      if (readOnly) return;
       let b = buffer();
       if (!b) {
         const view = captured(state());
@@ -604,7 +650,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
       buffer.set({ ...b, text });
     },
     async save() {
-      if (isExternal) return true;
+      if (readOnly) return true;
       if (pendingSave) return (await pendingSave) && model.save();
       const b = buffer();
       if (!b || !dirty()) return true;
@@ -627,13 +673,13 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     activate() {
       if (!alive || active) return;
       active = true;
-      if (isExternal) read(null);
+      if (nonWorkspace) read(null);
       else startWatch();
     },
     suspend,
     refresh() {
       if (!alive || !active) return;
-      if (isExternal) read(null);
+      if (nonWorkspace) read(null);
       else if (watching?.ready) read(watching);
       else startWatch();
     },
@@ -649,6 +695,8 @@ export function CurrentFile(props: {
   model: CurrentFileModel;
   openImageViewer: OpenImageViewer;
   navigation?: FileCodeNavigation;
+  canAsk?: () => boolean;
+  onAsk?(quote: QuoteRef): boolean;
 }) {
   const model = props.model;
   const view = () => model.buffer()?.view ?? captured(model.state());
@@ -719,7 +767,8 @@ export function CurrentFile(props: {
       value?.kind === 'text' ||
       value?.kind === 'docx' ||
       value?.kind === 'spreadsheet' ||
-      value?.kind === 'pdf'
+      value?.kind === 'pdf' ||
+      value?.kind === 'media'
     );
   };
   const emptyHeight = signal(0);
@@ -812,18 +861,50 @@ export function CurrentFile(props: {
     return notice();
   };
 
+  const isAskableKind = (kind: FileState['kind']) =>
+    kind === 'text' ||
+    kind === 'image' ||
+    kind === 'docx' ||
+    kind === 'spreadsheet' ||
+    kind === 'pdf' ||
+    kind === 'media';
+  const askEnabled = () =>
+    Boolean(
+      props.onAsk && (props.canAsk ? props.canAsk() : true) && isAskableKind(model.state().kind),
+    );
+  const askWholeFile = () => {
+    if (!props.onAsk) return;
+    props.onAsk(
+      buildStageFileQuote({
+        fileRef: model.externalPath ?? model.target.title,
+        title: model.target.title,
+        isAttachment: isAttachmentFilePath(model.target.path),
+        fileLabel: tr('File'),
+        attachmentLabel: tr('Attachment'),
+      }),
+    );
+  };
+  const nonTextTopBar = () => {
+    const kind = model.state().kind;
+    if (kind !== 'image' && kind !== 'media' && kind !== 'changed') return false;
+    return Boolean(
+      (kind !== 'changed' && askEnabled()) ||
+        model.externalPath ||
+        model.reveal ||
+        model.openInDefaultApp,
+    );
+  };
+
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 6 }}>
-      <If
-        when={
-          (model.externalPath || model.reveal || model.openInDefaultApp) &&
-          (model.state().kind === 'image' || model.state().kind === 'changed')
-        }
-      >
+      <If when={nonTextTopBar()}>
         <View
           style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}
         >
           <ExternalPathLabel path={model.externalPath} />
+          <If when={askEnabled()}>
+            <AskFileAction hasSelection={false} onPress={askWholeFile} />
+          </If>
           <RevealFile model={model} />
           <OpenExternalFile model={model} />
         </View>
@@ -931,7 +1012,9 @@ export function CurrentFile(props: {
                 ? 'spreadsheet'
                 : value.kind === 'pdf'
                   ? 'pdf'
-                  : value
+                  : value.kind === 'media'
+                    ? 'media'
+                    : value
         }
       >
         {(value) => {
@@ -944,6 +1027,8 @@ export function CurrentFile(props: {
                 copyAction={copyAction}
                 copied={copied}
                 navigation={props.navigation}
+                canAsk={askEnabled}
+                onAsk={props.onAsk}
               />
             );
           if (snapshot.kind === 'docx')
@@ -955,6 +1040,11 @@ export function CurrentFile(props: {
                 statusBanner={<CapturedFileStatus model={model} />}
                 externalPathLabel={
                   model.externalPath ? <ExternalPathLabel path={model.externalPath} /> : undefined
+                }
+                askButton={
+                  <If when={askEnabled()}>
+                    <AskFileAction hasSelection={false} onPress={askWholeFile} />
+                  </If>
                 }
                 revealButton={<RevealFile model={model} />}
                 openExternalButton={<OpenExternalFile model={model} />}
@@ -993,7 +1083,7 @@ export function CurrentFile(props: {
                       : undefined
                   }
                   actions={
-                    model.reveal || model.openInDefaultApp ? (
+                    props.onAsk || model.reveal || model.openInDefaultApp ? (
                       <View
                         style={{
                           flexDirection: 'row',
@@ -1002,6 +1092,9 @@ export function CurrentFile(props: {
                           flexShrink: 0,
                         }}
                       >
+                        <If when={askEnabled()}>
+                          <AskFileAction hasSelection={false} onPress={askWholeFile} />
+                        </If>
                         <RevealFile model={model} />
                         <OpenExternalFile model={model} />
                       </View>
@@ -1011,7 +1104,27 @@ export function CurrentFile(props: {
               </View>
             );
           if (snapshot.kind === 'pdf')
-            return <PdfViewer model={model} pdf={() => value() as PdfFileView} />;
+            return (
+              <PdfViewer
+                model={model}
+                pdf={() => value() as PdfFileView}
+                askButton={
+                  <If when={askEnabled()}>
+                    <AskFileAction hasSelection={false} onPress={askWholeFile} />
+                  </If>
+                }
+              />
+            );
+          if (snapshot.kind === 'media')
+            return (
+              <MediaViewer
+                request={workspaceMediaRequest(model.target)}
+                name={model.target.title}
+                mimeType={snapshot.mimeType}
+                bytes={snapshot.totalBytes}
+                revision={model.revision}
+              />
+            );
           if (snapshot.kind === 'image')
             return (
               <FileImage model={model} view={snapshot} openImageViewer={props.openImageViewer} />
@@ -1146,6 +1259,30 @@ function RevealFile(props: { model: CurrentFileModel; primary?: boolean }) {
   );
 }
 
+function AskFileAction(props: { hasSelection: boolean; onPress(): void }) {
+  const tooltipText = () =>
+    props.hasSelection ? tr('Ask about selection') : tr('Ask about this file');
+  return (
+    <Button
+      accessibilityLabel={tooltipText()}
+      tooltip={textTooltip(tooltipText)}
+      onPress={inputAction(props.onPress, null)}
+      style={{
+        ...controlStyle(),
+        minHeight: 28,
+        paddingHorizontal: 8,
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 5,
+      }}
+      focusStyle={controlFocusStyle()}
+    >
+      <Icon name="snippet" size={14} color={C.secondary} />
+      <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Ask')}</Text>
+    </Button>
+  );
+}
+
 function OpenExternalFile(props: { model: CurrentFileModel; primary?: boolean }) {
   const open = props.model.openInDefaultApp;
   if (!open) return null;
@@ -1174,6 +1311,8 @@ function SourceEditorView(props: {
   copyAction: () => (() => void) | undefined;
   copied: () => { failed: boolean; message: UiText } | null;
   navigation?: FileCodeNavigation;
+  canAsk?: () => boolean;
+  onAsk?(quote: QuoteRef): boolean;
 }) {
   const model = props.model;
   const fileMenu = signal(false);
@@ -1226,6 +1365,10 @@ function SourceEditorView(props: {
 
   const originalText = computed(() => props.view().rows.originalText());
   const fullText = () => model.buffer()?.text ?? originalText();
+  const activeSelection = computed(() => {
+    if (formatted() || tableView()) return null;
+    return extractEditorSelection(fullText(), selections().at(-1));
+  });
 
   const primaryPosition = (): EditorPosition => {
     const primary = selections().at(-1);
@@ -1446,6 +1589,24 @@ function SourceEditorView(props: {
         </If>
         <If when={tabular && !model.externalPath}>
           <View style={{ flex: 1, minWidth: 0 }} />
+        </If>
+        <If when={Boolean(props.onAsk && (props.canAsk ? props.canAsk() : true))}>
+          <AskFileAction
+            hasSelection={activeSelection() !== null}
+            onPress={() => {
+              if (!props.onAsk) return;
+              props.onAsk(
+                buildStageFileQuote({
+                  fileRef: model.externalPath ?? model.target.title,
+                  title: model.target.title,
+                  isAttachment: isAttachmentFilePath(model.target.path),
+                  selection: activeSelection(),
+                  fileLabel: tr('File'),
+                  attachmentLabel: tr('Attachment'),
+                }),
+              );
+            }}
+          />
         </If>
         <If when={model.state().kind === 'text'}>
           <RevealFile model={model} />

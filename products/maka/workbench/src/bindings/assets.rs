@@ -34,6 +34,7 @@ use std::sync::Arc;
 const SCOPED_PREFIX: &str = "asset:/ui-image/";
 const TOOL_PREFIX: &str = "asset:/tool-image/";
 const ATTACHMENT_PREFIX: &str = "asset:/attachment-image/";
+const REMOTE_PREFIX: &str = "asset:/remote-image/";
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -50,9 +51,14 @@ pub(super) fn scoped_uri(
     definition_basis: &str,
     uri: &str,
 ) -> Result<String, String> {
-    if ![super::files::PREFIX, TOOL_PREFIX, ATTACHMENT_PREFIX]
-        .iter()
-        .any(|prefix| uri.starts_with(prefix))
+    if ![
+        super::files::PREFIX,
+        TOOL_PREFIX,
+        ATTACHMENT_PREFIX,
+        REMOTE_PREFIX,
+    ]
+    .iter()
+    .any(|prefix| uri.starts_with(prefix))
     {
         return Ok(uri.to_owned());
     }
@@ -145,13 +151,51 @@ impl Assets for HostAssets {
     }
 }
 
+fn validate_attachment_source(source: &AttachmentImageSource) -> Result<(), String> {
+    match source {
+        AttachmentImageSource::Uploaded { id } | AttachmentImageSource::Artifact { id }
+            if id.is_empty() =>
+        {
+            Err("Invalid uploaded image source".into())
+        }
+        AttachmentImageSource::Room { message_id, .. } if message_id.is_empty() => {
+            Err("Invalid room attachment source".into())
+        }
+        AttachmentImageSource::History {
+            through, position, ..
+        } => {
+            position.validate().map_err(str::to_owned)?;
+            if *through > 9_007_199_254_740_991
+                || matches!(position, maka_agent_api::contract::HistoryRowAddress::Live { sequence, .. } if *sequence > *through)
+            {
+                return Err("Invalid attachment history source".into());
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 enum AssetSource {
     File(maka_agent_api::contract::FileRead),
+    RemoteImage(maka_agent_api::contract::RemoteImageRead),
     Image(ImageSource),
 }
 
 impl AssetSource {
     fn parse(uri: &str) -> Result<Self, String> {
+        if let Some(encoded) = uri.strip_prefix(REMOTE_PREFIX) {
+            let source: maka_agent_api::contract::RemoteImageRead = serde_json::from_slice(
+                &URL_SAFE_NO_PAD
+                    .decode(encoded)
+                    .map_err(|_| "Invalid remote image selector")?,
+            )
+            .map_err(|_| "Invalid remote image selector")?;
+            if source.session_id.is_empty() || source.url.is_empty() {
+                return Err("Invalid remote image selector".into());
+            }
+            return Ok(Self::RemoteImage(source));
+        }
         if let Some(encoded) = uri.strip_prefix(super::files::PREFIX) {
             let source: maka_agent_api::contract::FileRead = serde_json::from_slice(
                 &URL_SAFE_NO_PAD
@@ -159,8 +203,14 @@ impl AssetSource {
                     .map_err(|_| "Invalid current file selector")?,
             )
             .map_err(|_| "Invalid current file selector")?;
-            if let maka_agent_api::contract::FileReadPath::Workspace(path) = &source.path {
-                path.validate().map_err(|_| "Invalid current file path")?;
+            match &source.path {
+                maka_agent_api::contract::FileReadTarget::Workspace(path) => {
+                    path.validate().map_err(|_| "Invalid current file path")?;
+                }
+                maka_agent_api::contract::FileReadTarget::Attachment { attachment } => {
+                    validate_attachment_source(attachment)?;
+                }
+                maka_agent_api::contract::FileReadTarget::External { .. } => {}
             }
             if source.session_id.is_empty() || source.expected_version.is_none() {
                 return Err("Invalid current file selector".into());
@@ -189,22 +239,7 @@ impl AssetSource {
                     .map_err(|_| "Invalid attachment image source")?,
             )
             .map_err(|_| "Invalid attachment image source")?;
-            match &source.source {
-                AttachmentImageSource::Uploaded { id } if id.is_empty() => {
-                    return Err("Invalid uploaded image source".into());
-                }
-                AttachmentImageSource::History {
-                    through, position, ..
-                } => {
-                    position.validate().map_err(str::to_owned)?;
-                    if *through > 9_007_199_254_740_991
-                        || matches!(position, maka_agent_api::contract::HistoryRowAddress::Live { sequence, .. } if *sequence > *through)
-                    {
-                        return Err("Invalid attachment history source".into());
-                    }
-                }
-                _ => {}
-            }
+            validate_attachment_source(&source.source)?;
             if source.offset != 0 {
                 return Err("Invalid attachment image offset".into());
             }
@@ -239,6 +274,19 @@ async fn read_asset(client: &Client, source: AssetSource) -> Result<AssetBytes, 
                 Err("The current image changed or is unavailable; refresh the file preview".into())
             }
         },
+        AssetSource::RemoteImage(source) => {
+            match super::files::read_remote_image(client, &source).await? {
+                super::files::Outcome::Ready(capture)
+                    if matches!(
+                        capture.content,
+                        maka_agent_api::contract::FileContent::Image { .. }
+                    ) =>
+                {
+                    Ok(AssetBytes::Verified(capture.bytes))
+                }
+                _ => Err("Remote image preview could not be loaded".into()),
+            }
+        }
         AssetSource::Image(source) => {
             let (bytes, digest) = read_image(client, source).await?;
             Ok(AssetBytes::Unverified { bytes, digest })

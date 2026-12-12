@@ -19,6 +19,7 @@
 
 import { UiError } from './text';
 import { immutableAsset } from './immutableAsset';
+import { parseSafeRemoteImageUrl } from './remoteImageUrl';
 import { tr } from './locale';
 import { host as nativeHost } from 'maka/host';
 import { context } from 'nsh';
@@ -103,6 +104,12 @@ export type FileView =
       mimeType: string;
       initialChunkBase64: string;
       initialChunkBytes: number;
+    }
+  | {
+      kind: 'media';
+      totalBytes: number;
+      version: string;
+      mimeType: string;
     }
   | { kind: 'absent' }
   | { kind: 'changed' }
@@ -224,6 +231,11 @@ export function createHost(application: UiHost) {
     typeof (nativeHost as unknown as { pdfViewerUrl?: unknown }).pdfViewerUrl === 'function';
   const hasPdfViewerOrigin =
     typeof (nativeHost as unknown as { pdfViewerOrigin?: unknown }).pdfViewerOrigin === 'function';
+  const hasOpenMediaViewer =
+    typeof (nativeHost as unknown as { openMediaViewer?: unknown }).openMediaViewer === 'function';
+  const hasCloseMediaViewer =
+    typeof (nativeHost as unknown as { closeMediaViewer?: unknown }).closeMediaViewer ===
+    'function';
 
   // Local journal methods serialize these actual Rust DTOs. Their receipt business
   // values remain unknown and continue through the application's existing guards.
@@ -316,27 +328,78 @@ export function createHost(application: UiHost) {
     pdfViewerOrigin: hasPdfViewerOrigin
       ? () => (nativeHost as unknown as { pdfViewerOrigin(): Promise<string> }).pdfViewerOrigin()
       : undefined,
+    openMediaViewer: hasOpenMediaViewer
+      ? (request: MediaViewerRequest) =>
+          (
+            nativeHost as unknown as {
+              openMediaViewer(req: MediaViewerRequest): Promise<{ token: string; url: string }>;
+            }
+          ).openMediaViewer(request)
+      : undefined,
+    closeMediaViewer: hasCloseMediaViewer
+      ? (token: string) =>
+          (
+            nativeHost as unknown as {
+              closeMediaViewer(token: string): Promise<void>;
+            }
+          ).closeMediaViewer(token)
+      : undefined,
     async openLink(target: string, sessionId: string) {
-      const source = await markdownSource(sessionId, target);
-      if (source.kind === 'remote') {
-        await nativeHost.openBrowser(source.uri);
+      const link = nativeHost.markdownLink(target);
+      if (link.kind === 'attachment') {
+        const descriptor = await query('agent', 'attachmentDescriptor', {
+          sessionId,
+          id: link.id,
+        });
+        if (descriptor?.isImage) {
+          const read = { sessionId, source: { kind: 'artifact' as const, id: link.id }, offset: 0 };
+          let uri = nativeHost.assetUri(immutableAsset('attachment-image', read));
+          if (nativeResolveImageUri && uri.startsWith('asset:/attachment-image/')) {
+            uri = await nativeResolveImageUri(uri);
+          }
+          return { kind: 'image' as const, uri };
+        }
+        const title = descriptor?.name?.trim() || link.id;
+        return {
+          kind: 'file' as const,
+          path: { attachment: { kind: 'artifact' as const, id: link.id } } as Input<
+            'agent',
+            'readFile'
+          >['path'],
+          title,
+          line: undefined,
+          endLine: undefined,
+          column: undefined,
+        };
+      }
+      if (link.kind === 'remote') {
+        const safeImage = parseSafeRemoteImageUrl(link.uri);
+        if (safeImage) {
+          const uri = nativeHost.assetUri(
+            immutableAsset('remote-image', { sessionId, url: safeImage.url }),
+          );
+          return {
+            kind: 'remote-image' as const,
+            uri,
+            externalUrl: safeImage.url,
+            title: safeImage.filename,
+            hostname: safeImage.hostname,
+          };
+        }
+        await nativeHost.openBrowser(link.uri);
         return null;
       }
-      if (source.kind === 'image') {
-        if (
-          nativeResolveImageUri &&
-          (source.uri.startsWith('asset:/tool-image/') ||
-            source.uri.startsWith('asset:/attachment-image/'))
-        ) {
-          source.uri = await nativeResolveImageUri(source.uri);
-        }
-        return source;
-      }
+      const path = await query('agent', 'resolveFileLink', {
+        sessionId,
+        pathBytes: link.pathBytes,
+      });
       return {
-        path: source.path,
-        line: source.line ?? undefined,
-        endLine: source.endLine ?? undefined,
-        column: source.column ?? undefined,
+        kind: 'file' as const,
+        path,
+        title: undefined,
+        line: link.line ?? undefined,
+        endLine: link.endLine ?? undefined,
+        column: link.column ?? undefined,
       };
     },
     query,
@@ -441,6 +504,18 @@ export function createHost(application: UiHost) {
     [Symbol.for('maka.hostIdentity')]: uiHost,
   };
 }
+
+export type MediaViewerRequest =
+  | {
+      kind: 'file';
+      sessionId: string;
+      path: Input<'agent', 'readFileRange'>['path'];
+    }
+  | {
+      kind: 'attachment';
+      sessionId: string;
+      source: Input<'agent', 'attachmentImage'>['source'];
+    };
 
 export type Host = ReturnType<typeof createHost>;
 export async function searchSessions(

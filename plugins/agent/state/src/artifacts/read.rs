@@ -372,6 +372,51 @@ impl<T: Send + 'static, F: FnOnce(&Artifact, &mut dyn Read) -> T + Send + 'stati
     }
 }
 
+pub(super) struct ReferenceWithPublishedContent<F> {
+    pub scope: SessionScope,
+    pub id: String,
+    pub read: F,
+}
+impl<T: Send + 'static, F: FnOnce(&PublishedArtifact, &mut dyn Read) -> T + Send + 'static> Query
+    for ReferenceWithPublishedContent<F>
+{
+    type Output = Option<T>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let scope = reference_scope(c, self.scope, &self.id)?;
+        WithPublishedContent {
+            scope,
+            id: self.id,
+            read: self.read,
+        }
+        .execute(c)
+    }
+}
+
+pub(super) struct WithPublishedContent<F> {
+    pub scope: ArtifactReadScope,
+    pub id: String,
+    pub read: F,
+}
+impl<T: Send + 'static, F: FnOnce(&PublishedArtifact, &mut dyn Read) -> T + Send + 'static> Query
+    for WithPublishedContent<F>
+{
+    type Output = Option<T>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let Some(material) = lookup(c, &self.scope, &self.id)? else {
+            return Ok(None);
+        };
+        let mut blob = maka_event_log::content::open_by_id(c, material.rowid)?;
+        if blob.len() != material.record.payload.bytes {
+            return Err(invalid(
+                "artifact blob size differs from immutable descriptor",
+            ));
+        }
+        let result = (self.read)(&material.record, &mut blob);
+        blob.close()?;
+        Ok(Some(result))
+    }
+}
+
 pub(super) struct WithProvenance<F> {
     pub scope: SessionScope,
     pub id: String,

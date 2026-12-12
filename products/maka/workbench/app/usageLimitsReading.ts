@@ -23,7 +23,10 @@ import type {
   SettingsConnectionDetail,
 } from '../../../../packages/plugin-sdk/src/index.js';
 
-export type UsageResult = ServiceMethods['settings']['connectionUsageLimits']['output'];
+export type ExternalUsageResult = ServiceMethods['agent']['externalUsageLimits']['output'];
+export type UsageResult =
+  | ServiceMethods['settings']['connectionUsageLimits']['output']
+  | ExternalUsageResult;
 type UsageReading = { result: UsageResult; refreshFailed: boolean };
 
 export type UsageTarget =
@@ -52,7 +55,7 @@ export interface UsageLimitsHost {
     endpoint: 'agent',
     method: 'externalUsageLimits',
     input: { runtime: string; refresh?: boolean },
-  ): Promise<UsageResult>;
+  ): Promise<ExternalUsageResult>;
 }
 
 const EXTERNAL_USAGE_RUNTIME_NAMES: Record<string, string> = {
@@ -187,7 +190,7 @@ async function queryEntry(
   return { result: retried, sourceName: resolved.name, revision: resolved.basis.revision };
 }
 
-async function fetchEntry(entry: SharedEntry) {
+async function fetchEntry(entry: SharedEntry, isFollowup = false) {
   const generation = entry.generation;
   entry.inFlight = true;
   clearTimer(entry);
@@ -222,7 +225,20 @@ async function fetchEntry(entry: SharedEntry) {
       };
   entry.observation = observation;
   if (!keptPrevious) entry.observationRevision = revision ?? null;
-  entry.freshUntil = Date.now() + REFRESH_INTERVAL;
+  const refreshing =
+    entry.target.kind === 'external' &&
+    result.kind === 'ready' &&
+    'refreshing' in result &&
+    result.refreshing === true;
+  if (refreshing && !isFollowup && entry.subscribers.size > 0) {
+    entry.freshUntil = 0;
+    for (const subscriber of [...entry.subscribers]) subscriber(observation);
+    if (entry.generation === generation && entry.subscribers.size > 0 && !entry.inFlight) {
+      void fetchEntry(entry, true);
+    }
+    return;
+  }
+  entry.freshUntil = refreshing ? 0 : Date.now() + REFRESH_INTERVAL;
   for (const subscriber of [...entry.subscribers]) subscriber(observation);
 
   if (entry.subscribers.size > 0 && result.kind !== 'unsupported') {
@@ -344,11 +360,7 @@ export function watchUsageLimits(
     entries.set(key, entry);
   } else {
     entry.host = host;
-    if (
-      target.kind === 'external' &&
-      entry.target.kind === 'external' &&
-      target.sourceName
-    ) {
+    if (target.kind === 'external' && entry.target.kind === 'external' && target.sourceName) {
       entry.target.sourceName = target.sourceName;
     }
   }

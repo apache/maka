@@ -17,6 +17,8 @@
  * under the License.
  */
 
+import { afterKeyword } from '../../shared/quick-search.ts';
+
 const MAX_LENGTH = 256;
 
 const UNITS: Record<string, readonly [dimension: string, factor: number]> = {
@@ -124,4 +126,16 @@ export function calculate(input: string): string | null {
   if (!/^[\d\s.+*/()%^-]+$/.test(source)) return null;
   const value = evaluate(source) * factor;
   return Number.isFinite(value) ? `${Number(value.toPrecision(12))}${suffix}` : null;
+}
+
+/** Strips the leading calculator keyword when inside the `calc` scope; keeps raw input on home. */
+export function calculatorQuery(
+  rawQuery: string,
+  activeEntry: string | null,
+  keywords: readonly string[],
+): string {
+  if (activeEntry === 'calc') {
+    return (afterKeyword(rawQuery, keywords) ?? rawQuery).trim();
+  }
+  return rawQuery.trim();
 }

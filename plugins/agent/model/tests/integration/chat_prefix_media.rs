@@ -75,6 +75,8 @@ fn chat_encoding() -> WireEncoding {
         network: Default::default(),
         body_overlay: None,
         request_compression: Default::default(),
+        input_modalities: Default::default(),
+        media_transport: Default::default(),
     };
     WireEncoding::new(Language::EN, &provider, &json!({}), &[]).unwrap()
 }

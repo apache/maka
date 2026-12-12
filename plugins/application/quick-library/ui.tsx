@@ -37,8 +37,14 @@ import {
   expandSafeLink,
   isTemplate,
   librarySearchTerms,
+  linkDirectKeywords,
   linkFallbacks,
+  linkIdFromScopeId,
+  linkInlineScopes,
+  linkScopeId,
+  linkScopeTriggers,
   parseLibrary,
+  scopedLinkQuery,
   websiteUrl,
   type LibraryItem,
   type LibraryKind,
@@ -119,9 +125,36 @@ function LibraryTool(props: { input: QuickToolInput; library: Library; kind: Lib
       else input.report(new Error(tr('The link could not be opened')));
     }, input.report);
   };
+  const activeLinkItem = computed((): LibraryItem | null => {
+    if (kind !== 'link') return null;
+    const id = linkIdFromScopeId(input.activeEntry());
+    if (id === null) return null;
+    const found = library.items()?.find((item) => item.id === id && isTemplate(item));
+    return found && websiteUrl(found.value) !== null ? found : null;
+  });
   const items = computed((): QuickItem[] => {
     const all = library.items();
     if (!all) return [];
+    const activeTarget = activeLinkItem();
+    if (activeTarget !== null) {
+      const term = scopedLinkQuery(activeTarget, input.query());
+      if (!term) return [];
+      const expanded = expandSafeLink(activeTarget.value, term);
+      if (expanded === null) return [];
+      return [
+        {
+          id: activeTarget.id,
+          title: `${activeTarget.name}: ${term}`,
+          detail: compactLinkPreview(expanded),
+          icon: 'link',
+          source: tr('Search engine'),
+          action: tr('Search'),
+          match: 0,
+          remembered: true,
+          run: () => open(expanded),
+        },
+      ];
+    }
     const own = all.filter((item) => item.kind === kind);
     const query = input.query();
     const command = entry(kind);
@@ -129,10 +162,12 @@ function LibraryTool(props: { input: QuickToolInput; library: Library; kind: Lib
     const matches = search(own, query, command.keywords, (item) => librarySearchTerms(item), true);
     const rows = matches.map(({ item, match }): QuickItem => {
       const engine = isTemplate(item);
+      const trigger = engine ? linkScopeTriggers(item).triggers[0] : undefined;
       return {
         id: item.id,
         title: item.name,
         detail: kind === 'link' ? compactLinkPreview(item.value) : preview(item.value),
+        badge: trigger,
         match,
         remembered: true,
         icon: command.icon,
@@ -141,14 +176,14 @@ function LibraryTool(props: { input: QuickToolInput; library: Library; kind: Lib
         run: () => {
           if (kind === 'snippet')
             void Clipboard.writeText(item.value).then(input.close, input.report);
-          else if (engine) input.enter(command.id, item.name + ' ');
+          else if (engine) input.enter(linkScopeId(item.id), '');
           else open(item.value);
         },
       };
     });
     if (kind === 'link') {
       for (const item of own.filter(isTemplate)) {
-        const text = afterKeyword(scoped ?? query, [item.name]);
+        const text = afterKeyword(scoped ?? query, linkDirectKeywords(item));
         if (!text) continue;
         const expanded = expandSafeLink(item.value, text);
         if (expanded === null) continue;
@@ -172,6 +207,11 @@ function LibraryTool(props: { input: QuickToolInput; library: Library; kind: Lib
     entries: () => [entry(kind)],
     ...(kind === 'link'
       ? {
+          scopes: () => linkInlineScopes(library.items() ?? []),
+          emptyMessage: () => {
+            const target = activeLinkItem();
+            return target ? tr('Type a query to search {name}', { name: target.name }) : '';
+          },
           fallbacks: (query: string) =>
             linkFallbacks(library.items() ?? [], query, open, linkKeywords()),
         }

@@ -556,6 +556,82 @@ fn quick_fallbacks_app() -> nsh_testing::Headless {
 }
 
 #[test]
+fn launcher_scopes_wire_library_calculator_alias_only_scopes_and_ime_guard() {
+    let mut app = fixture_app("tests/fixtures/quick-scopes.tsx");
+    app.wait_for("text:ready:yes").unwrap();
+    app.wait_for("text:Quick Links").unwrap();
+    app.wait_for("text:Calculator").unwrap();
+
+    let clear_input = |app: &mut nsh_testing::Headless| {
+        app.press_key("mod+a").unwrap();
+        app.press_key("backspace").unwrap();
+    };
+
+    // 1. IME composition containing a space must NOT enter a Quicklink scope pill.
+    app.compose("text:Search tools or ask Maka", "g ong")
+        .unwrap();
+    app.wait_for("text:scoped:none").unwrap();
+    assert!(!app.shows("Google: ong"));
+    clear_input(&mut app);
+
+    // 2. Explicit alias ("gopkg") on "Go" prevents "go to settings" from hijacking home results.
+    app.type_text("text:Search tools or ask Maka", "go to settings")
+        .unwrap();
+    app.wait_for("text:Use \"go to settings\" with…").unwrap();
+    assert!(app.shows("scoped:none"));
+    assert!(!app.shows("Go: to settings"));
+    assert!(app.shows("Go"));
+
+    // 3. Typing the explicit alias enters [Go x] and expands via LibraryTool.
+    clear_input(&mut app);
+    app.type_text("text:Search tools or ask Maka", "gopkg ")
+        .unwrap();
+    app.wait_for("text:scoped:link-search:tpl-go").unwrap();
+    app.type_text("text:Search Go", "fmt").unwrap();
+    app.wait_for("text:Go: fmt").unwrap();
+    assert!(app.shows("pkg.go.dev/search?q=fmt"));
+    app.press_key("escape").unwrap();
+    app.wait_for("text:scoped:none").unwrap();
+
+    // 4. Alias-only QuickInlineScope ({ alias: "j" }, no triggers) enters scope and passes "j ..." to input.query().
+    clear_input(&mut app);
+    app.type_text("text:Search tools or ask Maka", "j ")
+        .unwrap();
+    app.wait_for("text:scoped:jira-search").unwrap();
+    app.type_text("text:Search Jira", "MAKA-42").unwrap();
+    app.wait_for("text:Jira: MAKA-42").unwrap();
+    app.wait_for("text:jira_query:j MAKA-42").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for("text:scoped:none").unwrap();
+
+    // 5. Clicking a search engine row enters its inline scope pill via enterToolEntry.
+    clear_input(&mut app);
+    app.type_text("text:Search tools or ask Maka", "Google")
+        .unwrap();
+    app.wait_for("text:Google").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:scoped:link-search:tpl-google").unwrap();
+    app.wait_for("text:Type a query to search Google").unwrap();
+    app.press_key("backspace").unwrap();
+    app.wait_for("text:scoped:none").unwrap();
+
+    // 6. Calculator scope shows empty hint on blank input, "No matches." on invalid input, and evaluates valid input.
+    clear_input(&mut app);
+    app.type_text("text:Search tools or ask Maka", "calc ")
+        .unwrap();
+    app.wait_for("text:scoped:calc").unwrap();
+    app.wait_for("text:Type an expression, e.g. 24 * 7 or 10 km to mi")
+        .unwrap();
+    app.type_text("text:24 * 7, 10 km to mi", "10 km to kg")
+        .unwrap();
+    app.wait_for("text:No matches.").unwrap();
+    assert!(!app.shows("Type an expression, e.g. 24 * 7 or 10 km to mi"));
+    clear_input(&mut app);
+    app.type_text("text:24 * 7, 10 km to mi", "24 * 7").unwrap();
+    app.wait_for("text:168").unwrap();
+}
+
+#[test]
 fn launcher_renders_multiple_row_fallbacks_without_empty_state_and_runs_on_enter() {
     let mut app = quick_fallbacks_app();
     app.wait_for("text:Maka Bot").unwrap();
@@ -954,4 +1030,57 @@ fn transient_loading_spinners_defer_short_loads_and_use_pane_skeleton_for_lazy_s
     app.press("role:button[Resolve Retry Stage]").unwrap();
     app.wait_for("text:Retry stage recovered").unwrap();
     assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+}
+
+#[test]
+fn whats_new_upgrade_card_opens_details_persists_dismiss_and_reopens_manually() {
+    let mut app = fixture_app("tests/fixtures/whats-new.tsx");
+    app.wait_for("text:Updated to 0.4.0").unwrap();
+    app.wait_for("text:Added PDF preview").unwrap();
+    app.wait_for("text:dismissed:0").unwrap();
+
+    // Open full details panel from the non-blocking corner card.
+    app.press("role:button[What's New]").unwrap();
+    app.wait_for("text:What's New in 0.4.0").unwrap();
+    app.wait_for("text:Updated from 0.3.0").unwrap();
+
+    // Closing the details dialog persists dismissal and hides the corner card.
+    app.press("role:button[Done]").unwrap();
+    app.wait_for("text:dismissed:1").unwrap();
+    assert_eq!(app.screen().matches("text:Updated to 0.4.0"), Ok(false));
+    assert_eq!(app.screen().matches("text:What's New in 0.4.0"), Ok(false));
+
+    // Manual reopen from Settings always works even after dismissal.
+    app.press("role:button[Manual What's New]").unwrap();
+    app.wait_for("text:What's New in 0.4.0").unwrap();
+    app.press("role:button[Done]").unwrap();
+    assert_eq!(app.screen().matches("text:What's New in 0.4.0"), Ok(false));
+}
+
+#[test]
+fn whats_new_dismiss_and_terminal_stay_quiet() {
+    // Direct dismissal on desktop persists immediately.
+    let mut desktop = fixture_app("tests/fixtures/whats-new.tsx");
+    desktop.wait_for("text:Updated to 0.4.0").unwrap();
+    desktop.press("role:button[Got it]").unwrap();
+    desktop.wait_for("text:dismissed:1").unwrap();
+    assert_eq!(desktop.screen().matches("text:Updated to 0.4.0"), Ok(false));
+
+    // Terminal TUI never shows the floating corner card even when upgraded.
+    let mut terminal = fixture_app_with(
+        "tests/fixtures/whats-new.tsx",
+        Size::new(px(120.0), px(40.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Terminal,
+            ..Environment::default()
+        },
+        true,
+    );
+    terminal.wait_for("text:dismissed:0").unwrap();
+    terminal.run_for(Duration::from_millis(50)).unwrap();
+    assert_eq!(
+        terminal.screen().matches("text:Updated to 0.4.0"),
+        Ok(false)
+    );
 }

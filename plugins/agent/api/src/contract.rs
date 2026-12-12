@@ -2326,6 +2326,17 @@ pub struct AttachmentIsImageRead {
     pub id: String,
 }
 
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentAttachmentDescriptor")]
+pub struct AttachmentDescriptor {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    pub bytes: u64,
+    pub is_image: bool,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentAttachmentImageRead")]
@@ -2336,7 +2347,7 @@ pub struct AttachmentImageRead {
     #[schemars(range(max = 9_007_199_254_740_991u64))]
     pub offset: u64,
 }
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "kind",
     rename_all = "snake_case",
@@ -2379,7 +2390,9 @@ pub enum AttachmentImagePage {
         offset: u64,
         #[schemars(range(min = 1, max = 9_007_199_254_740_991u64))]
         total_bytes: u64,
-        #[schemars(regex(pattern = "^image/(png|jpeg|gif|webp|avif)$"))]
+        #[schemars(regex(
+            pattern = "^(image/(png|jpeg|gif|webp|avif)|audio/[a-z0-9.+-]+|video/[a-z0-9.+-]+)$"
+        ))]
         mime_type: String,
         #[schemars(regex(pattern = "^sha256:[a-f0-9]{64}$"))]
         digest: String,
@@ -2654,6 +2667,10 @@ pub fn contract() -> Contract {
                     method::<AttachmentIsImageRead, bool>(MethodMode::Query),
                 ),
                 (
+                    "attachmentDescriptor".into(),
+                    method::<AttachmentIsImageRead, Option<AttachmentDescriptor>>(MethodMode::Query),
+                ),
+                (
                     "attachmentImage".into(),
                     method::<AttachmentImageRead, AttachmentImagePage>(MethodMode::Query),
                 ),
@@ -2729,6 +2746,10 @@ pub fn contract() -> Contract {
                 (
                     "readFile".into(),
                     method::<FileRead, Option<FileReadPart>>(MethodMode::Subscription),
+                ),
+                (
+                    "readRemoteImage".into(),
+                    method::<RemoteImageRead, Option<FileReadPart>>(MethodMode::Subscription),
                 ),
                 (
                     "readFileRange".into(),

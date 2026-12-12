@@ -55,6 +55,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 pub(crate) const GET: &str = "SettingsGet";
 pub(crate) const UPDATE: &str = "SettingsUpdate";
@@ -121,7 +122,7 @@ pub(in crate::owner) fn declarations() -> Vec<ToolRegistration> {
     [
         (
             GET,
-            "Read current non-sensitive Maka application settings (personalization, language, memory, workspace instructions, composer predictions, compaction prompt, shell titles, and recommendation toggles) along with the current revision for optimistic concurrency.",
+            "Read current non-sensitive Maka application settings (personalization, language, memory, workspace instructions, composer predictions, compaction prompt, shell titles, and recommendation toggles), a redacted messaging channels summary (channel kinds and account/connection/pairing counts only, never credentials or PII), and the current revision for optimistic concurrency.",
             schema_for::<GetInput>(),
             ToolSemantics::Parallel,
         ),
@@ -728,13 +729,22 @@ fn approval_method(changes: &[PreferenceChange]) -> String {
     format!("update[{}]", summary.join(", "))
 }
 
-async fn read_non_sensitive_settings(store: &ConfigurationStore) -> Result<Value, ToolError> {
+async fn read_non_sensitive_settings(
+    store: &ConfigurationStore,
+    deployment: Uuid,
+) -> Result<Value, ToolError> {
     let snapshot = store.runtime_policy().await.map_err(|error| {
         ToolError::Failed(format!("Failed to read application settings: {error}"))
+    })?;
+    let channels_summary = store.channels_summary(deployment).await.map_err(|error| {
+        ToolError::Failed(format!(
+            "Failed to read messaging channels summary: {error}"
+        ))
     })?;
     Ok(json!({
         "revision": snapshot.revision,
         "settings": NonSensitivePreferences::from_policy(&snapshot.policy),
+        "channelsSummary": channels_summary,
     }))
 }
 
@@ -746,7 +756,7 @@ async fn execute_get(
         return Err(ToolError::Failed("SettingsGet cancelled".into()));
     }
     Ok(ToolSuccess::from(
-        read_non_sensitive_settings(&owner.configuration).await?,
+        read_non_sensitive_settings(&owner.configuration, owner.data_source.deployment).await?,
     ))
 }
 
@@ -906,7 +916,6 @@ mod tests {
     use maka_plugin_core::composition::InstanceId;
     use maka_sandbox::Sandbox;
     use std::time::Duration;
-    use uuid::Uuid;
 
     fn sample_ref() -> ContentRef {
         serde_json::from_value(json!({
@@ -1298,11 +1307,120 @@ mod tests {
             let (script, started, release) = Script::new();
             let fx = Boundary::open(mock_ai(script.clone(), ordinary_plan).await, false).await;
 
+            let feishu_id = Uuid::new_v4();
+            let Updated::Applied {
+                revision: channel_rev,
+                generation: channel_gen,
+            } = fx
+                .config
+                .save_channel(
+                    fx.deployment,
+                    Save {
+                        id: feishu_id,
+                        expected_revision: 0,
+                        installation_id: InstanceId(vec![AGENT_KEY]),
+                        provider_package: "maka.channel.feishu".into(),
+                        channel_kind: "feishu".into(),
+                        enabled: true,
+                        config: json!({}),
+                        credential: CredentialAction::Keep,
+                        reset_generation: false,
+                        reset_pairings: false,
+                    },
+                    None,
+                )
+                .await
+                .expect("save deployment channel")
+            else {
+                panic!("expected applied deployment channel save");
+            };
+            assert_eq!(
+                fx.config
+                    .channel_status_report(
+                        fx.deployment,
+                        "maka.channel.feishu".into(),
+                        feishu_id,
+                        channel_gen,
+                        "connected".into(),
+                        None,
+                    )
+                    .await
+                    .expect("report connected"),
+                maka_config::channels::FenceResult::Applied
+            );
+            assert!(matches!(
+                fx.config
+                    .pair_channel(
+                        fx.deployment,
+                        Pair {
+                            id: feishu_id,
+                            expected_revision: channel_rev,
+                            conversation_id: "conv-boundary".into(),
+                            sender_id: "sender-boundary".into(),
+                            decision: PairingDecision::Approved,
+                            proactive_enabled: None,
+                        },
+                    )
+                    .await
+                    .expect("pair deployment channel"),
+                Updated::Applied { .. }
+            ));
+            assert!(matches!(
+                fx.config
+                    .save_channel(
+                        Uuid::new_v4(),
+                        Save {
+                            id: Uuid::new_v4(),
+                            expected_revision: 0,
+                            installation_id: InstanceId(vec![AGENT_KEY]),
+                            provider_package: "maka.channel.discord".into(),
+                            channel_kind: "discord".into(),
+                            enabled: true,
+                            config: json!({}),
+                            credential: CredentialAction::Keep,
+                            reset_generation: false,
+                            reset_pairings: false,
+                        },
+                        None,
+                    )
+                    .await
+                    .expect("save other deployment channel"),
+                Updated::Applied { .. }
+            ));
+
             let session_ww = create_settings_session(&fx, "Settings Approval").await;
             let approve = fx.send(&session_ww, json!("approve-flow")).await;
             let method = fx.decide(&session_ww, "allow").await;
             assert!(method.contains(r#"language: "auto" -> "ja""#), "{method}");
             fx.wait_done(&session_ww, &approve).await;
+            let settings_get = script
+                .all()
+                .await
+                .into_iter()
+                .filter_map(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .find(|value| value.get("channelsSummary").is_some())
+                .expect("SettingsGet output must include channelsSummary");
+            assert_eq!(settings_get["revision"], 0);
+            assert!(settings_get["settings"].is_object());
+            assert_eq!(
+                settings_get["channelsSummary"],
+                json!({
+                    "configured": true,
+                    "totalAccounts": 1,
+                    "enabledAccounts": 1,
+                    "connectedAccounts": 1,
+                    "pendingPairings": 0,
+                    "approvedPairings": 1,
+                    "byKind": [{
+                        "channelKind": "feishu",
+                        "accountCount": 1,
+                        "enabledCount": 1,
+                        "connectedCount": 1,
+                        "pendingPairingsCount": 0,
+                        "approvedPairingsCount": 1
+                    }]
+                })
+            );
             let policy = fx.policy().await;
             assert_eq!(policy.revision, 1);
             assert_eq!(

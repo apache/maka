@@ -38,7 +38,8 @@ mod read;
 mod session;
 mod tool;
 pub(crate) use input::{admit, pin_request_with_encoding};
-pub(crate) use tool::{ArtifactBatch, append, rebuild};
+pub(crate) use session::Registration;
+pub(crate) use tool::{ArtifactBatch, append, bind_projected_facts, rebuild};
 
 pub const COPY_REJECTED: &str = "canonical_copy_rejected";
 
@@ -125,12 +126,47 @@ enum SourceProof {
 /// Retain this exact command across uncertain acknowledgements. Bytes share the
 /// immutable input allocation; preparation hashes them off the async executor.
 #[derive(Clone)]
+pub(crate) enum UploadPayload {
+    Memory(Arc<Vec<u8>>),
+    Stream(Arc<std::sync::Mutex<maka_event_log::content::PreparedStreamContent>>),
+}
+
+impl UploadPayload {
+    fn digest_and_len(&self) -> (String, u64) {
+        match self {
+            Self::Memory(bytes) => (
+                maka_agent_facts::artifact::content_digest(bytes),
+                bytes.len() as u64,
+            ),
+            Self::Stream(prepared) => {
+                let guard = prepared.lock().expect("prepared stream mutex poisoned");
+                (guard.digest().to_owned(), guard.logical_bytes())
+            }
+        }
+    }
+
+    fn store(&self, c: &rusqlite::Connection, digest: &str) -> Result<(), StoreError> {
+        match self {
+            Self::Memory(bytes) => {
+                maka_event_log::content::put(c, digest, bytes)?;
+                Ok(())
+            }
+            Self::Stream(prepared) => {
+                let mut guard = prepared.lock().expect("prepared stream mutex poisoned");
+                maka_event_log::content::put_prepared_stream(c, &mut guard)?;
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct Upload {
     scope: SessionScope,
     operation: String,
     logical_id: String,
     artifact: Artifact,
-    bytes: Arc<Vec<u8>>,
+    payload: UploadPayload,
 }
 impl Upload {
     pub fn new(
@@ -145,7 +181,22 @@ impl Upload {
             operation,
             logical_id,
             artifact,
-            bytes: Arc::new(bytes),
+            payload: UploadPayload::Memory(Arc::new(bytes)),
+        }
+    }
+    pub fn from_prepared_stream(
+        scope: SessionScope,
+        operation: String,
+        logical_id: String,
+        artifact: Artifact,
+        prepared: maka_event_log::content::PreparedStreamContent,
+    ) -> Self {
+        Self {
+            scope,
+            operation,
+            logical_id,
+            artifact,
+            payload: UploadPayload::Stream(Arc::new(std::sync::Mutex::new(prepared))),
         }
     }
     pub fn artifact(&self) -> &Artifact {
@@ -234,7 +285,7 @@ pub struct SessionArtifactWrite {
     scope: SessionScope,
     operation: String,
     artifact: Artifact,
-    bytes: Arc<Vec<u8>>,
+    payload: UploadPayload,
     provenance: crate::ContentBlob,
 }
 impl SessionArtifactWrite {
@@ -249,7 +300,22 @@ impl SessionArtifactWrite {
             scope,
             operation,
             artifact,
-            bytes: Arc::new(bytes),
+            payload: UploadPayload::Memory(Arc::new(bytes)),
+            provenance,
+        }
+    }
+    pub fn from_prepared_stream(
+        scope: SessionScope,
+        operation: String,
+        artifact: Artifact,
+        prepared: maka_event_log::content::PreparedStreamContent,
+        provenance: crate::ContentBlob,
+    ) -> Self {
+        Self {
+            scope,
+            operation,
+            artifact,
+            payload: UploadPayload::Stream(Arc::new(std::sync::Mutex::new(prepared))),
             provenance,
         }
     }
@@ -316,11 +382,24 @@ impl ArtifactStore {
         run: RunId,
         image: maka_agent_facts::tool_output::ImageOutput,
     ) -> Result<(), StoreError> {
+        self.verify_cell_media(run, image, maka_agent_facts::artifact::ArtifactKind::Image)
+            .await
+    }
+    pub async fn verify_cell_media(
+        &self,
+        run: RunId,
+        image: maka_agent_facts::tool_output::ImageOutput,
+        expected_kind: maka_agent_facts::artifact::ArtifactKind,
+    ) -> Result<(), StoreError> {
         crate::cold_archive::query_run_or_thaw(
             &self.data,
             run,
             false,
-            cell::VerifyImage { run, image },
+            cell::VerifyImage {
+                run,
+                image,
+                expected_kind,
+            },
         )
         .await
     }
@@ -458,6 +537,41 @@ impl ArtifactStore {
             &session,
             false,
             read::WithContent { scope, id, read },
+        )
+        .await
+    }
+    pub async fn with_reference_published_content<T: Send + 'static>(
+        &self,
+        scope: SessionScope,
+        id: String,
+        read: impl FnOnce(&PublishedArtifact, &mut dyn Read) -> T + Send + 'static,
+    ) -> Result<Option<T>, StoreError> {
+        let owner = scope.owner.clone();
+        let session = scope.session.clone();
+        crate::cold_archive::query_session_or_thaw(
+            &self.data,
+            &owner,
+            &session,
+            false,
+            read::ReferenceWithPublishedContent { scope, id, read },
+        )
+        .await
+    }
+    pub async fn with_published_content<T: Send + 'static>(
+        &self,
+        scope: impl Into<ArtifactReadScope>,
+        id: String,
+        read: impl FnOnce(&PublishedArtifact, &mut dyn Read) -> T + Send + 'static,
+    ) -> Result<Option<T>, StoreError> {
+        let scope = scope.into();
+        let owner = scope.owner().clone();
+        let session = scope.session().to_owned();
+        crate::cold_archive::query_session_or_thaw(
+            &self.data,
+            &owner,
+            &session,
+            false,
+            read::WithPublishedContent { scope, id, read },
         )
         .await
     }

@@ -39,6 +39,8 @@ fn record(event: String) {
 #[component]
 fn Fields() -> impl IntoElement {
     let line = element_ref();
+    let anchor = element_ref();
+    let query = signal(String::new());
     set_interval(Duration::from_millis(10), move || {
         if BLUR.swap(false, Ordering::SeqCst) {
             line.blur();
@@ -54,17 +56,76 @@ fn Fields() -> impl IntoElement {
                 record(format!("{name} composition {} {}", c.composing, c.text));
             })
     };
-    view()
+    let fields = view()
         .flex_1()
         .p(px(16.0))
         .gap(px(8.0))
         .child(field("line").element_ref(&line))
         .child(field("area").multiline(true))
+        .child(
+            input()
+                .test_id("query")
+                .element_ref(&anchor)
+                .multiline(true)
+                .h(px(40.0))
+                .on_change(move |value: &str| query.set(value.to_owned())),
+        )
+        .child(when(
+            move || query.with(|q| q.starts_with('@')),
+            move || {
+                nsh_core::element::overlay()
+                    .anchor(&anchor)
+                    .w(px(240.0))
+                    .h(px(50.0))
+                    .child(
+                        view()
+                            .test_id("choice")
+                            .w_full()
+                            .h(px(30.0))
+                            .focusable(true)
+                            .style_when(
+                                move || query.with(|q| q == "@a"),
+                                |s| s.h(px(40.0)).bg(rgb(0xcccccc)),
+                            )
+                            .child(text("Choice")),
+                    )
+            },
+        ))
         .child(field("incomplete").multiline(true))
         .child(field("limited").max_length(3u32))
         .child(field("limited_area").multiline(true).max_length(3u32))
         .child(field("accepted").max_length(3u32))
-        .child(field("accepted_area").multiline(true).max_length(3u32))
+        .child(field("accepted_area").multiline(true).max_length(3u32));
+    #[cfg(feature = "rich-editor")]
+    let fields = fields.child(rich_field());
+    fields
+}
+
+#[cfg(feature = "rich-editor")]
+fn rich_field() -> impl IntoElement {
+    use nsh_base::rich_editor::{
+        extensions::starter,
+        state::{EditorState, EditorStateConfig},
+        view::{EditorSession, NodeViews, RichEditorChange, rich_editor},
+    };
+
+    let schema = starter::schema();
+    let plugins = starter::plugins(&schema);
+    let state = EditorState::create(EditorStateConfig::new(schema).plugins(plugins)).unwrap();
+    let session = EditorSession::new(state, NodeViews::new());
+    view().test_id("rich").h(px(60.0)).child(
+        rich_editor()
+            .editor(session.clone())
+            .size_full()
+            .on_change(move |_: &RichEditorChange| {
+                let state = session.state();
+                let doc = state.doc();
+                record(format!(
+                    "rich {}",
+                    doc.text_between(0, doc.content().size(), None, None)
+                ));
+            }),
+    )
 }
 
 fn pump(ms: u64) {
@@ -363,6 +424,25 @@ pub(super) fn run() {
     window.makeFirstResponder(Some(&field));
     assert_committed("incomplete", "に�ほ");
 
+    #[cfg(feature = "rich-editor")]
+    {
+        let app = NSApplication::sharedApplication(mtm);
+        compose(&window, &root, "rich", &NSString::from_str("a's'd"));
+        commit(&window, "阿斯顿");
+        until("the first candidate", || reported("rich", "阿斯顿") == 1);
+        for _ in 0..3 {
+            super::keymap_ime::press(&app, &window, 51, "\u{7f}");
+        }
+        until("the deleted candidate", || {
+            reported("rich", "") == 1 && editor_text(&window).is_empty()
+        });
+        mark(&window, &NSString::from_str("a's'd"));
+        commit(&window, "阿斯顿");
+        until("the full retyped candidate", || {
+            reported("rich", "阿斯顿") == 2
+        });
+    }
+
     // `maxLength` limits what is committed, not what an input method
     // composes, in a single line and in a multiline input.
     commits_past_max_length(&window, &root, "limited");
@@ -371,6 +451,19 @@ pub(super) fn run() {
     accepts_past_max_length(&window, &root, "accepted_area");
 
     println!("ime: a composition is committed and reported when its input loses the focus");
+    compose(&window, &root, "query", &NSString::from_str("@"));
+    assert_eq!(commit(&window, "@"), "@");
+    let choice_height = || {
+        window.childWindows()?.iter().find_map(|panel| {
+            let row = view_with_id(&*panel.contentView()?, "choice")?;
+            Some(row.frame().size.height)
+        })
+    };
+    until("the suggestion", || choice_height() == Some(30.0));
+    assert_eq!(commit(&window, "a"), "@a");
+    until("the updated suggestion", || choice_height() == Some(40.0));
+    assert_eq!(editor_text(&window), "@a");
+    assert_eq!(commit(&window, "b"), "@ab");
     surface.stop();
     window.close();
 }

@@ -29,21 +29,27 @@ pub(super) fn audio_fallback(
     fn project(parts: &mut [ContentPart], language: Language, anthropic: bool) {
         for part in parts {
             if let ContentPart::File {
-                media_type,
-                data: FileData::Data(data),
-                ..
+                media_type, data, ..
             } = part
-                && media_type.starts_with("audio/")
-                && (anthropic
-                    || !matches!(
-                        media_type.as_str(),
-                        "audio/wav" | "audio/mpeg" | "audio/mp3"
-                    ))
             {
-                let length = data.len().to_string();
-                *part = ContentPart::text(maka_agent_facts::i18n::wire::unsupported_audio(
-                    language, &length, media_type,
-                ));
+                let is_audio = media_type.starts_with("audio/");
+                let is_video = media_type.starts_with("video/");
+                let unsupported = (is_audio
+                    && (anthropic
+                        || !matches!(
+                            media_type.as_str(),
+                            "audio/wav" | "audio/mpeg" | "audio/mp3"
+                        )))
+                    || (is_video && anthropic);
+                if unsupported {
+                    let length = match data {
+                        FileData::Data(d) => d.len().to_string(),
+                        FileData::Source(s) => s.bytes().to_string(),
+                    };
+                    *part = ContentPart::text(maka_agent_facts::i18n::wire::unsupported_audio(
+                        language, &length, media_type,
+                    ));
+                }
             }
         }
     }

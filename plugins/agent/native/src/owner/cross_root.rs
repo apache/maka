@@ -547,13 +547,7 @@ impl Owner {
                     turn_id: format!("upload_{logical_id}"),
                     created_at: now(),
                     name: normalized.clone(),
-                    kind: if detected_mime.starts_with("image/") {
-                        ArtifactKind::Image
-                    } else if detected_mime == "application/pdf" {
-                        ArtifactKind::Pdf
-                    } else {
-                        ArtifactKind::File
-                    },
+                    kind: ArtifactKind::from_mime(detected_mime),
                     size_bytes: bytes.len() as u64,
                     mime_type: Some(detected_mime.into()),
                     summary: Some(manifest.digest),
@@ -718,6 +712,7 @@ impl Owner {
                 session_id,
                 attachment_id,
                 request,
+                false,
                 &scope.cancellation,
             )
             .await
@@ -730,6 +725,11 @@ impl Owner {
                 mime_type,
                 data: STANDARD.encode(bytes),
             },
+            Output::MediaRef { .. } => {
+                return Err(
+                    "cross-Root resource read cannot return a local session media ref".into(),
+                );
+            }
         })
     }
 

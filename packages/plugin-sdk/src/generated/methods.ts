@@ -1513,13 +1513,64 @@ export type AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceConsistency =
 export type AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceWarning =
   'external_writers_not_fenced';
 /**
- * A file selected for reading. Only workspace paths are accepted by editing APIs.
+ * A workspace file, Host-local external file, or session attachment selected for read-only preview.
  */
-export type AgentPreviewSpreadsheetInput_FileReadPath =
+export type AgentPreviewSpreadsheetInput_AgentFileReadTarget =
   | AgentPreviewSpreadsheetInput_WorkspacePath
   | {
       absolute: string;
+    }
+  | {
+      attachment: AgentPreviewSpreadsheetInput_AgentAttachmentImageSource;
     };
+export type AgentPreviewSpreadsheetInput_AgentAttachmentImageSource =
+  | {
+      kind: 'artifact';
+      id: string;
+    }
+  | {
+      kind: 'room';
+      messageId: string;
+      attachmentIndex: number;
+    }
+  | {
+      kind: 'uploaded';
+      id: string;
+    }
+  | {
+      kind: 'history';
+      through: number;
+      position: AgentPreviewSpreadsheetInput_HistoryRowAddress;
+      attachmentIndex: number;
+    };
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type AgentPreviewSpreadsheetInput_HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: AgentPreviewSpreadsheetInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: AgentPreviewSpreadsheetInput_RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: AgentPreviewSpreadsheetInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: AgentPreviewSpreadsheetInput_RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type AgentPreviewSpreadsheetInput_FactId = string;
+export type AgentPreviewSpreadsheetInput_RunId = string;
 export type AgentPreviewSpreadsheetOutput_AgentSpreadsheetInvalidReason =
   | 'corrupted'
   | 'password_protected'
@@ -1649,13 +1700,64 @@ export type AgentQuickToolsSyncInput_ScreenshotInkColor =
   | '#1C1C1E';
 export type AgentQuickToolsSyncInput_ScreenshotInkSize = 'small' | 'medium' | 'large';
 /**
- * A file selected for reading. Only workspace paths are accepted by editing APIs.
+ * A workspace file, Host-local external file, or session attachment selected for read-only preview.
  */
-export type AgentReadDocxPreviewInput_FileReadPath =
+export type AgentReadDocxPreviewInput_AgentFileReadTarget =
   | AgentReadDocxPreviewInput_WorkspacePath
   | {
       absolute: string;
+    }
+  | {
+      attachment: AgentReadDocxPreviewInput_AgentAttachmentImageSource;
     };
+export type AgentReadDocxPreviewInput_AgentAttachmentImageSource =
+  | {
+      kind: 'artifact';
+      id: string;
+    }
+  | {
+      kind: 'room';
+      messageId: string;
+      attachmentIndex: number;
+    }
+  | {
+      kind: 'uploaded';
+      id: string;
+    }
+  | {
+      kind: 'history';
+      through: number;
+      position: AgentReadDocxPreviewInput_HistoryRowAddress;
+      attachmentIndex: number;
+    };
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type AgentReadDocxPreviewInput_HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: AgentReadDocxPreviewInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: AgentReadDocxPreviewInput_RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: AgentReadDocxPreviewInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: AgentReadDocxPreviewInput_RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type AgentReadDocxPreviewInput_FactId = string;
+export type AgentReadDocxPreviewInput_RunId = string;
 export type AgentReadDocxPreviewOutput_AgentFileKind = 'file' | 'directory' | 'symlink' | 'other';
 /**
  * Reason a `.docx` archive could not be extracted for preview.
@@ -1666,13 +1768,64 @@ export type AgentReadDocxPreviewOutput_AgentDocxInvalidReason =
   | 'malformed_xml'
   | 'xml_too_large';
 /**
- * A file selected for reading. Only workspace paths are accepted by editing APIs.
+ * A workspace file, Host-local external file, or session attachment selected for read-only preview.
  */
-export type AgentReadFileInput_FileReadPath =
+export type AgentReadFileInput_AgentFileReadTarget =
   | AgentReadFileInput_WorkspacePath
   | {
       absolute: string;
+    }
+  | {
+      attachment: AgentReadFileInput_AgentAttachmentImageSource;
     };
+export type AgentReadFileInput_AgentAttachmentImageSource =
+  | {
+      kind: 'artifact';
+      id: string;
+    }
+  | {
+      kind: 'room';
+      messageId: string;
+      attachmentIndex: number;
+    }
+  | {
+      kind: 'uploaded';
+      id: string;
+    }
+  | {
+      kind: 'history';
+      through: number;
+      position: AgentReadFileInput_HistoryRowAddress;
+      attachmentIndex: number;
+    };
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type AgentReadFileInput_HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: AgentReadFileInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: AgentReadFileInput_RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: AgentReadFileInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: AgentReadFileInput_RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type AgentReadFileInput_FactId = string;
+export type AgentReadFileInput_RunId = string;
 /**
  * All parts are subscription items; only End admits a complete preview.
  * Offsets and byte counts refer to original bytes, not Base64 or UTF-16 lengths.
@@ -1720,13 +1873,64 @@ export type AgentReadFileOutput_AgentFileContent =
     };
 export type AgentReadFileOutput_AgentFileKind = 'file' | 'directory' | 'symlink' | 'other';
 /**
- * A file selected for reading. Only workspace paths are accepted by editing APIs.
+ * A workspace file, Host-local external file, or session attachment selected for read-only preview.
  */
-export type AgentReadFileRangeInput_FileReadPath =
+export type AgentReadFileRangeInput_AgentFileReadTarget =
   | AgentReadFileRangeInput_WorkspacePath
   | {
       absolute: string;
+    }
+  | {
+      attachment: AgentReadFileRangeInput_AgentAttachmentImageSource;
     };
+export type AgentReadFileRangeInput_AgentAttachmentImageSource =
+  | {
+      kind: 'artifact';
+      id: string;
+    }
+  | {
+      kind: 'room';
+      messageId: string;
+      attachmentIndex: number;
+    }
+  | {
+      kind: 'uploaded';
+      id: string;
+    }
+  | {
+      kind: 'history';
+      through: number;
+      position: AgentReadFileRangeInput_HistoryRowAddress;
+      attachmentIndex: number;
+    };
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type AgentReadFileRangeInput_HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: AgentReadFileRangeInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: AgentReadFileRangeInput_RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: AgentReadFileRangeInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: AgentReadFileRangeInput_RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type AgentReadFileRangeInput_FactId = string;
+export type AgentReadFileRangeInput_RunId = string;
 export type AgentReadHistoryCheckpointOutput_AgentHistoryCheckpointFrame =
   | {
       kind: 'checkpoint';
@@ -1749,6 +1953,52 @@ export type AgentReadHistoryCheckpointOutput_AgentCheckpointWorkspaceConsistency
   | 'unverified';
 export type AgentReadHistoryCheckpointOutput_AgentCheckpointWorkspaceWarning =
   'external_writers_not_fenced';
+/**
+ * All parts are subscription items; only End admits a complete preview.
+ * Offsets and byte counts refer to original bytes, not Base64 or UTF-16 lengths.
+ */
+export type AgentReadRemoteImageOutput_AgentFileReadPart =
+  | {
+      kind: 'begin';
+      version: string;
+      digest: string;
+      bytes: number;
+      content: AgentReadRemoteImageOutput_AgentFileContent;
+    }
+  | {
+      kind: 'chunk';
+      offset: number;
+      data: string;
+    }
+  | {
+      kind: 'end';
+      version: string;
+      digest: string;
+      bytes: number;
+    }
+  | {
+      kind: 'absent';
+    }
+  | {
+      kind: 'changed';
+    }
+  | {
+      kind: 'binary';
+      bytes: number;
+    }
+  | {
+      kind: 'unsupported';
+      fileKind: AgentReadRemoteImageOutput_AgentFileKind;
+    };
+export type AgentReadRemoteImageOutput_AgentFileContent =
+  | {
+      kind: 'text';
+    }
+  | {
+      kind: 'image';
+      mimeType: string;
+    };
+export type AgentReadRemoteImageOutput_AgentFileKind = 'file' | 'directory' | 'symlink' | 'other';
 export type AgentReconcileMemoriesInput_MemoryScope =
   | {
       kind: 'personal';
@@ -2230,7 +2480,14 @@ export type AgentRoomSearchOutput_AgentRoomAuthor =
       sessionId: string;
     };
 export type AgentRoomSearchOutput_RunId = string;
-export type AgentRoomSearchOutput_AttachmentKind = 'image' | 'pdf' | 'doc' | 'code' | 'other';
+export type AgentRoomSearchOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
 export type AgentRoomSearchOutput_RoomDelivery =
   | {
       kind: 'accepted';
@@ -3054,7 +3311,14 @@ export type AgentSessionManageOutput_AgentRoomAuthor =
       rootId: string;
       sessionId: string;
     };
-export type AgentSessionManageOutput_AttachmentKind = 'image' | 'pdf' | 'doc' | 'code' | 'other';
+export type AgentSessionManageOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
 export type AgentSessionManageOutput_RoomDelivery =
   | {
       kind: 'accepted';
@@ -3558,7 +3822,14 @@ export type AgentSessionReadOutput_AgentRoomAuthor =
       rootId: string;
       sessionId: string;
     };
-export type AgentSessionReadOutput_AttachmentKind = 'image' | 'pdf' | 'doc' | 'code' | 'other';
+export type AgentSessionReadOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
 export type AgentSessionReadOutput_RoomDelivery =
   | {
       kind: 'accepted';
@@ -4386,6 +4657,11 @@ export interface ServiceMethods {
             result: AgentAgentRoleOutput_RoleResult;
           };
     };
+    attachmentDescriptor: {
+      mode: 'query';
+      input: Runtime.AgentAttachmentIsImageRead;
+      output: AgentAttachmentDescriptorOutput_AgentAttachmentDescriptor | null;
+    };
     attachmentImage: {
       mode: 'query';
       input: Runtime.AgentAttachmentImageRead;
@@ -4858,6 +5134,7 @@ export interface ServiceMethods {
         | {
             kind: 'ready';
             limits: AgentExternalUsageLimitsOutput_UsageLimit[];
+            refreshing?: boolean;
           }
         | {
             kind: 'unsupported';
@@ -5646,7 +5923,7 @@ export interface ServiceMethods {
        */
       input: {
         sessionId: string;
-        path: AgentPreviewSpreadsheetInput_FileReadPath;
+        path: AgentPreviewSpreadsheetInput_AgentFileReadTarget;
         sheet?: string | null;
         rowOffset?: number;
         rowLimit?: number;
@@ -5831,7 +6108,7 @@ export interface ServiceMethods {
        */
       input: {
         sessionId: string;
-        path: AgentReadDocxPreviewInput_FileReadPath;
+        path: AgentReadDocxPreviewInput_AgentFileReadTarget;
       };
       /**
        * Extracted Markdown and metadata from an authorized `.docx` file.
@@ -5875,7 +6152,7 @@ export interface ServiceMethods {
        */
       input: {
         sessionId: string;
-        path: AgentReadFileInput_FileReadPath;
+        path: AgentReadFileInput_AgentFileReadTarget;
         expectedVersion?: string | null;
         /**
          * When true (e.g. inline Markdown image rendering), stop after sniffing the
@@ -5893,7 +6170,7 @@ export interface ServiceMethods {
        */
       input: {
         sessionId: string;
-        path: AgentReadFileRangeInput_FileReadPath;
+        path: AgentReadFileRangeInput_AgentFileReadTarget;
         offset: number;
         limit: number;
         expectedVersion?: string | null;
@@ -5954,6 +6231,17 @@ export interface ServiceMethods {
             next: number | null;
             text: string;
           };
+    };
+    readRemoteImage: {
+      mode: 'subscription';
+      /**
+       * One bounded, SSRF-checked public HTTPS raster image fetch for Stage preview.
+       */
+      input: {
+        sessionId: string;
+        url: string;
+      };
+      output: AgentReadRemoteImageOutput_AgentFileReadPart | null;
     };
     readRootResource: {
       mode: 'query';
@@ -8575,6 +8863,12 @@ export interface AgentAgentRoleOutput_RoleDetail {
   summary: AgentAgentRoleOutput_RoleSummary;
   instruction: string;
   digest: string;
+}
+export interface AgentAttachmentDescriptorOutput_AgentAttachmentDescriptor {
+  name: string;
+  mimeType?: string | null;
+  bytes: number;
+  isImage: boolean;
 }
 export interface AgentAutomaticMemoryOutput_AutomaticMemoryReceipt {
   afterSequence: number;
