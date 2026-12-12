@@ -383,3 +383,367 @@ async fn idle_status_allows_passive_observations_and_blocks_active_work() {
     cancel.cancel();
     let _ = serve_task.await;
 }
+
+#[tokio::test]
+async fn priority_endpoint_startup_does_not_wait_for_slow_background_plugin_and_records_timings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_dir = dir.path().join("root");
+    private_directory(&root_dir).unwrap();
+    let root = Arc::new(
+        RootOwner::create(
+            &root_dir,
+            &RootNamespaces {
+                ownership: dir.path().join("ownership"),
+                control: dir.path().join("control"),
+            },
+        )
+        .unwrap(),
+    );
+    let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+
+    let core_pkg = package(
+        "test.startup.core",
+        json!({
+            "implementation": {"kind": "native", "implementation": "test.startup.core"},
+            "configuration": {"type": "object"},
+            "exports": {"svc": {"contract": idle_contract(), "availability": "required"}}
+        }),
+    );
+    let bg_pkg = package(
+        "test.startup.bg",
+        json!({
+            "implementation": {"kind": "native", "implementation": "test.startup.bg"},
+            "configuration": {"type": "object"},
+            "exports": {"bg": {"contract": idle_contract(), "availability": "required"}}
+        }),
+    );
+    let gateway_pkg = package(
+        "test.startup.gateway",
+        json!({
+            "implementation": {"kind": "native", "implementation": GATEWAY},
+            "configuration": {"type": "object"},
+            "imports": {"svc": {"contract": idle_contract(), "cardinality": {"kind": "one"}}}
+        }),
+    );
+
+    let core_key = Uuid::new_v4();
+    let bg_key = Uuid::new_v4();
+    let gateway_key = Uuid::new_v4();
+    let deployment = Uuid::new_v4();
+
+    let source = store
+        .commit_application(
+            deployment,
+            0,
+            serde_json::from_value(json!({
+                "instances": {
+                    "core": {
+                        "key": core_key,
+                        "package": {"source": "pinned", "package": core_pkg.application_ref()},
+                        "usePackage": "host"
+                    },
+                    "slow_bg": {
+                        "key": bg_key,
+                        "package": {"source": "pinned", "package": bg_pkg.application_ref()},
+                        "usePackage": "host"
+                    },
+                    "gateway": {
+                        "key": gateway_key,
+                        "package": {"source": "pinned", "package": gateway_pkg.application_ref()},
+                        "usePackage": "host",
+                        "bindings": {
+                            "svc": [{"kind": "instance", "path": ["core"], "export": "svc"}]
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+            vec![],
+            vec![core_pkg, bg_pkg, gateway_pkg],
+        )
+        .await
+        .unwrap();
+
+    let configuration = Configuration::PublicHost {
+        endpoints: serde_json::from_value(json!({
+            "svc": {
+                "consumer": [gateway_key],
+                "import": "svc",
+                "grant": {"methods": ["hold"], "recovery": false}
+            }
+        }))
+        .unwrap(),
+        product_methods: Default::default(),
+    };
+    store
+        .select_committed_application_launch(source, serde_json::to_value(&configuration).unwrap())
+        .await
+        .unwrap();
+
+    struct NoopHandler;
+    impl Handler for NoopHandler {
+        fn call(
+            &self,
+            _method: String,
+            _input: Value,
+            _context: Context,
+        ) -> BoxFuture<'static, HandlerResult> {
+            Box::pin(async { Ok(HandlerValue::Json(json!({"ok": true}))) })
+        }
+    }
+
+    let core_ready = Arc::new(AtomicBool::new(false));
+    let bg_saw_core_ready = Arc::new(AtomicBool::new(false));
+    let bg_entered = Arc::new(Notify::new());
+    let bg_release = Arc::new(Notify::new());
+
+    let mut native = NativeRegistry::default();
+    let core_ready_for_core = core_ready.clone();
+    native
+        .insert(
+            "test.startup.core".into(),
+            Arc::new(move |_context, _input| {
+                let core_ready = core_ready_for_core.clone();
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    core_ready.store(true, Ordering::SeqCst);
+                    NativeActivation {
+                        exports: Ok(BTreeMap::from([(
+                            "svc".into(),
+                            Published {
+                                contract: idle_contract(),
+                                value: Arc::new(NoopHandler) as Arc<dyn Handler>,
+                            },
+                        )])),
+                        owner: Arc::new(()),
+                    }
+                })
+            }),
+        )
+        .unwrap();
+
+    let core_ready_for_bg = core_ready.clone();
+    let bg_saw_for_bg = bg_saw_core_ready.clone();
+    let bg_entered_for_bg = bg_entered.clone();
+    let bg_release_for_bg = bg_release.clone();
+    native
+        .insert(
+            "test.startup.bg".into(),
+            Arc::new(move |_context, _input| {
+                let core_ready = core_ready_for_bg.clone();
+                let bg_saw = bg_saw_for_bg.clone();
+                let entered = bg_entered_for_bg.clone();
+                let release = bg_release_for_bg.clone();
+                Box::pin(async move {
+                    bg_saw.store(core_ready.load(Ordering::SeqCst), Ordering::SeqCst);
+                    entered.notify_one();
+                    release.notified().await;
+                    NativeActivation {
+                        exports: Ok(BTreeMap::from([(
+                            "bg".into(),
+                            Published {
+                                contract: idle_contract(),
+                                value: Arc::new(NoopHandler) as Arc<dyn Handler>,
+                            },
+                        )])),
+                        owner: Arc::new(()),
+                    }
+                })
+            }),
+        )
+        .unwrap();
+
+    let host = tokio::time::timeout(
+        Duration::from_secs(3),
+        Host::open_with_options(
+            store.clone(),
+            deployment,
+            native,
+            None,
+            configuration,
+            Options {
+                lifecycle_mode: LifecycleMode::Ephemeral,
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("Host::open must not block on slow non-endpoint background plugin")
+    .unwrap();
+
+    assert!(
+        host.startup_timings().slowest_plugin.is_some(),
+        "startup timings must capture slowest initialized plugin"
+    );
+
+    tokio::time::timeout(Duration::from_secs(3), bg_entered.notified())
+        .await
+        .expect("background plugin must begin initializing after priority wave settles");
+    assert!(
+        bg_saw_core_ready.load(Ordering::SeqCst),
+        "non-endpoint plugin must not contend with priority wave before endpoint deps finish"
+    );
+
+    bg_release.notify_one();
+    host.shutdown().await.unwrap();
+    store.drain().await;
+}
+
+#[tokio::test]
+async fn failed_endpoints_start_preserves_prior_peer_pairing_invites() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_dir = dir.path().join("root");
+    private_directory(&root_dir).unwrap();
+    let root = Arc::new(
+        RootOwner::create(
+            &root_dir,
+            &RootNamespaces {
+                ownership: dir.path().join("ownership"),
+                control: dir.path().join("control"),
+            },
+        )
+        .unwrap(),
+    );
+
+    let now_ms = 1_700_000_000_000_u64;
+    let prior_grant = "previous-publication-grant".to_string();
+    let invite_id = "prior-invite".to_string();
+    {
+        let config_store = maka_config::ConfigurationStore::for_root(root.clone())
+            .await
+            .unwrap();
+        config_store
+            .create_host_peer_pairing_invite(
+                maka_config::access::NewHostPeerPairingInvite {
+                    invite_id: invite_id.clone(),
+                    secret_hash: [7_u8; 32],
+                    host_grant: prior_grant.clone(),
+                    label: None,
+                    expires_at_ms: now_ms + 60_000,
+                    created_at: "2026-01-01T00:00:00Z".into(),
+                },
+                now_ms,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            config_store
+                .host_peer_pairing_invite_state(invite_id.clone(), prior_grant.clone(), now_ms)
+                .await
+                .unwrap(),
+            maka_config::access::PairingInviteState::Pending
+        );
+    }
+
+    let store = Arc::new(
+        RootStore::open(root.clone(), ROOT_MIGRATIONS)
+            .await
+            .unwrap(),
+    );
+    let failing_pkg = package(
+        "test.failing.core",
+        json!({
+            "implementation": {"kind": "native", "implementation": "test.failing.core"},
+            "configuration": {"type": "object"},
+            "exports": {"svc": {"contract": idle_contract(), "availability": "required"}}
+        }),
+    );
+    let gateway_pkg = package(
+        "test.failing.gateway",
+        json!({
+            "implementation": {"kind": "native", "implementation": GATEWAY},
+            "configuration": {"type": "object"},
+            "imports": {"svc": {"contract": idle_contract(), "cardinality": {"kind": "one"}}}
+        }),
+    );
+
+    let failing_key = Uuid::new_v4();
+    let gateway_key = Uuid::new_v4();
+    let deployment = Uuid::new_v4();
+    let source = store
+        .commit_application(
+            deployment,
+            0,
+            serde_json::from_value(json!({
+                "instances": {
+                    "core": {
+                        "key": failing_key,
+                        "package": {"source": "pinned", "package": failing_pkg.application_ref()},
+                        "usePackage": "host"
+                    },
+                    "gateway": {
+                        "key": gateway_key,
+                        "package": {"source": "pinned", "package": gateway_pkg.application_ref()},
+                        "usePackage": "host",
+                        "bindings": {
+                            "svc": [{"kind": "instance", "path": ["core"], "export": "svc"}]
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+            vec![],
+            vec![failing_pkg, gateway_pkg],
+        )
+        .await
+        .unwrap();
+    let configuration = Configuration::PublicHost {
+        endpoints: serde_json::from_value(json!({
+            "svc": {
+                "consumer": [gateway_key],
+                "import": "svc",
+                "grant": {"methods": ["nonexistent_method"], "recovery": false}
+            }
+        }))
+        .unwrap(),
+        product_methods: Default::default(),
+    };
+    store
+        .select_committed_application_launch(source, serde_json::to_value(&configuration).unwrap())
+        .await
+        .unwrap();
+
+    let mut native = NativeRegistry::default();
+    native
+        .insert(
+            "test.failing.core".into(),
+            Arc::new(move |_ctx, _cfg| {
+                Box::pin(async move {
+                    NativeActivation {
+                        exports: Ok(BTreeMap::new()),
+                        owner: Arc::new(()),
+                    }
+                })
+            }),
+        )
+        .unwrap();
+
+    let err = Host::open_with_options(
+        store.clone(),
+        deployment,
+        native,
+        None,
+        configuration,
+        Options {
+            lifecycle_mode: LifecycleMode::Ephemeral,
+            ..Default::default()
+        },
+    )
+    .await
+    .err()
+    .expect("Host::open must fail when Endpoints::start rejects invalid grant");
+    assert!(!err.is_empty());
+
+    let config_store = maka_config::ConfigurationStore::for_root(root)
+        .await
+        .unwrap();
+    assert_eq!(
+        config_store
+            .host_peer_pairing_invite_state(invite_id, prior_grant, now_ms)
+            .await
+            .unwrap(),
+        maka_config::access::PairingInviteState::Pending,
+        "failed startup must not prune prior publication pairing invites"
+    );
+    store.drain().await;
+}

@@ -530,6 +530,23 @@ impl Bot {
         messages.truncate(limit);
         Ok((head, messages, more))
     }
+
+    pub(super) async fn recent_messages(
+        &self,
+        session: &str,
+        limit: usize,
+    ) -> Result<Vec<BotMessage>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let (head, _, _) = self.page(session, 0, 0).await?;
+        if head.through == 0 {
+            return Ok(Vec::new());
+        }
+        let after = head.through.saturating_sub(limit as u64);
+        let (_, messages, _) = self.page(session, after, limit).await?;
+        Ok(messages)
+    }
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]

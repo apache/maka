@@ -24,6 +24,10 @@ license.workspace = true
 publish.workspace = true
 build = "build.rs"
 
+[features]
+default = ["pdf-viewer-assets"]
+pdf-viewer-assets = []
+
 [dependencies]
 zstd.workspace = true
 base64 = "0.23.1"

@@ -359,3 +359,165 @@ test('transient watch disconnects back off and stop after consecutive retry cap'
     drainCleanups();
   }
 });
+
+test('restorePredictions clears fallbackModel, marks dirty, and persists null', async () => {
+  resetGlobals();
+  try {
+    const savedFallback = {
+      connectionId: '11111111-1111-4111-8111-111111111111',
+      modelId: 'gpt-4o-mini',
+    };
+    const prefs = makePreferences({
+      revision: 2,
+      predictions: {
+        enabled: true,
+        ordinarySessionsOnly: false,
+        liveSamplePercent: 100,
+        catchUpSamplePercent: 50,
+        prompt: null,
+        fallbackModel: savedFallback,
+      },
+    });
+    const mutations = [];
+    const operations = makeOperations();
+    operations.mutate = async (plugin, method, params) => {
+      mutations.push({ plugin, method, params });
+      return { kind: 'committed', revision: 3 };
+    };
+    const host = {
+      async query(plugin, method) {
+        if (plugin === 'settings' && method === 'models') {
+          return { kind: 'page', revision: 1, choices: [], defaultModel: null, next: null };
+        }
+        return prefs;
+      },
+      async subscribe() {
+        const stream = makeStream();
+        stream.push(prefs);
+        return stream;
+      },
+    };
+    const general = createGeneralSettings(host, operations, () => true);
+    general.activate();
+    await flush();
+
+    general.open({ request: general.action(), kind: 'predictions' });
+    await flush();
+    assert.deepEqual(general.predictionEditor()?.fallbackModel, savedFallback);
+    assert.equal(general.dirty(), false);
+
+    general.restorePredictions(general.action());
+    assert.equal(general.predictionEditor()?.fallbackModel, null);
+    assert.equal(general.dirty(), true);
+
+    await general.save(general.action());
+    assert.equal(mutations.length, 1);
+    assert.equal(mutations[0].params.mutation.kind, 'message_predictions');
+    assert.equal(mutations[0].params.mutation.settings.fallbackModel, null);
+  } finally {
+    drainCleanups();
+  }
+});
+
+test('predictions editor reloads models after deactivate and on snapshot restore', async () => {
+  resetGlobals();
+  try {
+    const savedFallback = {
+      connectionId: '11111111-1111-4111-8111-111111111111',
+      modelId: 'gpt-4o-mini',
+    };
+    const modelChoice = {
+      selection: savedFallback,
+      label: 'GPT-4o Mini',
+      connectionName: 'OpenAI',
+    };
+    const prefs = makePreferences({
+      revision: 3,
+      predictions: {
+        enabled: true,
+        ordinarySessionsOnly: false,
+        liveSamplePercent: 100,
+        catchUpSamplePercent: 50,
+        prompt: null,
+        fallbackModel: savedFallback,
+      },
+    });
+    let modelQueries = 0;
+    const deferredModels = [];
+    const host = {
+      async query(plugin, method) {
+        if (plugin === 'settings' && method === 'models') {
+          modelQueries += 1;
+          return new Promise((resolve) => {
+            deferredModels.push(resolve);
+          });
+        }
+        return prefs;
+      },
+      async subscribe() {
+        const stream = makeStream();
+        stream.push(prefs);
+        return stream;
+      },
+    };
+
+    const general = createGeneralSettings(host, makeOperations(), () => true);
+    general.activate();
+    await flush();
+
+    general.open({ request: general.action(), kind: 'predictions' });
+    assert.equal(modelQueries, 1);
+    assert.equal(general.predictionModelsLoading(), true);
+
+    // Dirty draft stays open across deactivate(), while the in-flight model fetch is cancelled.
+    general.editPrediction(general.action(), { field: 'ordinarySessionsOnly', value: true });
+    general.deactivate();
+    assert.equal(general.predictionEditor()?.kind, 'predictions');
+    assert.equal(general.predictionModelsLoading(), false);
+
+    deferredModels.shift()({
+      kind: 'page',
+      revision: 1,
+      choices: [modelChoice],
+      defaultModel: null,
+      next: null,
+    });
+    await flush();
+    assert.equal(general.predictionModels().length, 0);
+
+    // Re-activating must reload the model catalog instead of leaving choices empty.
+    general.activate();
+    assert.equal(modelQueries, 2);
+    assert.equal(general.predictionModelsLoading(), true);
+    deferredModels.shift()({
+      kind: 'page',
+      revision: 1,
+      choices: [modelChoice],
+      defaultModel: null,
+      next: null,
+    });
+    await flush();
+    assert.equal(general.predictionModelsLoading(), false);
+    assert.deepEqual(general.predictionModels(), [modelChoice]);
+
+    // Snapshot restore starts in loading state until activate() populates the catalog.
+    const snapshot = general.snapshot();
+    const restored = createGeneralSettings(host, makeOperations(), () => true, snapshot);
+    assert.equal(restored.predictionEditor()?.kind, 'predictions');
+    assert.equal(restored.predictionModelsLoading(), true);
+    restored.activate();
+    assert.equal(modelQueries, 3);
+    deferredModels.shift()({
+      kind: 'page',
+      revision: 1,
+      choices: [modelChoice],
+      defaultModel: null,
+      next: null,
+    });
+    await flush();
+    assert.equal(restored.predictionModelsLoading(), false);
+    assert.deepEqual(restored.predictionModels(), [modelChoice]);
+  } finally {
+    drainCleanups();
+  }
+});

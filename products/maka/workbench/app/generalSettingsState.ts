@@ -27,9 +27,11 @@ import type {
   AgentGlobalInstructionsView,
   LanguagePreference,
   MessagePredictionSettings,
+  ModelSelection,
   ProfileAvatar,
   PromptTemplate,
   SettingsAssistantPreferences,
+  SettingsModelChoice,
   SettingsPreferencesMutation,
   SettingsPreferencesUpdated,
 } from '../../../../packages/plugin-sdk/src/index.js';
@@ -37,6 +39,7 @@ import type { SettingsOperations } from './settingsOperations';
 import { sameValue } from '../../../../plugins/shared/value';
 import { invalidatePredictionPreferences, observePredictionPreferences } from './messagePrediction';
 import { promptTemplates } from './promptTemplates';
+import { readSettingsModels } from './settingsModels';
 import { createSettingsDiscard } from './settingsDiscard';
 
 type PreferencesEditor =
@@ -72,11 +75,13 @@ type PreferencesEditor =
       catchUpSamplePercent: string;
       prompt: string;
       useDefault: boolean;
+      fallbackModel: ModelSelection | null;
     };
 export type PredictionEditor = Extract<PreferencesEditor, { kind: 'predictions' }>;
 export type PredictionEdit =
   | { field: 'enabled' | 'ordinarySessionsOnly'; value: boolean }
-  | { field: 'liveSamplePercent' | 'catchUpSamplePercent' | 'prompt'; value: string };
+  | { field: 'liveSamplePercent' | 'catchUpSamplePercent' | 'prompt'; value: string }
+  | { field: 'fallbackModel'; value: ModelSelection | null };
 type GlobalInstructions = Extract<AgentGlobalInstructionsView, { kind: 'available' }>;
 type GlobalEditor = {
   kind: 'globalInstructions';
@@ -143,12 +148,27 @@ export function createGeneralSettings(
 ) {
   const facts = signal<SettingsAssistantPreferences | null>(restored?.facts ?? null);
   const editor = signal<Editor | null>(restored?.editor ?? null);
+  const predictionModels = signal<SettingsModelChoice[]>([]);
+  const predictionModelsLoading = signal(restored?.editor?.kind === 'predictions');
   const loading = signal(false);
   const loadError = signal<unknown>(null);
   const view = signal(restored?.view ?? 0);
   let alive = true;
   let enabled = false;
   let read = 0;
+  let modelsRead = 0;
+  const loadPredictionModels = async () => {
+    const generation = ++modelsRead;
+    predictionModelsLoading.set(true);
+    try {
+      const result = await readSettingsModels(host, () => alive && generation === modelsRead);
+      if (alive && generation === modelsRead && result) predictionModels.set(result.choices);
+    } catch {
+      // Optional model catalog refresh should not block editing prediction preferences.
+    } finally {
+      if (alive && generation === modelsRead) predictionModelsLoading.set(false);
+    }
+  };
   let watchStarted = false;
   let watchStream:
     | { next(): Promise<SettingsAssistantPreferences | null>; close(): Promise<void> }
@@ -201,8 +221,10 @@ export function createGeneralSettings(
     (editor()?.kind === 'globalInstructions' ? globalDocument() === null : facts() === null);
   const cancelRead = () => {
     read += 1;
+    modelsRead += 1;
     view.set(view() + 1);
     loading.set(false);
+    predictionModelsLoading.set(false);
   };
   const load = async () => {
     const form = editor();
@@ -426,6 +448,7 @@ export function createGeneralSettings(
     catchUpSamplePercent: String(basis.predictions.catchUpSamplePercent),
     prompt: basis.predictions.prompt ?? basis.defaultPredictionPrompt,
     useDefault: basis.predictions.prompt === null,
+    fallbackModel: basis.predictions.fallbackModel ?? null,
   });
   const samplePercent = (text: string) => {
     const trimmed = text.trim();
@@ -441,6 +464,7 @@ export function createGeneralSettings(
       liveSamplePercent: samplePercent(form.liveSamplePercent),
       catchUpSamplePercent: samplePercent(form.catchUpSamplePercent),
       prompt: form.useDefault || !form.prompt.trim() ? null : form.prompt,
+      fallbackModel: form.fallbackModel ?? null,
     };
   };
   const open = (request: GeneralAction, kind: PreferencesEditor['kind']) => {
@@ -470,6 +494,7 @@ export function createGeneralSettings(
               ? { kind, id: view(), basis, prompt: basis.compactionPrompt, useDefault: false }
               : { kind, id: view(), basis, ...predictionDraft(basis) },
     );
+    if (kind === 'predictions') void loadPredictionModels();
   };
   const dirty = () => {
     const form = editor();
@@ -488,11 +513,15 @@ export function createGeneralSettings(
                   liveSamplePercent: form.liveSamplePercent,
                   catchUpSamplePercent: form.catchUpSamplePercent,
                   prompt: form.useDefault ? null : form.prompt,
+                  fallbackModel: form.fallbackModel ?? null,
                 },
                 {
-                  ...form.basis.predictions,
+                  enabled: form.basis.predictions.enabled,
+                  ordinarySessionsOnly: form.basis.predictions.ordinarySessionsOnly,
                   liveSamplePercent: String(form.basis.predictions.liveSamplePercent),
                   catchUpSamplePercent: String(form.basis.predictions.catchUpSamplePercent),
+                  prompt: form.basis.predictions.prompt ?? null,
+                  fallbackModel: form.basis.predictions.fallbackModel ?? null,
                 },
               )
             : form?.kind === 'globalInstructions' &&
@@ -666,6 +695,9 @@ export function createGeneralSettings(
       const form = editor();
       return form?.kind === 'predictions' ? form : null;
     },
+    predictionModels,
+    predictionModelsLoading,
+    loadPredictionModels,
     saveDisabled: () => disabled() || !dirty() || !!globalDocument()?.conflict,
     dirty,
     discarding,
@@ -676,6 +708,7 @@ export function createGeneralSettings(
       cancelRead();
       const form = editor();
       if (form?.kind === 'globalInstructions' && !form.document) void loadGlobal(form.id);
+      else if (form?.kind === 'predictions') void loadPredictionModels();
       else if (!form || (form.kind === 'promptTemplates' && !facts())) void load();
     },
     deactivate() {
@@ -923,6 +956,7 @@ export function createGeneralSettings(
         catchUpSamplePercent: '50',
         prompt: form.basis.defaultPredictionPrompt,
         useDefault: true,
+        fallbackModel: null,
       });
     },
     save(request: GeneralAction) {

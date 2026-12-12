@@ -76,7 +76,8 @@ struct Observation {
 struct Owned {
     exports: Arc<BTreeMap<String, Binding>>,
     imports: Arc<BTreeMap<String, Vec<Binding>>>,
-    dynamic_imports: Option<watch::Sender<Arc<BTreeMap<String, Vec<Binding>>>>>,
+    dynamic_imports: Option<watch::Sender<Arc<DynamicImportsSnapshot>>>,
+    retire_token: CancellationToken,
     resource: Resource,
     lifecycle: ActivationLifecycle,
 }
@@ -307,6 +308,9 @@ pub(super) struct Owner {
     effective: Option<DeploymentRef>,
     origins: BTreeMap<InstanceId, maka_event_log::applications::SourceSnapshot>,
     pending: Vec<Instance>,
+    priority: BTreeSet<InstanceId>,
+    init_started: BTreeMap<InstanceId, tokio::time::Instant>,
+    slowest_init: Option<(String, std::time::Duration)>,
     activations: BTreeMap<InstanceId, Activation>,
     owned: BTreeMap<InstanceId, Owned>,
     sources: BTreeMap<PackageRef, Arc<Package>>,
@@ -360,7 +364,9 @@ impl Owner {
             Arc<maka_event_log::root_store::RootStore>,
         )>,
         shutdown_recovery_grace: std::time::Duration,
+        priority_consumers: BTreeSet<InstanceId>,
     ) -> Self {
+        let priority = priority_closure(&plan, &priority_consumers);
         Self {
             dispatch,
             pending: plan
@@ -369,6 +375,9 @@ impl Owner {
                 .filter(|i| !i.disabled)
                 .cloned()
                 .collect(),
+            priority,
+            init_started: BTreeMap::new(),
+            slowest_init: None,
             runtime: Runtime::new(plan),
             _input: input,
             persisted,
@@ -651,6 +660,8 @@ impl Owner {
         self._input = input;
         self.has_skill_packages = sources.values().any(|p| !p.manifest().skills.is_empty());
         self.sources = sources;
+        self.priority.clear();
+        self.init_started.clear();
         self.startup_error = None;
         self.startup_error_revision = None;
         self.initialization_failures.clear();
@@ -664,6 +675,8 @@ impl Owner {
         self.closing = true;
         self.starting = false;
         self.pending.clear();
+        self.priority.clear();
+        self.init_started.clear();
         for activation in self.activations.values() {
             self.runtime
                 .retire(activation)
@@ -802,8 +815,24 @@ impl Owner {
                 self.initialization_failures
                     .insert(retired.instance().clone());
             }
-            self.sync_observers();
         }
+        self.sync_observers();
+    }
+    fn priority_settled(&self) -> bool {
+        self.priority.iter().all(|id| {
+            self.initialization_failures.contains(id)
+                || self
+                    .runtime
+                    .desired()
+                    .instances()
+                    .get(id)
+                    .is_none_or(|instance| instance.disabled)
+                || self
+                    .activations
+                    .get(id)
+                    .and_then(|a| self.runtime.status(a).ok())
+                    .is_some_and(|s| s.phase == Phase::Active)
+        })
     }
     fn drive(&mut self) {
         if self.starting {
@@ -811,11 +840,18 @@ impl Owner {
             let mut progressed = true;
             while progressed {
                 progressed = false;
+                if !self.priority.is_empty() && self.priority_settled() {
+                    self.priority.clear();
+                }
                 for instance in std::mem::take(&mut self.pending) {
                     if self.closing || !self.starting {
                         break;
                     }
                     if self.initialization_failures.contains(&instance.identity) {
+                        continue;
+                    }
+                    if !self.priority.is_empty() && !self.priority.contains(&instance.identity) {
+                        self.pending.push(instance);
                         continue;
                     }
                     if let Some(reason) = stalled.get(&instance.identity) {
@@ -834,6 +870,7 @@ impl Owner {
                         )
                     }) {
                         self.initialization_failures.insert(instance.identity);
+                        self.sync_dynamic_imports();
                         progressed = true;
                         continue;
                     }
@@ -859,6 +896,23 @@ impl Owner {
                     if let Err(error) = self.initialize(instance) {
                         self.fail_initialization(id, error);
                     }
+                }
+                if !progressed
+                    && !self.priority.is_empty()
+                    && (self.priority_settled()
+                        || (!self
+                            .owned
+                            .values()
+                            .any(|owned| owned.lifecycle.initializing())
+                            && !self.activations.iter().any(|(id, a)| {
+                                self.runtime
+                                    .status(a)
+                                    .is_ok_and(|s| s.phase == Phase::Retiring)
+                                    && !stalled.contains_key(id)
+                            })))
+                {
+                    self.priority.clear();
+                    progressed = true;
                 }
             }
             if self.starting
@@ -888,6 +942,7 @@ impl Owner {
                     .persisted
                     .as_ref()
                     .map(|(source, _)| source.reference().clone());
+                self.sync_dynamic_imports();
             } else if self.pending.is_empty()
                 && !self
                     .owned
@@ -898,6 +953,7 @@ impl Owner {
                 // All attempts have ended; failed resource cleanup remains
                 // separately owned. This source has never fully converged.
                 self.starting = false;
+                self.sync_dynamic_imports();
             } else if !self
                 .owned
                 .values()
@@ -918,6 +974,7 @@ impl Owner {
                     self.fail_initialization(instance.identity, reason);
                 }
                 self.starting = false;
+                self.sync_dynamic_imports();
             }
         }
         for observation in self.observations.values() {
@@ -936,12 +993,15 @@ impl Owner {
                 .status(activation)
                 .is_ok_and(|s| s.phase == Phase::Retiring)
                 && let Some(owned) = self.owned.get_mut(id)
-                && owned.lifecycle.retire()
-                && let Some(native) = owned.lifecycle.native_owner()
-                && std::panic::catch_unwind(AssertUnwindSafe(|| native.retiring())).is_err()
             {
-                self.other_cleanup_error
-                    .get_or_insert("native retirement notification panicked".into());
+                owned.retire_token.cancel();
+                if owned.lifecycle.retire()
+                    && let Some(native) = owned.lifecycle.native_owner()
+                    && std::panic::catch_unwind(AssertUnwindSafe(|| native.retiring())).is_err()
+                {
+                    self.other_cleanup_error
+                        .get_or_insert("native retirement notification panicked".into());
+                }
             }
             if self
                 .runtime
@@ -1092,10 +1152,20 @@ impl Owner {
                         .map(|bindings| (name.clone(), bindings))
                 })
                 .collect::<Result<BTreeMap<_, _>>>()?;
-            Some(watch::channel(Arc::new(initial)).0)
+            let initial_settling = self.settling_dynamic_imports(&instance.identity);
+            Some(
+                watch::channel(Arc::new(DynamicImportsSnapshot::new(
+                    initial,
+                    initial_settling,
+                )))
+                .0,
+            )
         } else {
             None
         };
+        let retire_token = self.closing_token.child_token();
+        self.init_started
+            .insert(instance.identity.clone(), tokio::time::Instant::now());
         // This fence precedes every asynchronous initialization step, including
         // module readiness. Retire cannot release an initializer's owner early.
         let resource = self
@@ -1108,6 +1178,7 @@ impl Owner {
                 exports: Arc::default(),
                 imports: Arc::new(imports),
                 dynamic_imports,
+                retire_token,
                 resource,
                 lifecycle: ActivationLifecycle::Initializing { vm: None },
             },
@@ -1269,6 +1340,7 @@ impl Owner {
                                 preparation_resources: self.preparation_resources.clone(),
                             },
                             state: instance_state,
+                            shutdown: self.owned[activation.instance()].retire_token.clone(),
                         };
                         let close_module = module.clone();
                         let close: Close = Box::pin(async move {
@@ -2548,6 +2620,23 @@ impl Owner {
                 exports,
                 initialization,
             } => {
+                if let Some(started) = self.init_started.remove(activation.instance()) {
+                    let elapsed = started.elapsed();
+                    if self
+                        .slowest_init
+                        .as_ref()
+                        .is_none_or(|(_, previous)| elapsed > *previous)
+                    {
+                        let path = self
+                            .runtime
+                            .desired()
+                            .instances()
+                            .get(activation.instance())
+                            .map(|instance| instance.path.join("/"))
+                            .unwrap_or_else(|| format!("{:?}", activation.instance()));
+                        self.slowest_init = Some((path, elapsed));
+                    }
+                }
                 let was_retiring = self
                     .runtime
                     .status(&activation)
@@ -2974,6 +3063,7 @@ impl Owner {
                 .values()
                 .map(|a| self.runtime.status(a).expect("live activation"))
                 .collect(),
+            slowest_init: self.slowest_init.clone(),
         }
     }
     fn sync_observers(&self) {
@@ -3007,12 +3097,58 @@ impl Owner {
             self.active_packages.send_replace(Arc::new(active));
         }
     }
+    fn settling_dynamic_imports(&self, consumer: &InstanceId) -> BTreeSet<String> {
+        let mut settling = BTreeSet::new();
+        if !self.starting || self.closing {
+            return settling;
+        }
+        let Some(instance) = self.runtime.desired().instances().get(consumer) else {
+            return settling;
+        };
+        let Some(entry) = instance.host_entry() else {
+            return settling;
+        };
+        for (name, import) in &entry.imports {
+            if !import.cardinality.is_dynamic() {
+                continue;
+            }
+            let has_settling = instance
+                .bindings
+                .get(name)
+                .into_iter()
+                .flatten()
+                .any(|binding| {
+                    let maka_plugin_core::plan::Provider::Local {
+                        instance: target, ..
+                    } = &binding.provider
+                    else {
+                        return false;
+                    };
+                    let Some(target_instance) = self.runtime.desired().instances().get(target)
+                    else {
+                        return false;
+                    };
+                    if target_instance.disabled || self.initialization_failures.contains(target) {
+                        return false;
+                    }
+                    !self.activations.get(target).is_some_and(|activation| {
+                        self.runtime
+                            .status(activation)
+                            .is_ok_and(|s| s.phase == Phase::Active)
+                    })
+                });
+            if has_settling {
+                settling.insert(name.clone());
+            }
+        }
+        settling
+    }
     fn sync_dynamic_imports(&self) {
         for (id, owned) in &self.owned {
             let Some(sender) = &owned.dynamic_imports else {
                 continue;
             };
-            let next = self
+            let next_bindings = self
                 .activations
                 .get(id)
                 .filter(|activation| {
@@ -3035,18 +3171,42 @@ impl Owner {
                     Some(map)
                 })
                 .unwrap_or_default();
+            let next_settling = self.settling_dynamic_imports(id);
             let unchanged = {
                 let current = sender.borrow();
-                same_dynamic_bindings(&current, &next)
+                current.settling_set() == &next_settling
+                    && same_dynamic_bindings(current.bindings_map(), &next_bindings)
             };
             if !unchanged {
-                sender.send_replace(Arc::new(next));
+                sender.send_replace(Arc::new(DynamicImportsSnapshot::new(
+                    next_bindings,
+                    next_settling,
+                )));
             }
         }
     }
     fn publish(&self) {
         self.updates.send_replace(self.snapshot());
     }
+}
+
+fn priority_closure(plan: &Plan, consumers: &BTreeSet<InstanceId>) -> BTreeSet<InstanceId> {
+    let mut closure = BTreeSet::new();
+    let mut stack: Vec<InstanceId> = consumers.iter().cloned().collect();
+    while let Some(id) = stack.pop() {
+        let Some(instance) = plan.instances().get(&id) else {
+            continue;
+        };
+        if instance.disabled || !closure.insert(id) {
+            continue;
+        }
+        for dependency in instance.dependencies() {
+            if let maka_plugin_core::plan::Dependency::Local(dep) = dependency {
+                stack.push(dep.clone());
+            }
+        }
+    }
+    closure
 }
 
 fn same_dynamic_bindings(

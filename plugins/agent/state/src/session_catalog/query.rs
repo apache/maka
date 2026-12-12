@@ -29,7 +29,7 @@ use serde_json::Value;
 use std::sync::LazyLock;
 
 const BASE: &str = "WITH RECURSIVE base AS (
- SELECT s.id,s.revision,s.created_at,max(s.updated_at,COALESCE((SELECT MAX(at) FROM agent_catalog_messages m WHERE m.owner=?1 AND m.session=s.id AND m.sequence>COALESCE(source.sequence,0)),0),COALESCE((SELECT MAX(at) FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id),0)) AS updated_at,s.archived,s.configuration,
+ SELECT s.id,s.revision,s.created_at,max(s.updated_at,COALESCE((SELECT at FROM agent_catalog_messages m WHERE m.owner=?1 AND m.session=s.id AND m.sequence>COALESCE(source.sequence,0) ORDER BY m.at DESC,m.sequence DESC LIMIT 1),0),COALESCE((SELECT at FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY m.at DESC,m.sequence DESC LIMIT 1),0)) AS updated_at,s.archived,s.configuration,
  b.id AS binding_id,b.workspace_json,b.permission_epoch,b.metadata_epoch,
  COALESCE(k.revision,0) AS control_revision,k.read_message,k.lineage,
  CASE WHEN room.session IS NOT NULL THEN COALESCE(a.last_sequence,0)>COALESCE(k.read_through,0)
@@ -131,14 +131,49 @@ const COLUMNS: &str = "id,revision,created_at,updated_at,archived,configuration,
 const SELECTION_PARAMS: usize = 17;
 const RECORD_BUCKETS: [usize; 4] = [8, 32, 128, 256];
 
+// Key selection only needs ordering and filter predicates; deferring
+// message/run/index-gap projections to the <=32 page rows avoids scanning
+// agent_catalog_messages across every session on each page read.
+static KEYS_BASE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH base AS (
+ SELECT s.id, s.catalog_unpinned AS unpinned,
+  (SELECT MIN(p.created_at) FROM agent_interaction_pending p JOIN agent_interaction_requests q ON q.request=p.request
+   JOIN agent_run_specs spec ON spec.run=q.run JOIN agent_catalog_runs pending_run ON pending_run.run=q.run
+   WHERE p.session=s.id AND spec.owner=?1 AND pending_run.live=1 AND pending_run.admission_sequence>COALESCE(source.sequence,0)) AS pending_since,
+  (?14=1 AND COALESCE(json_extract(k.lineage,'$.origin.side'),json_extract(k.lineage,'$.branch.side'),0)=1
+   AND EXISTS(SELECT 1 FROM session_control p WHERE p.id=COALESCE(json_extract(k.lineage,'$.origin.parent_session_id'),json_extract(k.lineage,'$.branch.parent_session_id'))
+    AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=p.id AND d.remove_session=1))) AS tucked,
+  -max(s.created_at,COALESCE((SELECT m.at FROM agent_catalog_runs admitted
+   JOIN agent_catalog_messages m ON m.owner=admitted.owner AND m.session=admitted.session AND m.sequence=admitted.admission_sequence
+   WHERE admitted.owner=?1 AND admitted.session=s.id AND admitted.admission_sequence>COALESCE(source.sequence,0)
+   ORDER BY admitted.admission_sequence DESC LIMIT 1),0),COALESCE((SELECT m.at FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY m.sequence DESC LIMIT 1),0),COALESCE(CAST(json_extract(source_summary.summary_json,'$.summary.updatedAt') AS INTEGER),0)) AS recency
+ FROM session_control s
+ JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
+ LEFT JOIN workspace_bindings b ON b.id=json_extract(s.configuration,'$.workspace.id')
+ LEFT JOIN agent_catalog_controls k ON k.owner=?1 AND k.session=s.id
+ LEFT JOIN agent_rooms room ON room.owner=?1 AND room.session=s.id
+ LEFT JOIN agent_namespaces ns ON ns.owner=?1 AND ns.session=s.id
+ LEFT JOIN agent_session_history source ON source.sequence=(SELECT marker.sequence FROM agent_session_history marker INDEXED BY agent_session_history_historical WHERE marker.namespace_id=ns.id AND marker.historical=1 ORDER BY marker.sequence DESC LIMIT 1)
+ LEFT JOIN agent_history_snapshot_adoptions source_adoption ON source_adoption.run=source.run
+ LEFT JOIN agent_history_snapshot_catalog source_summary ON source_summary.snapshot=source_adoption.snapshot
+ WHERE s.id>=?2 AND s.id<?3 AND substr(s.id,1,length(?2))=?2
+ AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
+ {CANDIDATE_FILTERS}
+ AND {}
+), selected AS (SELECT unpinned,recency,id FROM base
+ WHERE (tucked=0 OR pending_since IS NOT NULL) AND (?12=0 OR pending_since IS NOT NULL))",
+        roots_only_sql("s.configuration", "s.catalog_unpinned")
+    )
+});
 static BASE_SQL: LazyLock<String> =
     LazyLock::new(|| BASE.replace("{CANDIDATE_FILTERS}", CANDIDATE_FILTERS));
 static RECORD_BASE_SQL: LazyLock<String> =
     LazyLock::new(|| format!("{}{ACTIVE_PARENTS_CTE}", *BASE_SQL));
 static KEY_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "{} SELECT unpinned,recency,id FROM selected WHERE {} AND id=?18",
-        *BASE_SQL, *FILTER_SQL
+        "{} SELECT unpinned,recency,id FROM selected WHERE id=?18",
+        *KEYS_BASE_SQL
     )
 });
 // Drive from `agent_namespaces` via UNIQUE(owner, session) range scan, then probe
@@ -182,10 +217,35 @@ WHERE NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND
         roots_only_sql("s.configuration", "s.catalog_unpinned")
     )
 });
+// Drive from agent_interaction_pending with CROSS JOIN to prevent SQLite from
+// inverting join order onto session_control or agent_run_specs when pending is
+// empty or unanalyzed.
 static PENDING_COUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "{} SELECT COUNT(*) FROM selected WHERE needs_you=1 AND ?11 IN(0,1) AND ?12 IN(0,1)",
-        *BASE_SQL
+        "WITH pending_sessions AS (
+ SELECT DISTINCT session FROM agent_interaction_pending
+ WHERE session>=?2 AND session<?3 AND substr(session,1,length(?2))=?2
+)
+SELECT COUNT(*)
+FROM pending_sessions ps
+CROSS JOIN session_control s ON s.id=ps.session
+CROSS JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
+LEFT JOIN workspace_bindings b ON b.id=json_extract(s.configuration,'$.workspace.id')
+LEFT JOIN agent_catalog_controls k ON k.owner=?1 AND k.session=s.id
+LEFT JOIN agent_rooms room ON room.owner=?1 AND room.session=s.id
+LEFT JOIN agent_namespaces ns ON ns.owner=?1 AND ns.session=s.id
+LEFT JOIN agent_session_history source ON source.sequence=(SELECT marker.sequence FROM agent_session_history marker INDEXED BY agent_session_history_historical WHERE marker.namespace_id=ns.id AND marker.historical=1 ORDER BY marker.sequence DESC LIMIT 1)
+WHERE NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
+ {CANDIDATE_FILTERS}
+ AND EXISTS(
+  SELECT 1 FROM agent_interaction_pending p
+  CROSS JOIN agent_interaction_requests q ON q.request=p.request
+  CROSS JOIN agent_run_specs spec ON spec.run=q.run
+  CROSS JOIN agent_catalog_runs pending_run ON pending_run.run=q.run
+  WHERE p.session=s.id AND spec.owner=?1 AND pending_run.live=1
+    AND pending_run.admission_sequence>COALESCE(source.sequence,0)
+ )
+ AND ?11 IN(0,1) AND ?12 IN(0,1)"
     )
 });
 static SINGLE_RECORD_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -377,7 +437,7 @@ impl Selection {
                 key.recency.into(),
                 key.id.clone().into(),
             ]);
-            format!("AND (unpinned,recency,id){operator}(?18,?19,?20)")
+            format!("WHERE (unpinned,recency,id){operator}(?18,?19,?20)")
         } else {
             String::new()
         };
@@ -385,8 +445,8 @@ impl Selection {
         let limit_parameter = values.len();
         let order = if reverse { "DESC" } else { "ASC" };
         let sql = format!(
-            "{} SELECT unpinned,recency,id FROM selected WHERE {} {position} ORDER BY unpinned {order},recency {order},id {order} LIMIT ?{limit_parameter}",
-            *BASE_SQL, *FILTER_SQL
+            "{} SELECT unpinned,recency,id FROM selected {position} ORDER BY unpinned {order},recency {order},id {order} LIMIT ?{limit_parameter}",
+            *KEYS_BASE_SQL
         );
         let mut keys = c
             .prepare_cached(&sql)?
@@ -794,17 +854,46 @@ pub(super) fn page(c: &Connection, read: ReadPage) -> Result<IndexedRead<Page>, 
     } else {
         ">"
     };
-    let mut keys = selection.keys(c, anchor.as_ref(), operator, reverse, read.limit)?;
+    let fetch_limit = read.limit + 1;
+    let mut keys = selection.keys(c, anchor.as_ref(), operator, reverse, fetch_limit)?;
+    let mut fell_back_at = false;
     if keys.is_empty() && matches!(read.position, Position::At(_)) && anchor.is_some() {
-        keys = selection.keys(c, anchor.as_ref(), "<", true, read.limit)?;
+        keys = selection.keys(c, anchor.as_ref(), "<", true, fetch_limit)?;
+        fell_back_at = true;
+    }
+    let effective_reverse = reverse || fell_back_at;
+    let has_more = keys.len() > read.limit as usize;
+    if has_more {
+        if effective_reverse {
+            // Reversed keys are returned in ASC order, so the extra older row sits at index 0.
+            keys.remove(0);
+        } else {
+            keys.truncate(read.limit as usize);
+        }
     }
     let previous_cursor = if let Some(first) = keys.first() {
-        (!selection.keys(c, Some(first), "<", true, 1)?.is_empty()).then(|| first.id.clone())
+        if effective_reverse {
+            has_more.then(|| first.id.clone())
+        } else if anchor.is_none() {
+            None
+        } else if matches!(read.position, Position::After(_)) {
+            Some(first.id.clone())
+        } else {
+            (!selection.keys(c, Some(first), "<", true, 1)?.is_empty()).then(|| first.id.clone())
+        }
     } else {
         None
     };
     let next_cursor = if let Some(last) = keys.last() {
-        (!selection.keys(c, Some(last), ">", false, 1)?.is_empty()).then(|| last.id.clone())
+        if fell_back_at {
+            None
+        } else if !effective_reverse {
+            has_more.then(|| last.id.clone())
+        } else if anchor.is_some() {
+            Some(last.id.clone())
+        } else {
+            None
+        }
     } else {
         None
     };
