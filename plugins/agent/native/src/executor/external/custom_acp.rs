@@ -962,8 +962,11 @@ pub(super) async fn usage_limits(
         )
         .await?;
         let limits = map_quota_pools(&response.pools);
-        serde_json::to_value(maka_agent_api::external::ExternalUsageLimits::Ready { limits })
-            .map_err(|e| Error::Provider(e.to_string()))
+        serde_json::to_value(maka_agent_api::external::ExternalUsageLimits::Ready {
+            limits,
+            refreshing: false,
+        })
+        .map_err(|e| Error::Provider(e.to_string()))
     }
     .await;
     connection.close();

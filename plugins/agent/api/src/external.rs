@@ -98,12 +98,14 @@ pub struct ExternalUsageLimitsRead {
     pub refresh: bool,
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(rename = "AgentExternalUsageLimits")]
 pub enum ExternalUsageLimits {
     Ready {
         limits: Vec<maka_agent_ports::provider::UsageLimit>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        refreshing: bool,
     },
     Unsupported,
     Unavailable,

@@ -14950,6 +14950,9 @@ export const contracts: {
                       $ref: '#/$defs/UsageLimit',
                     },
                   },
+                  refreshing: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
                 required: ['kind', 'limits'],
