@@ -21,8 +21,9 @@ import { Buffer } from 'buffer';
 import { mount, signal, Text, View } from 'nsh';
 import type { AgentHistoryChunk } from '../app/bridge';
 import { ReplyActions } from '../app/screens/chats/ChatQuotes';
-import { replyShare } from '../app/screens/chats/replyShare';
+import { replyShare, shareSelection } from '../app/screens/chats/replyShare';
 import { currentToastMessage } from '../app/state/hostPool';
+import { Button } from '../app/ui';
 
 function row(text: string, fields: Partial<AgentHistoryChunk> = {}) {
   const first: AgentHistoryChunk = {
@@ -56,8 +57,13 @@ mount(() => {
     ...excluded,
     final,
     row('![hidden alt](attachment:private)'),
+    row('[label](file:///private/attachment.pdf)'),
     row('<details><summary>Summary</summary>hidden details</details>'),
-    row('完毕', { quotes: [{ text: 'private quote', truncated: false }], messageId: 'private-id' }),
+    row('完毕', {
+      attachments: [{ name: 'private.pdf', kind: 'pdf', mimeType: 'application/pdf', bytes: 8 }],
+      quotes: [{ text: 'private quote', truncated: false }],
+      messageId: 'private-id',
+    }),
   ];
   const share = replyShare(bodies);
   if (
@@ -69,6 +75,8 @@ mount(() => {
     throw new Error('Unexpected reply scope');
   }
   const status = signal('ready');
+  let closed = 0;
+  const didClose = () => status.set(currentToastMessage() ?? 'closed ' + ++closed);
   return (
     <View>
       <Text>{status()}</Text>
@@ -80,10 +88,19 @@ mount(() => {
           ...share,
           async onSelect() {
             await share.onSelect();
-            status.set(currentToastMessage() ?? 'closed');
+            didClose();
           },
         }}
       />
+      <Button
+        accessibilityLabel="Selection"
+        onPress={async () => {
+          await shareSelection('world');
+          didClose();
+        }}
+      >
+        <Text>Selection</Text>
+      </Button>
     </View>
   );
 });
