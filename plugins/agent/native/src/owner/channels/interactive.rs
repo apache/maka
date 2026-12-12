@@ -37,10 +37,11 @@ const MAX_RECENT_NOTIFIED: usize = 128;
 const SHORT_ID_BASE_LEN: usize = 4;
 const SHORT_ID_MAX_LEN: usize = 8;
 const SUMMARY_MAX_CHARS: usize = 160;
-const INTERACTION_KEY_PREFIX: &str = "interaction:";
+const INTERACTION_TURN_KEY_PREFIX: &str = "interaction:turn:";
+const INTERACTION_PROACTIVE_KEY_PREFIX: &str = "interaction:proactive:";
 pub(super) const RECENT_EXPLICIT_ID_TTL: Duration = Duration::from_secs(30 * 60);
 pub(super) const RECENT_BARE_STALE_TTL: Duration = Duration::from_secs(60);
-pub(super) const RECENT_SETTLEMENT_GUARD_TTL: Duration = Duration::from_secs(60);
+pub(super) const RECENT_EXTERNAL_SETTLEMENT_GUARD_TTL: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug)]
 pub(super) struct PendingPrompt {
@@ -145,12 +146,17 @@ impl InteractiveTracker {
         request_id: &str,
         now: Instant,
     ) {
-        let dedup_key = format!(
-            "{INTERACTION_KEY_PREFIX}{}",
-            interaction_hash_hex(session_id, request_id)
-        );
-        self.notified_pairs
-            .remove(&(conversation_id.to_owned(), sender_id.to_owned(), dedup_key));
+        let hash_hex = interaction_hash_hex(session_id, request_id);
+        for prefix in [
+            INTERACTION_TURN_KEY_PREFIX,
+            INTERACTION_PROACTIVE_KEY_PREFIX,
+        ] {
+            self.notified_pairs.remove(&(
+                conversation_id.to_owned(),
+                sender_id.to_owned(),
+                format!("{prefix}{hash_hex}"),
+            ));
+        }
         if let Some(entry) = self.recent.iter_mut().rev().find(|existing| {
             existing.conversation_id == conversation_id
                 && existing.sender_id == sender_id
@@ -178,9 +184,14 @@ impl InteractiveTracker {
         }
     }
 
-    pub(super) fn prune_settled(&mut self, live_dedup_keys: &HashSet<String>, now: Instant) {
+    pub(super) fn prune_settled(
+        &mut self,
+        live_dedup_keys: &HashSet<String>,
+        live_targets: &HashSet<(String, String, String)>,
+        now: Instant,
+    ) {
         self.notified_pairs
-            .retain(|(_, _, key)| live_dedup_keys.contains(key));
+            .retain(|pair| live_targets.contains(pair));
         for entry in &mut self.recent {
             if !live_dedup_keys.contains(&entry.dedup_key) && entry.settled_at.is_none() {
                 entry.settled_at = Some(now);
@@ -191,6 +202,25 @@ impl InteractiveTracker {
                 now.saturating_duration_since(settled) <= RECENT_EXPLICIT_ID_TTL
             })
         });
+    }
+
+    pub(super) fn has_recent_external_settled_approval(
+        &self,
+        conversation_id: &str,
+        sender_id: &str,
+        now: Instant,
+        exclude_dedup_key: &str,
+    ) -> bool {
+        self.recent.iter().any(|entry| {
+            entry.conversation_id == conversation_id
+                && entry.sender_id == sender_id
+                && entry.is_approval
+                && !entry.resolved_by_im
+                && entry.dedup_key != exclude_dedup_key
+                && entry.settled_at.is_some_and(|settled| {
+                    now.saturating_duration_since(settled) <= RECENT_EXTERNAL_SETTLEMENT_GUARD_TTL
+                })
+        })
     }
 
     pub(super) fn recent_for(&self, conversation_id: &str, sender_id: &str) -> Vec<NotifiedEntry> {
@@ -278,13 +308,30 @@ pub(super) fn interaction_hash_hex(session_id: &str, request_id: &str) -> String
     hex::encode(hasher.finalize())
 }
 
+pub(in crate::owner) fn is_desktop_only_settings_approval(request: &InteractionRequest) -> bool {
+    matches!(
+        request,
+        InteractionRequest::ServiceApproval {
+            service, tool_name, ..
+        } if (service == "settings" && tool_name == crate::owner::settings_tools::UPDATE)
+            || (service == "quick_tools"
+                && tool_name == crate::owner::quick_tools_tools::UPDATE)
+    )
+}
+
 pub(super) fn build_pending_prompt(
     record: InteractionRecord,
     worker_title: Option<String>,
     child_summary: Option<String>,
+    is_active_turn: bool,
 ) -> PendingPrompt {
     let hash_hex = interaction_hash_hex(&record.execution.session_id, &record.request_id);
-    let dedup_key = format!("{INTERACTION_KEY_PREFIX}{hash_hex}");
+    let prefix = if is_active_turn {
+        INTERACTION_TURN_KEY_PREFIX
+    } else {
+        INTERACTION_PROACTIVE_KEY_PREFIX
+    };
+    let dedup_key = format!("{prefix}{hash_hex}");
     PendingPrompt {
         record,
         worker_title,
@@ -313,6 +360,9 @@ pub(super) fn assign_short_ids(prompts: Vec<PendingPrompt>) -> Vec<AssignedPromp
 }
 
 pub(super) fn is_approval_request(request: &InteractionRequest) -> bool {
+    if is_desktop_only_settings_approval(request) {
+        return false;
+    }
     matches!(
         request,
         InteractionRequest::Permissions { .. }
@@ -324,6 +374,9 @@ pub(super) fn is_approval_request(request: &InteractionRequest) -> bool {
 }
 
 pub(super) fn prompt_category(request: &InteractionRequest) -> PromptCategory {
+    if is_desktop_only_settings_approval(request) {
+        return PromptCategory::Desktop;
+    }
     match request {
         InteractionRequest::Question { .. } => PromptCategory::Question,
         InteractionRequest::Form { .. } | InteractionRequest::SystemPermission { .. } => {
@@ -350,14 +403,12 @@ fn approval_hint_scope(request: &InteractionRequest) -> ApprovalHintScope {
 fn truncate_single_line(text: &str, max_chars: usize) -> String {
     let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out = String::new();
-    let mut count = 0;
-    for ch in collapsed.chars() {
+    for (count, ch) in collapsed.chars().enumerate() {
         if count >= max_chars {
             out.push_str("...");
             break;
         }
         out.push(ch);
-        count += 1;
     }
     out
 }
@@ -1005,6 +1056,11 @@ fn parse_for_target(target: &AssignedPrompt, body: &str) -> ReplyDecision {
                 ReplyDecision::NeedExplicitCommand { short_id, scope }
             }
         },
+        req @ InteractionRequest::ServiceApproval { .. }
+            if is_desktop_only_settings_approval(req) =>
+        {
+            ReplyDecision::DesktopOnly { short_id }
+        }
         InteractionRequest::ServiceApproval { .. } => match parse_approval_command(body) {
             Some(ApprovalCommand::AllowOnce) => ReplyDecision::Respond {
                 session_id,
@@ -1141,10 +1197,10 @@ fn parse_for_target(target: &AssignedPrompt, body: &str) -> ReplyDecision {
     }
 }
 
-fn find_unconsumed_external_stale_approval<'a>(
-    recent: &'a [NotifiedEntry],
+fn find_unconsumed_external_stale_approval(
+    recent: &[NotifiedEntry],
     now: Instant,
-) -> Option<&'a NotifiedEntry> {
+) -> Option<&NotifiedEntry> {
     recent.iter().rev().find(|entry| {
         entry.is_approval
             && !entry.resolved_by_im
@@ -1155,16 +1211,17 @@ fn find_unconsumed_external_stale_approval<'a>(
     })
 }
 
-fn has_recent_settled_approval(
+fn has_recent_external_settled_approval(
     recent: &[NotifiedEntry],
     now: Instant,
     exclude_dedup_key: &str,
 ) -> bool {
     recent.iter().any(|entry| {
         entry.is_approval
+            && !entry.resolved_by_im
             && entry.dedup_key != exclude_dedup_key
             && entry.settled_at.is_some_and(|settled| {
-                now.saturating_duration_since(settled) <= RECENT_SETTLEMENT_GUARD_TTL
+                now.saturating_duration_since(settled) <= RECENT_EXTERNAL_SETTLEMENT_GUARD_TTL
             })
     })
 }
@@ -1260,18 +1317,23 @@ pub(super) fn parse_inbound_reply(
         return ReplyDecision::NotInteractive;
     }
 
+    let is_approval_cmd = parse_approval_command(trimmed).is_some();
     let bare_candidates: Vec<&AddressablePrompt> = active
         .iter()
         .filter(|item| match &item.assigned.prompt.record.request {
             InteractionRequest::Form { .. } => false,
             InteractionRequest::SystemPermission { .. } => parse_cancel_command(trimmed),
             InteractionRequest::Question { questions, .. } => {
-                item.is_active_turn
-                    || (questions.len() == 1
-                        && item.bare_reply_eligible
-                        && is_single_question_option_number(trimmed, &questions[0]))
+                if !item.bare_reply_eligible {
+                    false
+                } else if item.is_active_turn {
+                    true
+                } else {
+                    questions.len() == 1 && is_single_question_option_number(trimmed, &questions[0])
+                }
             }
-            _ => true,
+            req if is_desktop_only_settings_approval(req) => false,
+            _ => item.is_active_turn || is_approval_cmd,
         })
         .collect();
 
@@ -1281,7 +1343,7 @@ pub(super) fn parse_inbound_reply(
             let req = &only.assigned.prompt.record.request;
             if is_approval_request(req) {
                 if !only.bare_reply_eligible {
-                    if parse_approval_command(trimmed).is_some() {
+                    if is_approval_cmd {
                         if let Some(stale) = find_unconsumed_external_stale_approval(recent, now) {
                             return ReplyDecision::AlreadyResolved {
                                 short_id: stale.short_id.clone(),
@@ -1301,8 +1363,12 @@ pub(super) fn parse_inbound_reply(
                         ReplyDecision::NotInteractive
                     };
                 }
-                if has_recent_settled_approval(recent, now, &only.assigned.prompt.dedup_key) {
-                    if parse_approval_command(trimmed).is_some() {
+                if has_recent_external_settled_approval(
+                    recent,
+                    now,
+                    &only.assigned.prompt.dedup_key,
+                ) {
+                    if is_approval_cmd {
                         return ReplyDecision::NeedExplicitShortId {
                             short_id: only.assigned.short_id.clone(),
                         };
@@ -1448,6 +1514,7 @@ mod tests {
             permission_record("s1", "req-perm-1", Some("tu-1")),
             None,
             None,
+            true,
         )]);
         let id = assigned[0].short_id.clone();
         let active = addressable(assigned, true, true);
@@ -1510,22 +1577,35 @@ mod tests {
     }
 
     #[test]
-    fn undelivered_or_post_settlement_approval_blocks_bare_allow_and_requires_short_id() {
+    fn undelivered_or_external_settlement_approval_blocks_bare_allow_while_im_chain_allows_bare() {
         let now = Instant::now();
         let a = assign_short_ids(vec![build_pending_prompt(
             permission_record("s1", "req-a", Some("tu-a")),
             None,
             None,
+            true,
         )]);
         let b = assign_short_ids(vec![build_pending_prompt(
             permission_record("s1", "req-b", Some("tu-b")),
             None,
             None,
+            true,
         )]);
         let mut tracker = InteractiveTracker::default();
         tracker.mark_notified("conv-1", "user-1", &a[0]);
         let live = HashSet::from([b[0].prompt.dedup_key.clone()]);
-        tracker.prune_settled(&live, now);
+        let live_targets = HashSet::from([(
+            "conv-1".to_owned(),
+            "user-1".to_owned(),
+            b[0].prompt.dedup_key.clone(),
+        )]);
+        tracker.prune_settled(&live, &live_targets, now);
+        assert!(tracker.has_recent_external_settled_approval(
+            "conv-1",
+            "user-1",
+            now,
+            &b[0].prompt.dedup_key
+        ));
         let recent = tracker.recent_for("conv-1", "user-1");
 
         let b_undelivered = addressable(b.clone(), true, false);
@@ -1543,6 +1623,7 @@ mod tests {
             }
         );
 
+        // External/desktop settlement within guard TTL requires explicit #short_id.
         let b_delivered = addressable(b.clone(), true, true);
         assert_eq!(
             parse_inbound_reply("allow", &b_delivered, &recent, now),
@@ -1563,6 +1644,36 @@ mod tests {
             } => assert_eq!(request_id, "req-b"),
             other => panic!("explicit #short_id must approve #B: {other:?}"),
         }
+
+        // After external guard TTL expires, delivered #B accepts bare allow.
+        let after_ttl = now + RECENT_EXTERNAL_SETTLEMENT_GUARD_TTL + Duration::from_secs(1);
+        assert!(!tracker.has_recent_external_settled_approval(
+            "conv-1",
+            "user-1",
+            after_ttl,
+            &b[0].prompt.dedup_key
+        ));
+        assert!(matches!(
+            parse_inbound_reply("allow", &b_delivered, &recent, after_ttl),
+            ReplyDecision::Respond { request_id, .. } if request_id == "req-b"
+        ));
+
+        // Normal consecutive IM-resolved approvals accept bare allow immediately once delivered.
+        let mut im_tracker = InteractiveTracker::default();
+        im_tracker.mark_notified("conv-1", "user-1", &a[0]);
+        im_tracker.mark_resolved_by_im("conv-1", "user-1", "s1", "req-a", now);
+        im_tracker.prune_settled(&live, &live_targets, now);
+        assert!(!im_tracker.has_recent_external_settled_approval(
+            "conv-1",
+            "user-1",
+            now,
+            &b[0].prompt.dedup_key
+        ));
+        let im_recent = im_tracker.recent_for("conv-1", "user-1");
+        assert!(matches!(
+            parse_inbound_reply("allow", &b_delivered, &im_recent, now),
+            ReplyDecision::Respond { request_id, .. } if request_id == "req-b"
+        ));
     }
 
     #[test]
@@ -1571,6 +1682,7 @@ mod tests {
             permission_record("s1", "req-exec-1", None),
             None,
             None,
+            true,
         )]);
         let active = addressable(assigned, true, true);
         match parse_inbound_reply("1", &active, &[], Instant::now()) {
@@ -1588,8 +1700,13 @@ mod tests {
     #[test]
     fn multiple_pending_prompts_require_short_id_prefix() {
         let assigned = assign_short_ids(vec![
-            build_pending_prompt(permission_record("s1", "req-a", Some("tu-a")), None, None),
-            build_pending_prompt(question_record("s1", "req-b", 1), None, None),
+            build_pending_prompt(
+                permission_record("s1", "req-a", Some("tu-a")),
+                None,
+                None,
+                true,
+            ),
+            build_pending_prompt(question_record("s1", "req-b", 1), None, None, true),
         ]);
         let id_a = assigned[0].short_id.clone();
         let id_b = assigned[1].short_id.clone();
@@ -1632,6 +1749,7 @@ mod tests {
             question_record("s1", "req-q1", 1),
             None,
             None,
+            true,
         )]);
         let active_turn_q = addressable(single.clone(), true, true);
         match parse_inbound_reply("1", &active_turn_q, &[], now) {
@@ -1678,6 +1796,7 @@ mod tests {
             question_record("s1", "req-q2", 2),
             None,
             None,
+            true,
         )]);
         let active_multi = addressable(multi.clone(), true, true);
         assert_eq!(
@@ -1730,6 +1849,7 @@ mod tests {
             },
             None,
             None,
+            false,
         )]);
         let form_active = addressable(form.clone(), false, true);
         assert_eq!(
@@ -1758,6 +1878,7 @@ mod tests {
             },
             None,
             None,
+            false,
         )]);
         let sys_active = addressable(sys, false, true);
         assert_eq!(
@@ -1781,10 +1902,11 @@ mod tests {
             permission_record("s1", "req-stale", Some("tu-s")),
             None,
             None,
+            true,
         )]);
         let mut tracker = InteractiveTracker::default();
         tracker.mark_notified("conv-1", "user-1", &assigned[0]);
-        tracker.prune_settled(&HashSet::new(), t0);
+        tracker.prune_settled(&HashSet::new(), &HashSet::new(), t0);
         let recent = tracker.recent_for("conv-1", "user-1");
 
         assert_eq!(
@@ -1844,6 +1966,7 @@ mod tests {
             permission_record("s1", "req-fmt", Some("tu-1")),
             Some("Deploy API".into()),
             None,
+            true,
         )]);
         let en = format_prompt(&assigned[0], true, true, Language::EN);
         assert!(en.contains(&format!("#{}", assigned[0].short_id)));
@@ -1882,6 +2005,7 @@ mod tests {
             },
             None,
             None,
+            true,
         )]);
         let active_app = addressable(app.clone(), true, true);
         let decision = parse_inbound_reply("maybe", &active_app, &[], Instant::now());
@@ -1894,5 +2018,179 @@ mod tests {
         );
         let msg = format_non_response(&decision, Language::EN).expect("always guidance");
         assert!(msg.contains("4 / always"));
+    }
+
+    #[test]
+    fn background_approvals_do_not_hijack_normal_chat_or_active_question_answers() {
+        let now = Instant::now();
+        let bg_a = assign_short_ids(vec![build_pending_prompt(
+            permission_record("worker-1", "req-bg-a", Some("tu-a")),
+            Some("Worker A".into()),
+            None,
+            false,
+        )]);
+        assert!(
+            bg_a[0]
+                .prompt
+                .dedup_key
+                .starts_with(INTERACTION_PROACTIVE_KEY_PREFIX)
+        );
+
+        // Single delivered background approval lets normal chat pass through, while bare allow still works.
+        let single_bg = addressable(bg_a.clone(), false, true);
+        assert_eq!(
+            parse_inbound_reply("what is on my calendar today?", &single_bg, &[], now),
+            ReplyDecision::NotInteractive
+        );
+        assert!(matches!(
+            parse_inbound_reply("allow", &single_bg, &[], now),
+            ReplyDecision::Respond { request_id, confirmation: ConfirmationKind::Approved, .. }
+                if request_id == "req-bg-a"
+        ));
+
+        // Multiple pending background approvals still let normal chat pass through, while bare allow disambiguates.
+        let multi_bg_prompts = assign_short_ids(vec![
+            build_pending_prompt(
+                permission_record("worker-1", "req-bg-1", Some("tu-1")),
+                None,
+                None,
+                false,
+            ),
+            build_pending_prompt(
+                permission_record("worker-2", "req-bg-2", Some("tu-2")),
+                None,
+                None,
+                false,
+            ),
+        ]);
+        let multi_bg = addressable(multi_bg_prompts, false, true);
+        assert_eq!(
+            parse_inbound_reply("summarize yesterday's meeting notes", &multi_bg, &[], now),
+            ReplyDecision::NotInteractive
+        );
+        assert!(matches!(
+            parse_inbound_reply("allow", &multi_bg, &[], now),
+            ReplyDecision::NeedDisambiguation { candidates } if candidates.len() == 2
+        ));
+
+        // Active-turn Question + pending background approval: free-text answers the active Question without colliding.
+        let mixed = assign_short_ids(vec![
+            build_pending_prompt(
+                permission_record("worker-1", "req-bg-3", Some("tu-3")),
+                None,
+                None,
+                false,
+            ),
+            build_pending_prompt(question_record("bot", "req-q-active", 1), None, None, true),
+        ]);
+        let mixed_active = vec![
+            AddressablePrompt {
+                assigned: mixed[0].clone(),
+                is_active_turn: false,
+                bare_reply_eligible: true,
+            },
+            AddressablePrompt {
+                assigned: mixed[1].clone(),
+                is_active_turn: true,
+                bare_reply_eligible: true,
+            },
+        ];
+        match parse_inbound_reply("Use eu-west canary cluster", &mixed_active, &[], now) {
+            ReplyDecision::Respond {
+                request_id,
+                answer: InteractionAnswer::Question { answers },
+                ..
+            } => {
+                assert_eq!(request_id, "req-q-active");
+                assert_eq!(answers, vec![Some("Use eu-west canary cluster".to_owned())]);
+            }
+            other => panic!("free-text must answer active question cleanly: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn active_turn_question_enforces_bare_reply_delivery_and_time_gate() {
+        let now = Instant::now();
+        let q = assign_short_ids(vec![build_pending_prompt(
+            question_record("bot", "req-q-gate", 1),
+            None,
+            None,
+            true,
+        )]);
+        assert!(
+            q[0].prompt
+                .dedup_key
+                .starts_with(INTERACTION_TURN_KEY_PREFIX)
+        );
+
+        let pre_delivery = addressable(q.clone(), true, false);
+        assert_eq!(
+            parse_inbound_reply("also check staging logs please", &pre_delivery, &[], now),
+            ReplyDecision::NotInteractive,
+            "earlier/pre-delivery queued message must not answer an unseen active-turn question"
+        );
+        assert_eq!(
+            parse_inbound_reply("1", &pre_delivery, &[], now),
+            ReplyDecision::NotInteractive
+        );
+        // Explicit #short_id still works even if bare_reply_eligible is false.
+        assert!(matches!(
+            parse_inbound_reply(
+                &format!("#{} 2", q[0].short_id),
+                &pre_delivery,
+                &[],
+                now,
+            ),
+            ReplyDecision::Respond {
+                request_id,
+                answer: InteractionAnswer::Question { answers },
+                ..
+            } if request_id == "req-q-gate" && answers == vec![Some("Production".to_owned())]
+        ));
+    }
+
+    #[test]
+    fn desktop_only_settings_service_approvals_cannot_be_approved_over_channel() {
+        let now = Instant::now();
+        for (service, tool_name) in [
+            ("settings", crate::owner::settings_tools::UPDATE),
+            ("quick_tools", crate::owner::quick_tools_tools::UPDATE),
+        ] {
+            let record = InteractionRecord {
+                execution: exec("bot", "turn-settings"),
+                request_id: format!("req-{service}"),
+                created_at: 100,
+                request: InteractionRequest::ServiceApproval {
+                    tool_use_id: "tu-set".into(),
+                    tool_name: tool_name.into(),
+                    service: service.into(),
+                    method: "update theme".into(),
+                    binding: format!("{service}:update:1"),
+                    through: 1,
+                },
+                outcome: None,
+            };
+            assert!(is_desktop_only_settings_approval(&record.request));
+            assert!(!is_approval_request(&record.request));
+            assert_eq!(prompt_category(&record.request), PromptCategory::Desktop);
+
+            let assigned = assign_short_ids(vec![build_pending_prompt(record, None, None, false)]);
+            let active = addressable(assigned.clone(), false, true);
+            assert_eq!(
+                parse_inbound_reply("allow", &active, &[], now),
+                ReplyDecision::NotInteractive
+            );
+            assert_eq!(
+                parse_inbound_reply(
+                    &format!("#{} allow", assigned[0].short_id),
+                    &active,
+                    &[],
+                    now,
+                ),
+                ReplyDecision::DesktopOnly {
+                    short_id: assigned[0].short_id.clone(),
+                }
+            );
+        }
     }
 }

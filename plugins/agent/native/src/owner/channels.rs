@@ -19,6 +19,8 @@
 
 mod interactive;
 
+pub(in crate::owner) use self::interactive::is_desktop_only_settings_approval;
+
 use self::interactive::{AddressablePrompt, AssignedPrompt, InteractiveTracker, ReplyDecision};
 use super::{BotOutboxRead, Owner};
 use maka_agent_api::contract::{
@@ -349,13 +351,29 @@ impl Owner {
             let interactive_reply = self
                 .dispatch_interactive_replies(&account, &stop, &mut interactive_tracker)
                 .await;
-            let inbound = self.dispatch_pending_once(&account, &stop).await;
+            // Drain all queued interactive replies and never dispatch a queued inbox item
+            // newer than what dispatch_interactive_replies inspected in this iteration.
+            let (interactive_reply_outcome, inbound) = match interactive_reply {
+                Ok((
+                    outcome @ (DispatchOutcome::Waiting | DispatchOutcome::Idle),
+                    max_inspected,
+                )) => {
+                    let inbound = self
+                        .dispatch_pending_once(&account, max_inspected, &stop)
+                        .await;
+                    (Ok(outcome), inbound)
+                }
+                Ok((DispatchOutcome::Progressed, _)) => {
+                    (Ok(DispatchOutcome::Progressed), Ok(DispatchOutcome::Idle))
+                }
+                Err(error) => (Err(error), Ok(DispatchOutcome::Idle)),
+            };
             let proactive = self.dispatch_proactive_once(&account).await;
             drop(producer);
             let mut progressed = false;
             for (phase, result) in [
                 ("interactive_push", interactive_push),
-                ("interactive_reply", interactive_reply),
+                ("interactive_reply", interactive_reply_outcome),
                 ("inbound", inbound),
                 ("proactive", proactive),
             ] {
@@ -648,6 +666,7 @@ impl Owner {
     async fn dispatch_pending_once(
         &self,
         account: &WorkerAccount,
+        max_inspected_sequence: i64,
         stop: &CancellationToken,
     ) -> Result<DispatchOutcome, String> {
         let deployment = self.data_source.deployment;
@@ -659,6 +678,11 @@ impl Owner {
         else {
             return Ok(DispatchOutcome::Idle);
         };
+        if pending.submitted.is_none() && pending.sequence > max_inspected_sequence {
+            // A queued message arrived after dispatch_interactive_replies took its snapshot;
+            // yield so the next iteration inspects it before sending to MakaBot.
+            return Ok(DispatchOutcome::Progressed);
+        }
         let authorized = self
             .configuration
             .channel_authorized(
@@ -1093,7 +1117,9 @@ impl Owner {
         for (session_id, worker_title, is_worker) in &sessions {
             let records = self.load_pending_interaction_records(session_id).await?;
             for record in records {
-                if record.outcome.is_some() {
+                if record.outcome.is_some()
+                    || interactive::is_desktop_only_settings_approval(&record.request)
+                {
                     continue;
                 }
                 let mut child_summary = None;
@@ -1113,14 +1139,28 @@ impl Owner {
                         .await
                         .ok()
                         .flatten();
+                    if child_record.as_ref().is_some_and(|child| {
+                        interactive::is_desktop_only_settings_approval(&child.request)
+                    }) {
+                        continue;
+                    }
                     child_summary = Some(interactive::summarize_child_approval(
                         child_record.as_ref(),
                         answer,
                     ));
                 }
+                let matches_active_turn = active_turn.as_ref().is_some_and(|active| {
+                    active.session_id == record.execution.session_id
+                        && active.turn_id == record.execution.turn_id
+                });
                 raw_prompts.push((
                     *is_worker,
-                    interactive::build_pending_prompt(record, worker_title.clone(), child_summary),
+                    interactive::build_pending_prompt(
+                        record,
+                        worker_title.clone(),
+                        child_summary,
+                        matches_active_turn,
+                    ),
                 ));
             }
         }
@@ -1194,12 +1234,22 @@ impl Owner {
         tracker: &mut InteractiveTracker,
     ) -> Result<DispatchOutcome, String> {
         let collected = self.collect_channel_prompts(account).await?;
+        let now = Instant::now();
         let live_keys: HashSet<String> = collected
             .assigned
             .iter()
             .map(|item| item.prompt.dedup_key.clone())
             .collect();
-        tracker.prune_settled(&live_keys, Instant::now());
+        let live_targets: HashSet<(String, String, String)> = collected
+            .targets_by_dedup_key
+            .iter()
+            .flat_map(|(dedup_key, targets)| {
+                targets
+                    .iter()
+                    .map(move |(conv, sender)| (conv.clone(), sender.clone(), dedup_key.clone()))
+            })
+            .collect();
+        tracker.prune_settled(&live_keys, &live_targets, now);
 
         if collected.assigned.is_empty() {
             return Ok(DispatchOutcome::Idle);
@@ -1231,7 +1281,15 @@ impl Owner {
                     .copied()
                     .unwrap_or(0)
                     > 1;
-                let text = interactive::format_prompt(item, is_active_turn, has_multiple, language);
+                let require_short_id = has_multiple
+                    || tracker.has_recent_external_settled_approval(
+                        conv,
+                        sender,
+                        now,
+                        &item.prompt.dedup_key,
+                    );
+                let text =
+                    interactive::format_prompt(item, is_active_turn, require_short_id, language);
                 match self
                     .configuration
                     .channel_interaction_enqueue(
@@ -1370,7 +1428,7 @@ impl Owner {
         account: &WorkerAccount,
         stop: &CancellationToken,
         tracker: &mut InteractiveTracker,
-    ) -> Result<DispatchOutcome, String> {
+    ) -> Result<(DispatchOutcome, i64), String> {
         const PAGE_LIMIT: usize = 64;
         let deployment = self.data_source.deployment;
         let mut after_sequence = 0i64;
@@ -1386,7 +1444,7 @@ impl Owner {
             .await
             .map_err(|error| error.to_string())?;
         if first_page.is_empty() {
-            return Ok(DispatchOutcome::Idle);
+            return Ok((DispatchOutcome::Idle, 0));
         }
 
         let collected = self.collect_channel_prompts(account).await?;
@@ -1396,7 +1454,16 @@ impl Owner {
             .iter()
             .map(|item| item.prompt.dedup_key.clone())
             .collect();
-        tracker.prune_settled(&live_keys, now);
+        let live_targets: HashSet<(String, String, String)> = collected
+            .targets_by_dedup_key
+            .iter()
+            .flat_map(|(dedup_key, targets)| {
+                targets
+                    .iter()
+                    .map(move |(conv, sender)| (conv.clone(), sender.clone(), dedup_key.clone()))
+            })
+            .collect();
+        tracker.prune_settled(&live_keys, &live_targets, now);
         let language = self.channel_language().await;
         let mut delivery_cache: HashMap<(String, String, String), Option<InteractionDelivery>> =
             HashMap::new();
@@ -1478,7 +1545,8 @@ impl Owner {
                             InboxFinalStatus::Rejected,
                             "sender_unauthorized",
                         )
-                        .await;
+                        .await
+                        .map(|outcome| (outcome, after_sequence));
                 }
 
                 let reply_text = match decision {
@@ -1556,7 +1624,8 @@ impl Owner {
 
                 return self
                     .complete_interactive_inbox(account, &pending, reply_text)
-                    .await;
+                    .await
+                    .map(|outcome| (outcome, after_sequence));
             }
             if page_len < PAGE_LIMIT {
                 break;
@@ -1576,7 +1645,7 @@ impl Owner {
                 break;
             }
         }
-        Ok(DispatchOutcome::Idle)
+        Ok((DispatchOutcome::Idle, after_sequence))
     }
 }
 
@@ -1825,6 +1894,7 @@ mod tests {
         steered_wakes: AtomicUsize,
         steering_seen: AtomicUsize,
         steered_reply: AtomicUsize,
+        leaked_interactive_commands: AtomicUsize,
     }
 
     impl Script {
@@ -2008,6 +2078,31 @@ mod tests {
             if id.starts_with("confirm-par-") {
                 return send_user(n, "confirm-par-done", &["parallel approvals done"]);
             }
+            if id.starts_with("worker-par-") {
+                return TurnPlan::text("worker bg approvals done")
+                    .with_usage(Usage::new(24, 8))
+                    .finish(FinishReason::Stop);
+            }
+            if id.starts_with("ask-held-") {
+                let answer = serde_json::from_str::<Value>(&tool.text)
+                    .ok()
+                    .and_then(|parsed| {
+                        parsed["answers"]
+                            .as_array()
+                            .and_then(|arr| arr.first())
+                            .and_then(|item| item["answer"].as_str())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "missing".into());
+                return send_user(
+                    n,
+                    "ask-held-done",
+                    &[&format!("active question answer: {answer}")],
+                );
+            }
+            if id.starts_with("settings-upd-") {
+                return send_user(n, "settings-upd-done", &["desktop settings handled"]);
+            }
             if id.starts_with("confirm-chain-a-") {
                 return tool_call(format!("confirm-chain-b-{n}"), "SessionList", json!({}));
             }
@@ -2071,6 +2166,48 @@ mod tests {
                 return tool_call(format!("ssend-{n}"), "SessionSend", args);
             }
             return tool_call(format!("sleep-{n}"), "sleep", json!({}));
+        }
+        if latest.trim_start().starts_with('#') {
+            script
+                .leaked_interactive_commands
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        if latest.contains("compute worker bg-approvals") {
+            return TurnPlan::new()
+                .push_tool_call(format!("worker-par-a-{n}"), "SessionList", json!({}))
+                .push_tool_call(format!("worker-par-b-{n}"), "SessionList", json!({}))
+                .with_usage(Usage::new(40, 12))
+                .finish(FinishReason::ToolCalls);
+        }
+        if latest.contains("spawn worker bg-approvals") {
+            return tool_call(
+                format!("screate-{n}"),
+                "SessionCreate",
+                json!({ "title": "worker bg-approvals" }),
+            );
+        }
+        if latest.contains("ask held question") {
+            script.hold().await;
+            return tool_call(
+                format!("ask-held-{n}"),
+                "NoteSearch",
+                json!({
+                    "questions": [{
+                        "question": "Pick target environment",
+                        "options": [
+                            { "label": "Staging" },
+                            { "label": "Production" }
+                        ]
+                    }]
+                }),
+            );
+        }
+        if latest.contains("update desktop settings") {
+            return tool_call(
+                format!("settings-upd-{n}"),
+                crate::owner::settings_tools::UPDATE,
+                json!({ "language": "ja" }),
+            );
         }
         if latest.contains("compute worker question") {
             return tool_call(
@@ -2336,6 +2473,15 @@ mod tests {
                     "method": "ask",
                     "name": "AskUserQuestion",
                     "description": "AskUserQuestion",
+                    "result": "json",
+                    "confirmation": "preapproved",
+                    "nestable": true
+                }));
+                tools.push(json!({
+                    "target": { "kind": "import", "name": "questions" },
+                    "method": "ask",
+                    "name": "NoteSearch",
+                    "description": "Active-turn test question trigger",
                     "result": "json",
                     "confirmation": "preapproved",
                     "nestable": true
@@ -3345,38 +3491,8 @@ mod tests {
         let deny_short_id = extract_short_id(&deny_prompts[0].text);
         h.ack(ch, generation, deny_prompts[0].id, None).await;
 
-        let bare_deny_seq = h.accepted(ch, generation, "alice", "2", "tok-5a").await;
-        let bare_guard = h.wait_completed(ch, generation, &[bare_deny_seq]).await;
-        assert!(bare_guard.iter().any(|item| {
-            item.inbox_sequence == Some(bare_deny_seq)
-                && item.text.contains(&format!("#{deny_short_id}"))
-        }));
-        for item in &bare_guard {
-            h.ack(ch, generation, item.id, None).await;
-        }
-        h.ack_feedback(ch, generation, bare_deny_seq).await;
-
-        let still_pending = gateway_query(
-            &services_reopened,
-            "pendingInteractions",
-            json!({ "sessionId": bot }),
-        )
-        .await;
-        assert_eq!(
-            still_pending["entries"].as_array().expect("entries").len(),
-            1,
-            "bare reply right after a recent settlement must require explicit #short_id"
-        );
-
-        let deny_seq = h
-            .accepted(
-                ch,
-                generation,
-                "alice",
-                &format!("#{deny_short_id} 2"),
-                "tok-5",
-            )
-            .await;
+        // Consecutive IM-resolved approval accepts bare "2" directly once delivered.
+        let deny_seq = h.accepted(ch, generation, "alice", "2", "tok-5").await;
         let denied_done = h.wait_completed(ch, generation, &[deny_seq, seq2]).await;
         assert!(denied_done.iter().any(|item| {
             item.inbox_sequence == Some(deny_seq)
@@ -3698,6 +3814,11 @@ mod tests {
             .expect("prompt B enqueued");
         let id_b = extract_short_id(&b_item.text);
         assert_ne!(id_a, id_b);
+        assert!(
+            b_item.text.contains(&format!("#{id_b} allow")),
+            "prompt pushed inside external-settlement cooldown must instruct user to include #short_id: {:?}",
+            b_item.text
+        );
 
         let late_bare_allow = h.accepted(ch, generation, "race", "allow", "tok-r2").await;
         let stale_reply = h.wait_completed(ch, generation, &[late_bare_allow]).await;
@@ -3815,6 +3936,356 @@ mod tests {
         }));
 
         h.pair(ch, "bob", PairingDecision::Denied, None).await;
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_allows_normal_chat_during_pending_background_approvals() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new_interactive(&mock).await;
+        let _ = script.backend.set(h.backend.clone());
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "pro", PairingDecision::Approved, Some(true))
+            .await;
+
+        let init = h
+            .accepted(ch, generation, "pro", "inbound hello", "tok-bg0")
+            .await;
+        let init_items = h.wait_completed(ch, generation, &[init]).await;
+        for item in &init_items {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, init).await;
+
+        h.send(&services, &bot, "spawn worker bg-approvals").await;
+        let prompts = h
+            .wait_pull(ch, generation, |items, _| {
+                items.iter().filter(|i| i.inbox_sequence.is_none()).count() >= 2
+            })
+            .await;
+        let bg_prompts: Vec<_> = prompts
+            .iter()
+            .filter(|i| i.inbox_sequence.is_none())
+            .collect();
+        assert_eq!(bg_prompts.len(), 2);
+        let id_a = extract_short_id(&bg_prompts[0].text);
+        let id_b = extract_short_id(&bg_prompts[1].text);
+        assert_ne!(id_a, id_b);
+        for item in &bg_prompts {
+            h.ack(ch, generation, item.id, None).await;
+        }
+
+        // Normal IM chat passes through while TWO background approvals are pending.
+        let chat_two = h
+            .accepted(
+                ch,
+                generation,
+                "pro",
+                "inbound chat with two bg approvals",
+                "tok-bg1",
+            )
+            .await;
+        let chat_two_items = h.wait_completed(ch, generation, &[chat_two]).await;
+        assert!(
+            chat_two_items
+                .iter()
+                .any(|item| item.inbox_sequence == Some(chat_two) && item.text == "inbound reply"),
+            "normal chat must not be swallowed while multiple background approvals are pending: {chat_two_items:?}"
+        );
+        for item in &chat_two_items {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, chat_two).await;
+
+        // Approve the first background approval, leaving ONE delivered background approval pending.
+        let approve_a = h
+            .accepted(ch, generation, "pro", &format!("#{id_a} allow"), "tok-bg2")
+            .await;
+        let approve_a_items = h.wait_completed(ch, generation, &[approve_a]).await;
+        assert!(approve_a_items.iter().any(|item| {
+            item.inbox_sequence == Some(approve_a) && item.text.contains(&format!("#{id_a}"))
+        }));
+        for item in &approve_a_items {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, approve_a).await;
+
+        // Normal IM chat still passes through while ONE delivered background approval is pending.
+        let chat_one = h
+            .accepted(
+                ch,
+                generation,
+                "pro",
+                "inbound chat with one bg approval",
+                "tok-bg3",
+            )
+            .await;
+        let chat_one_items = h.wait_completed(ch, generation, &[chat_one]).await;
+        assert!(
+            chat_one_items
+                .iter()
+                .any(|item| item.inbox_sequence == Some(chat_one) && item.text == "inbound reply"),
+            "normal chat must not be swallowed while a single delivered background approval is pending: {chat_one_items:?}"
+        );
+        for item in &chat_one_items {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, chat_one).await;
+
+        // Bare allow still resolves the remaining single delivered background approval.
+        let approve_b = h.accepted(ch, generation, "pro", "allow", "tok-bg4").await;
+        let approve_b_items = h.wait_completed(ch, generation, &[approve_b]).await;
+        assert!(approve_b_items.iter().any(|item| {
+            item.inbox_sequence == Some(approve_b) && item.text.contains(&format!("#{id_b}"))
+        }));
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_drains_burst_interactive_replies_without_leaking_to_bot() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new_interactive(&mock).await;
+        let _ = script.backend.set(h.backend.clone());
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "burst", PairingDecision::Approved, Some(true))
+            .await;
+
+        let init = h
+            .accepted(ch, generation, "burst", "inbound init", "tok-bu0")
+            .await;
+        let init_items = h.wait_completed(ch, generation, &[init]).await;
+        for item in &init_items {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, init).await;
+
+        h.send(&services, &bot, "spawn worker bg-approvals").await;
+        let prompts = h
+            .wait_pull(ch, generation, |items, _| {
+                items.iter().filter(|i| i.inbox_sequence.is_none()).count() >= 2
+            })
+            .await;
+        let bg_prompts: Vec<_> = prompts
+            .iter()
+            .filter(|i| i.inbox_sequence.is_none())
+            .collect();
+        assert_eq!(bg_prompts.len(), 2);
+        let id_a = extract_short_id(&bg_prompts[0].text);
+        let id_b = extract_short_id(&bg_prompts[1].text);
+        for item in &bg_prompts {
+            h.ack(ch, generation, item.id, None).await;
+        }
+
+        // Queue two interactive replies back-to-back while no active IM turn is dispatched.
+        let seq_a = h
+            .accepted(
+                ch,
+                generation,
+                "burst",
+                &format!("#{id_a} allow"),
+                "tok-bu1",
+            )
+            .await;
+        let seq_b = h
+            .accepted(
+                ch,
+                generation,
+                "burst",
+                &format!("#{id_b} allow"),
+                "tok-bu2",
+            )
+            .await;
+        let done = h.wait_completed(ch, generation, &[seq_a, seq_b]).await;
+        assert!(done.iter().any(|item| {
+            item.inbox_sequence == Some(seq_a) && item.text.contains(&format!("#{id_a}"))
+        }));
+        assert!(done.iter().any(|item| {
+            item.inbox_sequence == Some(seq_b) && item.text.contains(&format!("#{id_b}"))
+        }));
+        assert_eq!(
+            script.leaked_interactive_commands.load(Ordering::SeqCst),
+            0,
+            "burst interactive replies must never leak to MakaBot via dispatch_pending_once"
+        );
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_blocks_pre_delivery_followup_from_answering_active_question()
+    {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new_interactive(&mock).await;
+        let (host, services) = h.open_host().await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "qgate", PairingDecision::Approved, None).await;
+
+        let seq1 = h
+            .accepted(ch, generation, "qgate", "ask held question", "tok-qg1")
+            .await;
+        script.wait_held(1).await;
+
+        // Follow-up queued BEFORE the active-turn question is even created or delivered.
+        let early_followup = h
+            .accepted(ch, generation, "qgate", "inbound early followup", "tok-qg2")
+            .await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        script.release.notify_one();
+
+        let prompt = h
+            .wait_pull(ch, generation, |items, _| {
+                items.iter().any(|i| {
+                    i.inbox_sequence.is_none() && i.text.contains("Pick target environment")
+                })
+            })
+            .await;
+        let q_item = prompt
+            .iter()
+            .find(|i| i.inbox_sequence.is_none())
+            .expect("question prompt enqueued");
+        let bot = open_bot(&services).await;
+        let pending_before_ack = gateway_query(
+            &services,
+            "pendingInteractions",
+            json!({ "sessionId": bot }),
+        )
+        .await;
+        assert_eq!(
+            pending_before_ack["entries"]
+                .as_array()
+                .expect("entries")
+                .len(),
+            1,
+            "pre-delivery follow-up must not answer an undelivered active-turn question"
+        );
+
+        // Deliver the question after early_followup's timestamp; early_followup still must not answer it.
+        h.ack(ch, generation, q_item.id, None).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let pending_after_ack = gateway_query(
+            &services,
+            "pendingInteractions",
+            json!({ "sessionId": bot }),
+        )
+        .await;
+        assert_eq!(
+            pending_after_ack["entries"]
+                .as_array()
+                .expect("entries")
+                .len(),
+            1,
+            "follow-up queued before delivery must remain queued and not answer the question"
+        );
+
+        // Now reply after delivery; it answers the question and the earlier follow-up runs afterward.
+        let answer_seq = h.accepted(ch, generation, "qgate", "1", "tok-qg3").await;
+        let completed = h
+            .wait_completed(ch, generation, &[answer_seq, seq1, early_followup])
+            .await;
+        assert!(completed.iter().any(|item| {
+            item.inbox_sequence == Some(seq1) && item.text == "active question answer: Staging"
+        }));
+        assert!(completed.iter().any(|item| {
+            item.inbox_sequence == Some(early_followup) && item.text == "inbound reply"
+        }));
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_keeps_desktop_settings_approval_desktop_only() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new_interactive(&mock).await;
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "pro", PairingDecision::Approved, Some(true))
+            .await;
+
+        let init = h
+            .accepted(ch, generation, "pro", "inbound hello", "tok-set0")
+            .await;
+        let init_items = h.wait_completed(ch, generation, &[init]).await;
+        for item in &init_items {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, init).await;
+
+        let settings_msg = h
+            .post(&services, &bot, "update desktop settings", "queue")
+            .await;
+        let req_id = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let pending = gateway_query(
+                    &services,
+                    "pendingInteractions",
+                    json!({ "sessionId": bot }),
+                )
+                .await;
+                if let Some(entry) = pending["entries"].as_array().and_then(|arr| arr.first()) {
+                    assert_eq!(entry["kind"], "service_approval");
+                    return entry["requestId"]
+                        .as_str()
+                        .expect("settings approval request id")
+                        .to_owned();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("SettingsUpdate ServiceApproval pending on bot");
+
+        // Proactive IM must NOT receive the desktop settings diff card.
+        h.assert_quiet(
+            ch,
+            generation,
+            "desktop SettingsUpdate ServiceApproval leaked to proactive IM",
+        )
+        .await;
+
+        // Sending "allow" over IM must NOT approve the desktop SettingsUpdate.
+        let im_allow = h.accepted(ch, generation, "pro", "allow", "tok-set1").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let still_pending = gateway_query(
+            &services,
+            "pendingInteractions",
+            json!({ "sessionId": bot }),
+        )
+        .await;
+        assert_eq!(
+            still_pending["entries"].as_array().expect("entries").len(),
+            1,
+            "desktop SettingsUpdate approval must remain pending after IM 'allow'"
+        );
+
+        // Desktop (Identity::Remote) can still settle it cleanly.
+        let desktop_deny = gateway_mutate(
+            &services,
+            "respond",
+            json!({
+                "sessionId": bot,
+                "requestId": req_id,
+                "answer": { "kind": "service_approval", "decision": "deny" }
+            }),
+        )
+        .await;
+        assert_eq!(desktop_deny["kind"], "recorded");
+        wait_bot_run_completed(&services, &bot, &settings_msg).await;
+        let _ = h.wait_completed(ch, generation, &[im_allow]).await;
+
         retire(&host).await;
         h.finish(mock).await;
     }

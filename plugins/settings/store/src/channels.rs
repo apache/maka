@@ -782,22 +782,42 @@ fn close_pending(tx: &Connection, id: Uuid, now: i64) -> Result<()> {
     prune_terminal_history(tx, id, now)
 }
 
+const INTERACTION_TURN_OUTBOX_PREFIX: &str = "interaction:turn:";
+
 fn reset_proactive(
     tx: &Connection,
     id_str: &str,
     pairing: Option<(&str, &str)>,
     reason: &str,
+    clear_active_turn_interactions: bool,
     now: i64,
 ) -> Result<()> {
     let (conv, sender) = pairing.unzip();
-    tx.execute(
-        "UPDATE channel_outbox SET text = '', status = 'failed_terminal',
-         last_error = COALESCE(last_error, ?1), next_attempt_at = ?2, updated_at = ?2
-         WHERE account_id = ?3 AND inbox_sequence IS NULL AND status = 'pending'
-           AND bot_session_id NOT LIKE 'interaction:%'
-           AND (?4 IS NULL OR (conversation_id = ?4 AND sender_id = ?5))",
-        params![reason, now, id_str, conv, sender],
-    )?;
+    if clear_active_turn_interactions {
+        tx.execute(
+            "UPDATE channel_outbox SET text = '', status = 'failed_terminal',
+             last_error = COALESCE(last_error, ?1), next_attempt_at = ?2, updated_at = ?2
+             WHERE account_id = ?3 AND inbox_sequence IS NULL AND status = 'pending'
+               AND (?4 IS NULL OR (conversation_id = ?4 AND sender_id = ?5))",
+            params![reason, now, id_str, conv, sender],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE channel_outbox SET text = '', status = 'failed_terminal',
+             last_error = COALESCE(last_error, ?1), next_attempt_at = ?2, updated_at = ?2
+             WHERE account_id = ?3 AND inbox_sequence IS NULL AND status = 'pending'
+               AND bot_session_id NOT LIKE ?6
+               AND (?4 IS NULL OR (conversation_id = ?4 AND sender_id = ?5))",
+            params![
+                reason,
+                now,
+                id_str,
+                conv,
+                sender,
+                format!("{INTERACTION_TURN_OUTBOX_PREFIX}%")
+            ],
+        )?;
+    }
     tx.execute(
         "UPDATE channel_pairings SET proactive_session_id = NULL, proactive_outbox_cursor = NULL
          WHERE account_id = ?1
@@ -1248,6 +1268,7 @@ impl ConfigurationStore {
                     &id_str,
                     Some((&input.conversation_id, &input.sender_id)),
                     "proactive_disabled",
+                    false,
                     now,
                 )?;
                 prune_terminal_history(tx, input.id, now)?;
@@ -1351,7 +1372,7 @@ impl ConfigurationStore {
             match check_fence(tx, deployment, Some(&provider_package), id, generation)? {
                 AccountFence::Active { .. } => {
                     write_secret(tx, id, secret.as_deref())?;
-                    reset_proactive(tx, &id.to_string(), None, "credential_replaced", now)?;
+                    reset_proactive(tx, &id.to_string(), None, "credential_replaced", true, now)?;
                     prune_terminal_outbox(tx, id)?;
                     Ok(FenceResult::Applied)
                 }
@@ -2421,17 +2442,58 @@ impl ConfigurationStore {
             else {
                 return Ok(InteractionEnqueueResult::Skipped);
             };
+            let existing: Option<(String, i64, Option<String>)> = tx
+                .query_row(
+                    "SELECT status, generation, last_error
+                     FROM channel_outbox
+                     WHERE account_id = ?
+                       AND conversation_id = ?
+                       AND sender_id = ?
+                       AND inbox_sequence IS NULL
+                       AND bot_session_id = ?
+                       AND bot_outbox_sequence = 1
+                       AND chunk_index = 0",
+                    params![&id_str, &conversation_id, &sender_id, &interaction_key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((status, existing_gen, last_error)) = existing {
+                let recoverable_reset = status == "failed_terminal"
+                    && (existing_gen < generation as i64
+                        || matches!(
+                            last_error.as_deref(),
+                            Some(
+                                "account_reset"
+                                    | "sender_denied"
+                                    | "proactive_disabled"
+                                    | "credential_replaced"
+                                    | "interaction_superseded"
+                            )
+                        ));
+                if !recoverable_reset {
+                    return Ok(InteractionEnqueueResult::AlreadyExists);
+                }
+                tx.execute(
+                    "DELETE FROM channel_outbox
+                     WHERE account_id = ?
+                       AND conversation_id = ?
+                       AND sender_id = ?
+                       AND inbox_sequence IS NULL
+                       AND bot_session_id = ?
+                       AND bot_outbox_sequence = 1",
+                    params![&id_str, &conversation_id, &sender_id, &interaction_key],
+                )?;
+            }
             let mut stmt = tx.prepare_cached(
-                "INSERT OR IGNORE INTO channel_outbox(
+                "INSERT INTO channel_outbox(
                      account_id, generation, inbox_sequence, bot_session_id, bot_outbox_sequence,
                      chunk_index, conversation_id, sender_id, reply_target, text,
                      status, attempts, next_attempt_at, updated_at
                  )
                  VALUES(?, ?, NULL, ?, 1, ?, ?, ?, ?, ?, 'pending', 0, 0, ?)",
             )?;
-            let mut inserted = false;
             for (index, chunk) in chunks.into_iter().enumerate() {
-                let changed = stmt.execute(params![
+                stmt.execute(params![
                     &id_str,
                     generation as i64,
                     &interaction_key,
@@ -2442,21 +2504,14 @@ impl ConfigurationStore {
                     chunk,
                     now,
                 ])?;
-                if index == 0 && changed == 1 {
-                    inserted = true;
-                }
             }
             drop(stmt);
-            if inserted {
-                let evicted =
-                    evict_excess_interactions(tx, &id_str, &conversation_id, &sender_id, now)?;
-                if evicted > 0 {
-                    prune_terminal_outbox(tx, id)?;
-                }
-                Ok(InteractionEnqueueResult::Enqueued)
-            } else {
-                Ok(InteractionEnqueueResult::AlreadyExists)
+            let evicted =
+                evict_excess_interactions(tx, &id_str, &conversation_id, &sender_id, now)?;
+            if evicted > 0 {
+                prune_terminal_outbox(tx, id)?;
             }
+            Ok(InteractionEnqueueResult::Enqueued)
         })
         .await
     }
@@ -2481,35 +2536,38 @@ impl ConfigurationStore {
             if !is_active(tx, deployment, id, generation)? {
                 return Ok(None);
             }
-            let row: Option<(String, i64)> = tx
+            let (total, delivered, failed, max_updated): (i64, i64, i64, Option<i64>) = tx
                 .query_row(
-                    "SELECT status, updated_at
+                    "SELECT
+                         COUNT(*),
+                         COALESCE(SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END), 0),
+                         COALESCE(SUM(CASE WHEN status = 'failed_terminal' THEN 1 ELSE 0 END), 0),
+                         MAX(updated_at)
                      FROM channel_outbox
                      WHERE account_id = ?
                        AND conversation_id = ?
                        AND sender_id = ?
                        AND inbox_sequence IS NULL
                        AND bot_session_id = ?
-                       AND bot_outbox_sequence = 1
-                       AND chunk_index = 0",
+                       AND bot_outbox_sequence = 1",
                     params![
                         id.to_string(),
                         &conversation_id,
                         &sender_id,
                         &interaction_key
                     ],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((status, updated_at)) = row else {
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?;
+            if total == 0 {
                 return Ok(None);
-            };
-            let ts = crate::database::unsigned(updated_at)?;
-            Ok(Some(match status.as_str() {
-                "pending" => InteractionDelivery::Pending { updated_at: ts },
-                "delivered" => InteractionDelivery::Delivered { delivered_at: ts },
-                "failed_terminal" => InteractionDelivery::FailedTerminal,
-                _ => return Err(invalid()),
+            }
+            let ts = crate::database::unsigned(max_updated.unwrap_or(0))?;
+            Ok(Some(if failed > 0 {
+                InteractionDelivery::FailedTerminal
+            } else if delivered == total {
+                InteractionDelivery::Delivered { delivered_at: ts }
+            } else {
+                InteractionDelivery::Pending { updated_at: ts }
             }))
         })
         .await

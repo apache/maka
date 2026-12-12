@@ -126,6 +126,27 @@ impl Owner {
         }
     }
 
+    async fn is_desktop_only_channel_interaction(
+        &self,
+        request: &InteractionRequest,
+    ) -> Result<bool, String> {
+        if crate::owner::channels::is_desktop_only_settings_approval(request) {
+            return Ok(true);
+        }
+        if let InteractionRequest::SessionApproval {
+            session_id,
+            request_id,
+            ..
+        } = request
+            && let Some(child) = self.find_interaction(session_id, request_id).await?
+        {
+            return Ok(crate::owner::channels::is_desktop_only_settings_approval(
+                &child.request,
+            ));
+        }
+        Ok(false)
+    }
+
     pub async fn respond(
         self: &Arc<Self>,
         input: InteractionRespond,
@@ -203,6 +224,15 @@ impl Owner {
         if input.answer.validate_for_request(&record.request).is_err() {
             return Ok(NativeMutation::Returned(InteractionResult::Rejected {
                 reason: InteractionRejection::InvalidAnswer,
+            }));
+        }
+        if matches!(scope.identity, Identity::Native)
+            && self
+                .is_desktop_only_channel_interaction(&record.request)
+                .await?
+        {
+            return Ok(NativeMutation::Returned(InteractionResult::Rejected {
+                reason: InteractionRejection::HumanActionRequired,
             }));
         }
         if let Some(execution) = scope.identity.agent() {

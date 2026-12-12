@@ -2805,7 +2805,7 @@ async fn channel_interaction_enqueue_dedups_evicts_preserves_across_proactive_to
                 1,
                 "conv-1".into(),
                 "sender-1".into(),
-                "interaction:abc123".into(),
+                "interaction:turn:abc123".into(),
                 "approve?".into(),
             )
             .await
@@ -2820,7 +2820,7 @@ async fn channel_interaction_enqueue_dedups_evicts_preserves_across_proactive_to
                 1,
                 "conv-1".into(),
                 "sender-1".into(),
-                "interaction:abc123".into(),
+                "interaction:turn:abc123".into(),
                 "approve?".into(),
             )
             .await
@@ -2835,7 +2835,7 @@ async fn channel_interaction_enqueue_dedups_evicts_preserves_across_proactive_to
                 1,
                 "conv-1".into(),
                 "sender-1".into(),
-                "interaction:abc123".into(),
+                "interaction:turn:abc123".into(),
             )
             .await
             .unwrap(),
@@ -2856,7 +2856,7 @@ async fn channel_interaction_enqueue_dedups_evicts_preserves_across_proactive_to
     assert_eq!(
         items.len(),
         1,
-        "toggling proactive_enabled must not kill pending interaction prompts"
+        "toggling proactive_enabled must not kill pending active-turn interaction prompts"
     );
     assert_eq!(items[0].inbox_sequence, None);
     assert_eq!(items[0].text, "approve?");
@@ -2882,7 +2882,214 @@ async fn channel_interaction_enqueue_dedups_evicts_preserves_across_proactive_to
                 1,
                 "conv-1".into(),
                 "sender-1".into(),
-                "interaction:abc123".into(),
+                "interaction:turn:abc123".into(),
+            )
+            .await
+            .unwrap(),
+        Some(InteractionDelivery::Delivered { .. })
+    ));
+
+    assert_eq!(
+        store
+            .channel_interaction_enqueue(
+                dep,
+                ch,
+                1,
+                "conv-1".into(),
+                "sender-1".into(),
+                "interaction:proactive:bg1".into(),
+                "background prompt".into(),
+            )
+            .await
+            .unwrap(),
+        InteractionEnqueueResult::Enqueued
+    );
+    let mut toggle_off = pair_req(ch, 3, PairingDecision::Approved);
+    toggle_off.proactive_enabled = Some(false);
+    store.pair_channel(dep, toggle_off).await.unwrap();
+    assert!(matches!(
+        store
+            .channel_interaction_delivery_status(
+                dep,
+                ch,
+                1,
+                "conv-1".into(),
+                "sender-1".into(),
+                "interaction:proactive:bg1".into(),
+            )
+            .await
+            .unwrap(),
+        Some(InteractionDelivery::FailedTerminal)
+    ));
+    let mut toggle_back = pair_req(ch, 4, PairingDecision::Approved);
+    toggle_back.proactive_enabled = Some(true);
+    store.pair_channel(dep, toggle_back).await.unwrap();
+    assert_eq!(
+        store
+            .channel_interaction_enqueue(
+                dep,
+                ch,
+                1,
+                "conv-1".into(),
+                "sender-1".into(),
+                "interaction:proactive:bg1".into(),
+                "background prompt".into(),
+            )
+            .await
+            .unwrap(),
+        InteractionEnqueueResult::Enqueued
+    );
+
+    assert_eq!(
+        store
+            .channel_credential_write(dep, PROVIDER_A.into(), ch, 1, Some("new-tok".to_owned()))
+            .await
+            .unwrap(),
+        FenceResult::Applied
+    );
+    assert!(matches!(
+        store
+            .channel_interaction_delivery_status(
+                dep,
+                ch,
+                1,
+                "conv-1".into(),
+                "sender-1".into(),
+                "interaction:proactive:bg1".into(),
+            )
+            .await
+            .unwrap(),
+        Some(InteractionDelivery::FailedTerminal)
+    ));
+    assert_eq!(
+        store
+            .channel_interaction_enqueue(
+                dep,
+                ch,
+                1,
+                "conv-1".into(),
+                "sender-1".into(),
+                "interaction:proactive:bg1".into(),
+                "background prompt".into(),
+            )
+            .await
+            .unwrap(),
+        InteractionEnqueueResult::Enqueued
+    );
+    let OutboxPullResult::Ready {
+        items: re_pulled, ..
+    } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, 1, 10)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready outbox");
+    };
+    assert_eq!(re_pulled.len(), 1);
+    store
+        .channel_outbox_ack(
+            dep,
+            PROVIDER_A.into(),
+            ch,
+            1,
+            re_pulled[0].id,
+            OutboxAckOutcome::TerminalFailure,
+            Some("permanent_403".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .channel_interaction_enqueue(
+                dep,
+                ch,
+                1,
+                "conv-1".into(),
+                "sender-1".into(),
+                "interaction:proactive:bg1".into(),
+                "background prompt".into(),
+            )
+            .await
+            .unwrap(),
+        InteractionEnqueueResult::AlreadyExists
+    );
+
+    let big_text = "x".repeat(maka_config::channels::PAYLOAD_LIMIT_BYTES + 128);
+    assert_eq!(
+        store
+            .channel_interaction_enqueue(
+                dep,
+                ch,
+                1,
+                "conv-1".into(),
+                "sender-1".into(),
+                "interaction:turn:multichunk".into(),
+                big_text,
+            )
+            .await
+            .unwrap(),
+        InteractionEnqueueResult::Enqueued
+    );
+    let OutboxPullResult::Ready {
+        items: chunk_items, ..
+    } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, 1, 10)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready chunks");
+    };
+    assert_eq!(chunk_items.len(), 2);
+    store
+        .channel_outbox_ack(
+            dep,
+            PROVIDER_A.into(),
+            ch,
+            1,
+            chunk_items[0].id,
+            OutboxAckOutcome::Delivered,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .channel_interaction_delivery_status(
+                dep,
+                ch,
+                1,
+                "conv-1".into(),
+                "sender-1".into(),
+                "interaction:turn:multichunk".into(),
+            )
+            .await
+            .unwrap(),
+        Some(InteractionDelivery::Pending { .. })
+    ));
+    store
+        .channel_outbox_ack(
+            dep,
+            PROVIDER_A.into(),
+            ch,
+            1,
+            chunk_items[1].id,
+            OutboxAckOutcome::Delivered,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .channel_interaction_delivery_status(
+                dep,
+                ch,
+                1,
+                "conv-1".into(),
+                "sender-1".into(),
+                "interaction:turn:multichunk".into(),
             )
             .await
             .unwrap(),
