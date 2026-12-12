@@ -469,6 +469,234 @@ async fn bot_reports_a_worker_on_its_current_route() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undecodable_completion_rows_are_retired_without_blocking_the_wake() {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let state = Arc::new(MockState {
+        worker: Mutex::new(None),
+        wakes: AtomicUsize::new(0),
+        wake_models: Mutex::new(Vec::new()),
+    });
+    let server = start_mock(state.clone(), nonce.clone()).await;
+    let base = server.base_url();
+
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let connection = save_connection(&client, &base).await;
+
+    let opened = call(
+        &client,
+        "agent",
+        "openBot",
+        json!({"title": "Bot completion regression"}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(opened["kind"], "opened", "{opened}");
+    let bot = opened["sessionId"].as_str().unwrap().to_owned();
+
+    let sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": bot,
+            "message": format!("delegate-{nonce}"),
+            "delivery": "queue",
+            "backend": {
+                "kind": "model",
+                "connectionId": connection,
+                "modelId": "gpt-4.1",
+                "thinkingLevel": null,
+            },
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(sent["kind"], "queued", "{sent}");
+    let worker = wait_worker(&client, &bot, &state).await;
+    wait_completed(&client, &bot, &sent["messageId"]).await;
+
+    let db_path = sandbox.root.join("runtime-rust.sqlite");
+    // Session ids are `<owner prefix><32 hex chars>`; the completion key hex-encodes
+    // the owner, worker and recipient exactly as the store does.
+    let prefix = &bot[..bot.len() - 32];
+    let owner_prefix = format!("v1/{}/", hex::encode(prefix));
+    let pair_prefix = format!(
+        "{owner_prefix}{}/{}/",
+        hex::encode(&worker),
+        hex::encode(&bot)
+    );
+    let bad_row = format!("{pair_prefix}00undecodable");
+    let bad_request = format!("{pair_prefix}01badrequest");
+    let bad_frozen = format!("{pair_prefix}02badfrozen");
+    let bad_retire = format!("{pair_prefix}03badretire");
+
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let binding_id: String = db
+        .query_row(
+            "SELECT json_extract(configuration, '$.workspace.id') FROM session_control WHERE id=?",
+            [&bot],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let (workspace_json, permission_epoch): (String, u64) = db
+        .query_row(
+            "SELECT workspace_json, permission_epoch FROM workspace_bindings WHERE id=?",
+            [&binding_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let workspace: serde_json::Value = serde_json::from_str(&workspace_json).unwrap();
+    let bot_run: String = db
+        .query_row(
+            "SELECT run FROM agent_catalog_runs WHERE session=? ORDER BY admission_sequence DESC LIMIT 1",
+            [&bot],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let valid_request = |epoch: u64| {
+        json!({
+            "source": {
+                "sessionId": bot,
+                "turnId": format!("turn-{nonce}"),
+                "runId": bot_run,
+            },
+            "model": {
+                "connectionId": connection,
+                "modelId": "gpt-4.1",
+            },
+            "thinking_level": null,
+            "workspace": workspace,
+            "binding": {
+                "id": binding_id,
+                "permissionEpoch": epoch,
+            },
+        })
+    };
+    let rows = [
+        (bad_row.as_str(), r#"{"bad":true}"#.to_owned()),
+        (
+            bad_request.as_str(),
+            json!({
+                "session_id": worker,
+                "message_id": "bad-request-msg",
+                "recipient": bot,
+                "request": {"bad": true},
+                "notification": null,
+            })
+            .to_string(),
+        ),
+        (
+            bad_frozen.as_str(),
+            json!({
+                "session_id": worker,
+                "message_id": "bad-frozen-msg",
+                "recipient": bot,
+                "request": valid_request(permission_epoch),
+                "notification": {"bad": true},
+            })
+            .to_string(),
+        ),
+        (
+            bad_retire.as_str(),
+            json!({
+                "session_id": worker,
+                "message_id": "bad-retire-msg",
+                "recipient": bot,
+                "request": valid_request(permission_epoch + 1),
+                "notification": {"bad": true},
+            })
+            .to_string(),
+        ),
+    ];
+    for (key, value) in &rows {
+        db.execute(
+            "INSERT INTO plugin_data(package_id,scope_id,key,revision,value_json) VALUES ('maka.agent.completions','profile',?,1,?)",
+            rusqlite::params![key, value],
+        )
+        .unwrap();
+    }
+    let upper = format!("{pair_prefix}g");
+    let inserted: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM plugin_data WHERE package_id='maka.agent.completions' AND scope_id='profile' AND key>=? AND key<?",
+            rusqlite::params![pair_prefix, upper],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        inserted,
+        rows.len() as i64,
+        "all corrupted completion rows must exist before the restart"
+    );
+    drop(db);
+
+    // Rows are scanned before the producer waits on commit topics, so a restart
+    // reproduces the durable-corruption path rather than relying on a topic event.
+    host.cleanup().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+
+    let mut remaining = None;
+    for _ in 0..600 {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        remaining = Some(
+            db.query_row(
+                "SELECT COUNT(*) FROM plugin_data WHERE package_id='maka.agent.completions' AND scope_id='profile' AND key>=? AND key<?",
+                rusqlite::params![pair_prefix, upper],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        );
+        if remaining == Some(0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        remaining,
+        Some(0),
+        "all undecodable completion rows must be retired on startup"
+    );
+
+    let finished = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": worker,
+            "message": format!("finish-{nonce}"),
+            "delivery": "queue",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(finished["kind"], "queued", "{finished}");
+    wait_completed(&client, &worker, &finished["messageId"]).await;
+
+    for _ in 0..600 {
+        if state.wakes.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Give a duplicate wake a chance to arrive so the count is a real convergence check.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        state.wakes.load(Ordering::SeqCst),
+        1,
+        "the undecodable row must not block the worker completion wake"
+    );
+
+    server.assert_no_panics();
+    host.cleanup().await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bot_controls_existing_sessions_tools_and_prompt() {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let other_id = Arc::new(Mutex::new(String::new()));

@@ -279,6 +279,7 @@ pub(super) fn router(
         .route("/api/v1/hosts/join", post(host_join))
         .route("/api/v1/hosts/heartbeat", post(heartbeat))
         .route("/api/v1/hosts/revoke", post(revoke_host))
+        .route("/api/v1/hosts/check-device", post(check_host_device))
         .route("/api/v1/devices/join", post(device_join))
         .route("/api/v1/directory", get(directory))
         .route("/api/v1/devices/revoke", post(revoke_device))
@@ -438,6 +439,19 @@ async fn directory(
         .await?;
     api.public.project_directory(&mut snapshot, &caller_relays);
     Ok(Json(snapshot))
+}
+
+async fn check_host_device(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    TimedJson(request): TimedJson<CheckHostDeviceRequest>,
+) -> ApiResult<Json<bool>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    let allowed = api
+        .store
+        .transaction(move |db, _| directory::check_host_device(db, token, request))
+        .await?;
+    Ok(Json(allowed))
 }
 
 async fn revoke_host(

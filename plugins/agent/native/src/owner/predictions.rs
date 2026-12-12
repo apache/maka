@@ -19,24 +19,198 @@
 
 //! Optional next-message generation never becomes a conversation turn.
 use super::*;
-use maka_agent_engine::{ModelSource, preparation::PreparationIo};
+use maka_agent_engine::{ModelSource, RunError, preparation::PreparationIo};
 use maka_agent_facts::{
-    configuration::policy::default_prediction_prompt,
-    durable::{BackendSpec, Terminal},
+    configuration::policy::{MessagePredictionSettings, default_prediction_prompt},
+    durable::{BackendSpec, Terminal, Trigger},
+    executor,
+    input::{MessageInput, RunInput},
+    language::Language,
+    message::RootSourceMessage,
     tools::ToolError,
 };
-use maka_agent_state::session_history::{HistoryCut, SessionHistory};
+use maka_agent_state::session_history::{HistoryCut, RunSource, SessionHistory};
 use maka_capabilities::call::Scope;
 use maka_event_log::applications::operations::OperationDispatchScope;
+use maka_model::{ModelRequest, prompt::Message};
 use maka_plugin_core::operation::RecoveryRef;
+use std::collections::{HashMap, HashSet};
 
-fn follows_current_backend(
+const MAX_FALLBACK_TURNS: usize = 6;
+const MAX_FALLBACK_SCAN_RUNS_ORDINARY: usize = 32;
+const MAX_FALLBACK_SCAN_RUNS_BOT: usize = 128;
+const FALLBACK_RUN_PAGE_LIMIT: u32 = 16;
+const MAX_FALLBACK_DIALOGUE_BYTES: usize = 6 * 1024;
+const MAX_FALLBACK_MESSAGE_BYTES: usize = 2 * 1024;
+const FALLBACK_BOT_OUTBOX_TAIL: usize = 64;
+const FALLBACK_OUTPUT_TOKENS: u64 = 512;
+
+enum OriginalPrefixOutcome {
+    Resolved(Option<String>),
+    ReclaimedFallback,
+}
+
+enum PredictionBackendExpectation<'a> {
+    Model(&'a crate::model::AcceptedModel),
+    Executor(&'a executor::Selection),
+}
+
+fn follows_current_backend_expectation(
     preference: &BackendPreference,
-    model: &crate::model::AcceptedModel,
+    expected: &PredictionBackendExpectation<'_>,
 ) -> bool {
-    matches!(preference, BackendPreference::Model { connection_id, model_id, service_tier, thinking_level }
-        if *connection_id == model.binding.connection_id && *model_id == model.binding.model
-            && *service_tier == model.service_tier && *thinking_level == model.thinking_level)
+    match (preference, expected) {
+        (
+            BackendPreference::Model {
+                connection_id,
+                model_id,
+                service_tier,
+                thinking_level,
+            },
+            PredictionBackendExpectation::Model(model),
+        ) => {
+            *connection_id == model.binding.connection_id
+                && *model_id == model.binding.model
+                && *service_tier == model.service_tier
+                && *thinking_level == model.thinking_level
+        }
+        (
+            BackendPreference::Executor { selection },
+            PredictionBackendExpectation::Executor(expected),
+        ) => selection == *expected,
+        _ => false,
+    }
+}
+
+fn prediction_instruction(settings: &MessagePredictionSettings, language: Language) -> String {
+    let output_instruction =
+        maka_agent_facts::i18n::prediction::output_schema_instruction(language);
+    format!(
+        "{}\n\n{output_instruction}\n{}",
+        settings
+            .prompt
+            .as_deref()
+            .filter(|prompt| !prompt.trim().is_empty())
+            .unwrap_or(default_prediction_prompt(language)),
+        r#"{"type":"object","properties":{"suggestion":{"type":["string","null"]}},"required":["suggestion"],"additionalProperties":false}"#,
+    )
+}
+
+fn is_silent_model_unavailable(error: &RunError) -> bool {
+    matches!(
+        error,
+        RunError::InvalidInput(_) | RunError::ModelUnavailable | RunError::AuthenticationRequired
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct VisibleTurn {
+    user: Option<String>,
+    assistant: Option<String>,
+}
+
+fn visible_message_text(message: &MessageInput) -> Option<String> {
+    let text = message
+        .display_text
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(&message.text)
+        .trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    const ELLIPSIS: &str = "…";
+    if max_bytes <= ELLIPSIS.len() {
+        let mut end = 0;
+        for (idx, ch) in text.char_indices() {
+            if idx + ch.len_utf8() > max_bytes {
+                break;
+            }
+            end = idx + ch.len_utf8();
+        }
+        return text[..end].to_owned();
+    }
+    let budget = max_bytes - ELLIPSIS.len();
+    let mut end = 0;
+    for (idx, ch) in text.char_indices() {
+        if idx + ch.len_utf8() > budget {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    let mut out = String::with_capacity(end + ELLIPSIS.len());
+    out.push_str(&text[..end]);
+    out.push_str(ELLIPSIS);
+    out
+}
+
+fn truncate_utf8_bytes_tail(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    const ELLIPSIS: &str = "…";
+    if max_bytes <= ELLIPSIS.len() {
+        let mut start = text.len() - max_bytes;
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        return text[start..].to_owned();
+    }
+    let budget = max_bytes - ELLIPSIS.len();
+    let mut start = text.len() - budget;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut out = String::with_capacity(ELLIPSIS.len() + (text.len() - start));
+    out.push_str(ELLIPSIS);
+    out.push_str(&text[start..]);
+    out
+}
+
+fn format_visible_dialogue(turns_newest_first: &[VisibleTurn], max_bytes: usize) -> Option<String> {
+    if turns_newest_first.is_empty() || max_bytes == 0 {
+        return None;
+    }
+    let mut selected = Vec::new();
+    let mut used_bytes = 0usize;
+    for turn in turns_newest_first.iter().take(MAX_FALLBACK_TURNS) {
+        let mut block = String::new();
+        if let Some(user) = &turn.user {
+            block.push_str("User: ");
+            block.push_str(&truncate_utf8_bytes(user, MAX_FALLBACK_MESSAGE_BYTES));
+        }
+        if let Some(assistant) = &turn.assistant {
+            if !block.is_empty() {
+                block.push('\n');
+            }
+            block.push_str("Assistant: ");
+            block.push_str(&truncate_utf8_bytes_tail(
+                assistant,
+                MAX_FALLBACK_MESSAGE_BYTES,
+            ));
+        }
+        if block.is_empty() {
+            continue;
+        }
+        let separator = if selected.is_empty() { 0 } else { 2 };
+        if used_bytes + separator + block.len() > max_bytes {
+            if selected.is_empty() {
+                selected.push(truncate_utf8_bytes_tail(&block, max_bytes));
+            }
+            break;
+        }
+        used_bytes += separator + block.len();
+        selected.push(block);
+    }
+    if selected.is_empty() {
+        return None;
+    }
+    selected.reverse();
+    Some(selected.join("\n\n"))
 }
 
 impl Owner {
@@ -145,10 +319,11 @@ impl Owner {
             policy_revision: policy.revision,
             suggestion: None,
         };
+        let is_bot = self.is_bot_session(&input.session_id).await?;
         if !settings.enabled
             || session.archived
             || session.configuration.parent_session_id.is_some()
-            || (settings.ordinary_sessions_only && self.bot.is(&input.session_id))
+            || (settings.ordinary_sessions_only && is_bot)
         {
             return Ok(result);
         }
@@ -189,10 +364,7 @@ impl Owner {
         else {
             return Ok(result);
         };
-        // Prediction requires the exact original wire prefix, but its transport
-        // cannot renew Run-scoped memory authority on physical retries.
         if boundary.spec.turn_id != input.expected_turn_id
-            || boundary.spec.memory_projection.is_some()
             || history
                 .view_at(&cut, boundary.run)
                 .await
@@ -209,17 +381,88 @@ impl Owner {
         if fastrand::f64() * 100.0 >= percent {
             return Ok(result);
         }
+
+        // MakaBot and memory-projected runs bypass wire-prefix reuse so internal
+        // monologue, tool traces, and run-scoped memory projections never leak.
+        if !is_bot
+            && matches!(boundary.spec.backend, BackendSpec::Model { .. })
+            && boundary.spec.memory_projection.is_none()
+        {
+            match self
+                .predict_with_original_prefix(
+                    &input,
+                    &scope,
+                    &session,
+                    policy.revision,
+                    settings,
+                    language,
+                    &history,
+                    &cut,
+                    &boundary,
+                    &preparation_store,
+                    operation.clone(),
+                    dispatch.clone(),
+                )
+                .await?
+            {
+                OriginalPrefixOutcome::Resolved(suggestion) => {
+                    result.suggestion = suggestion;
+                    return Ok(result);
+                }
+                OriginalPrefixOutcome::ReclaimedFallback => {}
+            }
+        }
+
+        result.suggestion = self
+            .predict_with_visible_dialogue_fallback(
+                &input,
+                &scope,
+                &session,
+                is_bot,
+                policy.revision,
+                settings,
+                language,
+                &history,
+                &cut,
+                &boundary,
+                &preparation_store,
+                operation,
+                dispatch,
+            )
+            .await?;
+        Ok(result)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Preserves the exact original wire-prefix prediction path with its captured leases and admission scope"
+    )]
+    async fn predict_with_original_prefix(
+        &self,
+        input: &PredictNextMessage,
+        scope: &Scope,
+        session: &SessionRecord<ResolvedConfiguration>,
+        policy_revision: u64,
+        settings: &MessagePredictionSettings,
+        language: Language,
+        history: &SessionHistory,
+        cut: &HistoryCut,
+        boundary: &RunSource,
+        preparation_store: &maka_event_log::SessionStore,
+        operation: RecoveryRef,
+        dispatch: OperationDispatchScope,
+    ) -> Result<OriginalPrefixOutcome, PredictionError> {
         let Some(request) =
-            context::original_request(&history, &cut, &boundary, &scope.cancellation, &self.stop)
+            context::original_request(history, cut, boundary, &scope.cancellation, &self.stop)
                 .await?
         else {
-            return Ok(result);
+            return Ok(OriginalPrefixOutcome::Resolved(None));
         };
         if !matches!(request.state, ContextRequestState::Completed) {
-            return Ok(result);
+            return Ok(OriginalPrefixOutcome::Resolved(None));
         }
         let BackendSpec::Model { descriptor, .. } = &boundary.spec.backend else {
-            return Ok(result);
+            return Ok(OriginalPrefixOutcome::Resolved(None));
         };
         let accepted = crate::model::AcceptedModel::from_backend(
             &boundary.spec.backend,
@@ -233,11 +476,13 @@ impl Owner {
             Some(backend) => Some(backend.clone()),
             None => self.remembered_backend(&input.session_id).await?,
         };
-        if !backend
-            .as_ref()
-            .is_some_and(|backend| follows_current_backend(backend, &accepted))
-        {
-            return Ok(result);
+        if !backend.as_ref().is_some_and(|backend| {
+            follows_current_backend_expectation(
+                backend,
+                &PredictionBackendExpectation::Model(&accepted),
+            )
+        }) {
+            return Ok(OriginalPrefixOutcome::Resolved(None));
         }
         let source = crate::model::Source::restore(
             self.configuration.clone(),
@@ -253,31 +498,20 @@ impl Owner {
         };
         let prepared = match source.capture().await {
             Ok(prepared) => prepared,
-            Err(maka_agent_engine::RunError::InvalidInput(_)) => return Ok(result),
+            Err(RunError::InvalidInput(_)) => return Ok(OriginalPrefixOutcome::Resolved(None)),
             Err(error) => return Err(error.to_string().into()),
         };
         let quote = source.quote(&prepared).await.map_err(|e| e.to_string())?;
         let cancellation = scope.cancellation.child_token();
         let _cancel = cancellation.clone().drop_guard();
-        let output_instruction =
-            maka_agent_facts::i18n::prediction::output_schema_instruction(language);
-        let instruction = format!(
-            "{}\n\n{output_instruction}\n{}",
-            settings
-                .prompt
-                .as_deref()
-                .filter(|prompt| !prompt.trim().is_empty())
-                .unwrap_or(default_prediction_prompt(language)),
-            r#"{"type":"object","properties":{"suggestion":{"type":["string","null"]}},"required":["suggestion"],"additionalProperties":false}"#,
-        );
-        let source_io =
-            PreparationIo::new(&preparation_store).map_err(|error| error.to_string())?;
+        let instruction = prediction_instruction(settings, language);
+        let source_io = PreparationIo::new(preparation_store).map_err(|error| error.to_string())?;
         let source_lease = preparation_store
             .fork_effect()
             .map_err(|error| error.to_string())?;
         let preparation = driver_model::auxiliary::prepare_completed(
-            &history,
-            &cut,
+            history,
+            cut,
             &request,
             source_io.clone(),
             self.services.model_preparation_resources(),
@@ -305,17 +539,24 @@ impl Owner {
                     });
                 }
                 source_lease.finish(Ok(()));
+                if matches!(
+                    error,
+                    RunError::Store(maka_event_log::StoreError::InvalidTransition(_))
+                ) {
+                    return Ok(OriginalPrefixOutcome::ReclaimedFallback);
+                }
                 return Err(error.to_string().into());
             }
         };
+        let expected_backend = PredictionBackendExpectation::Model(&source.accepted);
         let source_current = self
             .prediction_current(
-                &scope,
-                &session,
-                policy.revision,
-                &history,
-                &cut,
-                &source.accepted,
+                scope,
+                session,
+                policy_revision,
+                history,
+                cut,
+                &expected_backend,
             )
             .await;
         match source_current {
@@ -333,7 +574,7 @@ impl Owner {
                 }
                 source_lease.finish(Ok(()));
                 stale?;
-                return Ok(result);
+                return Ok(OriginalPrefixOutcome::Resolved(None));
             }
         }
         let generation = {
@@ -429,19 +670,437 @@ impl Owner {
         let generation = generation.map_err(PredictionError::from)?;
         if !self
             .prediction_current(
-                &scope,
-                &session,
-                policy.revision,
-                &history,
-                &cut,
-                &source.accepted,
+                scope,
+                session,
+                policy_revision,
+                history,
+                cut,
+                &expected_backend,
             )
             .await?
         {
-            return Ok(result);
+            return Ok(OriginalPrefixOutcome::Resolved(None));
         }
-        result.suggestion = parse_suggestion(&generation.text)?;
-        Ok(result)
+        Ok(OriginalPrefixOutcome::Resolved(parse_suggestion(
+            &generation.text,
+        )?))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Fallback prediction mirrors the original prediction admission and staleness checks"
+    )]
+    async fn predict_with_visible_dialogue_fallback(
+        &self,
+        input: &PredictNextMessage,
+        scope: &Scope,
+        session: &SessionRecord<ResolvedConfiguration>,
+        is_bot: bool,
+        policy_revision: u64,
+        settings: &MessagePredictionSettings,
+        language: Language,
+        history: &SessionHistory,
+        cut: &HistoryCut,
+        boundary: &RunSource,
+        preparation_store: &maka_event_log::SessionStore,
+        operation: RecoveryRef,
+        dispatch: OperationDispatchScope,
+    ) -> Result<Option<String>, PredictionError> {
+        let current_backend = match &session.configuration.backend {
+            Some(backend) => Some(backend.clone()),
+            None => self.remembered_backend(&input.session_id).await?,
+        };
+        let (source, expected_executor) = match &boundary.spec.backend {
+            BackendSpec::Model { descriptor, .. } => {
+                let accepted = crate::model::AcceptedModel::from_backend(
+                    &boundary.spec.backend,
+                    &history
+                        .content(boundary.run, descriptor)
+                        .await
+                        .map_err(|error| error.to_string())?,
+                )
+                .map_err(|error| error.to_string())?;
+                if !current_backend.as_ref().is_some_and(|backend| {
+                    follows_current_backend_expectation(
+                        backend,
+                        &PredictionBackendExpectation::Model(&accepted),
+                    )
+                }) {
+                    return Ok(None);
+                }
+                let Some(dialogue) = self
+                    .extract_visible_dialogue(history, cut, boundary, is_bot)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let source = match crate::model::Source::restore(
+                    self.configuration.clone(),
+                    self.credentials.clone(),
+                    accepted,
+                    input.session_id.clone(),
+                    self.revision.clone(),
+                ) {
+                    Ok(source) => source,
+                    Err(error) if is_silent_model_unavailable(&error) => return Ok(None),
+                    Err(error) => return Err(error.to_string().into()),
+                };
+                ((source, dialogue), None)
+            }
+            BackendSpec::Executor { selection, .. } => {
+                if !current_backend.as_ref().is_some_and(|backend| {
+                    follows_current_backend_expectation(
+                        backend,
+                        &PredictionBackendExpectation::Executor(selection),
+                    )
+                }) {
+                    return Ok(None);
+                }
+                let Some(fallback_model) = settings.fallback_model.clone() else {
+                    return Ok(None);
+                };
+                let Some(dialogue) = self
+                    .extract_visible_dialogue(history, cut, boundary, is_bot)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let source = match crate::model::Source::select(
+                    self.configuration.clone(),
+                    self.catalog.clone(),
+                    self.credentials.clone(),
+                    fallback_model,
+                    None,
+                    input.session_id.clone(),
+                    self.revision.clone(),
+                )
+                .await
+                {
+                    Ok(source) => source,
+                    Err(error) if is_silent_model_unavailable(&error) => return Ok(None),
+                    Err(error) => return Err(error.to_string().into()),
+                };
+                ((source, dialogue), Some(selection))
+            }
+            BackendSpec::Historical {} => return Ok(None),
+        };
+        let (source, dialogue) = source;
+        let source = match &self.pricing {
+            Some(pricing) => source.with_pricing(Arc::clone(pricing)),
+            None => source,
+        };
+        let prepared = match source.capture_auxiliary().await {
+            Ok(prepared) => prepared,
+            Err(error) if is_silent_model_unavailable(&error) => return Ok(None),
+            Err(error) => return Err(error.to_string().into()),
+        };
+        let expected_backend = match expected_executor {
+            Some(selection) => PredictionBackendExpectation::Executor(selection),
+            None => PredictionBackendExpectation::Model(&source.accepted),
+        };
+        if !self
+            .prediction_current(
+                scope,
+                session,
+                policy_revision,
+                history,
+                cut,
+                &expected_backend,
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+        let quote = source.quote(&prepared).await.map_err(|e| e.to_string())?;
+        let cancellation = scope.cancellation.child_token();
+        let _cancel = cancellation.clone().drop_guard();
+        let instruction = prediction_instruction(settings, language);
+        let fixed_thinking = maka_providers::api::fixed_thinking_tokens(&prepared.options);
+        let requested_tokens = FALLBACK_OUTPUT_TOKENS.saturating_add(fixed_thinking);
+        let request = ModelRequest {
+            operation: maka_agent_facts::context::ModelOperation::Inference,
+            language,
+            provider: prepared.provider,
+            prompt: vec![
+                Message::System {
+                    content: instruction,
+                    provider_options: None,
+                },
+                Message::user(dialogue),
+            ]
+            .into(),
+            tools: Vec::new(),
+            tool_choice: Default::default(),
+            provider_options: prepared.options,
+            max_output_tokens: Some(
+                prepared
+                    .main_output_limit
+                    .map_or(requested_tokens, |limit| limit.min(requested_tokens)),
+            ),
+        };
+        let generation = {
+            let call = self.auxiliary.generate(
+                request,
+                cancellation.clone(),
+                &self.store,
+                auxiliary::Admission::Operation {
+                    authorize_send: None,
+                    final_answer_only: false,
+                    reference: Box::new(operation),
+                    attempt: None,
+                    scope: Box::new(dispatch),
+                    execution: auxiliary::Execution::Work {
+                        custody: preparation_store
+                            .work_custody()
+                            .map_err(|error| error.to_string())?,
+                        session: input.session_id.clone(),
+                    },
+                    binding: source.accepted.binding.clone(),
+                    purpose: maka_agent_facts::context::ModelPurpose::Main,
+                    session_id: input.session_id.clone(),
+                },
+                quote,
+            );
+            tokio::pin!(call);
+            tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => { cancellation.cancel(); call.await },
+                generation = &mut call => generation,
+            }
+        };
+        let generation = match generation {
+            Ok(generation) => generation,
+            Err(auxiliary::Error::Model(
+                maka_agent_facts::model::error::ModelError::Http {
+                    status: 401 | 403, ..
+                }
+                | maka_agent_facts::model::error::ModelError::LocalAuthorization(_),
+            )) => return Ok(None),
+            Err(error) => return Err(PredictionError::from(error)),
+        };
+        if !self
+            .prediction_current(
+                scope,
+                session,
+                policy_revision,
+                history,
+                cut,
+                &expected_backend,
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+        Ok(parse_suggestion(&generation.text)?)
+    }
+
+    async fn extract_visible_dialogue(
+        &self,
+        history: &SessionHistory,
+        cut: &HistoryCut,
+        boundary: &RunSource,
+        is_bot: bool,
+    ) -> Result<Option<String>, String> {
+        if matches!(boundary.spec.backend, BackendSpec::Historical {})
+            || matches!(
+                boundary.spec.trigger,
+                Trigger::ContextCompact | Trigger::HistorySource
+            )
+        {
+            return Ok(None);
+        }
+
+        let mut bot_replies: HashMap<String, Vec<String>> = if is_bot {
+            let messages = self
+                .bot
+                .recent_messages(&boundary.spec.session_id, FALLBACK_BOT_OUTBOX_TAIL)
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut by_turn: HashMap<String, Vec<String>> = HashMap::new();
+            for message in messages {
+                let text = message.text.trim();
+                if let Some(turn_id) = message.turn_id
+                    && !text.is_empty()
+                {
+                    by_turn.entry(turn_id).or_default().push(text.to_owned());
+                }
+            }
+            by_turn
+        } else {
+            HashMap::new()
+        };
+
+        let max_scan_runs = if is_bot {
+            MAX_FALLBACK_SCAN_RUNS_BOT
+        } else {
+            MAX_FALLBACK_SCAN_RUNS_ORDINARY
+        };
+        let mut turns_newest_first = Vec::new();
+        let mut before_sequence: Option<u64> = None;
+        let mut seen_boundary = false;
+        let mut scanned_runs = 0usize;
+
+        'scan: loop {
+            let page = history
+                .recent_runs_before(cut, before_sequence, FALLBACK_RUN_PAGE_LIMIT)
+                .await
+                .map_err(|error| error.to_string())?;
+            if page.is_empty() {
+                break;
+            }
+            let last_sequence = page.last().map(|(seq, _, _)| *seq);
+            let page_full = page.len() as u32 >= FALLBACK_RUN_PAGE_LIMIT;
+
+            for (_, run, terminal) in page {
+                if !seen_boundary {
+                    if run != boundary.run {
+                        continue;
+                    }
+                    seen_boundary = true;
+                }
+                scanned_runs += 1;
+                if run != boundary.run && terminal != Some(Terminal::Completed) {
+                    if scanned_runs >= max_scan_runs {
+                        break 'scan;
+                    }
+                    continue;
+                }
+
+                let owned_source;
+                let source = if run == boundary.run {
+                    boundary
+                } else {
+                    owned_source = history
+                        .run_source(run)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    &owned_source
+                };
+                // ContextCompact marks a hard conversation boundary; do not scan pre-compaction turns.
+                if matches!(source.spec.trigger, Trigger::ContextCompact) {
+                    break 'scan;
+                }
+                if matches!(source.spec.backend, BackendSpec::Historical {})
+                    || matches!(source.spec.trigger, Trigger::HistorySource)
+                {
+                    if scanned_runs >= max_scan_runs {
+                        break 'scan;
+                    }
+                    continue;
+                }
+
+                let user = self.extract_visible_user_text(history, cut, source).await?;
+                let assistant = if is_bot {
+                    // Consume each turn's SendUser replies once so continuations sharing turn_id do not duplicate them.
+                    bot_replies
+                        .remove(&source.spec.turn_id)
+                        .filter(|parts| !parts.is_empty())
+                        .map(|parts| parts.join("\n\n"))
+                } else {
+                    match &source.spec.backend {
+                        BackendSpec::Model { .. } => history
+                            .run_last_main_model_reply(cut, run)
+                            .await
+                            .map_err(|error| error.to_string())?,
+                        BackendSpec::Executor { .. } => history
+                            .run_last_external_reply(cut, run, MAX_FALLBACK_MESSAGE_BYTES)
+                            .await
+                            .map_err(|error| error.to_string())?,
+                        BackendSpec::Historical {} => None,
+                    }
+                };
+
+                if run == boundary.run && user.is_none() && assistant.is_none() {
+                    return Ok(None);
+                }
+                if user.is_some() || assistant.is_some() {
+                    turns_newest_first.push(VisibleTurn { user, assistant });
+                    if turns_newest_first.len() >= MAX_FALLBACK_TURNS {
+                        break 'scan;
+                    }
+                }
+                if scanned_runs >= max_scan_runs {
+                    break 'scan;
+                }
+            }
+
+            if !page_full {
+                break;
+            }
+            before_sequence = last_sequence;
+        }
+
+        if !seen_boundary {
+            return Ok(None);
+        }
+
+        Ok(format_visible_dialogue(
+            &turns_newest_first,
+            MAX_FALLBACK_DIALOGUE_BYTES,
+        ))
+    }
+
+    async fn extract_visible_user_text(
+        &self,
+        history: &SessionHistory,
+        cut: &HistoryCut,
+        source: &RunSource,
+    ) -> Result<Option<String>, String> {
+        let mut parts = Vec::new();
+        let mut seen_ids = HashSet::new();
+
+        let bytes = history
+            .content(source.run, &source.spec.input)
+            .await
+            .map_err(|error| error.to_string())?;
+        if let Ok(RunInput::Message {
+            content,
+            source_messages,
+            ..
+        }) = serde_json::from_slice::<RunInput>(&bytes)
+        {
+            if !source_messages.is_empty() {
+                for message in source_messages {
+                    if message.message.origin.is_none()
+                        && seen_ids.insert(message.message.message_id)
+                        && let Some(text) = visible_message_text(&message.unprepared_content)
+                    {
+                        parts.push(text);
+                    }
+                }
+            } else if matches!(source.spec.trigger, Trigger::Message { .. })
+                && content.preparation.is_empty()
+                && let Some(text) = visible_message_text(&content)
+            {
+                parts.push(text);
+            }
+        }
+
+        let prepared_sequences = history
+            .run_prepared_sequences(cut, source.run)
+            .await
+            .map_err(|error| error.to_string())?;
+        for sequence in prepared_sequences {
+            let queue_page = history
+                .sources(cut, sequence, None, 16)
+                .await
+                .map_err(|error| error.to_string())?;
+            for entry in queue_page.sources {
+                let raw = history
+                    .source_content(cut, sequence, entry.position, &entry.request.source)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if let Ok(message) = serde_json::from_slice::<RootSourceMessage>(&raw)
+                    && message.message.origin.is_none()
+                    && seen_ids.insert(message.message.message_id)
+                    && let Some(text) = visible_message_text(&message.unprepared_content)
+                {
+                    parts.push(text);
+                }
+            }
+        }
+
+        Ok((!parts.is_empty()).then(|| parts.join("\n")))
     }
 
     async fn prediction_current(
@@ -451,7 +1110,7 @@ impl Owner {
         policy_revision: u64,
         history: &SessionHistory,
         cut: &HistoryCut,
-        model: &crate::model::AcceptedModel,
+        expected: &PredictionBackendExpectation<'_>,
     ) -> Result<bool, String> {
         if scope.cancellation.is_cancelled()
             || self.stop.is_cancelled()
@@ -482,7 +1141,7 @@ impl Owner {
         };
         if !backend
             .as_ref()
-            .is_some_and(|backend| follows_current_backend(backend, model))
+            .is_some_and(|backend| follows_current_backend_expectation(backend, expected))
         {
             return Ok(false);
         }
@@ -603,3 +1262,6 @@ fn parse_suggestion(text: &str) -> Result<Option<String>, String> {
         .map(|text| text.trim().to_owned())
         .filter(|text| !text.is_empty()))
 }
+
+#[cfg(test)]
+mod tests;

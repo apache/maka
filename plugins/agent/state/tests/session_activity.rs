@@ -148,6 +148,7 @@ async fn enqueue(
         submitted_placement: SubmittedPlacement::NextTurn,
         disposition: MessageDisposition::Followup,
         submitted_intent: None,
+        from_channel: false,
     })
     .unwrap();
     let queue = store.queue();
@@ -384,6 +385,7 @@ async fn goal_admission_waits_for_all_descendants_but_not_other_conversations() 
         .message_completions_for_recipient("s_", "s_grandchild", "s_child", None)
         .await
         .unwrap()
+        .entries
         .pop()
         .unwrap();
     let (mut completion, input) = material(

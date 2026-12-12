@@ -503,13 +503,16 @@ impl Owner {
         let source = self.session(&target.session_id).await?;
         check_target(&source, target)?;
         let catalog = match profile {
-            DiscoveryWorkerTools::ReadOnly => self.mcp_projects.base(),
-            DiscoveryWorkerTools::Session => self.mcp_projects.for_new_session(
-                basis
-                    .mcp_catalog
-                    .as_ref()
-                    .ok_or("discovery_tool_catalog_unavailable")?,
-            ),
+            DiscoveryWorkerTools::ReadOnly => self.mcp_projects.base_ready().await,
+            DiscoveryWorkerTools::Session => {
+                self.tool_providers.wait_initial_ready().await;
+                self.mcp_projects.for_new_session(
+                    basis
+                        .mcp_catalog
+                        .as_ref()
+                        .ok_or("discovery_tool_catalog_unavailable")?,
+                )
+            }
         };
         let editing = basis.model.as_ref().and_then(|model| model.editing_tools);
         let mut names = self

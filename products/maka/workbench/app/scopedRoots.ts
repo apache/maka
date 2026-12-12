@@ -34,11 +34,12 @@ export type RootConnectionState =
   | 'reconnecting'
   | 'offline';
 
-export type RootInfo = Omit<NativeRootInfo, 'kind' | 'state'> & {
+export type RootInfo = Omit<NativeRootInfo, 'kind' | 'state' | 'serverConnectFailure'> & {
   kind: 'local' | 'wsl' | 'remote';
   state?: RootConnectionState;
   rttMs?: number | null;
   lastError?: string | null;
+  serverConnectFailure?: string | null;
   wslDistro?: string | null;
 };
 
