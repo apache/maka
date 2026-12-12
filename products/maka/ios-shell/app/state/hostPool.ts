@@ -325,7 +325,7 @@ function applySnapshot(next: HostStateSnapshot) {
       );
     }
 
-    syncReconnect();
+    syncReconnect(prev === null);
   });
 
   if (next.pendingPairUri) {
