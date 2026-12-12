@@ -77,6 +77,8 @@ pub(super) struct OfflineMirrorFixture {
 pub(super) struct Fixture {
     root_id: String,
     peer_id: String,
+    #[serde(default)]
+    alternate_url: Option<String>,
     pin: String,
     revision: u64,
     revoked: RevokedHost,
@@ -148,11 +150,14 @@ pub(super) async fn produce(bin: &Path, capsule_dir: &Path, dirs: &EnvDirs) -> F
         )
         .await
         .unwrap();
+    let alternate_url = "https://127.0.0.1:1/";
     let joined = build_command(bin, dirs)
         .args([
             "host",
             "join",
             &client.server_url(),
+            "--alt-url",
+            alternate_url,
             "--token",
             &invite.token,
             "--cert-sha256",
@@ -262,6 +267,7 @@ pub(super) async fn produce(bin: &Path, capsule_dir: &Path, dirs: &EnvDirs) -> F
     Fixture {
         root_id: joined["rootId"].as_str().unwrap().into(),
         peer_id: joined["peerId"].as_str().unwrap().into(),
+        alternate_url: Some(alternate_url.into()),
         pin,
         revision,
         revoked,
@@ -765,6 +771,7 @@ pub(super) async fn verify_live(
     client: &MakaServerClient,
     fixture: &Fixture,
     manifest: &super::CapsuleManifest,
+    dirs: &EnvDirs,
 ) {
     let health = client.health().await.unwrap();
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -774,6 +781,19 @@ pub(super) async fn verify_live(
             if host.online && host.relay_urls == health.relay_urls {
                 assert_eq!(host.capabilities, ["native-peer"]);
                 assert!(directory.directory_revision > fixture.revision);
+                if let Some(url) = &fixture.alternate_url {
+                    let data = tokio::fs::read(dirs.root.join("maka-server.json"))
+                        .await
+                        .unwrap();
+                    let membership: Value = serde_json::from_slice(&data).unwrap();
+                    assert!(
+                        membership["serverUrls"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|u| u == url)
+                    );
+                }
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
