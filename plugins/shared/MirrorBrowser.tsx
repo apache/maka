@@ -63,7 +63,6 @@ type Labels = {
   synced(timestamp: number): string;
   readOnly(computer: string): string;
   pendingApprovals: string;
-  user?: string;
   assistant: string;
   connect?: string;
   projects: string;
@@ -72,7 +71,6 @@ type Labels = {
   clear: string;
   clearSearch: string;
   next: string;
-  back: string;
   empty: string;
   tooLarge: string;
   loadFailed: string;
@@ -295,7 +293,12 @@ export function MirrorBrowser(props: {
     const id = ++generation;
     searched.set(text);
     // Global search ignores project scope; clear any active chip so hits match what is shown.
-    if (project()) project.set(null);
+    if (project()) {
+      project.set(null);
+      sessions.set([]);
+      cursor.set(null);
+      if (!computer()) lastSynced.set(null);
+    }
     hits.set([]);
     busy.set(true);
     failure.set('');

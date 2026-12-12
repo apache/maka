@@ -465,7 +465,6 @@ export function ServerMirror(props: {
           clear: tr('Clear'),
           clearSearch: tr('Clear search'),
           next: tr('Load more'),
-          back: tr('Back'),
           empty: tr('No mirrored conversations found.'),
           tooLarge: tr(
             'A message exceeds the mirror page limit. Open the live conversation to read it.',

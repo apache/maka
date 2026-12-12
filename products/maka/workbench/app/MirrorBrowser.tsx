@@ -156,7 +156,6 @@ export function MirrorBrowser(props: {
             tr('Synced {time}', { time: formatCompactTime(timestamp) }),
           readOnly: (computer: string) => tr('{computer} is offline', { computer }),
           pendingApprovals: tr('Pending approvals'),
-          user: tr('You'),
           assistant: tr('Assistant'),
           projects: tr('Projects'),
           sessions: tr('Conversations'),
@@ -164,7 +163,6 @@ export function MirrorBrowser(props: {
           clear: tr('Clear'),
           clearSearch: tr('Clear search'),
           next: tr('Load more'),
-          back: tr('Back'),
           empty: tr('No mirrored conversations found.'),
           tooLarge: tr(
             'A message exceeds the mirror page limit. Open the live conversation to read it.',

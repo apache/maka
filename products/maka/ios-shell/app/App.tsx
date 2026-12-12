@@ -968,10 +968,6 @@ function MirrorPage(props: {
 }) {
   const transcriptTitle = signal('');
   effect(() => {
-    props.ref;
-    transcriptTitle.set('');
-  });
-  effect(() => {
     const ref = props.ref;
     if (ref && props.active() && activeHostInfo(ref.rootId)) untracked(() => props.live(ref));
   });
@@ -1058,49 +1054,61 @@ export function App() {
               style={{ flex: 1, backgroundColor: token('canvas') }}
             >
               <OnboardingFlow isModal sheetReady={() => !isAvailable || pairingModalPresented()} />
+              <If when={isPairingModalOpen()}>
+                <ToastOverlay />
+              </If>
             </Dialog>
           </If>
         </View>
       </If>
 
-      <Overlay
-        style={{
-          position: 'absolute',
-          left: 0,
-          right: 0,
-          top: 0,
-          alignItems: 'center',
-          paddingTop: insets().top + 8,
-          pointerEvents: 'box-none',
-        }}
-      >
-        <ToastStack placement="topCenter" style={{ width: 320 }}>
-          <If when={currentToastMessage()}>
-            <Toast
-              onDismissRequest={dismissToast}
-              style={{
-                borderRadius: 14,
-                borderCurve: 'continuous',
-                backgroundColor: token('surface-elevated'),
-                paddingHorizontal: 16,
-                paddingVertical: 12,
-              }}
-            >
-              <View onPress={dismissToast}>
-                <Text
-                  style={{
-                    ...type.subheadlineMedium,
-                    color: token('foreground'),
-                    textAlign: 'center',
-                  }}
-                >
-                  {currentToastMessage()}
-                </Text>
-              </View>
-            </Toast>
-          </If>
-        </ToastStack>
-      </Overlay>
+      <If when={!(hasPairedHosts() && isPairingModalOpen())}>
+        <ToastOverlay />
+      </If>
     </View>
+  );
+}
+
+function ToastOverlay() {
+  const insets = safeAreaInsets();
+  return (
+    <Overlay
+      style={{
+        position: 'absolute',
+        left: 0,
+        right: 0,
+        top: 0,
+        alignItems: 'center',
+        paddingTop: insets().top + 8,
+        pointerEvents: 'box-none',
+      }}
+    >
+      <ToastStack placement="topCenter" style={{ width: 320 }}>
+        <If when={currentToastMessage()}>
+          <Toast
+            onDismissRequest={dismissToast}
+            style={{
+              borderRadius: 14,
+              borderCurve: 'continuous',
+              backgroundColor: token('surface-elevated'),
+              paddingHorizontal: 16,
+              paddingVertical: 12,
+            }}
+          >
+            <View onPress={dismissToast}>
+              <Text
+                style={{
+                  ...type.subheadlineMedium,
+                  color: token('foreground'),
+                  textAlign: 'center',
+                }}
+              >
+                {currentToastMessage()}
+              </Text>
+            </View>
+          </Toast>
+        </If>
+      </ToastStack>
+    </Overlay>
   );
 }
