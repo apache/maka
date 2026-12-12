@@ -1193,7 +1193,12 @@ impl Owner {
                     .map_err(|e| e.to_string())?;
                 Ok((
                     name.clone(),
-                    self.capture_binding(capability, Arc::new(declaration.contract.clone()), None)?,
+                    self.capture_binding(
+                        capability,
+                        Arc::new(declaration.contract.clone()),
+                        None,
+                        None,
+                    )?,
                 ))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
@@ -1497,15 +1502,18 @@ impl Owner {
         capabilities
             .into_iter()
             .map(|capability| {
-                let contract = self
+                let service = self
                     .runtime
                     .inspect(&capability)
-                    .map_err(|e| e.to_string())?
-                    .contract
-                    .clone();
+                    .map_err(|e| e.to_string())?;
                 let allowed_methods =
-                    Self::import_allowed_methods(consumer_instance, import, &contract)?;
-                self.capture_binding(capability, contract, allowed_methods)
+                    Self::import_allowed_methods(consumer_instance, import, &service.contract)?;
+                self.capture_binding(
+                    capability,
+                    service.contract.clone(),
+                    allowed_methods,
+                    Some(&service.registration_basis),
+                )
             })
             .collect()
     }
@@ -1514,6 +1522,7 @@ impl Owner {
         capability: Capability<Service>,
         contract: Arc<Contract>,
         allowed_methods: Option<Arc<BTreeSet<String>>>,
+        registration: Option<&OnceLock<Arc<str>>>,
     ) -> Result<Binding> {
         let instance = self
             .runtime
@@ -1523,56 +1532,64 @@ impl Owner {
             .owned
             .get(capability.provider().instance())
             .ok_or("provider has no captured imports")?;
-        // Use the actual activation's retained plan and captured imports,
-        // never the desired plan or a newly resolved dependency. Child
-        // digests carry the dependency closure without retaining values.
-        let imports: BTreeMap<_, Vec<_>> = owned
-            .imports
-            .iter()
-            .map(|(name, bindings)| {
-                (
-                    name,
-                    bindings.iter().map(Binding::execution_basis).collect(),
-                )
-            })
-            .collect();
-        // Own exports follow the caller's logical owner across activations;
-        // capability epochs still fence admission to the original activation.
-        let native = if capability.consumer() == capability.provider() {
-            None
+        // A registration fixes the provider, export, contract and static imports.
+        // Own exports omit native identity. Recheck native facts on every capture:
+        // an owner may no longer be able to attest to its captured resources.
+        let (native, registration) = if capability.consumer() == capability.provider() {
+            (None, None)
+        } else if let Some(owner) = owned.lifecycle.native_owner() {
+            match std::panic::catch_unwind(AssertUnwindSafe(|| owner.execution_basis()))
+                .map_err(|_| "native execution basis panicked")?
+            {
+                Some(facts) => (Some(serde_json::json!({"facts": facts})), None),
+                None => (
+                    Some(serde_json::json!({"activation": capability.provider().epoch()})),
+                    registration,
+                ),
+            }
         } else {
-            owned
-                .lifecycle
-                .native_owner()
-                .map(|owner| {
-                    std::panic::catch_unwind(AssertUnwindSafe(|| owner.execution_basis()))
-                        .map(|basis| match basis {
-                            Some(facts) => serde_json::json!({"facts": facts}),
-                            None => {
-                                serde_json::json!({"activation": capability.provider().epoch()})
-                            }
-                        })
-                        .map_err(|_| "native execution basis panicked")
-                })
-                .transpose()?
+            (None, registration)
         };
-        let static_bindings: BTreeMap<_, _> = instance.static_bindings().collect();
-        let mut basis = serde_json::json!({
-            "identity": instance.identity, "parent": instance.parent,
-            "package": instance.package, "disabled": instance.disabled,
-            "configuration": instance.configuration, "entry": instance.entry,
-            "bindings": static_bindings, "exports": instance.exports,
-            "imports": imports, "export": capability.export(), "contract": contract.as_ref(),
-            "native": native,
-        });
-        basis.sort_all_objects();
-        let digest = maka_agent_facts::artifact::content_digest(
-            &serde_json::to_vec(&basis).map_err(|e| e.to_string())?,
-        );
+        let digest = if let Some(digest) = registration.and_then(OnceLock::get) {
+            digest.clone()
+        } else {
+            // Use the actual activation's retained plan and captured imports,
+            // never the desired plan or a newly resolved dependency. Child
+            // digests carry the dependency closure without retaining values.
+            let imports: BTreeMap<_, Vec<_>> = owned
+                .imports
+                .iter()
+                .map(|(name, bindings)| {
+                    (
+                        name,
+                        bindings.iter().map(Binding::execution_basis).collect(),
+                    )
+                })
+                .collect();
+            let static_bindings: BTreeMap<_, _> = instance.static_bindings().collect();
+            let mut basis = serde_json::json!({
+                "identity": instance.identity, "parent": instance.parent,
+                "package": instance.package, "disabled": instance.disabled,
+                "configuration": instance.configuration, "entry": instance.entry,
+                "bindings": static_bindings, "exports": instance.exports,
+                "imports": imports, "export": capability.export(), "contract": contract.as_ref(),
+                "native": native,
+            });
+            basis.sort_all_objects();
+            let digest = maka_agent_facts::artifact::content_digest(
+                &serde_json::to_vec(&basis).map_err(|e| e.to_string())?,
+            );
+            let digest: Arc<str> = digest.into();
+            if let Some(slot) = registration {
+                slot.get_or_init(|| digest).clone()
+            } else {
+                digest
+            }
+        };
         Ok(Binding(
             capability,
             contract,
-            digest.into(),
+            digest,
             Arc::new(instance.package.clone()),
             Arc::new(AtomicBool::new(false)),
             allowed_methods,
