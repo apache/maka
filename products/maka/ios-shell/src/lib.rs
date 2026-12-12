@@ -164,6 +164,7 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
     app.set_clipboard(Some("sentinel".into()));
     let fake = "nsh-extra/share";
     let reply = "role:button[Share or export full reply…]";
+    let image = "Preview full reply as image";
     app.on_dialog(|_| DialogAnswer::Dismiss);
     app.press(reply).unwrap();
     app.wait_for("text:closed 1").unwrap();
@@ -191,6 +192,10 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
     ] {
         app.on_dialog(move |dialog| {
             assert!(dialog.sheet);
+            assert_eq!(
+                dialog.buttons.iter().any(|b| b.text == image),
+                button == reply
+            );
             DialogAnswer::Press(action.into())
         });
         app.press(button).unwrap();
@@ -228,7 +233,10 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
     }
 
     let batch = "role:button[Batch]";
-    app.on_dialog(|_| DialogAnswer::Dismiss);
+    app.on_dialog(move |dialog| {
+        assert!(!dialog.buttons.iter().any(|b| b.text == image));
+        DialogAnswer::Dismiss
+    });
     app.press(batch).unwrap();
     app.wait_for("text:batch 6: 2").unwrap();
     app.on_dialog(|_| DialogAnswer::Press("Share text".into()));
@@ -244,5 +252,16 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
         .unwrap();
     app.press(batch).unwrap();
     app.wait_for("text:batch 9: done").unwrap();
+
+    let before_preview = app.call_fake(fake, "shares", &[]).unwrap();
+    app.on_dialog(move |_| DialogAnswer::Press(image.into()));
+    app.press(reply).unwrap();
+    app.wait_for("text:Preview 1: Hello world label Summary 完毕")
+        .unwrap();
+    app.press("role:button[Single pick]").unwrap();
+    app.wait_for("text:Preview 2: Hello world label Summary 完毕")
+        .unwrap();
+    app.wait_for("text:picked: 1").unwrap();
+    assert_eq!(app.call_fake(fake, "shares", &[]).unwrap(), before_preview);
     assert_eq!(app.screen().clipboard(), Some("sentinel"));
 }

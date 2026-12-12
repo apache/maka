@@ -1,0 +1,174 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { cleanup, Clipboard, Image, reduceMotion, Scroll, signal, Text, token, View } from 'nsh';
+import { iosAttachments } from 'maka/host';
+import { Dialog } from 'nsh/base';
+import { tr } from '../../locale';
+import type { HistoryRow } from '../../state/chat';
+import { showToast } from '../../state/hostPool';
+import { spacing, type } from '../../theme/tokens';
+import { ActionButton } from '../../ui';
+import { SheetHeader } from '../../ui/SheetHeader';
+import { ImageTooLarge, renderReplyImage } from './replyImage';
+
+export function ReplyImagePreview(props: { rows: readonly HistoryRow[]; close(): void }) {
+  const image = signal<{ url: string; png: Blob; aspect: number } | null>(null);
+  const width = signal(0);
+  const phase = signal<'loading' | 'ready' | 'copying' | 'sharing' | 'shareFailed'>('loading');
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+    const current = image();
+    if (current) URL.revokeObjectURL(current.url);
+  });
+
+  const close = () => {
+    if (!alive) return;
+    alive = false;
+    props.close();
+  };
+  const finish = (message: string) => {
+    if (!alive) return;
+    close();
+    showToast(message);
+  };
+  const render = async () => {
+    try {
+      const result = await renderReplyImage(props.rows);
+      if (!alive) return;
+      if (!result) return finish(tr('No text to share.'));
+      const { png, width, height } = result;
+      image.set({ png, url: URL.createObjectURL(png), aspect: height / width });
+    } catch (error) {
+      finish(
+        error instanceof ImageTooLarge
+          ? tr('This reply is too large for one image.')
+          : tr('Could not create the image.'),
+      );
+    }
+  };
+  void render();
+
+  const ready = () => alive && (phase() === 'ready' || phase() === 'shareFailed');
+  const share = async () => {
+    const current = image();
+    if (!current || !ready()) return;
+    phase.set('sharing');
+    try {
+      await iosAttachments.share(current.url, 'reply.png');
+      if (alive) phase.set('ready');
+    } catch {
+      if (alive) phase.set('shareFailed');
+    }
+  };
+
+  const copy = async () => {
+    const current = image();
+    if (!current || !ready()) return;
+    phase.set('copying');
+    try {
+      const bytes = await current.png.arrayBuffer();
+      if (!alive) return;
+      await Clipboard.writeImage('data:image/png;base64,' + Buffer.from(bytes).toString('base64'));
+      finish(tr('Copied'));
+    } catch {
+      finish(tr('Could not copy to the clipboard.'));
+    }
+  };
+
+  return (
+    <Dialog
+      presentation="fullScreen"
+      animation={reduceMotion() ? 'none' : 'fade'}
+      accessibilityLabel={tr('Image preview')}
+      onOpenChange={({ open }) => {
+        if (!open) close();
+      }}
+      style={{ flex: 1, backgroundColor: token('grouped-bg') }}
+    >
+      <View
+        style={{
+          flex: 1,
+          paddingTop: 'env(safe-area-inset-top)',
+          paddingBottom: 'calc(env(safe-area-inset-bottom) + 8px)',
+          paddingLeft: 'env(safe-area-inset-left)',
+          paddingRight: 'env(safe-area-inset-right)',
+          gap: 8,
+        }}
+      >
+        <SheetHeader title={tr('Image preview')} action={tr('Cancel')} onPress={close} />
+        <View
+          style={{ flex: 1, justifyContent: 'center' }}
+          onLayout={({ bounds }) => width.set(bounds.size.width)}
+        >
+          <If
+            when={width() > 0 ? image() : null}
+            else={
+              <Text
+                role="progressbar"
+                style={{ ...type.body, textAlign: 'center', color: token('foreground') }}
+              >
+                {tr('Loading…')}
+              </Text>
+            }
+          >
+            {(preview) => (
+              <Scroll style={{ flex: 1 }} minimumZoomScale={1} maximumZoomScale={4} centerContent>
+                <Image
+                  src={preview().url}
+                  accessibilityLabel={tr('Image preview')}
+                  style={{
+                    width: width(),
+                    height: width() * preview().aspect,
+                    objectFit: 'contain',
+                  }}
+                  onLoad={() => {
+                    if (phase() === 'loading') phase.set('ready');
+                  }}
+                  onError={() => finish(tr('Could not load image'))}
+                />
+              </Scroll>
+            )}
+          </If>
+        </View>
+        <If when={phase() === 'shareFailed'}>
+          <Text style={{ ...type.footnote, textAlign: 'center', color: token('destructive') }}>
+            {tr('Could not share the reply.')}
+          </Text>
+        </If>
+        <View style={{ paddingHorizontal: spacing.pageX, gap: 8 }}>
+          <ActionButton
+            title={tr('Share or save')}
+            icon="share"
+            disabled={!ready()}
+            onPress={() => void share()}
+          />
+          <ActionButton
+            variant="secondary"
+            title={tr('Copy image')}
+            icon="copy"
+            disabled={!ready()}
+            onPress={() => void copy()}
+          />
+        </View>
+      </View>
+    </Dialog>
+  );
+}

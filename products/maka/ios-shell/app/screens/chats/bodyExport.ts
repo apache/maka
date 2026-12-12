@@ -34,54 +34,57 @@ function code(text: string, block: boolean) {
   return fence + padding + text + padding + fence;
 }
 
+export function projectInlines(nodes: TextViewInline[], format: BodyFormat): string {
+  const md = format === 'md';
+  return nodes
+    .map((node): string => {
+      switch (node.type) {
+        case 'text':
+          return literalText(node.text, format);
+        case 'code':
+          return md ? code(node.code, false) : node.code;
+        case 'keyboard':
+          return md ? code(node.text, false) : node.text;
+        case 'break':
+          return md ? '  \n' : '\n';
+        case 'math':
+          return md ? '$' + node.tex + '$' : node.tex;
+        case 'image':
+        case 'custom':
+        case 'footnoteReference':
+          return '';
+        default: {
+          const content = projectInlines(node.content, format);
+          if (!md || !content) return content;
+          const mark =
+            node.type === 'strong'
+              ? '**'
+              : node.type === 'emphasis'
+                ? '*'
+                : node.type === 'strikethrough'
+                  ? '~~'
+                  : '';
+          return mark + content + mark;
+        }
+      }
+    })
+    .join('');
+}
+
 // Rebuild both formats from visible nodes only. Raw Markdown can carry private link
 // targets, attachment URLs, comments, disclosure bodies and reference definitions.
 export function projectBody(blocks: TextViewBlock[], format: BodyFormat): string {
   const md = format === 'md';
-  const inlines = (nodes: TextViewInline[]): string =>
-    nodes
-      .map((node): string => {
-        switch (node.type) {
-          case 'text':
-            return literalText(node.text, format);
-          case 'code':
-            return md ? code(node.code, false) : node.code;
-          case 'keyboard':
-            return md ? code(node.text, false) : node.text;
-          case 'break':
-            return md ? '  \n' : '\n';
-          case 'math':
-            return md ? '$' + node.tex + '$' : node.tex;
-          case 'image':
-          case 'custom':
-          case 'footnoteReference':
-            return '';
-          default: {
-            const content = inlines(node.content);
-            if (!md || !content) return content;
-            const mark =
-              node.type === 'strong'
-                ? '**'
-                : node.type === 'emphasis'
-                  ? '*'
-                  : node.type === 'strikethrough'
-                    ? '~~'
-                    : '';
-            return mark + content + mark;
-          }
-        }
-      })
-      .join('');
   const blockText = (block: TextViewBlock): string => {
     switch (block.type) {
       case 'paragraph':
-        return inlines(block.content);
+        return projectInlines(block.content, format);
       case 'heading': {
-        const title = inlines(block.content);
+        const title = projectInlines(block.content, format);
         return md && title ? '#'.repeat(block.level) + ' ' + title : title;
       }
       case 'details':
-        return inlines(block.summary);
+        return projectInlines(block.summary, format);
       case 'codeBlock':
         return md ? code(block.code, true) : block.code;
       case 'math':
@@ -108,7 +111,7 @@ export function projectBody(blocks: TextViewBlock[], format: BodyFormat): string
       case 'table': {
         const rows = [block.head, ...(block.rows ?? [])]
           .filter((row) => row.length)
-          .map((row) => row.map((cell) => inlines(cell.content)));
+          .map((row) => row.map((cell) => projectInlines(cell.content, format)));
         if (!rows.some((row) => row.some(Boolean))) return '';
         if (!md) return rows.map((row) => row.join('\t')).join('\n');
         rows.splice(
