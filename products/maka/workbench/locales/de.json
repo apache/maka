@@ -4536,5 +4536,7 @@
   "Local decoder": "Lokaler Decoder",
   "Ask": "Fragen",
   "Ask about selection": "Zur Auswahl fragen",
-  "Ask about this file": "Zu dieser Datei fragen"
+  "Ask about this file": "Zu dieser Datei fragen",
+  "Attachment": "Anhang",
+  "Could not open link in browser.": "Link konnte nicht im Browser geöffnet werden."
 }

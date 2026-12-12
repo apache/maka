@@ -4536,5 +4536,7 @@
   "Local decoder": "本機解碼",
   "Ask": "追問",
   "Ask about selection": "就選取內容提問",
-  "Ask about this file": "就這個檔案提問"
+  "Ask about this file": "就這個檔案提問",
+  "Attachment": "附件",
+  "Could not open link in browser.": "無法在瀏覽器中開啟連結。"
 }
