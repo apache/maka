@@ -49,6 +49,7 @@ import {
   restartMinuteChoices,
   splitRestartTime,
 } from './appUpdater';
+import { whatsNew } from './whatsNewState';
 import { UiScaleSettings } from './UiScaleSettings';
 import { PredictionSettings } from './PredictionSettings';
 import { uiScale } from './uiScale';
@@ -893,6 +894,18 @@ function UpdatesSection() {
                   }
                 />
               </If>
+            </If>
+            <If when={appUpdater.whatsNew() !== null}>
+              <SettingsAnchor id="whats-new">
+                <SettingsRow
+                  label={tr("What's New")}
+                  description={tr('See what changed in {version}.', {
+                    version: appUpdater.snapshot()?.currentVersion ?? '',
+                  })}
+                  opens
+                  onPress={whatsNew.openManual}
+                />
+              </SettingsAnchor>
             </If>
           </If>
         </SettingsSection>

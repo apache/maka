@@ -4538,5 +4538,15 @@
   "Ask about selection": "Ask about selection",
   "Ask about this file": "Ask about this file",
   "Attachment": "Attachment",
-  "Could not open link in browser.": "Could not open link in browser."
+  "Could not open link in browser.": "Could not open link in browser.",
+  "Got it": "Got it",
+  "What's New": "What's New",
+  "What's New in {version}": "What's New in {version}",
+  "Updated to {version}": "Updated to {version}",
+  "Updated from {version}": "Updated from {version}",
+  "See what changed in this release.": "See what changed in this release.",
+  "See what changed in {version}.": "See what changed in {version}.",
+  "Loading release notes…": "Loading release notes…",
+  "Full release notes": "Full release notes",
+  "Updated to {version}. Open the full release notes on GitHub to view every change.": "Updated to {version}. Open the full release notes on GitHub to view every change."
 }

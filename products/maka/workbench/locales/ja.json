@@ -4538,5 +4538,15 @@
   "Ask about selection": "選択範囲について質問",
   "Ask about this file": "このファイルについて質問",
   "Attachment": "添付ファイル",
-  "Could not open link in browser.": "ブラウザでリンクを開けませんでした。"
+  "Could not open link in browser.": "ブラウザでリンクを開けませんでした。",
+  "Got it": "了解",
+  "What's New": "新機能と更新内容",
+  "What's New in {version}": "{version} の更新内容",
+  "Updated to {version}": "{version} に更新しました",
+  "Updated from {version}": "{version} からアップデート",
+  "See what changed in this release.": "このリリースの主な変更点を確認できます。",
+  "See what changed in {version}.": "{version} の変更点を確認します。",
+  "Loading release notes…": "リリースノートを読み込み中…",
+  "Full release notes": "すべてのリリースノート",
+  "Updated to {version}. Open the full release notes on GitHub to view every change.": "{version} に更新しました。すべての変更点は GitHub のリリースノートで確認できます。"
 }

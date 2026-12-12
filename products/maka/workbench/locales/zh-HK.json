@@ -581,5 +581,6 @@
   "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "無法解析此試算表，檔案可能已損毀或不完整。",
   "launcher.keywords.calculator": "計數機,計算",
   "Ask about selection": "就所選內容提問",
-  "Ask about this file": "就呢個檔案提問"
+  "Ask about this file": "就呢個檔案提問",
+  "Updated from {version}": "由 {version} 升級而來"
 }

@@ -4538,5 +4538,15 @@
   "Ask about selection": "Preguntar sobre la selección",
   "Ask about this file": "Preguntar sobre este archivo",
   "Attachment": "Adjunto",
-  "Could not open link in browser.": "No se pudo abrir el enlace en el navegador."
+  "Could not open link in browser.": "No se pudo abrir el enlace en el navegador.",
+  "Got it": "Entendido",
+  "What's New": "Novedades",
+  "What's New in {version}": "Novedades de {version}",
+  "Updated to {version}": "Actualizado a {version}",
+  "Updated from {version}": "Actualizado desde {version}",
+  "See what changed in this release.": "Consulta los cambios de esta versión.",
+  "See what changed in {version}.": "Consulta los cambios de {version}.",
+  "Loading release notes…": "Cargando notas de la versión…",
+  "Full release notes": "Notas completas de la versión",
+  "Updated to {version}. Open the full release notes on GitHub to view every change.": "Actualizado a {version}. Abre las notas completas en GitHub para ver todos los cambios."
 }

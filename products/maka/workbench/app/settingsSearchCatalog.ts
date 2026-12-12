@@ -30,6 +30,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['instructions', 'Instructions', '指令'],
     ['compaction-prompt', 'Compaction prompt', '压缩提示词'],
     ['updates', 'Updates', '软件更新'],
+    ['whats-new', "What's New", '更新日志 更新内容 新功能 版本说明 changelog release notes'],
     ['composer', 'Composer', '输入栏'],
     ['usage-limits', 'Usage limits', '使用额度'],
     ['role-picker', 'Role selector', '角色选择器 agent role'],

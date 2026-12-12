@@ -373,6 +373,8 @@ export async function generateNightlyMetadata({
     };
   }
 
+  const tag = channel === 'release' ? releaseTag || 'v' + version + '-incubating' : 'nightly';
+  const trimmedHighlights = extraNotes && extraNotes.trim() ? extraNotes.trim() : '';
   const manifest = {
     id: 'org.apache.maka.desktop',
     version,
@@ -384,6 +386,8 @@ export async function generateNightlyMetadata({
           ' (' +
           commit.slice(0, 12) +
           '). Not an official Apache Software Foundation release.',
+    releaseUrl: 'https://github.com/' + repo + '/releases/tag/' + tag,
+    ...(trimmedHighlights ? { highlights: trimmedHighlights } : {}),
     platforms,
   };
   const manifestBytes = Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf8');

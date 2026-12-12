@@ -18,7 +18,8 @@
  */
 
 use super::{
-    ActiveCountdown, Controller, IdleProbeFn, RuntimeHooks, Status, can_background_recheck,
+    ActiveCountdown, Controller, IdleProbeFn, ReleaseNotesFetchFn, RuntimeHooks, Status,
+    can_background_recheck,
     prefs::{
         DEFAULT_SCHEDULED_RESTART_TIME, PREFERENCES_FILE, PreferencesStore, UpdaterPreferences,
         UpdaterPreferencesPatch, parse_hh_mm,
@@ -74,6 +75,8 @@ fn sample_available(version: &str) -> AvailableUpdate {
     AvailableUpdate {
         version: version.to_owned(),
         notes: None,
+        highlights: None,
+        release_url: None,
         url: format!("https://example.invalid/maka-{version}.tar.gz"),
         sha256: None,
         size: Some(1024),
@@ -155,6 +158,7 @@ impl TestHarness {
         let hooks = RuntimeHooks {
             clock: Arc::clone(&clock) as Arc<dyn WallClock>,
             is_host_idle,
+            fetch_release_notes: Arc::new(|_info, _version| Box::pin(async { Ok(None) })),
             countdown_duration: COUNTDOWN_DURATION,
         };
         let controller = Controller::build(
@@ -1068,4 +1072,279 @@ async fn installing_rejects_skip_and_persist_failure_preserves_countdown() {
     });
     assert!(h.controller.cancel_scheduled_restart().await.is_err());
     assert_eq!(h.controller.snapshot().status, Status::Installing);
+}
+
+fn build_controller_in(
+    root: &std::path::Path,
+    data_dir: &std::path::Path,
+    version: &str,
+    channel: Channel,
+) -> Arc<Controller> {
+    build_controller_with_notes_fetch(
+        root,
+        data_dir,
+        version,
+        channel,
+        Arc::new(|_info, _version| Box::pin(async { Ok(None) })),
+    )
+}
+
+fn build_controller_with_notes_fetch(
+    root: &std::path::Path,
+    data_dir: &std::path::Path,
+    version: &str,
+    channel: Channel,
+    fetch_release_notes: ReleaseNotesFetchFn,
+) -> Arc<Controller> {
+    let clock = FakeClock::new(LocalWallTime::from_ymd_hms(2026, 4, 15, 10, 0, 0));
+    let is_host_idle: IdleProbeFn = Arc::new(|_endpoint, _epoch| Box::pin(async { Ok(true) }));
+    let (_host_tx, host_rx) = watch::channel((root.join("host.sock"), Uuid::new_v4()));
+    let (updating_tx, _updating_rx) = watch::channel(false);
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    let hooks = RuntimeHooks {
+        clock,
+        is_host_idle,
+        fetch_release_notes,
+        countdown_duration: COUNTDOWN_DURATION,
+    };
+    Controller::build(
+        BuildInfo {
+            channel,
+            version: version.to_owned(),
+            repo: "apache/maka".into(),
+            public_key: None,
+        },
+        true,
+        root.to_path_buf(),
+        data_dir.to_path_buf(),
+        host_rx,
+        updating_tx,
+        exit_tx,
+        Arc::new(Mutex::new(None)),
+        tokio::runtime::Handle::current(),
+        hooks,
+    )
+}
+
+#[tokio::test]
+async fn whats_new_lifecycle_covers_first_install_upgrade_silent_nightly_and_dev_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("client");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // Fresh install stays silent and seeds last_seen_version on disk.
+    let v1 = build_controller_in(dir.path(), &data_dir, "0.3.0", Channel::Release);
+    let wn1 = v1.snapshot().whats_new.expect("release snapshot");
+    assert!(!wn1.should_present);
+    assert_eq!(wn1.previous_version, None);
+    assert_eq!(wn1.current_version, "0.3.0");
+    assert_eq!(
+        wn1.release_url,
+        "https://github.com/apache/maka/releases/tag/v0.3.0-incubating"
+    );
+    v1.seed_first_run_version().await.unwrap();
+
+    // Upgrade without user-facing highlights stays silent and advances last_seen_version quietly.
+    let v1_patch = build_controller_in(dir.path(), &data_dir, "0.3.1", Channel::Release);
+    assert!(!v1_patch.snapshot().whats_new.unwrap().should_present);
+    v1_patch.seed_first_run_version().await.unwrap();
+    assert_eq!(
+        PreferencesStore::load(&data_dir).last_seen_version(),
+        Some("0.3.1")
+    );
+
+    // Cache user-facing highlights for upcoming 0.4.0 before upgrade restart.
+    v1_patch
+        .cache_release_notes(
+            "0.4.0",
+            "## Highlights\n- Faster startup\n- Improved workspace preview",
+            Some("https://github.com/apache/maka/releases/tag/v0.4.0-incubating"),
+        )
+        .await
+        .unwrap();
+
+    // Upgrade to 0.4.0 presents once with pre-cached highlights available offline at 0ms.
+    let v2 = build_controller_in(dir.path(), &data_dir, "0.4.0", Channel::Release);
+    let wn2 = v2.snapshot().whats_new.expect("upgraded release snapshot");
+    assert!(wn2.should_present);
+    assert_eq!(wn2.previous_version.as_deref(), Some("0.3.1"));
+    assert_eq!(
+        wn2.notes.as_deref(),
+        Some("## Highlights\n- Faster startup\n- Improved workspace preview")
+    );
+
+    // Dismissing persists last_seen_version = 0.4.0 so subsequent restarts stay silent.
+    let dismissed = v2.dismiss_whats_new().await.unwrap();
+    assert!(!dismissed.whats_new.unwrap().should_present);
+    let v2_again = build_controller_in(dir.path(), &data_dir, "0.4.0", Channel::Release);
+    assert!(!v2_again.snapshot().whats_new.unwrap().should_present);
+
+    // Downgrade to 0.3.5 stays silent and preserves the 0.4.0 high-water mark even if dismissed.
+    let downgrade = build_controller_in(dir.path(), &data_dir, "0.3.5", Channel::Release);
+    assert!(!downgrade.snapshot().whats_new.unwrap().should_present);
+    downgrade.dismiss_whats_new().await.unwrap();
+    assert_eq!(
+        PreferencesStore::load(&data_dir).last_seen_version(),
+        Some("0.4.0")
+    );
+
+    // Channel::Dev is completely isolated: whats_new is None and never mutates Nightly high-water mark.
+    let nightly_dir = tempfile::tempdir().unwrap();
+    let nightly_data = nightly_dir.path().join("client");
+    std::fs::create_dir_all(&nightly_data).unwrap();
+    let n1 = build_controller_in(
+        nightly_dir.path(),
+        &nightly_data,
+        "0.3.0-nightly.20261210.80",
+        Channel::Nightly,
+    );
+    n1.seed_first_run_version().await.unwrap();
+
+    // Local Dev build carries bare 0.3.0 (> 0.3.0-nightly.* in SemVer) and must not pollute state.
+    let dev = build_controller_in(nightly_dir.path(), &nightly_data, "0.3.0", Channel::Dev);
+    assert!(dev.snapshot().whats_new.is_none());
+    dev.seed_first_run_version().await.unwrap();
+    dev.dismiss_whats_new().await.unwrap();
+    assert_eq!(
+        PreferencesStore::load(&nightly_data).last_seen_version(),
+        Some("0.3.0-nightly.20261210.80")
+    );
+
+    // Routine Nightly upgrade with no highlights stays silent; upgrade with highlights presents.
+    let n2_quiet = build_controller_in(
+        nightly_dir.path(),
+        &nightly_data,
+        "0.3.0-nightly.20261211.81",
+        Channel::Nightly,
+    );
+    assert!(!n2_quiet.snapshot().whats_new.unwrap().should_present);
+    n1.cache_release_notes(
+        "0.3.0-nightly.20261212.82",
+        "- Notable nightly change",
+        Some("https://github.com/apache/maka/releases/tag/nightly"),
+    )
+    .await
+    .unwrap();
+    let n3 = build_controller_in(
+        nightly_dir.path(),
+        &nightly_data,
+        "0.3.0-nightly.20261212.82",
+        Channel::Nightly,
+    );
+    assert!(n3.snapshot().whats_new.unwrap().should_present);
+}
+
+#[tokio::test]
+async fn load_release_notes_deduplicates_concurrent_fetches_and_respects_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("client");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    let release_gate = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release_gate_ref = Arc::clone(&release_gate);
+    let started_ref = Arc::clone(&started);
+
+    let controller = build_controller_with_notes_fetch(
+        dir.path(),
+        &data_dir,
+        "0.4.0",
+        Channel::Release,
+        Arc::new(move |_info, version| {
+            let calls = Arc::clone(&calls_ref);
+            let gate = Arc::clone(&release_gate_ref);
+            let started = Arc::clone(&started_ref);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                started.notify_one();
+                gate.notified().await;
+                Ok(Some(maka_updater::FetchedReleaseNotes {
+                    version,
+                    notes: "- Single-flight notes".into(),
+                    url: Some(
+                        "https://github.com/apache/maka/releases/tag/v0.4.0-incubating".into(),
+                    ),
+                }))
+            })
+        }),
+    );
+
+    let c1 = Arc::clone(&controller);
+    let c2 = Arc::clone(&controller);
+    let t1 = tokio::spawn(async move { c1.load_release_notes().await });
+    started.notified().await;
+    let t2 = tokio::spawn(async move { c2.load_release_notes().await });
+    tokio::task::yield_now().await;
+    release_gate.notify_waiters();
+
+    let s1 = t1.await.unwrap().unwrap();
+    let s2 = t2.await.unwrap().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        s1.whats_new.as_ref().and_then(|wn| wn.notes.as_deref()),
+        Some("- Single-flight notes")
+    );
+    assert_eq!(s1.whats_new, s2.whats_new);
+
+    // Shutdown cancels an in-flight notes fetch without stalling or overwriting notes.
+    let dir2 = tempfile::tempdir().unwrap();
+    let data_dir2 = dir2.path().join("client");
+    std::fs::create_dir_all(&data_dir2).unwrap();
+    let started2 = Arc::new(tokio::sync::Notify::new());
+    let started2_ref = Arc::clone(&started2);
+    let controller2 = build_controller_with_notes_fetch(
+        dir2.path(),
+        &data_dir2,
+        "0.5.0",
+        Channel::Release,
+        Arc::new(move |_info, _version| {
+            let started = Arc::clone(&started2_ref);
+            Box::pin(async move {
+                started.notify_one();
+                std::future::pending::<Result<Option<maka_updater::FetchedReleaseNotes>, String>>()
+                    .await
+            })
+        }),
+    );
+
+    let c3 = Arc::clone(&controller2);
+    let task = tokio::spawn(async move { c3.load_release_notes().await });
+    started2.notified().await;
+    controller2.shutdown.send_replace(true);
+    let cancelled = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("load_release_notes should exit promptly on shutdown")
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled.whats_new.and_then(|wn| wn.notes), None);
+}
+
+#[tokio::test]
+async fn cached_release_notes_stores_single_entry_and_rejects_unsafe_urls() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("client");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let controller = build_controller_in(dir.path(), &data_dir, "0.5.0", Channel::Release);
+
+    controller
+        .cache_release_notes(
+            "0.4.0",
+            "Old notes",
+            Some("https://github.com/apache/maka/releases/tag/v0.4.0-incubating"),
+        )
+        .await
+        .unwrap();
+    controller
+        .cache_release_notes("0.6.0", "New notes", Some("javascript:alert(1)"))
+        .await
+        .unwrap();
+
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(data_dir.join(PREFERENCES_FILE)).unwrap()).unwrap();
+    let entry = raw["cachedReleaseNotes"].as_object().unwrap();
+    assert_eq!(entry["version"], "0.6.0");
+    assert_eq!(entry["notes"], "New notes");
+    assert!(entry.get("url").is_none());
 }
