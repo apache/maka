@@ -187,7 +187,7 @@ impl<'a> Source<'a> {
         settings_path: &'a Path,
         stop: &CancellationToken,
     ) -> Result<Self, HostError> {
-        let mut client = Client::connect(socket, Some(epoch)).await?;
+        let mut client = Client::connect_internal(socket, epoch).await?;
         let instance = client
             .catalogue()
             .select(ENDPOINT)?

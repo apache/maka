@@ -331,6 +331,13 @@ impl Owner {
                     .ok_or("agent_checkpoint_execution_required")?
                     .clone();
                 let grant = execution.grant();
+                if input
+                    .tools
+                    .iter()
+                    .any(|name| !owner.tools.contains(name) && !owner.tool_providers.contains(name))
+                {
+                    owner.tool_providers.wait_initial_ready().await;
+                }
                 if input.tools.iter().any(|name| {
                     (!owner.tools.contains(name) && !owner.tool_providers.contains(name))
                         || grant

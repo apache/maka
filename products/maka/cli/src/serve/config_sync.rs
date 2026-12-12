@@ -294,7 +294,7 @@ async fn adopt(
             || !config.model_aliases.is_empty()
             || !config.presets.is_empty()
         {
-            let client = client.insert(Client::connect(socket, Some(host.epoch())).await?);
+            let client = client.insert(Client::connect_internal(socket, host.epoch()).await?);
             adopt_catalog(&store, client, provider_catalog, config, &mut undo).await?;
         }
         let policy_revision = if policy_changed {

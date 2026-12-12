@@ -43,6 +43,8 @@ const SOURCES: &[&str] = &[
     "products/maka/workbench/app/CapabilityRequest.tsx",
     "products/maka/workbench/tests/fixtures/current-file-reveal.tsx",
     "products/maka/workbench/tests/fixtures/csv-table-viewer.tsx",
+    "products/maka/workbench/tests/fixtures/spreadsheet-viewer.tsx",
+    "products/maka/workbench/tests/fixtures/pdf-viewer.tsx",
     "products/maka/workbench/tests/fixtures/composer-completion.tsx",
     "products/maka/workbench/tests/fixtures/computer-stage.tsx",
     "products/maka/workbench/tests/fixtures/general-dictation-settings.tsx",

@@ -33,7 +33,7 @@ import {
   type MirrorReply,
   type MirrorSessions,
 } from '../../../../plugins/shared/makaServer';
-import { updateMountedCatalogStatus } from './catalogStatus';
+import { mergeMountedCatalogHead, updateMountedCatalogStatus } from './catalogStatus';
 import type { Output } from './host';
 import { readMirror, rootClient, type RootSubscription } from './rootClient';
 import {
@@ -59,6 +59,7 @@ export type RootBotState = {
 type Window = {
   page: { revision: string; after: string | null };
   sessions: Map<string, CatalogSession>;
+  headCount: number;
 };
 type RootRead = {
   root: RootInfo;
@@ -234,7 +235,11 @@ export function createRootCatalog(
         if (!owns(read)) return;
       }
       if (result.reply.kind !== 'ready') {
-        read.window = { page: { revision: 'mirror', after: null }, sessions: new Map() };
+        read.window = {
+          page: { revision: 'mirror', after: null },
+          sessions: new Map(),
+          headCount: 0,
+        };
         publish();
         return;
       }
@@ -246,6 +251,7 @@ export function createRootCatalog(
       read.window = {
         page: { revision: 'mirror', after: value.nextCursor != null ? 'mirror' : null },
         sessions: new Map(sessions.map((session) => [session.id, session])),
+        headCount: sessions.length,
       };
       read.catalogError = undefined;
     } catch (reason) {
@@ -279,6 +285,7 @@ export function createRootCatalog(
             }
             reconnects = 0;
             if (read.window?.page.revision === page.revision) continue;
+            if (read.window) read.superseded = read.window;
             // Assemble the currently visible page range on this single revision before replacing
             // the mounted window, re-checking the live window count after every await so an
             // in-flight extension on the previous revision cannot cause a shrink on swap.
@@ -290,9 +297,19 @@ export function createRootCatalog(
             let conflicted = false;
             while (rows.size < targetCount() && tail.after) {
               // A racing Host commit can reject the continuation without invalidating the
-              // status already received for mounted rows.
-              if (read.window && updateMountedCatalogStatus(read.window.sessions, tail.sessions))
-                publish();
+              // head page (new sessions, renames, ordering) or status already received.
+              if (read.window) {
+                const updated =
+                  tail === page
+                    ? mergeMountedCatalogHead(
+                        read.window.sessions,
+                        tail.sessions,
+                        read.window.headCount,
+                      )
+                    : updateMountedCatalogStatus(read.window.sessions, tail.sessions);
+                if (tail === page) read.window.headCount = tail.sessions.length;
+                if (updated) publish();
+              }
               const cursor = tail.after;
               try {
                 const next = await rootClient(read.root.rootId).query(
@@ -325,7 +342,7 @@ export function createRootCatalog(
               }
             }
             if (conflicted) continue;
-            read.window = { page: tail, sessions: rows };
+            read.window = { page: tail, sessions: rows, headCount: page.sessions.length };
             read.catalogError = undefined;
             read.cursors = seenCursors;
             read.superseded = undefined;
@@ -561,7 +578,11 @@ export function createRootCatalog(
         if (!current()) return;
         if (reply.kind !== 'ready') {
           read.mirrorCursor = null;
-          read.window = { page: { revision: 'mirror', after: null }, sessions: previous.sessions };
+          read.window = {
+            page: { revision: 'mirror', after: null },
+            sessions: previous.sessions,
+            headCount: previous.headCount,
+          };
           return;
         }
         const value = reply.value as MirrorSessions;
@@ -572,6 +593,7 @@ export function createRootCatalog(
         read.window = {
           page: { revision: 'mirror', after: value.nextCursor != null ? 'mirror' : null },
           sessions,
+          headCount: restarted ? sessions.size : previous.headCount,
         };
       } catch (reason) {
         if (current()) read.catalogError = reason;
@@ -588,7 +610,7 @@ export function createRootCatalog(
         'list',
         listInput(read.filter, { kind: 'after', revision, cursor }),
       );
-      if (!current()) return;
+      if (!current() || read.superseded === previous) return;
       if (next.revision !== revision) {
         read.superseded = previous;
         return;
@@ -600,8 +622,10 @@ export function createRootCatalog(
       )
         throw new UiError('Conversation paging did not advance. Refresh to continue.');
       read.cursors.add(cursor);
-      for (const session of next.sessions) previous.sessions.set(session.id, session);
-      read.window = { page: next, sessions: previous.sessions };
+      for (const session of next.sessions) {
+        if (!previous.sessions.has(session.id)) previous.sessions.set(session.id, session);
+      }
+      read.window = { page: next, sessions: previous.sessions, headCount: previous.headCount };
     } catch (reason) {
       if (!current()) return;
       if (errorMessage(reason).endsWith('agent_catalog_changed')) read.superseded = previous;

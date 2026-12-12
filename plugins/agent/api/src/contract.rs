@@ -2735,6 +2735,10 @@ pub fn contract() -> Contract {
                     method::<FileRangeRead, FileRangeResult>(MethodMode::Query),
                 ),
                 (
+                    "previewSpreadsheet".into(),
+                    method::<SpreadsheetPreviewRead, SpreadsheetPreviewResult>(MethodMode::Query),
+                ),
+                (
                     "context".into(),
                     method::<ContextRead, ContextReport>(MethodMode::Query),
                 ),

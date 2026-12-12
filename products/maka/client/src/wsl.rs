@@ -205,6 +205,7 @@ impl WslSlot {
             state,
             rtt_ms: None,
             last_error: self.last_error.clone(),
+            server_connect_failure: None,
             connected,
             connecting,
             mirrored: false,

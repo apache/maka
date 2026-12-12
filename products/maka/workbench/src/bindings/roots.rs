@@ -51,6 +51,7 @@ pub struct RootInfo {
     pub state: RootConnectionState,
     pub rtt_ms: Option<u32>,
     pub last_error: Option<String>,
+    pub server_connect_failure: Option<String>,
     pub connected: bool,
     pub connecting: bool,
     pub mirrored: bool,
@@ -80,6 +81,9 @@ impl RootInfo {
             },
             rtt_ms: info.rtt_ms,
             last_error: info.last_error,
+            server_connect_failure: info
+                .server_connect_failure
+                .map(|failure| failure.code().into()),
             connected: info.connected,
             connecting: info.connecting,
             mirrored: info.mirrored,
