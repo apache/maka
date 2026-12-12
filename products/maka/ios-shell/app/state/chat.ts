@@ -27,6 +27,8 @@ import {
   MutationRejected,
   onRecoveredSend,
   watchHost,
+  onWatchResume,
+  type HostWatch,
   type AgentBackendPreference,
   type AgentDeliveryPage,
   type AgentGitWorkspaceDiff,
@@ -1206,12 +1208,13 @@ export function createConversationController(
     pageEpoch++;
     if (untracked(loadingEarlier)) earlierState.set(null);
   });
-  let stopSubscription: (() => void) | undefined;
+  let subscription: HostWatch | undefined;
+  onWatchResume(() => subscription?.resume(), active);
   let activeGeneration = -1;
 
   const stopWatch = () => {
-    stopSubscription?.();
-    stopSubscription = undefined;
+    subscription?.stop();
+    subscription = undefined;
   };
 
   const loadInteractions = async () => {
@@ -1566,13 +1569,19 @@ export function createConversationController(
     stopWatch();
     const fence = historyFence();
     const subId = 'watch:' + rootId + ':' + sessionId + ':' + String(++watchSeq);
-    stopSubscription = watchHost<AgentDeliveryPage>(
+    const input = { sessionId, after: fence?.generation === gen ? (fence.through ?? 0) : 0 };
+    subscription = watchHost<AgentDeliveryPage>(
       rootId,
       gen,
       subId,
       'watch',
-      { sessionId, after: fence?.generation === gen ? (fence.through ?? 0) : 0 },
-      (page) => applyWatchItem(page, gen),
+      input,
+      (page) => {
+        applyWatchItem(page, gen);
+        // through can be ahead of the last delivered page during catch-up.
+        if (page.kind === 'events') input.after = page.nextAfter;
+        if (page.kind === 'room') input.after = page.through;
+      },
       (cause) => console.warn('Could not watch conversation', cause),
     );
   };

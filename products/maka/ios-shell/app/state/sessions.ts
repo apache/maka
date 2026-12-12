@@ -24,6 +24,8 @@ import {
   hostQuery,
   MutationRejected,
   watchHost,
+  onWatchResume,
+  type HostWatch,
   type AgentBackendPreference,
   type AgentProject,
   type AgentSession,
@@ -123,9 +125,9 @@ const showArchived = signal(false);
 
 interface SessionSubscription {
   connectionGeneration: number;
-  stopCatalog?: () => void;
+  catalog?: HostWatch;
   catalogWatchError: Signal<string | null>;
-  stopBot: () => void;
+  bot: HostWatch;
   headRequest?: { watchRevision?: string };
   botRequest?: object;
 }
@@ -318,8 +320,12 @@ async function extendSessionWindow(rootId: string, hostName: string, snapshot: S
   }
 }
 
-export function watchSideQuestions(item: ScopedSession, enabled: () => boolean) {
-  return watchRelatedSessions(item.rootId, item.session.id, enabled, 'side_questions');
+export function watchSideQuestions(
+  item: ScopedSession,
+  enabled: () => boolean,
+  active: () => boolean,
+) {
+  return watchRelatedSessions(item.rootId, item.session.id, enabled, 'side_questions', active);
 }
 
 export function watchRelatedSessions(
@@ -327,6 +333,7 @@ export function watchRelatedSessions(
   sessionId: string,
   enabled: () => boolean,
   kind: 'children' | 'side_questions',
+  active = enabled,
 ) {
   const sessions = signal<AgentSession[] | null>(null);
   const error = signal<string | null>(null);
@@ -343,7 +350,7 @@ export function watchRelatedSessions(
       console.warn('Could not load related conversations', kind, cause);
       error.set(kind === 'children' ? errorMessage(cause) : tr('Could not load side questions'));
     };
-    const stop = watchHost<AgentSessionPage>(
+    const watch = watchHost<AgentSessionPage>(
       rootId,
       generation,
       kind + ':' + rootId + ':' + ++subSeq,
@@ -380,12 +387,14 @@ export function watchRelatedSessions(
       },
       (cause) => {
         epoch++;
+        revision = undefined;
         report(cause);
       },
     );
+    onWatchResume(watch.resume, active);
     cleanup(() => {
       epoch++;
-      stop();
+      watch.stop();
     });
   });
   return { sessions, error };
@@ -502,7 +511,7 @@ export function retryHostSessions(rootId: string) {
   const window = sessionsByHost()[rootId];
   if (window?.kind === 'failed' || window?.kind === 'interrupted')
     void refreshHostSessions(rootId, host.hostName, 'retry');
-  else if (sub.catalogWatchError() !== null) watchSessionCatalog(rootId, host.hostName, sub);
+  else sub.catalog?.retry();
 }
 
 function holdsCatalog(rootId: string) {
@@ -536,8 +545,7 @@ function receiveCatalogHead(rootId: string, hostName: string, page: AgentSession
 }
 
 function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubscription) {
-  if (sub.stopCatalog) return;
-  sub.stopCatalog = watchHost<AgentSessionPage>(
+  sub.catalog = watchHost<AgentSessionPage>(
     rootId,
     sub.connectionGeneration,
     'catalog:' + rootId + ':' + ++subSeq,
@@ -559,10 +567,7 @@ function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubsc
       sub.headRequest = undefined;
       void receiveCatalogHead(rootId, hostName, page);
     },
-    (cause) => {
-      sub.stopCatalog = undefined;
-      sub.catalogWatchError.set(errorMessage(cause));
-    },
+    (cause) => sub.catalogWatchError.set(errorMessage(cause)),
     () => sub.catalogWatchError.set(null),
   );
 }
@@ -575,7 +580,7 @@ export async function refreshHostSessions(
   const sub = activeSubscriptions.get(rootId);
   if (!sub) return;
   const retry = reason === 'retry';
-  watchSessionCatalog(rootId, hostName, sub);
+  if (retry) sub.catalog?.retry();
   const request: NonNullable<SessionSubscription['headRequest']> = {};
   sub.headRequest = request;
   sub.botRequest = request;
@@ -873,6 +878,13 @@ export function startSessionsStore() {
   if (initialized) return;
   initialized = true;
 
+  onWatchResume(() => {
+    for (const sub of activeSubscriptions.values()) {
+      sub.catalog?.resume();
+      sub.bot.resume();
+    }
+  });
+
   effect(() => {
     const current = connectedHosts().filter(({ connection }) => hasAgentEndpoint(connection));
     const roots = new Map(
@@ -881,8 +893,8 @@ export function startSessionsStore() {
     for (const [rootId, sub] of activeSubscriptions) {
       if (roots.has(rootId) && roots.get(rootId) === sub.connectionGeneration) continue;
       activeSubscriptions.delete(rootId);
-      sub.stopCatalog?.();
-      sub.stopBot();
+      sub.catalog?.stop();
+      sub.bot.stop();
       const window = untracked(() => sessionsByHost()[rootId]);
       if (window?.kind === 'extending' || window?.kind === 'loadingHead') {
         setWindow(rootId, {
@@ -906,7 +918,7 @@ export function startSessionsStore() {
       const sub: SessionSubscription = {
         connectionGeneration: generation,
         catalogWatchError: signal<string | null>(null),
-        stopBot: watchHost<BotOutbox>(
+        bot: watchHost<BotOutbox>(
           rootId,
           generation,
           'bot:' + rootId + ':' + ++subSeq,
@@ -920,6 +932,7 @@ export function startSessionsStore() {
         ),
       };
       activeSubscriptions.set(rootId, sub);
+      watchSessionCatalog(rootId, hostName, sub);
       untracked(() => void refreshHostSessions(rootId, hostName));
     }
   });

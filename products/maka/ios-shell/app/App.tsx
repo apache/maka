@@ -585,6 +585,7 @@ function MainTabShell() {
             if (route.name === 'review') {
               return (
                 <ReviewDetailScreen
+                  active={() => activeTab() === 1 && inboxNav.routes().at(-1) === route}
                   item={route.item}
                   onBack={() => inboxNav.remove(route)}
                   onOpenConversation={(rootId, sessionId, hostName) =>

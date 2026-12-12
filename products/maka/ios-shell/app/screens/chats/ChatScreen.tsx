@@ -990,7 +990,8 @@ export function ChatScreen(
     inputRef?.blur();
     return true;
   };
-  const sideCatalog = pending?.request.catalog ?? watchSideQuestions(props.item, canAskSide);
+  const sideCatalog =
+    pending?.request.catalog ?? watchSideQuestions(props.item, canAskSide, props.active);
   const traySource = { kind: 'tray' } as const;
   const canAskFromTray = computed(() => canAskSide() && !!sideDraftAnchor(traySource, quotes()));
   const askSide = (source: SideDraftSource, selected?: DraftQuote) => {
