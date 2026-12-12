@@ -319,9 +319,9 @@ export function createAttachmentPreview(
     string,
     {
       url: string;
-      bytes: number;
+      blob: Blob;
+      epoch: number;
       digest: string;
-      mimeType: string;
       validatedSource: string;
     }
   >();
@@ -343,7 +343,7 @@ export function createAttachmentPreview(
   const evict = (key: string) => {
     const entry = cache.get(key)!;
     cache.delete(key);
-    cachedBytes -= entry.bytes;
+    cachedBytes -= entry.blob.size;
     URL.revokeObjectURL(entry.url);
   };
   const clearCache = () => {
@@ -355,8 +355,8 @@ export function createAttachmentPreview(
     const entry = cache.get(key);
     if (
       entry?.validatedSource === expectedSource &&
-      entry.mimeType === info.mimeType &&
-      entry.bytes === info.bytes
+      entry.blob.type === info.mimeType &&
+      entry.blob.size === info.bytes
     )
       return entry;
   }
@@ -403,8 +403,8 @@ export function createAttachmentPreview(
       if (
         previous &&
         previous.digest === page.digest &&
-        previous.bytes === page.totalBytes &&
-        previous.mimeType === page.mimeType
+        previous.blob.size === page.totalBytes &&
+        previous.blob.type === page.mimeType
       ) {
         previous.validatedSource = expectedSource;
         cache.delete(key);
@@ -433,9 +433,9 @@ export function createAttachmentPreview(
       const url = URL.createObjectURL(blob);
       cache.set(key, {
         url,
-        bytes: blob.size,
+        blob,
+        epoch,
         digest: page.digest,
-        mimeType: page.mimeType,
         validatedSource: expectedSource,
       });
       cachedBytes += blob.size;
@@ -474,6 +474,22 @@ export function createAttachmentPreview(
 
   return {
     state,
+    replyImage() {
+      const preview = state();
+      if (preview?.kind !== 'ready' || !active()) return;
+      const { location, info } = preview.request;
+      if (location.kind !== 'remote' || location.source.kind !== 'artifact') return;
+      const entry = cache.get(keyFor(location.source));
+      if (!entry || entry.url !== preview.url || entry.epoch !== generation()) return;
+      return {
+        rootId,
+        sessionId,
+        generation: entry.epoch,
+        artifactId: location.source.id,
+        name: info.name,
+        blob: entry.blob,
+      };
+    },
     duration(source: AgentAttachmentImageSource) {
       const epoch = generation();
       if (epoch === undefined || !active()) return;
