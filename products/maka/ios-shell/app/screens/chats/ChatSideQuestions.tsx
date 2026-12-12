@@ -75,12 +75,11 @@ export function SideQuestionList(props: {
                 <GroupRow
                   title={session().title}
                   subtitle={
-                    session().activity === 'waiting' ? tr('Waiting for your response') : undefined
-                  }
-                  accessibilityLabel={
                     session().activity === 'waiting'
-                      ? tr('{title} · Waiting for your response', { title: session().title })
-                      : session().title
+                      ? tr('Waiting for your response')
+                      : session().activity === 'working'
+                        ? tr('Running')
+                        : undefined
                   }
                   chevron={!!props.onOpen}
                   divider={index() + 1 < (props.sessions?.length ?? 0)}

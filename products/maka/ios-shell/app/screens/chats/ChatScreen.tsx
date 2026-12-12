@@ -777,11 +777,23 @@ export function ChatScreen(
       ),
   );
   const familyOpen = signal(false);
-  const sessionTitle = () => (sideDraft ? tr('Side Question') : session().title);
+  const headerTitle = () => {
+    if (pending) {
+      const source = pending.request.source;
+      if (sideDraft?.busy()) return tr('Side Question · {title}', { title: tr('Creating…') });
+      return source.kind === 'row' && source.preview
+        ? tr('Side Question · {title}', { title: source.preview })
+        : tr('Side Question');
+    }
+    return side() && !showContext()
+      ? tr('Side Question · {title}', { title: session().title })
+      : session().title;
+  };
   const hostName = () => hostById(rootId)?.hostName ?? props.item.hostName;
   const subtitleLine = () => {
     if (ctrl.forking()) return tr('Creating fork…');
-    const main = pending?.request.main ?? props.mainChat;
+    if (pending) return pending.request.main.session.title;
+    const main = props.mainChat;
     if (main) return tr('Side Question · {title}', { title: main.session.title });
     if (side()) return tr('Side Question');
     const workspace =
@@ -1098,8 +1110,9 @@ export function ChatScreen(
     )
       return { position: body.position, order: body.order };
   };
+  const replySource = (rows: readonly HistoryRow[]) => rows.findLast((row) => rowAnchor(row));
   const replyAnchor = (rows: readonly HistoryRow[]) => {
-    const row = rows.findLast((row) => rowAnchor(row));
+    const row = replySource(rows);
     return row && rowAnchor(row);
   };
   const quoteMessage = (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) => {
@@ -1121,7 +1134,8 @@ export function ChatScreen(
   const canAskFromTray = computed(() => canBranch() && !!sideDraftAnchor(traySource, quotes()));
   const askSide = (source: SideDraftSource, selected?: DraftQuote) => {
     const connection = generation();
-    if (!canBranch() || connection == null || !props.onAskSideQuestion) return false;
+    if (!props.active() || !canBranch() || connection == null || !props.onAskSideQuestion)
+      return false;
     const current = source.kind === 'row' ? quotes().filter(({ anchor }) => anchor) : quotes();
     const next =
       selected &&
@@ -1152,7 +1166,11 @@ export function ChatScreen(
     return (
       !!anchor &&
       askSide(
-        { kind: 'row', anchor },
+        {
+          kind: 'row',
+          anchor,
+          preview: (selection ?? row.text).match(/\S.{0,79}/su)?.[0].replace(/\s+/g, ' ') ?? '',
+        },
         selection ? draftQuote(row.key, historyQuote(row, selection), anchor) : undefined,
       )
     );
@@ -1162,8 +1180,8 @@ export function ChatScreen(
     return anchor ? { disabled: forkDisabled(), onPress: () => fork(anchor) } : undefined;
   };
   const askAboutReply = (rows: readonly HistoryRow[]) => {
-    const anchor = replyAnchor(rows);
-    if (anchor) askSide({ kind: 'row', anchor });
+    const row = canBranch() && replySource(rows);
+    return row ? () => askAboutRow(row) : undefined;
   };
 
   const sideList = signal<{ kind: 'all' } | { kind: 'anchor'; key: string } | null>(null);
@@ -1184,6 +1202,7 @@ export function ChatScreen(
     return list?.kind === 'anchor' ? (sideAtAnchor().get(list.key) ?? []) : sideCatalog.sessions();
   };
   const openSide = (sideSession: AgentSession) => {
+    if (!props.active()) return;
     sideList.set(null);
     inputRef?.blur();
     props.onOpenSideQuestion?.({ ...props.item, session: session() }, sideSession);
@@ -1264,6 +1283,7 @@ export function ChatScreen(
         (hasLivePreview() ? 44 : 0),
   );
 
+  const showContext = () => !compact() && !keyboardFrame().height;
   const backend = ctrl.selectedBackend;
   const selectedModelKey = () => {
     const selected = backend();
@@ -1718,11 +1738,7 @@ export function ChatScreen(
                 limitReached={quoteLimitReached()}
                 onQuote={quoteMessage}
                 fork={canFork() ? forkReply(props.turn.bodies) : undefined}
-                onAskSide={
-                  canBranch() && replyAnchor(props.turn.bodies)
-                    ? () => askAboutReply(props.turn.bodies)
-                    : undefined
-                }
+                onAskSide={askAboutReply(props.turn.bodies)}
               />
             </If>
           </View>
@@ -1950,7 +1966,7 @@ export function ChatScreen(
   return (
     <NavPage
       style={{ flex: 1 }}
-      title={sessionTitle()}
+      title={headerTitle()}
       headerBackVisible={!sideDraft?.busy()}
       popOnBack={!sideDraft?.busy()}
       hidesBottomBarWhenPushed
@@ -1961,7 +1977,7 @@ export function ChatScreen(
       header={
         <ScreenHeader
           compact
-          title={sessionTitle()}
+          title={headerTitle()}
           backLabel={sideDraft ? tr('Cancel') : props.backToChat ? tr('Back') : tr('Chats')}
           onBack={sideDraft?.busy() ? undefined : props.onBack}
           trailing={sideDraft ? undefined : headerActions()}
@@ -1983,7 +1999,6 @@ export function ChatScreen(
     // The keyboard frame already covers the home indicator; the page's safe area doesn't change.
     const bottomInset = () => keyboardHeight() || insets().bottom;
 
-    const showContext = () => !compact() && !keyboardHeight();
     const pageHeight = signal(windowSize().height);
     effect(() => availableHeight.set(pageHeight() - insets().top - bottomInset()));
     const left = () => Math.max(spacing.pageX, insets().left);
@@ -2074,6 +2089,7 @@ export function ChatScreen(
         quotes={quotes()}
         links={links()}
         disabled={sideDraft?.busy()}
+        requireQuote={pending?.request.source.kind === 'tray'}
         onClearQuotes={() =>
           sideDraft ? sideDraft.quotes.set([]) : clearDraftQuotes(rootId, sessionId)
         }
@@ -2483,7 +2499,7 @@ export function ChatScreen(
           }
           footer={
             <View style={{ gap: 16 }}>
-              <Each of={ctrl.optimisticSends()} key={(send) => send.id}>
+              <Each of={sideDraft ? [] : ctrl.optimisticSends()} key={(send) => send.id}>
                 {(send) => {
                   const expanded = signal(false);
                   return (
@@ -2545,7 +2561,7 @@ export function ChatScreen(
                   <InlineInteractionCard
                     record={rec()}
                     hostName={hostName()}
-                    sessionTitle={sessionTitle()}
+                    sessionTitle={session().title}
                     accepted={
                       feedback.outcome()?.record.requestId === rec().requestId
                         ? feedback.outcome()?.accepted

@@ -67,7 +67,7 @@ export function MessageBody(props: {
   onPreviewImage?: (id: string) => void;
   limitReached: boolean;
   onQuote: (row: HistoryRow, text: string) => boolean;
-  onAskSide?: (row: HistoryRow, text?: string) => boolean;
+  onAskSide?: (row: HistoryRow, text: string) => boolean;
 }) {
   const selection = signal<{ body: string; text: string } | null>(null);
   const selectedExcerpt = () => {
@@ -86,7 +86,8 @@ export function MessageBody(props: {
   };
 
   const askSide = () => {
-    if (props.onAskSide?.(props.row, selectedExcerpt() || undefined)) {
+    const text = selectedExcerpt();
+    if (text && props.onAskSide?.(props.row, text)) {
       selection.set(null);
       area?.clearSelection();
     }
@@ -260,6 +261,15 @@ export function ReplyActions(props: {
           <Icon name="quote" color={token('muted-foreground')} size={16} />
         </Button>
       </If>
+      <If when={props.onAskSide}>
+        <Button
+          accessibilityLabel={tr('Ask Side Question')}
+          style={replyActionStyle}
+          onPress={() => props.onAskSide?.()}
+        >
+          <Icon name="sideQuestion" color={token('muted-foreground')} size={16} />
+        </Button>
+      </If>
     </View>
   );
   return (
@@ -347,6 +357,7 @@ export function DraftQuoteStrip(props: {
   quotes: readonly DraftQuote[];
   links: readonly DraftLink[];
   disabled?: boolean;
+  requireQuote?: boolean;
   onClearQuotes: () => void;
   onRemoveQuote: (id: number) => void;
   onRemoveLink: (id: string) => void;
@@ -369,7 +380,7 @@ export function DraftQuoteStrip(props: {
           </Text>
           <Button
             accessibilityLabel={tr('Clear all quotes')}
-            disabled={props.disabled}
+            disabled={props.disabled || props.requireQuote}
             onPress={props.onClearQuotes}
             hitSlop={{ top: 5, bottom: 5 }}
             class="disabled:opacity-45"
@@ -492,7 +503,7 @@ export function DraftQuoteStrip(props: {
                         ? tr('Remove quote: {text}', { text: quote()!.text.slice(0, 80) })
                         : tr('Remove conversation link: {title}', { title: link()! })
                     }
-                    disabled={props.disabled}
+                    disabled={props.disabled || (props.requireQuote && props.quotes.length === 1)}
                     onPress={() => {
                       const item = entry();
                       if ('reference' in item) props.onRemoveQuote(item.id);
