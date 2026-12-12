@@ -128,7 +128,10 @@ struct CheckpointStore {
 
 enum CheckpointLoad {
     Missing,
-    Loaded(MirrorSyncCheckpoint),
+    Loaded {
+        checkpoint: MirrorSyncCheckpoint,
+        trimmed: bool,
+    },
     Corrupt(String),
     Io(io::Error),
 }
@@ -149,7 +152,18 @@ impl CheckpointStore {
         let path = self.path.clone();
         let outcome = match tokio::task::spawn_blocking(move || match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<MirrorSyncCheckpoint>(&bytes) {
-                Ok(checkpoint) => CheckpointLoad::Loaded(checkpoint),
+                Ok(mut checkpoint) => {
+                    let mut trimmed = false;
+                    for known in checkpoint.sessions.values_mut().flatten() {
+                        if let Some(HistoryState::Agent(history)) = known.history.as_mut() {
+                            trimmed |= history.trim_to_anchors();
+                        }
+                    }
+                    CheckpointLoad::Loaded {
+                        checkpoint,
+                        trimmed,
+                    }
+                }
                 Err(error) => CheckpointLoad::Corrupt(error.to_string()),
             },
             Err(error) if error.kind() == io::ErrorKind::NotFound => CheckpointLoad::Missing,
@@ -169,28 +183,24 @@ impl CheckpointStore {
                 log::debug!("could not read derived mirror sync checkpoint: {error}");
                 None
             }
-            CheckpointLoad::Loaded(mut checkpoint)
-                if checkpoint.version == CHECKPOINT_VERSION
-                    && (checkpoint.server_key == self.server_key
-                        || (membership.config_sync_key.is_none()
-                            && membership
-                                .server_urls
-                                .iter()
-                                .any(|url| url == &checkpoint.server_key))) =>
+            CheckpointLoad::Loaded {
+                checkpoint,
+                trimmed,
+            } if checkpoint.version == CHECKPOINT_VERSION
+                && (checkpoint.server_key == self.server_key
+                    || (membership.config_sync_key.is_none()
+                        && membership
+                            .server_urls
+                            .iter()
+                            .any(|url| url == &checkpoint.server_key))) =>
             {
-                let mut trimmed = false;
-                for known in checkpoint.sessions.values_mut().flatten() {
-                    if let Some(HistoryState::Agent(history)) = known.history.as_mut() {
-                        trimmed |= history.trim_to_anchors();
-                    }
-                }
                 if !trimmed {
                     self.persisted_cursor = Some(checkpoint.cursor);
                     self.last_persisted = Some(Instant::now());
                 }
                 Some(checkpoint)
             }
-            CheckpointLoad::Loaded(_) => {
+            CheckpointLoad::Loaded { .. } => {
                 log::debug!("discarding mirror sync checkpoint with mismatched version or server");
                 self.clear().await;
                 None

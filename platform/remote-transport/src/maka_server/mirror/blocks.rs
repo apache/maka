@@ -136,24 +136,20 @@ pub(super) fn upsert_history_parts(
         if parts.is_empty() {
             return Ok(false);
         }
-        let incoming_body_bytes: usize = parts.iter().map(|p| p.message.body_text.len()).sum();
-        let incoming_fills_block =
-            parts.len() >= BLOCK_MAX_PARTS || incoming_body_bytes >= BLOCK_TARGET_RAW_BYTES;
-        if !incoming_fills_block
-            && let Some((tail_first, tail_parts, tail_bytes)) = db
-                .prepare_cached(
-                    "SELECT first_seq, part_count, body_bytes FROM mirror_message_blocks
-                     WHERE session_row_id=?1
-                     ORDER BY first_seq DESC LIMIT 1",
-                )?
-                .query_row([session_row_id], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, usize>(1)?,
-                        r.get::<_, usize>(2)?,
-                    ))
-                })
-                .optional()?
+        if let Some((tail_first, tail_parts, tail_bytes)) = db
+            .prepare_cached(
+                "SELECT first_seq, part_count, body_bytes FROM mirror_message_blocks
+                 WHERE session_row_id=?1
+                 ORDER BY first_seq DESC LIMIT 1",
+            )?
+            .query_row([session_row_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, usize>(1)?,
+                    r.get::<_, usize>(2)?,
+                ))
+            })
+            .optional()?
             && tail_parts < BLOCK_MAX_PARTS
             && tail_bytes < BLOCK_TARGET_RAW_BYTES
         {
@@ -759,51 +755,78 @@ mod tests {
     }
 
     #[test]
-    fn upsert_history_parts_fast_append_idempotent_overwrite_and_truncate() {
+    fn upsert_history_parts_preserves_split_message_fts_idempotency_and_truncate() {
         let (db, sid) = test_db();
 
-        // Seed a small tail block (seqs 1..=3).
-        let seed = || vec![part(1, "alpha"), part(2, "beta"), part(3, "gamma")];
+        // Seed a 1-part underfilled tail block.
+        let seed = || vec![part(1, "seedone")];
         assert!(upsert_history_parts(&db, sid, seed(), None).unwrap());
-        let initial_blocks = all_parts(&db, sid);
-        assert_eq!(initial_blocks.len(), 1);
-        let first_block_id = initial_blocks[0].0;
+        let first_block_id = all_parts(&db, sid)[0].0;
 
         // Identical re-push is a no-op without rewriting blocks.
         assert!(!upsert_history_parts(&db, sid, seed(), None).unwrap());
         assert_eq!(all_parts(&db, sid)[0].0, first_block_id);
 
-        // Full-block pure append (>= BLOCK_MAX_PARTS) writes directly without rewriting the existing small tail block.
-        let batch: Vec<_> = (4..=(3 + BLOCK_MAX_PARTS as u64))
-            .map(|seq| part(seq, &format!("needle{seq}")))
+        // Offline batch: 511 short messages plus one 2-part logical message split across 64 KiB.
+        // Coalescing into the underfilled tail block keeps both parts of the split message together
+        // in block 2 so multi-term FTS queries match both halves.
+        let mut batch: Vec<_> = (2..=512u64)
+            .map(|seq| part(seq, &format!("shortmsg{seq}")))
             .collect();
-        assert!(upsert_history_parts(&db, sid, batch, Some(3 + BLOCK_MAX_PARTS as u64)).unwrap());
+        batch.push(MirrorMessagePart {
+            message: MirrorMessage {
+                message_id: "m-long".into(),
+                sequence: 513,
+                role: "assistant".into(),
+                body_text: "longprefixalpha ".to_owned() + &"x".repeat(64 * 1024 - 16),
+                created_at_ms: Some(5130),
+            },
+            offset: 0,
+        });
+        batch.push(MirrorMessagePart {
+            message: MirrorMessage {
+                message_id: "m-long".into(),
+                sequence: 514,
+                role: "assistant".into(),
+                body_text: "longsuffixbeta ".to_owned() + &"y".repeat(16 * 1024),
+                created_at_ms: Some(5130),
+            },
+            offset: 64 * 1024,
+        });
+        assert!(upsert_history_parts(&db, sid, batch, Some(514)).unwrap());
 
         let blocks = all_parts(&db, sid);
         assert_eq!(blocks.len(), 2);
-        assert_eq!(blocks[0].0, first_block_id);
-        assert_eq!(blocks[0].1.len(), 3);
-        assert_eq!(blocks[1].1.len(), BLOCK_MAX_PARTS);
-
-        let fts_hits: i64 = db
+        assert_eq!(blocks[0].1.len(), BLOCK_MAX_PARTS);
+        assert_eq!(blocks[1].1.len(), 2);
+        let both_terms: i64 = db
             .query_row(
-                "SELECT COUNT(*) FROM mirror_messages_fts WHERE mirror_messages_fts MATCH 'needle515'",
+                "SELECT COUNT(*) FROM mirror_messages_fts WHERE mirror_messages_fts MATCH 'longprefixalpha AND longsuffixbeta'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(fts_hits, 1);
+        assert_eq!(both_terms, 1);
 
-        // Overwrite one part and truncate trailing block cleanly.
-        assert!(upsert_history_parts(&db, sid, vec![part(2, "beta-edited")], Some(2)).unwrap());
+        // Appending after an already-full tail block takes the fast path without rewriting block 1.
+        let block1_id = blocks[0].0;
+        let full_next: Vec<_> = (515..=(514 + BLOCK_MAX_PARTS as u64))
+            .map(|seq| part(seq, &format!("needle{seq}")))
+            .collect();
+        assert!(
+            upsert_history_parts(&db, sid, full_next, Some(514 + BLOCK_MAX_PARTS as u64)).unwrap()
+        );
+        assert_eq!(all_parts(&db, sid)[0].0, block1_id);
+
+        // Overwrite one part and truncate trailing blocks cleanly.
+        assert!(upsert_history_parts(&db, sid, vec![part(2, "editedtwo")], Some(2)).unwrap());
         let after = all_parts(&db, sid);
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].1.len(), 2);
-        assert_eq!(after[0].1[1].body_text(), "beta-edited");
-
+        assert_eq!(after[0].1[1].body_text(), "editedtwo");
         let old_hits: i64 = db
             .query_row(
-                "SELECT COUNT(*) FROM mirror_messages_fts WHERE mirror_messages_fts MATCH 'needle515'",
+                "SELECT COUNT(*) FROM mirror_messages_fts WHERE mirror_messages_fts MATCH 'longprefixalpha'",
                 [],
                 |r| r.get(0),
             )
