@@ -1263,6 +1263,47 @@ fn typed_part_styles_reach_line_numbers_the_later_winning() {
 }
 
 #[test]
+fn a_floating_bar_can_name_the_diff_scroll_edge() {
+    use nsh_core::ScrollEdge;
+
+    #[component]
+    fn WithBar() -> impl IntoElement {
+        let diff = element_ref();
+        view()
+            .size_full()
+            .child(diff_view().test_id("diff").element_ref(&diff).size_full())
+            .child(
+                view()
+                    .test_id("bar")
+                    .absolute()
+                    .bottom_0()
+                    .scroll_edge_element(Some(diff), ScrollEdge::Bottom)
+                    .child(text("Quote")),
+            )
+    }
+
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<WithBar>());
+    config.environment.os = Os::Ios;
+    config.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(config).unwrap();
+    let edge = Arc::new(Mutex::new(None));
+    let observed = edge.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::ViewProps { props, .. } = item
+                && props.test_id.as_deref() == Some("bar")
+            {
+                *observed.lock().unwrap() = props.scroll_edge_element;
+            }
+        }
+    });
+    see(&mut app, "Quote");
+    let edge = edge.lock().unwrap().expect("bar names a scroll view");
+    assert_eq!(edge.scroll_view, app.screen().id("id:diff").unwrap());
+    assert_eq!(edge.edge, ScrollEdge::Bottom);
+}
+
+#[test]
 fn hunk_bounds_and_scroll_report_the_same_padded_content_space() {
     let mut app = start(texts("a\nb\nC", "a\nb\nc"));
     see(&mut app, "Moved 0@0,40+800x20");

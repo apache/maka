@@ -30,7 +30,13 @@ import {
   type AgentSessionPage,
   type AgentSession,
 } from '../bridge';
-import { activeHostInfo, connectedHosts, savedHosts, showToast } from './hostPool';
+import {
+  activeHostInfo,
+  connectedHosts,
+  retryDisconnectedHosts,
+  savedHosts,
+  showToast,
+} from './hostPool';
 import { hapticNotification } from './preferences';
 import { refreshAllSessions } from './sessions';
 import { catalogInput, readCatalog } from './sessionCatalog';
@@ -164,6 +170,7 @@ export function refreshHostInbox(rootId: string) {
 }
 
 export async function refreshAllInboxes() {
+  retryDisconnectedHosts();
   const tasks: Promise<void>[] = [];
   for (const host of inboxHosts.values()) {
     startWatch(host);

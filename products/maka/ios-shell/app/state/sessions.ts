@@ -35,6 +35,7 @@ import {
   activeHostInfo,
   connectedHosts,
   hostById,
+  retryDisconnectedHosts,
   savedHosts,
   scopedHosts,
   selectedScopeRootId,
@@ -638,6 +639,7 @@ export async function refreshAllSessions(
   reason: 'background' | 'mutation' | 'retry' = 'background',
   rootId?: string | null,
 ) {
+  if (reason === 'retry') retryDisconnectedHosts(rootId);
   const hosts = connectedHosts().filter(
     (entry) => hasAgentEndpoint(entry.connection) && (!rootId || entry.host.rootId === rootId),
   );

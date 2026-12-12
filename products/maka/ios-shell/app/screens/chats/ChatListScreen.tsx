@@ -404,15 +404,6 @@ export function ChatListScreen(props: {
     inCategory(pinnedSessions()).length > 0 ||
     inCategory(recentSessions()).length > 0;
 
-  const pullRefreshing = signal(false);
-  const handleRefresh = () => {
-    if (pullRefreshing()) return;
-    pullRefreshing.set(true);
-    void refreshAllSessions('retry', selectedScopeRootId()).finally(() =>
-      pullRefreshing.set(false),
-    );
-  };
-
   const initialLoading = () => {
     const load = scopedSessionLoad();
     return (
@@ -423,6 +414,35 @@ export function ChatListScreen(props: {
   };
   const refreshingEmptyList = () =>
     !scopedSessionLoad().hasItems && scopedSessionLoad().refreshing && !initialLoading();
+
+  const pullRefreshing = signal(false);
+  const pullKeepEmpty = signal(false);
+  const showEmpty = () =>
+    !hasAnySessions() &&
+    (!scopedSessionLoad().failed || scopedSessionLoad().hasItems) &&
+    (canCompose() || scopedHosts().length === 0) &&
+    (pullKeepEmpty() || (!initialLoading() && !refreshingEmptyList()));
+
+  let pullToken = 0;
+  const resetPull = () => {
+    pullRefreshing.set(false);
+    pullKeepEmpty.set(false);
+  };
+  effect(() => {
+    selectedScopeRootId();
+    pullToken++;
+    resetPull();
+  });
+  const handleRefresh = () => {
+    if (pullRefreshing()) return;
+    const token = ++pullToken;
+    pullKeepEmpty.set(showEmpty());
+    pullRefreshing.set(true);
+    void refreshAllSessions('retry', selectedScopeRootId()).finally(() => {
+      if (token === pullToken) resetPull();
+    });
+  };
+
   const recoveryBannerText = (rec: OperationRecovery) => {
     if (rec.error) return tr('Could not recover operations');
     return rec.pending > 0
@@ -817,15 +837,7 @@ export function ChatListScreen(props: {
               {tr('Loading…')}
             </Text>
           </If>
-          <If
-            when={
-              !hasAnySessions() &&
-              !initialLoading() &&
-              !refreshingEmptyList() &&
-              (!scopedSessionLoad().failed || scopedSessionLoad().hasItems) &&
-              (canCompose() || scopedHosts().length === 0)
-            }
-          >
+          <If when={showEmpty()}>
             <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
               <EmptyState
                 icon="chat"

@@ -85,9 +85,9 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
     let rows = visible_rows(dv.clone());
     let split_dv = dv.clone();
     let unified_dv = dv.clone();
-    view()
-        .relative()
-        .overflow_hidden()
+    // The component ref must name the vertical scroller for floating scroll-edge controls.
+    scroll()
+        .element_ref(&dv.vscroll)
         .text_color(move || theme().foreground)
         // The app's own font: the core grows it by the user's text size, as the
         // controller's `drawn_font` measures it.
@@ -96,71 +96,65 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
         .line_height(move || {
             nsh_core::LineHeight::from(crate::terminal::row_height(props.line_height.get()))
         })
+        .on_scroll(move |e: &ScrollEvent| {
+            let y = e.offset.y;
+            scroll_dv.content_scroll_y.set(y);
+            scroll_dv.viewport.set(e.size);
+            // Lines scrolled into view far past the parse are guessed.
+            scroll_dv.schedule_highlight();
+            scroll_dv.scrolled_to(y);
+            scroll_dv.jump_pending();
+        })
+        .on_layout(move |b: &Bounds<Points>| {
+            layout_dv.viewport.set(b.size);
+            layout_dv.jump_pending();
+        })
         .child(
-            scroll()
-                .element_ref(&dv.vscroll)
-                .absolute()
-                .inset_0()
-                .on_scroll(move |e: &ScrollEvent| {
-                    let y = e.offset.y;
-                    scroll_dv.content_scroll_y.set(y);
-                    scroll_dv.viewport.set(e.size);
-                    // Lines scrolled into view far past the parse are guessed.
-                    scroll_dv.schedule_highlight();
-                    scroll_dv.scrolled_to(y);
-                    scroll_dv.jump_pending();
-                })
-                .on_layout(move |b: &Bounds<Points>| {
-                    layout_dv.viewport.set(b.size);
-                    layout_dv.jump_pending();
-                })
+            view()
+                .flex_shrink_0()
+                .h(move || super::controller::clamp_inset(props.content_inset.get()).top),
+        )
+        .child(
+            view()
+                .relative()
+                .flex_shrink_0()
+                .ml(move || super::controller::clamp_inset(props.content_inset.get()).left)
+                .mr(move || super::controller::clamp_inset(props.content_inset.get()).right)
+                .h(move || Length::from(height()))
                 .child(
-                    view()
-                        .flex_shrink_0()
-                        .h(move || super::controller::clamp_inset(props.content_inset.get()).top),
-                )
-                .child(
-                    view()
-                        .relative()
-                        .flex_shrink_0()
-                        .ml(move || super::controller::clamp_inset(props.content_inset.get()).left)
-                        .mr(move || super::controller::clamp_inset(props.content_inset.get()).right)
-                        .h(move || Length::from(height()))
-                        .child(
-                            when(
-                                move || props.layout.get() == DiffLayout::Split,
-                                move || {
-                                    view()
-                                        .absolute()
-                                        .inset_0()
-                                        .flex_row()
-                                        .child(
-                                            side(split_dv.clone(), Column::Old, rows)
-                                                .border_r_1()
-                                                .border_color(move || theme().border),
-                                        )
-                                        .child(side(split_dv.clone(), Column::New, rows))
-                                },
-                            )
-                            .otherwise(move || {
-                                view().absolute().inset_0().flex_row().child(side(
-                                    unified_dv.clone(),
-                                    Column::Both,
-                                    rows,
-                                ))
-                            }),
-                        )
-                        .child(separators(dv.clone(), rows))
-                        .child(super::files::headers(dv.clone(), rows))
-                        .child(hunk_actions(dv.clone(), rows))
-                        .child(annotations(dv.clone()))
-                        .child(add_controls(dv.clone())),
-                )
-                .child(
-                    view().flex_shrink_0().h(move || {
-                        super::controller::clamp_inset(props.content_inset.get()).bottom
+                    when(
+                        move || props.layout.get() == DiffLayout::Split,
+                        move || {
+                            view()
+                                .absolute()
+                                .inset_0()
+                                .flex_row()
+                                .child(
+                                    side(split_dv.clone(), Column::Old, rows)
+                                        .border_r_1()
+                                        .border_color(move || theme().border),
+                                )
+                                .child(side(split_dv.clone(), Column::New, rows))
+                        },
+                    )
+                    .otherwise(move || {
+                        view().absolute().inset_0().flex_row().child(side(
+                            unified_dv.clone(),
+                            Column::Both,
+                            rows,
+                        ))
                     }),
-                ),
+                )
+                .child(separators(dv.clone(), rows))
+                .child(super::files::headers(dv.clone(), rows))
+                .child(hunk_actions(dv.clone(), rows))
+                .child(annotations(dv.clone()))
+                .child(add_controls(dv.clone())),
+        )
+        .child(
+            view()
+                .flex_shrink_0()
+                .h(move || super::controller::clamp_inset(props.content_inset.get()).bottom),
         )
 }
 

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { safeAreaInsets, signal, Text, View, token } from 'nsh';
+import { safeAreaInsets, signal, Text, View, token, type ViewRef } from 'nsh';
 import { DiffView, NavPage } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
 import {
@@ -86,12 +86,14 @@ export function DiffScreen(props: {
 
   function DiffContent() {
     const insets = safeAreaInsets();
+    const diffScroll = signal<ViewRef | undefined>(undefined);
     const quoteBarHeight = signal(0);
     const bottom = () => insets().bottom + 8;
     return (
       <View style={{ flex: 1, backgroundColor: token('canvas') }}>
         <DiffView
           testID="diff-code"
+          ref={(ref) => diffScroll.set(ref.node)}
           patch={normalizedPatch()}
           layout="unified"
           softWrap
@@ -197,6 +199,11 @@ export function DiffScreen(props: {
           >
             <View
               testID="diff-quote-bar"
+              ios={{
+                scrollEdgeElement: diffScroll()
+                  ? { scrollView: diffScroll()!, edge: 'bottom' }
+                  : null,
+              }}
               onLayout={({ bounds }) => quoteBarHeight.set(Math.ceil(bounds.size.height))}
               style={{ ...glassSurfaceStyle(spacing.pillRadius), padding: 4, maxWidth: '100%' }}
             >
