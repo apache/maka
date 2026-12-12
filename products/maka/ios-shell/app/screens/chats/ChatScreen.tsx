@@ -1718,7 +1718,7 @@ export function ChatScreen(
     const select = () => startSelecting(props.turn);
     return (
       <View style={{ flexDirection: 'row' }}>
-        <If when={selection.active() && candidate()}>
+        <If when={selection.active() ? candidate() : undefined}>
           {(message) => (
             <MessageCheckbox
               selected={selection.selected(message())}
