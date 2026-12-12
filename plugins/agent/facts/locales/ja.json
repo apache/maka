@@ -178,6 +178,7 @@
     "read_note": "ノートを読み取る",
     "patch_note": "ノートを更新",
     "move_note": "ノートを移動",
-    "write_note": "ノートに書き込む"
+    "write_note": "ノートに書き込む",
+    "inspect_video": "動画を確認"
   }
 }

@@ -4519,5 +4519,11 @@
   "This Word document was truncated for preview.": "미리보기를 위해 이 Word 문서의 일부만 표시됩니다.",
   "This Word document is password-protected or encrypted and cannot be previewed.": "이 Word 문서는 암호로 보호되거나 암호화되어 있어 미리 볼 수 없습니다.",
   "This Word document is too large to preview safely.": "이 Word 문서는 너무 커서 안전하게 미리 볼 수 없습니다.",
-  "This Word document appears to be corrupted or unreadable.": "이 Word 문서가 손상되었거나 읽을 수 없는 것 같습니다."
+  "This Word document appears to be corrupted or unreadable.": "이 Word 문서가 손상되었거나 읽을 수 없는 것 같습니다.",
+  "Inspect video": "동영상 확인",
+  "Frames": "프레임",
+  "Audio": "오디오",
+  "{count} frames": "{count}프레임",
+  "Video inspection failed": "동영상 확인 실패",
+  "Local decoder": "로컬 디코더"
 }

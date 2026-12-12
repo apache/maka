@@ -61,6 +61,8 @@ export function ImageThumbnail(props: {
   compact?: boolean;
   /** A thumbnail small enough for a one-line row; failures show in its tooltip. */
   mini?: boolean;
+  box?: { width: number; height: number };
+  hoverPreview?: boolean;
   label?: string;
   tooltip?: string;
   preview(image: ImagePreview): void;
@@ -69,7 +71,8 @@ export function ImageThumbnail(props: {
   const source = props.source;
   const uri = props.uri;
   const small = props.compact || props.mini;
-  const box = props.mini ? { width: 32, height: 24 } : { width: 64, height: 64 };
+  const box = props.box ?? (props.mini ? { width: 32, height: 24 } : { width: 64, height: 64 });
+  const richHover = props.hoverPreview ?? props.mini;
   const action = Object.freeze({ sessionId: source.read.sessionId, uri });
   const needsAsyncResolve =
     typeof host.resolveImageUri === 'function' &&
@@ -148,7 +151,7 @@ export function ImageThumbnail(props: {
         }}
         accessibilityLabel={props.label ?? tr('Open image preview')}
         tooltip={
-          props.mini ? (
+          richHover ? (
             <Tooltip
               disabled={!size() && !error()}
               style={{

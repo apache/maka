@@ -320,7 +320,77 @@ function botResult(value: unknown): ToolSection[] | null {
   ];
 }
 
+function formatVideoTimecode(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
+  const totalTenths = Math.round(seconds * 10);
+  const tenths = totalTenths % 10;
+  const totalSeconds = Math.floor(totalTenths / 10);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const secs = totalSeconds % 60;
+  const base =
+    hours > 0
+      ? `${hours}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+      : `${minutes}:${String(secs).padStart(2, '0')}`;
+  return tenths > 0 ? `${base}.${tenths}` : base;
+}
+
 export const nativeToolPresentations: Record<string, ActivityPresentation> = {
+  'maka.agent.Builtin@1/VideoView': {
+    title: () => tr('Inspect video'),
+    icon: 'video',
+    arguments: (value) => {
+      const input = record(value);
+      if (!input) return null;
+      const start = typeof input.start === 'number' ? input.start : null;
+      const end = typeof input.end === 'number' ? input.end : null;
+      const windowText =
+        start !== null || end !== null
+          ? `${formatVideoTimecode(start ?? 0)} – ${end !== null ? formatVideoTimecode(end) : '…'}`
+          : null;
+      return [...section(tr('Video'), input.path), ...section(tr('Window'), windowText)];
+    },
+    result: (value) => {
+      const result = (() => {
+        const direct = record(value);
+        if (direct) return direct;
+        if (!Array.isArray(value)) return null;
+        for (const item of value) {
+          const part = record(item);
+          if (part?.kind === 'text' && typeof part.text === 'string') {
+            try {
+              const parsed = record(JSON.parse(part.text));
+              if (parsed) return parsed;
+            } catch {}
+          }
+        }
+        return null;
+      })();
+      if (!result) return null;
+      const windowArr = Array.isArray(result.window_seconds) ? result.window_seconds : null;
+      const windowText =
+        windowArr && typeof windowArr[0] === 'number' && typeof windowArr[1] === 'number'
+          ? `${formatVideoTimecode(windowArr[0])} – ${formatVideoTimecode(windowArr[1])}${
+              typeof result.duration_seconds === 'number' && result.duration_seconds > 0
+                ? ` / ${formatVideoTimecode(result.duration_seconds)}`
+                : ''
+            }`
+          : null;
+      const dims =
+        typeof result.width === 'number' &&
+        typeof result.height === 'number' &&
+        result.width > 0 &&
+        result.height > 0
+          ? `${result.width}×${result.height}`
+          : null;
+      const frameCount =
+        typeof result.frame_count === 'number'
+          ? tr('{count} frames', { count: String(result.frame_count) })
+          : null;
+      const summary = [dims, frameCount].filter(Boolean).join(' · ');
+      return [...section(tr('Window'), windowText), ...section(tr('Frames'), summary || null)];
+    },
+  },
   'maka.agent.Builtin@1/GenerateImage': {
     title: () => tr('Generate image'),
     icon: 'image',

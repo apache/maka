@@ -4519,5 +4519,11 @@
   "This Word document was truncated for preview.": "Questo documento Word è stato troncato per l’anteprima.",
   "This Word document is password-protected or encrypted and cannot be previewed.": "Questo documento Word è protetto da password o crittografato e non può essere visualizzato in anteprima.",
   "This Word document is too large to preview safely.": "Questo documento Word è troppo grande per un’anteprima sicura.",
-  "This Word document appears to be corrupted or unreadable.": "Questo documento Word sembra danneggiato o illeggibile."
+  "This Word document appears to be corrupted or unreadable.": "Questo documento Word sembra danneggiato o illeggibile.",
+  "Inspect video": "Ispeziona video",
+  "Frames": "Fotogrammi",
+  "Audio": "Audio",
+  "{count} frames": "{count} fotogrammi",
+  "Video inspection failed": "Analisi video non riuscita",
+  "Local decoder": "Decoder locale"
 }

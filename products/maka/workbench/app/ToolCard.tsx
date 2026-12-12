@@ -48,6 +48,7 @@ import {
   cardFamily,
   processFamily,
   providerSearchKey,
+  videoViewKey,
   processResourceRef,
   record,
   toolArguments,
@@ -63,6 +64,7 @@ import {
 } from './toolActivityPresentation';
 import { ToolReader } from './ToolReader';
 import { ProviderSearchCard } from './ProviderSearchCard';
+import { VideoViewCard } from './VideoViewCard';
 import {
   Button,
   C,
@@ -637,7 +639,11 @@ export function ToolCard(props: {
   const progressLabel = () =>
     progress() === 'preparing' ? tr('Preparing tool') : tr('Running tool');
   const references = () =>
-    tool() && !searchFields().length && !writeFields().length && !readFields().length
+    tool() &&
+    !searchFields().length &&
+    !videoViewFields().length &&
+    !writeFields().length &&
+    !readFields().length
       ? (['arguments', 'result'] as const).flatMap((field) => {
           const value = reference(tool()!, field);
           const result = tool()!.result;
@@ -674,6 +680,14 @@ export function ToolCard(props: {
     const value = tool();
     if (value?.call?.presentation !== providerSearchKey) return [];
     const args = reference(value, 'arguments')!;
+    const output = reference(value, 'result');
+    return [{ args, output, key: JSON.stringify([args.key, output?.key]) }];
+  });
+  const videoViewFields = computed(() => {
+    const value = tool();
+    if (platform.idiom === 'terminal' || value?.call?.presentation !== videoViewKey) return [];
+    const args = reference(value, 'arguments');
+    if (!args) return [];
     const output = reference(value, 'result');
     return [{ args, output, key: JSON.stringify([args.key, output?.key]) }];
   });
@@ -747,7 +761,13 @@ export function ToolCard(props: {
         })}
         trailing={
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-            <If when={platform.idiom !== 'terminal' && images().length > 0}>
+            <If
+              when={
+                platform.idiom !== 'terminal' &&
+                images().length > 0 &&
+                (!props.expanded() || !videoViewFields().length || props.original())
+              }
+            >
               <ToolImageStrip sessionId={props.sessionId} through={imageThrough} images={images} />
             </If>
             <If when={props.expanded() && props.inspect !== undefined}>
@@ -867,6 +887,19 @@ export function ToolCard(props: {
                 />
               )}
             </Each>
+            <Each of={videoViewFields()} key={(fields) => fields.key}>
+              {(fields) => (
+                <VideoViewCard
+                  args={fields().args}
+                  output={fields().output}
+                  images={images}
+                  sessionId={props.sessionId}
+                  through={props.row().metadataThrough ?? props.through()}
+                  original={props.original}
+                  isError={!!tool()?.result?.isError}
+                />
+              )}
+            </Each>
             <Each of={writeFields()} key={(fields) => fields.resultRef.key}>
               {(fields) => (
                 <WriteFields
@@ -932,17 +965,19 @@ export function ToolCard(props: {
             >
               <ToolFieldDivider />
             </If>
-            <Each of={images()} key={(value) => value.key}>
-              {(value) => (
-                <ToolImage
-                  sessionId={props.sessionId}
-                  through={imageThrough}
-                  position={value().position}
-                  image={value().image}
-                  preview={props.previewImage}
-                />
-              )}
-            </Each>
+            <If when={!videoViewFields().length || props.original()}>
+              <Each of={images()} key={(value) => value.key}>
+                {(value) => (
+                  <ToolImage
+                    sessionId={props.sessionId}
+                    through={imageThrough}
+                    position={value().position}
+                    image={value().image}
+                    preview={props.previewImage}
+                  />
+                )}
+              </Each>
+            </If>
             <If
               when={
                 !searchFields().length &&

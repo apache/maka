@@ -4519,5 +4519,11 @@
   "This Word document was truncated for preview.": "プレビューのため、この Word ドキュメントは途中で省略されました。",
   "This Word document is password-protected or encrypted and cannot be previewed.": "この Word ドキュメントはパスワード保護または暗号化されているためプレビューできません。",
   "This Word document is too large to preview safely.": "この Word ドキュメントは大きすぎるため安全にプレビューできません。",
-  "This Word document appears to be corrupted or unreadable.": "この Word ドキュメントは破損しているか読み取れないようです。"
+  "This Word document appears to be corrupted or unreadable.": "この Word ドキュメントは破損しているか読み取れないようです。",
+  "Inspect video": "動画を確認",
+  "Frames": "フレーム",
+  "Audio": "音声",
+  "{count} frames": "{count} フレーム",
+  "Video inspection failed": "動画の確認に失敗しました",
+  "Local decoder": "ローカルデコード"
 }

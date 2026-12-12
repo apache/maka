@@ -4519,5 +4519,11 @@
   "This Word document was truncated for preview.": "此 Word 文档预览已截断。",
   "This Word document is password-protected or encrypted and cannot be previewed.": "此 Word 文档已加密或受密码保护，无法预览。",
   "This Word document is too large to preview safely.": "此 Word 文档过大，无法安全预览。",
-  "This Word document appears to be corrupted or unreadable.": "此 Word 文档可能已损坏或无法读取。"
+  "This Word document appears to be corrupted or unreadable.": "此 Word 文档可能已损坏或无法读取。",
+  "Inspect video": "查看视频",
+  "Frames": "帧",
+  "Audio": "音频",
+  "{count} frames": "{count} 帧",
+  "Video inspection failed": "视频查看失败",
+  "Local decoder": "本地解码"
 }

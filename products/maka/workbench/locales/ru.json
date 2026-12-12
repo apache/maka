@@ -4519,5 +4519,11 @@
   "This Word document was truncated for preview.": "Этот документ Word был обрезан для предпросмотра.",
   "This Word document is password-protected or encrypted and cannot be previewed.": "Этот документ Word защищён паролем или зашифрован и не может быть показан в предпросмотре.",
   "This Word document is too large to preview safely.": "Этот документ Word слишком велик для безопасного предпросмотра.",
-  "This Word document appears to be corrupted or unreadable.": "Этот документ Word повреждён или не читается."
+  "This Word document appears to be corrupted or unreadable.": "Этот документ Word повреждён или не читается.",
+  "Inspect video": "Просмотреть видео",
+  "Frames": "Кадры",
+  "Audio": "Аудио",
+  "{count} frames": "{count} кадр.",
+  "Video inspection failed": "Не удалось просмотреть видео",
+  "Local decoder": "Локальный декодер"
 }
