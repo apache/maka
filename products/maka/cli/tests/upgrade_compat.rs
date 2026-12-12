@@ -1925,6 +1925,35 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     "v94 foreign key integrity violated on {rel}"
                 );
             }
+            if has_runs > 0 && versions.contains(&95) {
+                let coarse_trigger: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='agent_catalog_fact_insert')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    !coarse_trigger,
+                    "v95 must drop coarse agent_catalog_fact_insert trigger on {rel}"
+                );
+                for trigger_name in [
+                    "agent_catalog_runs_insert",
+                    "agent_catalog_runs_update",
+                    "agent_catalog_messages_insert",
+                    "agent_interaction_pending_insert",
+                    "agent_history_snapshot_adoptions_insert",
+                ] {
+                    let present: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?1)",
+                            [trigger_name],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert!(present, "v95 must install trigger {trigger_name} on {rel}");
+                }
+            }
             if has_runs > 0 && versions.contains(&92) {
                 let has_archives_table: bool = conn
                     .query_row(

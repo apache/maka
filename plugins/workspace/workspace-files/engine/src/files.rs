@@ -34,11 +34,19 @@ use std::{
 mod watch;
 pub use watch::Watch;
 mod candidates;
+mod capture;
 mod fuzzy;
 mod preview;
 pub use preview::{FileCapture, FileContent, FileSnapshot};
 mod range;
 pub use range::{FileRangeCapture, FileRangeSlice, MAX_RANGE_BASE64_BYTES, MAX_RANGE_BYTES};
+mod spreadsheet;
+pub use spreadsheet::{
+    DEFAULT_SPREADSHEET_PAGE_ROWS, MAX_SPREADSHEET_CELL_CHARS, MAX_SPREADSHEET_COLS,
+    MAX_SPREADSHEET_FILE_BYTES, MAX_SPREADSHEET_PAGE_BYTES, MAX_SPREADSHEET_PAGE_ROWS,
+    MAX_SPREADSHEET_ROWS, MAX_SPREADSHEET_SHEETS, SpreadsheetCapture, SpreadsheetInvalidReason,
+    SpreadsheetPreview, SpreadsheetReadOptions, excel_column_label, format_excel_float,
+};
 
 const PAGE_SIZE: usize = 128;
 const MAX_PAGE_BYTES: usize = 512 * 1024;
@@ -322,11 +330,19 @@ impl Directory {
             let chunk = &buffer[..count];
             if !checked_prefix {
                 checked_prefix = true;
+                let sniffed = maka_agent_facts::attachment::sniff_binary_mime(chunk);
                 let is_image_header = matches!(
-                    maka_agent_facts::attachment::sniff_binary_mime(chunk),
+                    sniffed,
                     Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
                 );
-                if (image_only && !is_image_header) || (chunk.contains(&0) && !is_image_header) {
+                let is_pdf_file = target_path
+                    .file_name()
+                    .is_some_and(preview::is_pdf_file_name)
+                    && sniffed == Some("application/pdf");
+                if (image_only && !is_image_header)
+                    || is_pdf_file
+                    || (chunk.contains(&0) && !is_image_header)
+                {
                     return Ok(FileCapture::Binary {
                         bytes: before.len(),
                     });

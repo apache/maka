@@ -839,55 +839,75 @@ impl backend::Module for Module {
         instance: HostInstanceContext,
     ) -> BoxFuture<'static, Result<backend::Exports>> {
         let module = self.module.clone();
+        let host_shutdown = instance.shutdown.clone();
         let runtime = ActivationRuntime::new(instance);
-        *self.runtime.lock().unwrap() = Some(runtime.clone());
+        let runtime_slot = self.runtime.clone();
         let owner_slot = self.owner.clone();
         Box::pin(async move {
             let owner = ContextOwner::new(Arc::new(InstanceBridge(runtime.clone())));
-            let activated = async {
-                let actual: BTreeMap<String, HostActivation> = serde_json::from_value(
-                    module
-                        .call_with_context(vec!["activate".into()], vec![configuration], &owner)
-                        .await
-                        .map_err(message)?,
-                )
-                .map_err(message)?;
-                entry
-                    .check_exports(&actual, |actual| &actual.contract)
+            let activate_cancel = CancellationToken::new();
+            let outcome = {
+                let activated = async {
+                    let actual: BTreeMap<String, HostActivation> = serde_json::from_value(
+                        module
+                            .call_with_context_cancellable(
+                                vec!["activate".into()],
+                                vec![configuration],
+                                &owner,
+                                activate_cancel.clone(),
+                            )
+                            .await
+                            .map_err(message)?,
+                    )
                     .map_err(message)?;
-                let mut exports = BTreeMap::new();
-                for (name, actual) in actual {
-                    let Interface::Service { methods } = &actual.contract.interface else {
-                        return Err("Host export must declare a service".into());
-                    };
-                    if actual.service.is_empty() {
-                        return Err("service namespace is missing".into());
-                    }
-                    let callbacks = module
-                        .capture(actual.service, methods.keys().cloned().collect())
-                        .await
+                    entry
+                        .check_exports(&actual, |actual| &actual.contract)
                         .map_err(message)?;
-                    exports.insert(
-                        name,
-                        Published {
-                            contract: actual.contract,
-                            value: Arc::new(Service {
-                                callbacks,
-                                runtime: runtime.clone(),
-                            }) as Arc<dyn Handler>,
-                        },
-                    );
+                    let mut exports = BTreeMap::new();
+                    for (name, actual) in actual {
+                        let Interface::Service { methods } = &actual.contract.interface else {
+                            return Err("Host export must declare a service".into());
+                        };
+                        if actual.service.is_empty() {
+                            return Err("service namespace is missing".into());
+                        }
+                        let callbacks = module
+                            .capture(actual.service, methods.keys().cloned().collect())
+                            .await
+                            .map_err(message)?;
+                        exports.insert(
+                            name,
+                            Published {
+                                contract: actual.contract,
+                                value: Arc::new(Service {
+                                    callbacks,
+                                    runtime: runtime.clone(),
+                                }) as Arc<dyn Handler>,
+                            },
+                        );
+                    }
+                    Ok(exports)
+                };
+                tokio::pin!(activated);
+                tokio::select! {
+                    biased;
+                    result = &mut activated => result,
+                    _ = host_shutdown.cancelled() => {
+                        runtime.close().await;
+                        activate_cancel.cancel();
+                        let _ = (&mut activated).await;
+                        Err("plugin activation was cancelled".into())
+                    }
                 }
-                Ok(exports)
-            }
-            .await;
-            match activated {
+            };
+            match outcome {
                 Ok(exports) => {
-                    if runtime.shutdown.is_cancelled() {
+                    if host_shutdown.is_cancelled() || runtime.shutdown.is_cancelled() {
                         drop(owner);
                         runtime.close().await;
                         return Err("plugin activation was cancelled".into());
                     }
+                    *runtime_slot.lock().unwrap() = Some(runtime);
                     *owner_slot.lock().unwrap() = Some(owner);
                     Ok(exports)
                 }

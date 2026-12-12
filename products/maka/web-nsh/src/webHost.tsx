@@ -53,6 +53,7 @@ import {
   browserStorageRemove,
   browserStorageSet,
   getBrowserLocale,
+  getServerOrigin,
   openBrowserUrl,
   type PickedBrowserFile,
 } from './webBridge';
@@ -997,6 +998,7 @@ class WebHostRuntime {
       },
       markdownLink: parseMarkdownLink,
       openBrowser: (url: string) => openBrowserUrl(url),
+      pdfViewerOrigin: () => getServerOrigin(),
       loadDiagramSvg: () => import('../../workbench/app/mermaid'),
       diagramImage: async (svg: string) => svgToDataUri(svg),
       pathLabel: (path: unknown) => decodeWorkspacePathLabel(path),
