@@ -150,6 +150,12 @@ pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
                     desktop.controls("NSH real Agent").is_empty().then_some(())
                 })
                 .await;
+            desktop.key("enter", false);
+            desktop.pump();
+            assert!(
+                room_messages(&desktop, room_id, 0).await.is_empty(),
+                "Enter sent the pending mention query"
+            );
             gate.release();
         }
         let mut rows = Vec::new();
@@ -195,8 +201,13 @@ pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
         )
         .await;
     desktop.key("enter", false);
-    let post = room_messages(&desktop, room_id, 1).await.remove(0);
-    assert_eq!(post["content"]["text"], message);
+    let posts = room_messages(&desktop, room_id, 1).await;
+    assert_eq!(
+        posts.len(),
+        1,
+        "only the explicit send should post a message"
+    );
+    assert_eq!(posts[0]["content"]["text"], message);
 
     desktop.close().await;
     fixture.finish().await;

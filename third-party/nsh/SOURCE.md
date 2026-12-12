@@ -97,6 +97,12 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   provide Kitty, Sixel and iTerm2 pixel transport, shared with the AppKit and
   Direct2D offscreen terminal surfaces and the TUI image store. GPUI and its
   embed example remain retired.
+- **macOS terminal input:** Caret and candidate bounds use AppKit's input
+  client so a narrow RichEditor sink still reports the IME anchor when its
+  text wraps outside the TextKit viewport.
+- **macOS inline attachments:** When a text leaf gains an inline child,
+  materialize its enclosing layer-only box before promoting the text so
+  the paragraph and its attachments join the AppKit view hierarchy.
 - **Linux embedded loading:** both configured and default engine loading read the standalone flag from the owning surface, matching the upstream ownership move.
 - **Embedding and packages:** `EmbeddedHost` binds the main `AppView` window to
   `ROOT_ID` and already mounts plain JS roots inline (#3528). Configured host loading, lazy plugin chunks,
