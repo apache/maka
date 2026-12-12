@@ -256,6 +256,11 @@ pub(super) struct Service {
 }
 impl Service {
     fn new(contract: Contract, implementation: Arc<dyn Handler>) -> Result<Self> {
+        // Operation templates check the same schemas that the live methods retain.
+        maka_plugin_core::with_validation_cache(|| Self::compile(contract, implementation))
+    }
+
+    fn compile(contract: Contract, implementation: Arc<dyn Handler>) -> Result<Self> {
         let Interface::Service { methods } = &contract.interface else {
             return Err("Host export must declare a service".into());
         };
