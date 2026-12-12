@@ -22,6 +22,7 @@ import test from 'node:test';
 import {
   availableSearchPresets,
   compactLinkPreview,
+  defaultLinkAlias,
   expandSafeLink,
   librarySearchTerms,
   linkFallbacks,
@@ -104,7 +105,7 @@ test('linkFallbacks exposes only valid link templates as row fallbacks and ignor
   ]);
 });
 
-test('security boundary rejects non-http(s) schemes and overlong expanded URLs while allowing host:port', () => {
+test('security boundary rejects non-http(s) schemes, control chars, lone surrogates, and overlong URLs', () => {
   const malicious = [
     'javascript:alert({query})',
     'JAVASCRIPT:alert({query})',
@@ -113,12 +114,21 @@ test('security boundary rejects non-http(s) schemes and overlong expanded URLs w
     'ftp://files.example.com/{query}',
     'mailto:user@example.com?subject={query}',
     'vbscript:msgbox({query})',
+    'https://example.com/?q=\u0000{query}',
+    'https://example.com/?q=\u0007{query}',
+    'https://example.com/?q=\u001b{query}',
+    'https://example.com/?q=\u007f{query}',
   ];
 
   for (const url of malicious) {
     assert.equal(websiteUrl(url), null, 'websiteUrl must reject ' + url);
     assert.equal(expandSafeLink(url, 'test'), null, 'expandSafeLink must reject ' + url);
   }
+
+  // Lone UTF-16 surrogates and oversized pastes must return null rather than throwing URIError.
+  assert.equal(expandSafeLink('https://example.com/search?q={query}', '\uD800'), null);
+  assert.equal(expandSafeLink('https://example.com/search?q={query}', 'hi\uDFFF'), null);
+  assert.equal(expandSafeLink('https://example.com/search?q={query}', 'a'.repeat(5000)), null);
 
   assert.equal(
     websiteUrl('localhost:3000/search?q={query}'),
@@ -161,6 +171,9 @@ test('search engine presets deduplicate by normalized URL and immediately become
     SEARCH_ENGINE_PRESETS.map((preset) => preset.name),
     ['Google', 'Bing', 'Baidu', 'GitHub', 'YouTube', 'Wikipedia', 'DuckDuckGo'],
   );
+  assert.equal(defaultLinkAlias('https://www.google.com/search?q={query}'), 'g');
+  assert.equal(defaultLinkAlias('https://www.baidu.com/s?wd={query}'), 'bd');
+  assert.equal(defaultLinkAlias('https://example.com/?q={query}'), undefined);
 
   assert.equal(
     normalizeTemplateUrl('http://WWW.GOOGLE.COM/search/?q={query}'),
@@ -209,7 +222,6 @@ test('search engine presets deduplicate by normalized URL and immediately become
       kind: 'link',
       name: preset.name,
       value: preset.url,
-      alias: preset.alias,
     })),
   ];
 
@@ -239,14 +251,12 @@ test('linkFallbacks skips templates already matched by direct keyword or alias s
       kind: 'link',
       name: 'Google',
       value: 'https://www.google.com/search?q={query}',
-      alias: 'g',
     },
     {
       id: 'tpl-github',
       kind: 'link',
       name: 'GitHub',
       value: 'https://github.com/search?q={query}',
-      alias: 'gh',
     },
   ];
 
@@ -272,21 +282,20 @@ test('linkFallbacks skips templates already matched by direct keyword or alias s
   );
 });
 
-test('linkInlineScopes resolves preset defaults, explicit aliases, localized triggers, and scoped queries', () => {
+test('linkInlineScopes resolves preset defaults, explicit alias overrides, localized triggers, and scoped queries', () => {
   const items = [
     { id: 'plain', kind: 'link', name: 'Maka', value: 'https://maka.example.com' },
     {
-      id: 'legacy-google',
+      id: 'preset-google',
       kind: 'link',
       name: 'Google',
       value: 'https://www.google.com/search?q={query}',
     },
     {
-      id: 'baidu',
+      id: 'preset-baidu',
       kind: 'link',
       name: 'Baidu',
       value: 'https://www.baidu.com/s?wd={query}',
-      alias: 'bd',
     },
     {
       id: 'custom-google',
@@ -294,6 +303,13 @@ test('linkInlineScopes resolves preset defaults, explicit aliases, localized tri
       name: 'Google',
       value: 'https://www.google.com/search?q={query}',
       alias: 'gg',
+    },
+    {
+      id: 'go-with-alias',
+      kind: 'link',
+      name: 'Go',
+      value: 'https://pkg.go.dev/search?q={query}',
+      alias: 'gopkg',
     },
     {
       id: 'multi-word-with-alias',
@@ -311,8 +327,8 @@ test('linkInlineScopes resolves preset defaults, explicit aliases, localized tri
   ];
 
   const scopes = linkInlineScopes(items);
-  assert.equal(scopes.length, 5);
-  assert.equal(linkIdFromScopeId(scopes[0].id), 'legacy-google');
+  assert.equal(scopes.length, 6);
+  assert.equal(linkIdFromScopeId(scopes[0].id), 'preset-google');
   assert.equal(linkIdFromScopeId('links'), null);
 
   assert.deepEqual(linkScopeTriggers(items[1]), {
@@ -320,19 +336,23 @@ test('linkInlineScopes resolves preset defaults, explicit aliases, localized tri
     triggers: ['g', 'google'],
   });
   assert.deepEqual(linkScopeTriggers(items[2]), {
-    alias: 'bd',
+    alias: undefined,
     triggers: ['bd', 'baidu', '百度'],
   });
-  // Overriding a preset alias replaces the preset default alias without dropping its name.
+  // Explicit alias cleanly replaces both preset defaults and single-word names.
   assert.deepEqual(linkScopeTriggers(items[3]), {
     alias: 'gg',
-    triggers: ['gg', 'google'],
+    triggers: ['gg'],
   });
   assert.deepEqual(linkScopeTriggers(items[4]), {
+    alias: 'gopkg',
+    triggers: ['gopkg'],
+  });
+  assert.deepEqual(linkScopeTriggers(items[5]), {
     alias: 'so',
     triggers: ['so'],
   });
-  assert.deepEqual(linkScopeTriggers(items[5]), {
+  assert.deepEqual(linkScopeTriggers(items[6]), {
     alias: undefined,
     triggers: [],
   });
@@ -340,10 +360,12 @@ test('linkInlineScopes resolves preset defaults, explicit aliases, localized tri
   assert.equal(scopedLinkQuery(items[1], 'g rust async'), 'rust async');
   assert.equal(scopedLinkQuery(items[1], 'g '), '');
   assert.equal(scopedLinkQuery(items[2], '百度 今天天气'), '今天天气');
-  assert.equal(scopedLinkQuery(items[5], 'show hn'), 'show hn');
+  assert.equal(scopedLinkQuery(items[6], 'show hn'), 'show hn');
 
   assert.ok(librarySearchTerms(items[2]).includes('bd'));
   assert.ok(librarySearchTerms(items[2]).includes('百度'));
+  assert.ok(librarySearchTerms(items[4]).includes('Go'));
+  assert.ok(librarySearchTerms(items[4]).includes('gopkg'));
 });
 
 test('parseLibrary preserves optional aliases and keeps legacy records backward-compatible', () => {

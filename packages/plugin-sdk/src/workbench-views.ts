@@ -219,14 +219,10 @@ export interface QuickInlineScope {
   readonly id: string;
   readonly title: string;
   readonly icon: QuickIcon | 'maka';
-  readonly image?: (() => string | undefined) | undefined;
-  /** Explicit alias configured on the item itself; outranks default triggers and built-in keywords. */
+  /** Explicit alias configured on the item itself; outranks built-in keywords and default triggers. */
   readonly alias?: string | undefined;
   /** Trigger words that enter this scope when followed by a space. */
   readonly triggers: readonly string[];
-  /** Optional placeholder shown while entered into this scope; defaults to `Search {title}`. */
-  readonly placeholder?: string | undefined;
-  readonly maxItems?: number | 'unlimited' | undefined;
 }
 
 /** A free-text fallback offered while a query is typed on the home screen. */

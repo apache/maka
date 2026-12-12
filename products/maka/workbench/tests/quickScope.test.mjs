@@ -20,7 +20,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { isEntryScopeable, matchScopePrefix } from '../app/quick-scope.ts';
-import { linkInlineScopes } from '../../../../plugins/application/quick-library/library.ts';
+import {
+  linkInlineScopes,
+  SEARCH_ENGINE_PRESETS,
+} from '../../../../plugins/application/quick-library/library.ts';
 
 function makeEntries(overrides = {}) {
   return [
@@ -113,29 +116,17 @@ test('bot and calc enter scope pills while pure action commands do not', () => {
   assert.equal(matchScopePrefix('mic ', entries, []), null);
 });
 
-test('Quicklink {query} scopes match preset aliases, explicit aliases, and localized triggers', () => {
+test('Quicklink {query} scopes match added presets, explicit aliases, and localized triggers', () => {
   const entries = makeEntries();
+  // Simulate presets saved via addPreset (without persisting preset.alias as explicit item.alias).
+  const presetItems = SEARCH_ENGINE_PRESETS.map((preset, index) => ({
+    id: `preset-${index}`,
+    kind: 'link',
+    name: preset.name,
+    value: preset.url,
+  }));
   const inline = makeInlineScopes([
-    {
-      id: 'google',
-      kind: 'link',
-      name: 'Google',
-      value: 'https://www.google.com/search?q={query}',
-    },
-    {
-      id: 'github',
-      kind: 'link',
-      name: 'GitHub',
-      value: 'https://github.com/search?q={query}',
-      alias: 'gh',
-    },
-    {
-      id: 'baidu',
-      kind: 'link',
-      name: 'Baidu',
-      value: 'https://www.baidu.com/s?wd={query}',
-      alias: 'bd',
-    },
+    ...presetItems,
     {
       id: 'plain',
       kind: 'link',
@@ -160,6 +151,14 @@ test('Quicklink {query} scopes match preset aliases, explicit aliases, and local
   assert.equal(bdZh?.candidate.item.title, 'Baidu');
   assert.equal(bdZh?.rest, '天气');
 
+  const bing = matchScopePrefix('bing rust', entries, inline);
+  assert.equal(bing?.kind, 'inline');
+  assert.equal(bing?.candidate.item.title, 'Bing');
+
+  const yt = matchScopePrefix('yt ambient', entries, inline);
+  assert.equal(yt?.kind, 'inline');
+  assert.equal(yt?.candidate.item.title, 'YouTube');
+
   // Non-template links and ordinary free-text queries must not enter any scope.
   assert.equal(matchScopePrefix('docs intro', entries, inline), null);
   assert.equal(matchScopePrefix('hello world', entries, inline), null);
@@ -167,10 +166,11 @@ test('Quicklink {query} scopes match preset aliases, explicit aliases, and local
   assert.equal(matchScopePrefix('   ', entries, inline), null);
 });
 
-test('priority order: custom plugin alias > explicit Quicklink alias > preset trigger > plugin keyword', () => {
+test('priority order: custom plugin alias > explicit Quicklink alias > plugin keyword > default trigger', () => {
+  // Preset Google appears FIRST in the list, before explicit GitLab alias 'g'.
   const inline = makeInlineScopes([
     {
-      id: 'google',
+      id: 'google-preset',
       kind: 'link',
       name: 'Google',
       value: 'https://www.google.com/search?q={query}',
@@ -189,9 +189,28 @@ test('priority order: custom plugin alias > explicit Quicklink alias > preset tr
       value: 'https://fast.example.com/?q={query}',
       alias: 'f',
     },
+    {
+      id: 'unaliased-bot-link',
+      kind: 'link',
+      name: 'Bot',
+      value: 'https://bot.example.com/?q={query}',
+    },
+    {
+      id: 'unaliased-file-link',
+      kind: 'link',
+      name: '文件',
+      value: 'https://files.example.com/?q={query}',
+    },
+    {
+      id: 'go-docs',
+      kind: 'link',
+      name: 'Go',
+      value: 'https://pkg.go.dev/search?q={query}',
+      alias: 'gopkg',
+    },
   ]);
 
-  // 1. User custom plugin alias beats both explicit Quicklink alias and preset trigger.
+  // 1. User custom plugin alias beats both explicit Quicklink alias and preset default trigger.
   const withPluginAlias = makeEntries({ appAlias: 'g', fileAlias: 'f' });
   const m1 = matchScopePrefix('g safari', withPluginAlias, inline);
   assert.equal(m1?.kind, 'entry');
@@ -201,7 +220,7 @@ test('priority order: custom plugin alias > explicit Quicklink alias > preset tr
   assert.equal(m2?.kind, 'entry');
   assert.equal(m2?.candidate.item.id, 'file');
 
-  // 2. Without a custom plugin alias, explicit Quicklink alias beats preset default trigger and built-in plugin keyword.
+  // 2. Explicit Quicklink alias beats preset default trigger (even when preset is listed first) and built-in plugin keywords.
   const withoutPluginAlias = makeEntries();
   const m3 = matchScopePrefix('g pipelines', withoutPluginAlias, inline);
   assert.equal(m3?.kind, 'inline');
@@ -211,13 +230,38 @@ test('priority order: custom plugin alias > explicit Quicklink alias > preset tr
   assert.equal(m4?.kind, 'inline');
   assert.equal(m4?.candidate.item.title, 'FastSearch');
 
-  // 3. Preset default trigger still matches on non-conflicting words.
-  const m5 = matchScopePrefix('google news', withoutPluginAlias, inline);
-  assert.equal(m5?.kind, 'inline');
-  assert.equal(m5?.candidate.item.title, 'Google');
+  // 3. Built-in plugin keywords beat un-aliased single-word Quicklink names (no accidental command hijack).
+  const mBot = matchScopePrefix('bot summarize', withoutPluginAlias, inline);
+  assert.equal(mBot?.kind, 'entry');
+  assert.equal(mBot?.candidate.item.id, 'bot');
 
-  // 4. Built-in plugin keyword matches when no alias or Quicklink trigger claims it.
-  const m6 = matchScopePrefix('file notes.md', withoutPluginAlias, inline);
-  assert.equal(m6?.kind, 'entry');
-  assert.equal(m6?.candidate.item.id, 'file');
+  const mFileZh = matchScopePrefix('文件 notes.md', withoutPluginAlias, inline);
+  assert.equal(mFileZh?.kind, 'entry');
+  assert.equal(mFileZh?.candidate.item.id, 'file');
+
+  // 4. Explicit alias replaces single-word name so common words like 'go to settings' are never hijacked.
+  assert.equal(matchScopePrefix('go to settings', withoutPluginAlias, inline), null);
+  const mGo = matchScopePrefix('gopkg fmt', withoutPluginAlias, inline);
+  assert.equal(mGo?.kind, 'inline');
+  assert.equal(mGo?.candidate.item.title, 'Go');
+
+  // 5. Preset default triggers still work on non-conflicting words.
+  const mGoogle = matchScopePrefix('google news', withoutPluginAlias, inline);
+  assert.equal(mGoogle?.kind, 'inline');
+  assert.equal(mGoogle?.candidate.item.title, 'Google');
+
+  // 6. Setting explicit alias on a preset replaces its single-letter default trigger so it can be disabled.
+  const googleNoShortG = makeInlineScopes([
+    {
+      id: 'google-preset',
+      kind: 'link',
+      name: 'Google',
+      value: 'https://www.google.com/search?q={query}',
+      alias: 'google',
+    },
+  ]);
+  assert.equal(matchScopePrefix('g news', withoutPluginAlias, googleNoShortG), null);
+  const mGoogleExplicit = matchScopePrefix('google news', withoutPluginAlias, googleNoShortG);
+  assert.equal(mGoogleExplicit?.kind, 'inline');
+  assert.equal(mGoogleExplicit?.candidate.item.title, 'Google');
 });

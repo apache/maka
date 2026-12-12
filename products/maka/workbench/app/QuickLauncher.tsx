@@ -520,10 +520,7 @@ function toInlineToolScope(tool: UiContributionRef, scope: QuickInlineScope): In
         id: scope.id,
         title: scope.title,
         icon: scope.icon,
-        image: scope.image,
         keywords: scope.triggers,
-        placeholder: scope.placeholder,
-        maxItems: scope.maxItems,
       },
     },
   };
@@ -561,6 +558,7 @@ export function Launcher(props: {
   page: Signal<UiContributionRef | null>;
   /** The tool entered by choosing its entry, searched with what is typed. */
   scope(): ToolEntry | null;
+  inlineScopes?: (() => readonly InlineToolScope[]) | undefined;
   selection: Signal<RowSelection>;
   enter(item: ToolEntry, text: string): void;
   leave(): void;
@@ -647,7 +645,10 @@ export function Launcher(props: {
       };
     }),
   );
-  const inlineScopes = computed(() => collectInlineScopes(quick));
+  const fallbackInlineScopes = props.inlineScopes
+    ? null
+    : computed(() => collectInlineScopes(quick));
+  const inlineScopes = () => (props.inlineScopes ? props.inlineScopes() : fallbackInlineScopes!());
   const home = computed(() => query().trim() === '' && props.scope() === null);
   const collectedFallbacks = computed(
     (): CollectedFallbacks<{ tool: UiContributionRef; handle: QuickToolHandle }> => {
@@ -1209,7 +1210,7 @@ export function Launcher(props: {
               if (menuOpen()) setMenu(false);
               cursor = { index: -1, draft: '', text: '' };
               failure.set(null);
-              if (!props.scope()) {
+              if (!props.scope() && !composing()) {
                 const matched = matchScopePrefix(
                   value,
                   entries().map((row) => ({
@@ -2164,6 +2165,7 @@ export function QuickLauncher(
                     failure={failure}
                     page={page}
                     scope={scope}
+                    inlineScopes={inlineScopes}
                     selection={selection}
                     enter={enter}
                     leave={leave}

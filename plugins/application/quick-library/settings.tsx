@@ -36,6 +36,7 @@ import { C, fontSizes } from '../../../products/maka/workbench/app/ui';
 import { errorText, renderText } from '../../../products/maka/workbench/app/text';
 import {
   availableSearchPresets,
+  defaultLinkAlias,
   draftProblem,
   isTemplate,
   linkScopeTriggers,
@@ -183,7 +184,7 @@ function Section(props: {
         <If when={showAliasField()}>
           <SettingsField
             label={tr('Alias')}
-            placeholder="g"
+            placeholder={defaultLinkAlias(draft()!.value) ?? 'g'}
             value={draft()!.alias ?? ''}
             change={(alias) => edit({ alias })}
           />
@@ -249,7 +250,6 @@ export function LibrarySettings(props: {
         kind: 'link',
         name: preset.name,
         value: preset.url,
-        alias: preset.alias,
       },
     ]);
   };

@@ -114,6 +114,15 @@ export type DraftProblem =
   | 'The content is too long'
   | 'Enter a valid website address';
 
+function hasUnsafeUrlChar(text: string): boolean {
+  if (/\s|\\/.test(text)) return true;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
 export function websiteUrl(value: string): string | null {
   const text = value.trim();
   // Reject non-http(s) URI schemes (including colon-only schemes like javascript:/data:/mailto:)
@@ -125,7 +134,7 @@ export function websiteUrl(value: string): string | null {
   )
     return null;
   const address = /^https?:\/\//i.test(text) ? text : 'https://' + text;
-  if (address.length > MAX_URL || /\s|\\/.test(text) || !/^https?:\/\/[^/?#]/i.test(address))
+  if (address.length > MAX_URL || hasUnsafeUrlChar(text) || !/^https?:\/\/[^/?#]/i.test(address))
     return null;
   try {
     const parsed = new URL(address);
@@ -164,9 +173,14 @@ export const expandLink = (url: string, text: string) =>
   url.replaceAll(PLACEHOLDER, encodeURIComponent(text));
 
 export function expandSafeLink(url: string, text: string): string | null {
+  if (text.length > MAX_URL) return null;
   const base = websiteUrl(url);
   if (base === null) return null;
-  return websiteUrl(expandLink(base, text));
+  try {
+    return websiteUrl(expandLink(base, text));
+  } catch {
+    return null;
+  }
 }
 
 export function normalizeTemplateUrl(url: string): string | null {
@@ -185,6 +199,10 @@ function presetForLink(url: string): SearchEnginePreset | undefined {
   return SEARCH_ENGINE_PRESETS.find((preset) => normalizeTemplateUrl(preset.url) === normalized);
 }
 
+export function defaultLinkAlias(url: string): string | undefined {
+  return presetForLink(url)?.alias;
+}
+
 export const linkScopeId = (itemId: string) => `${LINK_SCOPE_PREFIX}${itemId}`;
 
 export function linkIdFromScopeId(scopeId: string | null): string | null {
@@ -195,8 +213,9 @@ export function linkIdFromScopeId(scopeId: string | null): string | null {
 
 /**
  * Resolves trigger words for a `{query}` Quicklink scope.
- * Explicit user alias wins over the preset's default alias; single-word names and
- * preset localized keywords (such as 百度) remain active triggers.
+ * When a user sets an explicit alias, it becomes the sole scope trigger so it cleanly
+ * replaces preset defaults and single-word names. Otherwise preset defaults, single-word
+ * names, and preset localized keywords (such as 百度) act as fallback triggers.
  */
 export function linkScopeTriggers(item: LibraryItem): {
   alias: string | undefined;
@@ -206,6 +225,9 @@ export function linkScopeTriggers(item: LibraryItem): {
     return { alias: undefined, triggers: [] };
   }
   const explicitAlias = normalizeLinkAlias(item.alias);
+  if (explicitAlias) {
+    return { alias: explicitAlias, triggers: [explicitAlias] };
+  }
   const preset = presetForLink(item.value);
   const triggers: string[] = [];
   const push = (word: string | undefined) => {
@@ -214,11 +236,7 @@ export function linkScopeTriggers(item: LibraryItem): {
     if (!normalized || /\s/.test(normalized) || triggers.includes(normalized)) return;
     triggers.push(normalized);
   };
-  if (explicitAlias) {
-    push(explicitAlias);
-  } else {
-    push(preset?.alias);
-  }
+  push(preset?.alias);
   const trimmedName = item.name.trim();
   if (trimmedName && !/\s/.test(trimmedName)) {
     push(trimmedName);
@@ -226,7 +244,7 @@ export function linkScopeTriggers(item: LibraryItem): {
   if (preset?.keywords) {
     for (const keyword of preset.keywords) push(keyword);
   }
-  return { alias: explicitAlias, triggers };
+  return { alias: undefined, triggers };
 }
 
 export function linkInlineScopes(items: readonly LibraryItem[]): QuickInlineScope[] {

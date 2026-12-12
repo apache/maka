@@ -49,8 +49,8 @@ export function isEntryScopeable(entry: {
  * Resolves `<word> <rest>` into a scope transition with deterministic precedence:
  * 1. User-configured plugin entry alias
  * 2. Explicit inline scope alias (e.g. user-configured Quicklink alias)
- * 3. Inline scope default trigger (e.g. preset alias or single-word Quicklink name)
- * 4. Built-in plugin entry keyword
+ * 3. Built-in plugin entry keyword
+ * 4. Inline scope default trigger (e.g. preset alias or un-aliased single-word Quicklink name)
  */
 export function matchScopePrefix<E, I>(
   value: string,
@@ -74,15 +74,15 @@ export function matchScopePrefix<E, I>(
   );
   if (byInlineAlias) return { kind: 'inline', candidate: byInlineAlias, rest };
 
-  const byInlineTrigger = inlineScopes.find((candidate) =>
-    candidate.triggers.some((trigger) => trigger.toLowerCase() === word),
-  );
-  if (byInlineTrigger) return { kind: 'inline', candidate: byInlineTrigger, rest };
-
   const byEntryKeyword = scopeableEntries.find(
     (candidate) => entryMatch(word, undefined, candidate.keywords) !== null,
   );
   if (byEntryKeyword) return { kind: 'entry', candidate: byEntryKeyword, rest };
+
+  const byInlineTrigger = inlineScopes.find((candidate) =>
+    candidate.triggers.some((trigger) => trigger.toLowerCase() === word),
+  );
+  if (byInlineTrigger) return { kind: 'inline', candidate: byInlineTrigger, rest };
 
   return null;
 }
