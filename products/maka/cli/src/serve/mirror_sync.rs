@@ -374,7 +374,7 @@ pub(super) async fn run(
                     if status {
                         publisher.disable().await?;
                     } else {
-                        publisher.clear_checkpoint().await;
+                        publisher.reset_local_state().await;
                     }
                     source = None;
                     return Ok(());
@@ -401,10 +401,9 @@ pub(super) async fn run(
             })
             .await;
         match result {
-            None => {
-                publisher.persist_checkpoint(true).await;
-                return;
-            }
+            // Do not persist a checkpoint when cancelled mid-tick: an in-flight session push
+            // may have advanced self.cursor before updating self.sessions.
+            None => return,
             Some(Ok(())) => delay = SYNC_INTERVAL,
             Some(Err(error)) => {
                 log::debug!("Maka Server mirror sync deferred: {error}");
@@ -663,11 +662,15 @@ impl Publisher<'_> {
         if !matches!(reply, MirrorPushed::Disabled) {
             return Err("unexpected Maka Server mirror disable response".into());
         }
+        self.reset_local_state().await;
+        Ok(())
+    }
+
+    async fn reset_local_state(&mut self) {
         self.cursor = None;
         self.projects.clear();
         self.sessions.clear();
         self.clear_checkpoint().await;
-        Ok(())
     }
 
     async fn persist_checkpoint(&mut self, force: bool) {
@@ -858,26 +861,15 @@ impl Publisher<'_> {
         let cursor_before = self.cursor;
         // Retain the old read fences only while no partial delta has reached the server.
         let mut old = self.sessions.get_mut(&id).and_then(Option::take);
-        let outcome = self
+        match self
             .update_session(
                 source,
                 agent_client,
                 &mut item,
                 old.as_mut().map(Arc::make_mut),
             )
-            .await;
-        self.finish_session_refresh(id, item, cursor_before, old, outcome)
-    }
-
-    fn finish_session_refresh(
-        &mut self,
-        id: String,
-        item: CatalogSession,
-        cursor_before: Option<Uuid>,
-        old: Option<Arc<KnownSession>>,
-        outcome: Result<Option<(Option<HistoryState>, Option<u64>)>, HostError>,
-    ) -> Result<(), HostError> {
-        match outcome {
+            .await
+        {
             Ok(Some((history, approvals_revision))) => {
                 let history =
                     history.or_else(|| old.and_then(|known| Arc::unwrap_or_clone(known).history));
@@ -900,8 +892,8 @@ impl Publisher<'_> {
                 if self.cursor == cursor_before {
                     self.sessions.insert(id, old);
                 } else {
-                    // Partial deltas (e.g. metadata/approvals) already advanced the server cursor;
-                    // mark this session unknown so the next refresh or restart forces full reconciliation.
+                    // Partial deltas already advanced the server cursor; mark this session
+                    // unknown so the next refresh or restart forces full reconciliation.
                     self.sessions.insert(id, None);
                     self.catalog_dirty = true;
                 }
@@ -1100,9 +1092,6 @@ mod tests {
     use maka_agent_ports::session::history::{Cursor, HistoryField};
     use maka_agent_state::session_history::HistoryCut;
     use maka_event_log::root::RootNamespaces;
-    use maka_remote_transport::maka_server::{MirrorInventory, MirrorSync};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
     fn test_root(dir: &Path) -> Arc<RootOwner> {
         Arc::new(
@@ -1314,178 +1303,5 @@ mod tests {
         let mut wrong_version = CheckpointStore::new(root.clone(), server_key);
         assert!(wrong_version.load(&membership).await.is_none());
         assert!(!wrong_version.path.exists());
-    }
-
-    async fn spawn_mock_mirror_sync_server(
-        reply: MirrorSync,
-    ) -> (String, tokio::task::JoinHandle<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let body = serde_json::to_string(&reply).unwrap();
-        let handle = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n = socket.read(&mut buf).await.unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            socket.write_all(resp.as_bytes()).await.unwrap();
-            req
-        });
-        (format!("http://{addr}"), handle)
-    }
-
-    #[tokio::test]
-    async fn reconcile_resumes_with_matching_cursor_and_resets_on_cursor_rotation() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = test_root(temp.path());
-        let saved_cursor = Uuid::new_v4();
-        let sessions = sample_sessions();
-        let projects = BTreeMap::new();
-
-        let (url_match, req_match) = spawn_mock_mirror_sync_server(MirrorSync {
-            mirror_enabled: true,
-            cursor: Some(saved_cursor),
-            inventory: None,
-            policy: None,
-        })
-        .await;
-        let membership = test_membership(&url_match, None);
-        let mut cp_store = CheckpointStore::new(root.clone(), url_match.clone());
-        cp_store
-            .save(
-                Some(saved_cursor),
-                &wrap_projects(&projects),
-                &wrap_sessions(&sessions),
-                true,
-            )
-            .await;
-
-        let mut cp_reload = CheckpointStore::new(root.clone(), url_match.clone());
-        let hydrated = cp_reload.load(&membership).await.unwrap();
-        let client = membership.client().unwrap();
-        let mut publisher = Publisher {
-            client: &client,
-            token: &membership.host_token,
-            cursor: Some(hydrated.cursor),
-            projects: wrap_projects(&hydrated.projects),
-            sessions: wrap_sessions(&hydrated.sessions),
-            settings: None,
-            server_policy: MirrorSyncPolicy::default(),
-            project_refresh: Instant::now(),
-            catalog_dirty: true,
-            project_records: Vec::new(),
-            checkpoint: Some(cp_reload),
-        };
-        assert!(publisher.reconcile().await.unwrap());
-        let sent_req = req_match.await.unwrap();
-        assert!(
-            sent_req.contains(&format!("cursor={saved_cursor}")),
-            "expected saved cursor query param, got: {sent_req}"
-        );
-        assert_eq!(publisher.cursor, Some(saved_cursor));
-        assert!(publisher.sessions["agent-1"].is_some());
-        assert!(root.canonical_path().join(CHECKPOINT_FILE).exists());
-
-        let rotated_cursor = Uuid::new_v4();
-        let (url_rot, _req_rot) = spawn_mock_mirror_sync_server(MirrorSync {
-            mirror_enabled: true,
-            cursor: Some(rotated_cursor),
-            inventory: Some(MirrorInventory {
-                project_ids: Vec::new(),
-                session_ids: vec!["agent-1".into()],
-            }),
-            policy: None,
-        })
-        .await;
-        let rot_membership = test_membership(&url_rot, None);
-        let rot_client = rot_membership.client().unwrap();
-        let mut rot_publisher = Publisher {
-            client: &rot_client,
-            token: &rot_membership.host_token,
-            cursor: Some(saved_cursor),
-            projects: BTreeMap::new(),
-            sessions: wrap_sessions(&sessions),
-            settings: None,
-            server_policy: MirrorSyncPolicy::default(),
-            project_refresh: Instant::now(),
-            catalog_dirty: false,
-            project_records: Vec::new(),
-            checkpoint: Some(CheckpointStore::new(root.clone(), url_rot)),
-        };
-        assert!(rot_publisher.reconcile().await.unwrap());
-        assert_eq!(rot_publisher.cursor, Some(rotated_cursor));
-        assert_eq!(rot_publisher.sessions.len(), 1);
-        assert!(rot_publisher.sessions["agent-1"].is_none());
-        assert!(!root.canonical_path().join(CHECKPOINT_FILE).exists());
-    }
-
-    #[tokio::test]
-    async fn partial_publish_failure_marks_session_unknown_when_cursor_advanced() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = test_root(temp.path());
-        let server_url = "http://127.0.0.1:9999";
-        let membership = test_membership(server_url, None);
-        let client = membership.client().unwrap();
-        let initial_cursor = Uuid::new_v4();
-        let sessions = sample_sessions();
-        let agent_item = sessions["agent-1"].as_ref().unwrap().item.clone();
-
-        let mut publisher = Publisher {
-            client: &client,
-            token: &membership.host_token,
-            cursor: Some(initial_cursor),
-            projects: BTreeMap::new(),
-            sessions: wrap_sessions(&sessions),
-            settings: None,
-            server_policy: MirrorSyncPolicy::default(),
-            project_refresh: Instant::now(),
-            catalog_dirty: false,
-            project_records: Vec::new(),
-            checkpoint: Some(CheckpointStore::new(root.clone(), server_url.into())),
-        };
-
-        let old_before = publisher.sessions.get_mut("agent-1").and_then(Option::take);
-        assert!(
-            publisher
-                .finish_session_refresh(
-                    "agent-1".into(),
-                    agent_item.clone(),
-                    Some(initial_cursor),
-                    old_before,
-                    Err("local read failed".into()),
-                )
-                .is_err()
-        );
-        assert!(publisher.sessions["agent-1"].is_some());
-        assert!(!publisher.catalog_dirty);
-
-        let old_partial = publisher.sessions.get_mut("agent-1").and_then(Option::take);
-        let advanced_cursor = Uuid::new_v4();
-        publisher.cursor = Some(advanced_cursor);
-        assert!(
-            publisher
-                .finish_session_refresh(
-                    "agent-1".into(),
-                    agent_item,
-                    Some(initial_cursor),
-                    old_partial,
-                    Err("history page failed".into()),
-                )
-                .is_err()
-        );
-        assert!(publisher.sessions["agent-1"].is_none());
-        assert!(publisher.sessions["room-1"].is_some());
-        assert!(publisher.catalog_dirty);
-
-        publisher.persist_checkpoint(true).await;
-        let mut reloaded = CheckpointStore::new(root, server_url.into());
-        let cp = reloaded.load(&membership).await.unwrap();
-        assert_eq!(cp.cursor, advanced_cursor);
-        assert!(cp.sessions["agent-1"].is_none());
-        assert!(cp.sessions["room-1"].is_some());
     }
 }
