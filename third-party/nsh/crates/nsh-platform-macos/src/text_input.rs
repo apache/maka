@@ -208,7 +208,7 @@ impl Editor {
 
     /// The text an input method is composing in the editor (its marked
     /// text), while a composition is in progress.
-    fn marked_text(&self) -> Option<String> {
+    fn marked_text(&self) -> Option<(usize, String)> {
         let editing = self.editing()?;
         let view = editing.downcast_ref::<NSTextView>()?;
         if !view.hasMarkedText() {
@@ -226,7 +226,7 @@ impl Editor {
         {
             return None;
         }
-        Some(input_text(&string, range))
+        Some((range.location, input_text(&string, range)))
     }
 
     fn is_empty(&self) -> bool {
@@ -426,7 +426,7 @@ pub(crate) struct InputState {
     known: RefCell<String>,
     /// The text an input method is composing, while a composition is in
     /// progress.
-    composition: RefCell<Option<String>>,
+    composition: RefCell<Option<(usize, String)>>,
     #[cfg(feature = "terminal")]
     terminal_original: RefCell<Option<NSRange>>,
     /// A value from JS (text, count) that came during a composition,
@@ -596,13 +596,12 @@ impl Ctx {
 
     /// Records the composition `marked` (`None`: none) and reports it if
     /// it changed; its end applies a value JS wrote meanwhile.
-    fn compose(&self, input: &InputState, marked: Option<String>) {
+    fn compose(&self, input: &InputState, marked: Option<(usize, String)>) {
         if *input.composition.borrow() == marked {
             return;
         }
-        let text = marked.clone().unwrap_or_default();
         let composing = marked.is_some();
-        *input.composition.borrow_mut() = marked;
+        *input.composition.borrow_mut() = marked.clone();
         if !composing {
             if let Some((value, count)) = input.pending_value.take() {
                 // Only if JS saw every edit (a commit that changed the text was
@@ -644,10 +643,17 @@ impl Ctx {
             }
         }
         self.send(EventKind::CompositionChange, || {
-            EventPayload::Map(vec![
-                ("composing", PayloadValue::Bool(composing)),
-                ("text", PayloadValue::Str(text)),
-            ])
+            EventPayload::Map(match marked {
+                Some((start, text)) => vec![
+                    ("composing", PayloadValue::Bool(true)),
+                    ("text", PayloadValue::Str(text)),
+                    ("start", PayloadValue::Number(start as f64)),
+                ],
+                None => vec![
+                    ("composing", PayloadValue::Bool(false)),
+                    ("text", PayloadValue::Str(String::new())),
+                ],
+            })
         });
     }
 

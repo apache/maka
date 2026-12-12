@@ -702,6 +702,34 @@ fn on_ios_a_commit_after_two_caret_moves_goes_in_whole() {
     see(&mut app, "Sel 3-3");
 }
 
+#[test]
+fn on_macos_retyping_a_deleted_candidate_commits_the_whole_word() {
+    let mut app = start_on(paragraphs(&[""]), Os::MacOs, true);
+    focus(&mut app);
+    sink_text(&mut app, "阿斯顿");
+    keys(&mut app, &["backspace", "backspace", "backspace"]);
+    see(&mut app, &tree("doc(paragraph)"));
+
+    composition_event(&mut app, true, "a's'd", Some(0));
+    sink_text(&mut app, "阿斯顿");
+    compose(&mut app, false, "");
+    see(&mut app, &doc("阿斯顿"));
+}
+
+#[test]
+fn on_macos_composition_after_a_pending_clear_keeps_the_native_prefix_out_of_the_doc() {
+    let mut app = start_on(paragraphs(&[""]), Os::MacOs, true);
+    focus(&mut app);
+    sink_text(&mut app, "😀");
+    keys(&mut app, &["backspace"]);
+    see(&mut app, &tree("doc(paragraph)"));
+
+    composition_event(&mut app, true, "ni", Some(2));
+    sink_text(&mut app, "😀你");
+    compose(&mut app, false, "");
+    see(&mut app, &doc("你"));
+}
+
 /// On macOS the sink holds the end of the text before the caret, 8 bytes
 /// at most and whole characters: what an input method reads to put a space
 /// between Chinese and Latin text, and no more (the sink is a point wide,

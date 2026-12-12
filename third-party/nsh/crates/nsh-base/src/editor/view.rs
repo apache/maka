@@ -1724,7 +1724,7 @@ fn sink(ed: Ed) -> impl IntoElement {
         .on_selection_change(move |selection: &nsh_core::element::Selection| {
             moved.sink_selection(selection)
         })
-        .on_composition_change(move |c: &Composition| composition.composition(c.composing, &c.text))
+        .on_composition_change(move |c: &Composition| composition.composition(c))
         .on_key_press(move |k: &str| key.sink_key(k))
         .on_paste(move |p: &PasteEvent| paste.paste(&p.text))
         .on_focus(move || focus.focus_changed(true))

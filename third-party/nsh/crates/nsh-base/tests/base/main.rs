@@ -65,3 +65,33 @@ mod toast;
 mod toggle;
 mod toolbar;
 mod tree;
+
+use nsh_core::{EventKind, EventPayload, PayloadValue};
+use nsh_testing::Headless;
+use std::time::Duration;
+
+/// An input method's composition in the editor's sink: started or
+/// changed (`composing`) with `text`, or ended. The headless driver has
+/// no composition step and does not expose an input's node id, so the
+/// event goes to every node; only the sink listens to it.
+fn compose(app: &mut Headless, composing: bool, text: &str) {
+    composition_event(app, composing, text, None);
+}
+
+fn composition_event(app: &mut Headless, composing: bool, text: &str, start: Option<u32>) {
+    let mut fields = vec![
+        ("composing", PayloadValue::Bool(composing)),
+        ("text", PayloadValue::Str(text.to_owned())),
+    ];
+    if let Some(start) = start {
+        fields.push(("start", PayloadValue::Number(f64::from(start))));
+    }
+    for id in 1..4096 {
+        app.engine().control().dispatch_event(
+            id,
+            EventKind::CompositionChange,
+            EventPayload::Map(fields.clone()),
+        );
+    }
+    app.wait(Duration::from_millis(50)).unwrap();
+}
