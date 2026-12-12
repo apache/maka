@@ -3,7 +3,10 @@
 //! UIViews cannot: `pointerEvents`, `hitSlop` and accessibility computed
 //! from the app's properties.
 
-use std::cell::RefCell;
+use std::{
+    cell::RefCell,
+    sync::{Arc, Weak as SyncWeak},
+};
 
 use block2::RcBlock;
 use nsh_core::{
@@ -43,6 +46,7 @@ pub(crate) struct NshViewIvars {
     /// The events the app listens to, which key handling reads without the
     /// mounter (`key_capture` and `on_key_down` / `on_key_up`).
     events: std::cell::Cell<EventMask>,
+    drop_contents: RefCell<Option<Box<crate::file_drop::Destination>>>,
     /// A tap that focuses this view when it is `focusable` without taking
     /// presses (it neither claims nor cancels touches).
     focus_tap: RefCell<Option<Retained<FocusTap>>>,
@@ -619,6 +623,61 @@ impl NshView {
     /// The events the app listens to (`MountItem::Events`).
     pub(crate) fn set_events(&self, events: EventMask) {
         self.ivars().events.set(events);
+        if !events.contains(EventKind::FileDrop)
+            && let Some(drop) = self.ivars().drop_contents.borrow_mut().as_mut()
+        {
+            drop.pending = None;
+        }
+    }
+
+    pub(crate) fn set_drop_request(&self, request: Option<Arc<nsh_core::picker::FilePickRequest>>) {
+        let mut current = self.ivars().drop_contents.borrow_mut();
+        if matches!((&*current, &request), (Some(d), Some(r)) if Arc::ptr_eq(&d.request, r)) {
+            return;
+        }
+        *current = request.map(|request| {
+            Box::new(crate::file_drop::Destination {
+                request,
+                pending: None,
+            })
+        });
+    }
+
+    pub(crate) fn drop_offer(
+        &self,
+        session: &objc2::runtime::AnyObject,
+    ) -> Option<crate::file_drop::Offer> {
+        let offer = crate::file_drop::offer(session, self.events())?;
+        if offer == crate::file_drop::Offer::Files
+            && self
+                .ivars()
+                .drop_contents
+                .borrow()
+                .as_ref()
+                .is_some_and(|d| !d.accepts(crate::file_drop::item_count(session)))
+        {
+            return None;
+        }
+        Some(offer)
+    }
+
+    pub(crate) fn begin_drop(
+        &self,
+    ) -> Option<(Arc<nsh_core::picker::FilePickRequest>, SyncWeak<()>)> {
+        let mut current = self.ivars().drop_contents.borrow_mut();
+        let drop = current.as_mut()?;
+        let token = Arc::downgrade(drop.pending.insert(Arc::new(())));
+        Some((drop.request.clone(), token))
+    }
+
+    pub(crate) fn finish_drop(&self, token: &SyncWeak<()>) -> bool {
+        let mut current = self.ivars().drop_contents.borrow_mut();
+        let Some(drop) = current.as_mut() else {
+            return false;
+        };
+        drop.pending
+            .take_if(|t| token.ptr_eq(&Arc::downgrade(t)))
+            .is_some()
     }
 
     /// A `focusable` view that takes no presses (one that takes keys) gets

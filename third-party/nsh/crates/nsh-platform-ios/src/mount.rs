@@ -3651,6 +3651,35 @@ impl Mounter {
         }
     }
 
+    pub(crate) fn contents_dropped(
+        &mut self,
+        id: NodeId,
+        in_window: CGPoint,
+        token: std::sync::Weak<()>,
+        files: Vec<nsh_core::picker::PickedFile>,
+    ) {
+        let Some(view) = self.slot(id).and_then(|s| s.native.nsh()) else {
+            return;
+        };
+        if !view.finish_drop(&token) {
+            return;
+        }
+        if !files.is_empty() {
+            let (_, at) = self.pointer_positions(view, in_window);
+            let types = files.iter().map(|file| file.mime.clone()).collect();
+            self.control.dispatch_event(
+                id,
+                EventKind::FileDrop,
+                EventPayload::FileContents(Box::new(nsh_core::FileContents::new(
+                    files,
+                    types,
+                    Some(at),
+                ))),
+            );
+        }
+        self.file_drag(id, false);
+    }
+
     /// Files `uris` were dropped on listener `id` at `in_window` (the
     /// window's coordinates), then the drag is over: `onFileDrop`, then
     /// `onFileDragLeave`, as the desktop backends report them.
@@ -5890,6 +5919,9 @@ impl Mounter {
     fn set_view_props(&mut self, id: NodeId, props: ViewProps) {
         let (control, mtm, target) = (self.control.clone(), self.mtm, self.target.clone());
         let native_id = props.native_id.clone();
+        let request = native_id
+            .as_deref()
+            .and_then(|name| self.components.file_drop_limits(name));
         let edge_element = props.scroll_edge_element;
         let Some(s) = self.slot_mut(id) else { return };
         s.key_capture = props.key_capture.clone();
@@ -5929,6 +5961,7 @@ impl Mounter {
         let Some(s) = self.slot_mut(id) else { return };
         match s.native.nsh() {
             Some(view) => {
+                view.set_drop_request(request);
                 view.set_props(props, &control);
                 view.set_target(&target);
                 view.update_focus_tap(&target);

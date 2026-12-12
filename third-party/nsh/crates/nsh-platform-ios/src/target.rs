@@ -126,14 +126,17 @@ define_class!(
 
         #[unsafe(method(dropInteraction:canHandleSession:))]
         fn drop_can_handle(&self, interaction: &AnyObject, session: &AnyObject) -> bool {
+            // Declining here would let an ancestor accept the same files
+            // without this view's limits. Refuse them in the proposal instead.
             drop_listener(interaction)
-                .is_some_and(|(_, events)| crate::file_drop::offer(session, events).is_some())
+                .is_some_and(|view| crate::file_drop::offer(session, view.events()).is_some())
         }
 
         #[unsafe(method(dropInteraction:sessionDidEnter:))]
         fn drop_entered(&self, interaction: &AnyObject, session: &AnyObject) {
-            let Some((id, events)) = drop_listener(interaction) else { return };
-            if crate::file_drop::offer(session, events) != Some(crate::file_drop::Offer::Files) {
+            let Some(view) = drop_listener(interaction) else { return };
+            let id = view.id();
+            if view.drop_offer(session) != Some(crate::file_drop::Offer::Files) {
                 return;
             }
             let mut drags = self.ivars().file_drags.borrow_mut();
@@ -151,28 +154,32 @@ define_class!(
             session: &AnyObject,
         ) -> Option<Retained<AnyObject>> {
             let offered = drop_listener(interaction)
-                .is_some_and(|(_, events)| crate::file_drop::offer(session, events).is_some());
+                .is_some_and(|view| view.drop_offer(session).is_some());
             crate::file_drop::proposal(offered)
         }
 
         #[unsafe(method(dropInteraction:sessionDidExit:))]
         fn drop_exited(&self, interaction: &AnyObject, _session: &AnyObject) {
-            if let Some((id, _)) = drop_listener(interaction) {
-                self.file_drag_left(id);
+            if let Some(view) = drop_listener(interaction) {
+                self.file_drag_left(view.id());
             }
         }
 
         #[unsafe(method(dropInteraction:sessionDidEnd:))]
         fn drop_ended(&self, interaction: &AnyObject, _session: &AnyObject) {
-            if let Some((id, _)) = drop_listener(interaction) {
-                self.file_drag_left(id);
+            if let Some(view) = drop_listener(interaction) {
+                self.file_drag_left(view.id());
             }
         }
 
         #[unsafe(method(dropInteraction:performDrop:))]
         fn drop_performed(&self, interaction: &AnyObject, session: &AnyObject) {
-            let Some((id, events)) = drop_listener(interaction) else { return };
-            let offer = crate::file_drop::offer(session, events);
+            let Some(view) = drop_listener(interaction) else { return };
+            let id = view.id();
+            let Some(offer) = view.drop_offer(session) else {
+                self.file_drag_left(id);
+                return;
+            };
             let Some(in_window) = crate::file_drop::location(interaction, session) else {
                 // The view is gone: no drop, but a drag that entered it left.
                 self.file_drag_left(id);
@@ -190,17 +197,22 @@ define_class!(
                 });
             };
             match offer {
-                Some(crate::file_drop::Offer::Files) => {
-                    crate::file_drop::read(session, move |uris| {
-                        on_main(Box::new(move |m| m.files_dropped(id, in_window, uris)));
-                    });
+                crate::file_drop::Offer::Files => {
+                    if let Some((request, token)) = view.begin_drop() {
+                        crate::file_drop::read_contents(session, request, token, move |token, files| {
+                            on_main(Box::new(move |m| m.contents_dropped(id, in_window, token, files)));
+                        });
+                    } else {
+                        crate::file_drop::read(session, move |uris| {
+                            on_main(Box::new(move |m| m.files_dropped(id, in_window, uris)));
+                        });
+                    }
                 }
-                Some(crate::file_drop::Offer::Text) => {
+                crate::file_drop::Offer::Text => {
                     crate::file_drop::read_text(session, move |text, html| {
                         on_main(Box::new(move |m| m.text_dropped(id, in_window, text, html)));
                     });
                 }
-                None => {}
             }
         }
 
@@ -1169,12 +1181,8 @@ impl EventTarget {
     }
 }
 
-/// The drop listener whose view has `interaction` (its tag is the node's
-/// id), with the events it listens to.
-fn drop_listener(interaction: &AnyObject) -> Option<(NodeId, nsh_core::EventMask)> {
+fn drop_listener(interaction: &AnyObject) -> Option<Retained<crate::native_view::NshView>> {
     // SAFETY: UIInteraction's `view` (weak: nil once the view is gone).
     let view: Option<Retained<UIView>> = unsafe { msg_send![interaction, view] };
-    let view = view?;
-    let events = view.downcast_ref::<crate::native_view::NshView>()?.events();
-    Some((view.tag() as NodeId, events))
+    view?.downcast().ok()
 }

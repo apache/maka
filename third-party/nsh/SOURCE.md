@@ -93,6 +93,10 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
 
 - **Picker uploads:** `JsHost::blob_bytes` shares bytes from a live object URL
   in the calling VM without deriving an image cache key on the VM thread.
+- **iOS file drops:** Hosts can opt a view's `nativeID` into bounded
+  `onFileDrop.files` via `Components::register_file_drop_contents`. This uses
+  NSH's picker limits and existing `FileContents` event instead of making
+  another temporary copy or granting a path. Other views still receive URLs.
 - **Terminal transport:** `crates/nsh-terminal` and `third-party/icy_sixel`
   provide Kitty, Sixel and iTerm2 pixel transport, shared with the AppKit and
   Direct2D offscreen terminal surfaces and the TUI image store. GPUI and its

@@ -23,6 +23,8 @@ use nsh_engine::EngineControl;
 use objc2_ui_kit::UIView;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+type FileDrops = FxHashMap<Arc<str>, Arc<nsh_core::picker::FilePickRequest>>;
+
 /// A native component made by a registered factory.
 pub trait NativeComponent {
     /// Its view; it fills the container nsh lays out.
@@ -104,6 +106,7 @@ pub type ComponentFactory = Rc<dyn Fn(ComponentContext) -> Box<dyn NativeCompone
 #[derive(Clone)]
 pub struct Components {
     factories: Rc<RefCell<FxHashMap<Arc<str>, ComponentFactory>>>,
+    file_drops: Rc<RefCell<FileDrops>>,
     /// Names already reported as unknown.
     missing: Rc<RefCell<FxHashSet<Arc<str>>>>,
 }
@@ -120,6 +123,7 @@ impl Default for Components {
     fn default() -> Self {
         let components = Components {
             factories: Rc::default(),
+            file_drops: Rc::default(),
             missing: Rc::default(),
         };
         // NSH's own: what `nsh/base`'s exports render.
@@ -134,6 +138,30 @@ impl Default for Components {
 }
 
 impl Components {
+    /// Deliver drops on views with this `nativeID` as `onFileDrop.files` instead
+    /// of temporary URLs. Register before mounting the view. Reject the whole
+    /// drag above `limit` items; files over `max_size` deliver only metadata
+    /// (`tooLarge`). Both limits are capped as for the file picker.
+    pub fn register_file_drop_contents(
+        &self,
+        native_id: &str,
+        limit: std::num::NonZeroU32,
+        max_size: nsh_core::ByteSize,
+    ) {
+        let request =
+            nsh_core::picker::FilePickRequest::new(true, limit.get()).max_size(max_size.bytes());
+        self.file_drops
+            .borrow_mut()
+            .insert(native_id.into(), Arc::new(request));
+    }
+
+    pub(crate) fn file_drop_limits(
+        &self,
+        native_id: &str,
+    ) -> Option<Arc<nsh_core::picker::FilePickRequest>> {
+        self.file_drops.borrow().get(native_id).cloned()
+    }
+
     /// Registers `factory` under `name` (replacing an earlier one). Names
     /// under `nsh/` are NSH's own: registering one logs a warning and
     /// changes nothing.

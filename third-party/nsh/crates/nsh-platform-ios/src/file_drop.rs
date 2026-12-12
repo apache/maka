@@ -13,17 +13,26 @@
 //! A drag of another app's items carries no file URLs: an item offers its
 //! data in types (a photo as `public.jpeg`, a document as `com.adobe.pdf`),
 //! read only when it is dropped. So `onFileDragEnter` reports no URLs here,
-//! and the drop copies each item's file into the app's temporary directory
+//! and the default drop copies files into the temporary directory
 //! (the provider deletes its own copy when the read returns), then reports
 //! those copies' `file:` URLs, in the drag's order. An item that offers only
 //! text or a link is no file: it is not offered to the listener.
+//! [Registered views](crate::Components::register_file_drop_contents) instead
+//! take bounded contents while the provider still owns the representation.
 
 use std::{
     ffi::CStr,
-    sync::{Arc, Mutex},
+    io::{self, Read},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    sync::{Arc, Mutex, Weak},
 };
 
 use block2::RcBlock;
+use nsh_core::{
+    ImageData,
+    picker::{FilePickRequest, PickedFile},
+};
 use objc2::{
     msg_send,
     rc::{Allocated, Retained},
@@ -159,21 +168,21 @@ pub(crate) fn pasted_name(suggested: Option<&str>, extension: Option<&str>) -> S
     }
 }
 
-/// The item providers of `session`'s items (a `UIDropSession`).
-fn providers(session: &AnyObject) -> Vec<Retained<AnyObject>> {
-    // SAFETY: UIDragDropSession's `items`, UIDragItem's `itemProvider`.
-    unsafe {
-        let items: Retained<NSArray<AnyObject>> = msg_send![session, items];
-        items
-            .iter()
-            .map(|item| msg_send![&item, itemProvider])
-            .collect()
-    }
+fn items(session: &AnyObject) -> Retained<NSArray<AnyObject>> {
+    // SAFETY: UIDragDropSession's items are available before the drop.
+    unsafe { msg_send![session, items] }
+}
+
+fn providers(items: &NSArray<AnyObject>) -> impl Iterator<Item = Retained<AnyObject>> + '_ {
+    // SAFETY: each UIDragItem has an NSItemProvider.
+    items
+        .iter()
+        .map(|item| unsafe { msg_send![&item, itemProvider] })
 }
 
 /// Whether `session` offers at least one file.
 fn offers_files(session: &AnyObject) -> bool {
-    providers(session).iter().any(|p| file_type(p).is_some())
+    providers(&items(session)).any(|p| file_type(&p).is_some())
 }
 
 /// Whether `provider` offers text (plain or rich; a link alone is no text).
@@ -201,7 +210,7 @@ pub(crate) fn offer(session: &AnyObject, events: nsh_core::EventMask) -> Option<
         Some(Offer::Files)
     } else if !files
         && events.contains(EventKind::TextDrop)
-        && providers(session).iter().any(|p| has_text(p))
+        && providers(&items(session)).any(|p| has_text(&p))
     {
         Some(Offer::Text)
     } else {
@@ -269,25 +278,119 @@ fn file_name(suggested: &str, written: &std::path::Path) -> String {
     }
 }
 
-/// Reads the files `session` offers into the app's temporary directory, then
-/// calls `done` with their `file:` URLs in the drag's order (on a queue of
-/// the providers'; empty when none could be read).
-pub(crate) fn read(session: &AnyObject, done: impl FnOnce(Vec<String>) + Send + 'static) {
-    let files: Vec<_> = providers(session)
-        .into_iter()
+pub(crate) struct Destination {
+    pub(crate) request: Arc<FilePickRequest>,
+    pub(crate) pending: Option<Arc<()>>,
+}
+
+impl Destination {
+    pub(crate) fn accepts(&self, count: usize) -> bool {
+        self.pending.is_none() && count <= self.request.limit as usize
+    }
+}
+
+pub(crate) fn item_count(session: &AnyObject) -> usize {
+    items(session).len()
+}
+
+fn read_file(path: &Path, name: String, limit: u64) -> io::Result<PickedFile> {
+    if !path.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let len = meta.len();
+    if len > limit {
+        return Ok(PickedFile::too_large(name, "", len));
+    }
+    // A provider can change the file after fstat. Never follow its growth
+    // or deliver a prefix as if it were the full file.
+    let mut bytes = vec![0; len as usize];
+    file.read_exact(&mut bytes)?;
+    if file.read(&mut [0])? != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut picked = PickedFile::default();
+    picked.name = name;
+    picked.data = ImageData::new(bytes);
+    Ok(picked)
+}
+
+type Provider = (Retained<AnyObject>, Retained<NSString>);
+
+fn files(items: &NSArray<AnyObject>) -> Vec<Provider> {
+    providers(items)
         .filter_map(|p| file_type(&p).map(|t| (p, t)))
-        .collect();
+        .collect()
+}
+
+pub(crate) fn read_contents(
+    session: &AnyObject,
+    request: Arc<FilePickRequest>,
+    token: Weak<()>,
+    done: impl FnOnce(Weak<()>, Vec<PickedFile>) + Send + 'static,
+) {
+    let items = items(session);
+    if items.len() > request.limit as usize {
+        done(token, Vec::new());
+        return;
+    }
+    let limit = request.size_limit();
+    let active = token.clone();
+    load(
+        files(&items),
+        move |_, name, path| {
+            if active.upgrade().is_none() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            read_file(path, name, limit)
+        },
+        move |files| done(token, nsh_core::picker::finish_files(&request, files)),
+    );
+}
+
+pub(crate) fn read(session: &AnyObject, done: impl FnOnce(Vec<String>) + Send + 'static) {
+    let files = files(&items(session));
     let Some(dir) = (!files.is_empty()).then(drop_directory).flatten() else {
         done(Vec::new());
         return;
     };
-    struct Reading<F> {
-        uris: Vec<Option<String>>,
+    load(
+        files,
+        move |index, name, written| {
+            let item_dir = dir.join(index.to_string());
+            let to = item_dir.join(name);
+            std::fs::create_dir_all(&item_dir)?;
+            std::fs::copy(written, &to)?;
+            let path = NSString::from_str(&to.to_string_lossy());
+            Ok(NSURL::fileURLWithPath(&path).absoluteString().to_string())
+        },
+        done,
+    );
+}
+
+fn load<T: Send + 'static>(
+    files: Vec<Provider>,
+    read: impl Fn(usize, String, &Path) -> io::Result<T> + Clone + Send + Sync + 'static,
+    done: impl FnOnce(Vec<T>) + Send + 'static,
+) {
+    if files.is_empty() {
+        done(Vec::new());
+        return;
+    }
+    struct Reading<T, F> {
+        results: Vec<Option<T>>,
         left: usize,
         done: Option<F>,
     }
     let reading = Arc::new(Mutex::new(Reading {
-        uris: vec![None; files.len()],
+        results: (0..files.len()).map(|_| None).collect(),
         left: files.len(),
         done: Some(done),
     }));
@@ -295,38 +398,33 @@ pub(crate) fn read(session: &AnyObject, done: impl FnOnce(Vec<String>) + Send + 
         // SAFETY: NSItemProvider's `suggestedName` (iOS 11).
         let suggested: Option<Retained<NSString>> = unsafe { msg_send![&provider, suggestedName] };
         let suggested = suggested.map(|n| n.to_string()).unwrap_or_default();
-        let item_dir = dir.join(index.to_string());
+        let read = read.clone();
         let reading = reading.clone();
         let handler = RcBlock::new(move |url: *mut NSURL, _error: *mut NSError| {
             // SAFETY: the URL of the file the provider wrote, valid until
             // this returns (null on failure).
             let url = unsafe { url.as_ref() };
-            let uri = url
-                .and_then(|url| url.path())
-                .and_then(|path| {
+            let result = match url.filter(|u| u.isFileURL()).and_then(|u| u.path()) {
+                Some(path) => {
                     let written = std::path::PathBuf::from(path.to_string());
-                    let to = item_dir.join(file_name(&suggested, &written));
-                    std::fs::create_dir_all(&item_dir).ok()?;
-                    std::fs::copy(&written, &to).ok()?;
-                    Some(to)
-                })
-                .and_then(|to| {
-                    let path = NSString::from_str(&to.to_string_lossy());
-                    NSURL::fileURLWithPath(&path).absoluteString()
-                })
-                .map(|uri| uri.to_string());
-            if uri.is_none() {
-                log::warn!("a dropped file could not be read");
-            }
+                    read(index, file_name(&suggested, &written), &written)
+                        .inspect_err(|e| log::warn!("cannot read dropped file: {}", e.kind()))
+                        .ok()
+                }
+                None => {
+                    log::warn!("a drop provider did not return a file");
+                    None
+                }
+            };
             let mut state = reading.lock().unwrap_or_else(|e| e.into_inner());
-            state.uris[index] = uri;
+            state.results[index] = result;
             state.left -= 1;
             if state.left == 0
                 && let Some(done) = state.done.take()
             {
-                let uris = state.uris.drain(..).flatten().collect();
+                let results = std::mem::take(&mut state.results);
                 drop(state);
-                done(uris);
+                done(results.into_iter().flatten().collect());
             }
         });
         // SAFETY: NSItemProvider's documented API (iOS 11); the handler runs
@@ -341,10 +439,7 @@ pub(crate) fn read(session: &AnyObject, done: impl FnOnce(Vec<String>) + Send + 
 /// when it has some, joined by line breaks), then calls `done` with the
 /// text and the HTML, on a queue of the providers'.
 pub(crate) fn read_text(session: &AnyObject, done: impl FnOnce(String, String) + Send + 'static) {
-    let providers: Vec<_> = providers(session)
-        .into_iter()
-        .filter(|p| has_text(p))
-        .collect();
+    let providers: Vec<_> = providers(&items(session)).filter(|p| has_text(p)).collect();
     let Some(string_class) = class(c"NSString").filter(|_| !providers.is_empty()) else {
         done(String::new(), String::new());
         return;
@@ -426,7 +521,36 @@ impl TextReading {
 mod tests {
     use std::path::Path;
 
-    use super::file_name;
+    use nsh_core::picker::PickedStatus;
+
+    use super::{file_name, read_file};
+
+    #[test]
+    fn drops_read_only_regular_files_within_the_limit() {
+        use std::{fs, io::Write, os::unix::fs::symlink};
+        let dir = std::env::temp_dir().join(format!("nsh-drop-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("provider");
+        fs::File::create_new(&path)
+            .unwrap()
+            .write_all(b"abcd")
+            .unwrap();
+        let link = dir.join("link");
+        symlink(&path, &link).unwrap();
+
+        let read = |path: &Path, limit| read_file(path, "test.bin".into(), limit);
+        assert_eq!(read(&path, 4).unwrap().data.bytes(), b"abcd");
+        let rejected = read(&path, 3).unwrap();
+        assert_eq!(rejected.status, PickedStatus::TooLarge);
+        assert_eq!(rejected.len, 4);
+        assert!(rejected.data.bytes().is_empty());
+        assert!(read(&link, 4).is_err());
+        assert!(read(&dir, 4).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"abcd");
+        fs::remove_file(link).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn copies_keep_the_suggested_name_with_the_written_extension() {
