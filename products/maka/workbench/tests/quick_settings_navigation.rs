@@ -1084,3 +1084,108 @@ fn whats_new_dismiss_and_terminal_stay_quiet() {
         Ok(false)
     );
 }
+
+#[test]
+fn catalog_update_keeps_sidebar_row_mounted_and_clears_hover_on_leave() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let mut app = fixture_app_with(
+        "tests/fixtures/sidebar-row-stability.tsx",
+        Size::new(px(360.0), px(640.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        false,
+    );
+
+    let row_a = "role:button[Open conversation Alpha review]";
+    let row_b = "role:button[Open conversation Beta review]";
+    let actions_a = "role:button[Actions for Alpha review]";
+    let actions_b = "role:button[Actions for Beta review]";
+
+    app.wait_for(row_a).unwrap();
+    app.wait_for(row_b).unwrap();
+
+    app.hover(row_a).unwrap();
+    app.wait_until(
+        "row A actions appear on hover",
+        Duration::from_secs(2),
+        |screen| {
+            screen
+                .view_style(actions_a)
+                .ok()
+                .flatten()
+                .is_some_and(|style| style.opacity > 0.5)
+        },
+    )
+    .unwrap();
+
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let deletes_obs = Arc::clone(&deletes);
+    let recording = Arc::new(AtomicUsize::new(0));
+    let recording_obs = Arc::clone(&recording);
+    app.observe(move |_step, batch| {
+        if recording_obs.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let n = batch
+            .items
+            .iter()
+            .filter(|item| matches!(item, nsh_core::MountItem::Delete { .. }))
+            .count();
+        deletes_obs.fetch_add(n, Ordering::AcqRel);
+    });
+
+    recording.store(1, Ordering::Release);
+    app.send_host_event(
+        "catalog-tick",
+        serde_json::json!({
+            "id": "s-working",
+            "activity": "idle",
+            "title": "Working review (idle)"
+        }),
+    )
+    .unwrap();
+    app.wait_for("text:Working review (idle)").unwrap();
+    recording.store(0, Ordering::Release);
+
+    app.hover(row_b).unwrap();
+    app.wait_until(
+        "row B actions appear on hover",
+        Duration::from_secs(2),
+        |screen| {
+            screen
+                .view_style(actions_b)
+                .ok()
+                .flatten()
+                .is_some_and(|style| style.opacity > 0.5)
+        },
+    )
+    .unwrap();
+
+    let row_a_opacity = app
+        .screen()
+        .view_style(actions_a)
+        .unwrap()
+        .map(|style| style.opacity);
+    assert_eq!(
+        row_a_opacity,
+        Some(0.0),
+        "row A hover stuck after sibling catalog update (opacity={row_a_opacity:?}, deletes={})",
+        deletes.load(Ordering::Acquire),
+    );
+
+    let delete_count = deletes.load(Ordering::Acquire);
+    assert!(
+        delete_count < 10,
+        "unexpected mass view teardown on sibling catalog update: {delete_count} deletes",
+    );
+
+    app.press(row_a).unwrap();
+    app.wait_for("text:selected:s-alpha").unwrap();
+}
