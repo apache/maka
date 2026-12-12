@@ -28,6 +28,7 @@ use maka_agent_facts::{
     execution::SandboxMode,
     provider::Credential,
 };
+use maka_agent_state::Store as AgentStore;
 use maka_capabilities::call::Identity;
 use maka_config::{
     ConfigurationStore,
@@ -254,7 +255,7 @@ fn service_tool(name: &str, method: &str) -> Value {
 pub(crate) struct Boundary {
     services: NativeServices,
     host: Arc<Host>,
-    store: Option<Arc<RootStore>>,
+    pub(super) state: AgentStore,
     pub(crate) root: Arc<RootOwner>,
     revision: u64,
     access: String,
@@ -421,12 +422,12 @@ impl Boundary {
         ));
 
         let deployment = Uuid::new_v4();
-        let (host, services, store) =
+        let (host, services, state) =
             Self::activate(root.clone(), deployment, 0, access, bot, external).await;
         Self {
             services,
             host,
-            store: Some(store),
+            state,
             root,
             revision: 1,
             access: access.into(),
@@ -447,7 +448,7 @@ impl Boundary {
         access: &str,
         bot: bool,
         external: Option<Value>,
-    ) -> (Arc<Host>, NativeServices, Arc<RootStore>) {
+    ) -> (Arc<Host>, NativeServices, AgentStore) {
         let mut migrations = ROOT_MIGRATIONS.to_vec();
         migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
         let store = Arc::new(
@@ -456,7 +457,7 @@ impl Boundary {
                 .expect("open root store"),
         );
         let data = store.data_writer().expect("data writer");
-        let state = maka_agent_state::Store::new(
+        let state = AgentStore::new(
             data.clone(),
             maka_agent_state::DriverDomain::new(data).expect("driver domain"),
         )
@@ -470,7 +471,7 @@ impl Boundary {
             Arc::new(maka_providers::catalog::Catalog::new(
                 maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
             )),
-            state,
+            state.clone(),
             std::env::current_exe().expect("current exe"),
         )
         .expect("provide agent");
@@ -600,7 +601,7 @@ impl Boundary {
                 .expect("select launch");
         }
         let host = Host::open_with_options(
-            store.clone(),
+            store,
             deployment,
             native,
             None,
@@ -612,17 +613,12 @@ impl Boundary {
         )
         .await
         .expect("open host");
-        (host, rx.await.expect("gateway services"), store)
-    }
-
-    pub(crate) fn root_store(&self) -> Arc<RootStore> {
-        self.store.as_ref().expect("active root store").clone()
+        (host, rx.await.expect("gateway services"), state)
     }
 
     pub(crate) async fn reactivate_external(&mut self, external: Option<Value>) {
-        self.store = None;
         self.host.shutdown().await.expect("shutdown prior host");
-        let (host, services, store) = Self::activate(
+        let (host, services, state) = Self::activate(
             self.root.clone(),
             self.deployment,
             self.revision,
@@ -634,7 +630,7 @@ impl Boundary {
         self.revision += 1;
         self.host = host;
         self.services = services;
-        self.store = Some(store);
+        self.state = state;
     }
 
     pub(crate) fn request(&self) -> NativeRequest {
