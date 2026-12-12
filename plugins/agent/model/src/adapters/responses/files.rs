@@ -196,6 +196,7 @@ pub(super) fn is_missing_file_error(error: &ModelError) -> bool {
             status: 400 | 404,
             message: Some(message),
         } => message.to_ascii_lowercase(),
+        ModelError::Adapter(message) => message.to_ascii_lowercase(),
         _ => return false,
     };
     msg.contains("no such file")
@@ -586,7 +587,6 @@ async fn upload_or_reuse(
 
 pub(super) async fn stage_request(
     request: &ModelRequest,
-    skip: usize,
     cache: &FileStageCache,
     network: &dyn Transport,
     idle_timeout: Duration,
@@ -608,8 +608,8 @@ pub(super) async fn stage_request(
     let mut any_reused_from_cache = false;
 
     if let Some(recipes) = request.prompt.recipes() {
-        let mut messages = recipes.open(skip);
-        let mut msg_idx = skip;
+        let mut messages = recipes.open(0);
+        let mut msg_idx = 0usize;
         while let Some(message) = messages
             .next()
             .await
@@ -701,7 +701,7 @@ pub(super) async fn stage_request(
             msg_idx += 1;
         }
     } else if let Some(messages) = request.prompt.memory_messages() {
-        for (msg_idx, message) in messages.iter().enumerate().skip(skip) {
+        for (msg_idx, message) in messages.iter().enumerate() {
             match message {
                 Message::User { content, .. } => {
                     let mut media_ord = 0usize;

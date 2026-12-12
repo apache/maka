@@ -273,7 +273,9 @@ impl DriverModel {
         if frozen.accepted != self.source.accepted {
             return Err(unsupported("adopted-main-model-changed"));
         }
-        let model = self.source.capture().await?;
+        let mut model = self.source.capture().await?;
+        let provenance: Value = reader.decode(view.run, &request.provenance).await?;
+        validate_model_input_policy(&provenance, &mut model)?;
         let adapter = self.executor.binding(&model.provider)?;
         if !same_adapter(adapter.source(), &frozen.adapter)
             || preparation::route_identity(&model.provider)? != frozen.route_identity
@@ -281,8 +283,8 @@ impl DriverModel {
             return Err(unsupported("adopted-main-route-changed"));
         }
         if let Some(native) = &compacted.native {
-            let main_context: RequestContextEvidence =
-                reader.decode(view.run, &request.provenance).await?;
+            let main_context: RequestContextEvidence = serde_json::from_value(provenance)
+                .map_err(|error| RunError::InvalidInput(error.to_string()))?;
             let compatible = main_context
                 .model_context
                 .and_then(|context| context.codex)

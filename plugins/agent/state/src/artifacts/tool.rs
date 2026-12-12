@@ -441,6 +441,18 @@ pub(crate) fn append(
     super::cell::bind_projected(c, run, &spec, &scan.projected_images)?;
     project_inputs(c, run, facts)
 }
+pub(crate) fn bind_projected_facts(
+    c: &Connection,
+    run: RunId,
+    facts: &[RecordedFact],
+) -> Result<(), StoreError> {
+    let scan = declarations(c, run, facts)?;
+    if scan.projected_images.is_empty() {
+        return Ok(());
+    }
+    let spec = run_spec(c, run)?;
+    super::cell::bind_projected(c, run, &spec, &scan.projected_images)
+}
 fn project_inputs(c: &Connection, run: RunId, facts: &[RecordedFact]) -> Result<(), StoreError> {
     for recorded in facts {
         super::input::step(c, run, recorded)?;

@@ -179,6 +179,11 @@ impl Provider for Codex {
             let capabilities = info.capabilities.get_or_insert_default();
             capabilities.web_search.get_or_insert(true);
             capabilities.native_compaction = Some(configuration.server_side_compaction);
+            if let Some(modalities) = info.modalities.as_mut() {
+                modalities
+                    .input
+                    .retain(|m| *m != maka_agent_facts::configuration::ModelModality::Video);
+            }
             let model = Model {
                 main_output_limit: request
                     .overrides

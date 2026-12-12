@@ -465,3 +465,251 @@ async fn run_steering_refs_returns_all_external_steering_batches_in_fact_order()
     assert!(refs.steps.is_empty());
     assert_eq!(refs.external_steering, expected);
 }
+
+#[tokio::test]
+async fn append_local_copy_binds_projected_audio_for_immediate_run_read() {
+    use maka_agent_facts::{
+        accounting::Outcome,
+        artifact::{Artifact, ArtifactKind, ArtifactSource, ToolReturn},
+        attachment::StorageRef,
+        durable::{ModelAttemptId, ToolDecision, ToolDisplay, ToolKey},
+        model::{ModelPart, ModelToolCall, ModelUsage, ToolInput},
+        tool_call::ToolSettlement,
+        tool_output::{AudioOutput, ProjectionPart},
+        tools::ToolSemantics,
+    };
+    use maka_agent_state::{
+        LocalResult,
+        artifacts::{ArtifactScope, CopyArtifact, SessionScope, Upload},
+    };
+
+    let fx = Fixture::open().await;
+    let source_session = "s-source";
+    let target_session = "s-target";
+    let input = message_input(&source("m-root", None));
+    let spec = fx.spec(
+        target_session,
+        BackendSpec::Model {
+            descriptor: fx.empty.reference().clone(),
+            binding: binding(),
+        },
+        input.reference().clone(),
+    );
+    let owner = spec.owner.clone();
+
+    let wav_bytes: Vec<u8> = vec![
+        b'R', b'I', b'F', b'F', 36, 0, 0, 0, b'W', b'A', b'V', b'E', b'f', b'm', b't', b' ', 16, 0,
+        0, 0, 1, 0, 1, 0, 0x80, 0x3e, 0, 0, 0, 0x7d, 0, 0, 2, 0, 16, 0, b'd', b'a', b't', b'a', 0,
+        0, 0, 0,
+    ];
+    let logical_id = "op-upload-1";
+    let source_artifact = Artifact {
+        id: maka_agent_facts::artifact::upload_artifact_id(source_session, logical_id),
+        session_id: source_session.into(),
+        turn_id: format!("upload_{logical_id}"),
+        kind: ArtifactKind::Audio,
+        name: "clip.wav".into(),
+        mime_type: Some("audio/wav".into()),
+        size_bytes: wav_bytes.len() as u64,
+        created_at: 1,
+        source: ArtifactSource::UserUpload,
+        summary: Some(maka_agent_facts::artifact::content_digest(&wav_bytes)),
+    };
+    fx.store
+        .artifacts()
+        .upload(Upload::new(
+            SessionScope {
+                owner: owner.clone(),
+                session: source_session.into(),
+            },
+            logical_id.into(),
+            logical_id.into(),
+            source_artifact.clone(),
+            wav_bytes.clone(),
+        ))
+        .await
+        .unwrap();
+
+    let (run, head, claim) = fx.admit(spec, vec![input]).await;
+    let surface = ContentBlob::json(&CompositionSurface {
+        system_prompt: None,
+        tools: Vec::new(),
+        sources: Vec::new(),
+    })
+    .unwrap();
+    let step = StepId::new();
+    let attempt = ModelAttemptId::new();
+    let tool = ToolKey {
+        attempt,
+        call: "call-recall-1".into(),
+    };
+    let request_blob = ContentBlob::json(&step_spec(
+        step,
+        surface.reference().clone(),
+        fx.empty.reference().clone(),
+        Vec::new(),
+    ))
+    .unwrap();
+    let head = fx
+        .store
+        .append(
+            &claim,
+            head,
+            vec![
+                Change::new(
+                    Fact::StepPrepared {
+                        step,
+                        request: request_blob.reference().clone(),
+                        adjudications: Vec::new(),
+                    },
+                    UnixMillis(2),
+                ),
+                Change::new(Fact::ModelAttemptPrepared { step, attempt }, UnixMillis(2)),
+                Change::new(
+                    Fact::ModelAttemptAdmitted {
+                        attempt,
+                        upstream: json!({}),
+                    },
+                    UnixMillis(2),
+                ),
+                Change::new(
+                    Fact::ModelObserved {
+                        attempt,
+                        index: 0,
+                        part: ModelPart::ToolCall {
+                            call: ModelToolCall {
+                                id: tool.call.clone(),
+                                name: "RecallMaterial".into(),
+                                input: ToolInput::from_json("{}".into()),
+                                provider_executed: false,
+                                provider_options: None,
+                            },
+                        },
+                        continuation: None,
+                    },
+                    UnixMillis(2),
+                ),
+                Change::new(
+                    Fact::ModelClosed {
+                        attempt,
+                        outcome: Outcome::Success,
+                        diagnostic: None,
+                        usage: ModelUsage::default(),
+                        protocol: json!({}),
+                    },
+                    UnixMillis(2),
+                ),
+                Change::new(
+                    Fact::ToolDecided {
+                        tool: tool.clone(),
+                        decision: ToolDecision::Approved {
+                            input: fx.empty.reference().clone(),
+                            resources: Vec::new(),
+                            approval: None,
+                            display: ToolDisplay::default(),
+                            semantics: ToolSemantics::Parallel,
+                        },
+                    },
+                    UnixMillis(2),
+                ),
+                Change::new(Fact::ToolAdmitted { tool: tool.clone() }, UnixMillis(2)),
+            ],
+            vec![surface, request_blob],
+        )
+        .await
+        .unwrap()
+        .head;
+    let source_handle = fx
+        .store
+        .artifacts()
+        .copy_source(
+            SessionScope {
+                owner: owner.clone(),
+                session: source_session.into(),
+            },
+            source_artifact.id.clone(),
+        )
+        .await
+        .unwrap()
+        .expect("uploaded source audio");
+    let copy = CopyArtifact::new(
+        source_handle,
+        SessionScope {
+            owner: owner.clone(),
+            session: target_session.into(),
+        },
+        "op-recall-audio-1".into(),
+        2,
+    )
+    .for_recall();
+    let copied_id = copy.artifact().id.clone();
+    let copied_ref = StorageRef::SessionFile {
+        session_id: target_session.into(),
+        relative_path: copied_id.clone(),
+    };
+
+    let tool_return = ToolReturn {
+        schema_version: SCHEMA_VERSION,
+        body: json!({
+            "isError": false,
+            "projection": {
+                "kind": "content",
+                "parts": [ProjectionPart::Audio {
+                    audio: AudioOutput {
+                        mime_type: "audio/wav".into(),
+                        reference: copied_ref,
+                    },
+                }],
+            },
+        }),
+        artifacts: vec![],
+    };
+    let result_blob = ContentBlob::json(&tool_return).unwrap();
+    let commit = fx
+        .store
+        .append_local_copy(
+            &claim,
+            LocalResult {
+                head,
+                original: Change::new(
+                    Fact::LocalToolReturned {
+                        tool,
+                        settlement: ToolSettlement::Returned,
+                        is_error: false,
+                        result: result_blob.reference().clone(),
+                        cell_observation: None,
+                    },
+                    UnixMillis(3),
+                ),
+                contents: vec![result_blob],
+                normalized_artifacts: vec![],
+            },
+            copy,
+            &fx._root.data_writer().unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let read_back = fx
+        .store
+        .artifacts()
+        .with_content(
+            ArtifactScope {
+                owner,
+                session: target_session.into(),
+                run,
+                through: commit.head.revision,
+            },
+            copied_id,
+            |_record, reader| {
+                let mut out = Vec::new();
+                std::io::Read::read_to_end(reader, &mut out).unwrap();
+                Ok::<_, std::convert::Infallible>(out)
+            },
+        )
+        .await
+        .expect("copied audio must be bound to Run cut immediately after append_local_copy")
+        .expect("copied audio content")
+        .unwrap();
+    assert_eq!(read_back, wav_bytes);
+}

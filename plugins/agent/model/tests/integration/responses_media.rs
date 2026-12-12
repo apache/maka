@@ -461,3 +461,247 @@ async fn codex_and_magpie_routes_never_call_files_api_or_inject_video_read() {
     );
     assert!(bodies[1].get("tools").is_none());
 }
+
+#[tokio::test]
+async fn responses_ws_multiturn_full_fallback_and_missing_file_recovery() {
+    use futures_util::{SinkExt, StreamExt};
+    use maka_model::Conversation;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}/v1");
+
+    let file_uploads = Arc::new(AtomicUsize::new(0));
+    let ws_requests = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let close_ws1 = Arc::new(tokio::sync::Notify::new());
+    let srv_uploads = file_uploads.clone();
+    let srv_ws = ws_requests.clone();
+    let srv_close_ws1 = close_ws1.clone();
+
+    let server = tokio::spawn(async move {
+        // Sequence:
+        // 1. POST /v1/files -> file-1
+        // 2. WS #1 (Turn 1): receives full response.create with file-1 -> completes resp_1, closes socket
+        // 3. WS #2 (Turn 2, skip > 0, old socket closed -> full fallback): receives full response.create with
+        //    cached file-1 + video_read -> returns missing-file error frame
+        // 4. POST /v1/files -> file-2 (re-upload after eviction)
+        // 5. WS #3 (Turn 2 missing-file retry on SAME WS lane): receives full response.create without
+        //    previous_response_id, with file-2 + video_read -> completes resp_2
+        let mut ws_turn = 0usize;
+        for _ in 0..5 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut peek = [0u8; 32];
+            let n = socket.peek(&mut peek).await.unwrap();
+            let head_prefix = String::from_utf8_lossy(&peek[..n]);
+            if head_prefix.starts_with("POST /v1/files ") {
+                let (_head, _total, _captured) =
+                    read_request_head_and_count_body(&mut socket, 64 * 1024).await;
+                let count = srv_uploads.fetch_add(1, Ordering::SeqCst) + 1;
+                let body = json!({"id": format!("file-{count}"), "object": "file"}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK
+content-type: application/json
+content-length: {}
+connection: close
+
+{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(resp.as_bytes()).await.unwrap();
+            } else if head_prefix.starts_with("GET /v1/responses ") {
+                ws_turn += 1;
+                let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+                let frame = ws.next().await.unwrap().unwrap();
+                let payload: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                srv_ws.lock().await.push(payload);
+                match ws_turn {
+                    1 => {
+                        ws.send(WsMessage::Text(
+                            json!({"type":"response.created","response":{"id":"resp_1","status":"in_progress"}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(WsMessage::Text(
+                            json!({
+                                "type":"response.completed",
+                                "response":{
+                                    "id":"resp_1",
+                                    "status":"completed",
+                                    "output":[{
+                                        "type":"message",
+                                        "id":"msg_1",
+                                        "role":"assistant",
+                                        "status":"completed",
+                                        "content":[{"type":"output_text","text":"saw video","annotations":[]}]
+                                    }]
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        // Wait until caller confirms resp_1, then close idle socket so Turn 2
+                        // forces full fallback after lane.prepare sets skip > 0.
+                        srv_close_ws1.notified().await;
+                        let _ = ws.close(None).await;
+                    }
+                    2 => {
+                        ws.send(WsMessage::Text(
+                            json!({
+                                "type":"error",
+                                "status":404,
+                                "error":{"message":"No such File object: file-1","type":"invalid_request_error"}
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    3 => {
+                        ws.send(WsMessage::Text(
+                            json!({"type":"response.created","response":{"id":"resp_2","status":"in_progress"}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(WsMessage::Text(
+                            json!({
+                                "type":"response.completed",
+                                "response":{
+                                    "id":"resp_2",
+                                    "status":"completed",
+                                    "output":[{
+                                        "type":"message",
+                                        "id":"msg_2",
+                                        "role":"assistant",
+                                        "status":"completed",
+                                        "content":[{"type":"output_text","text":"recovered","annotations":[]}]
+                                    }]
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    other => panic!("unexpected ws_turn {other}"),
+                }
+            } else {
+                panic!("unexpected HTTP fallback or request on primary WS lane: {head_prefix}");
+            }
+        }
+    });
+
+    let executor = ModelExecutor::new(Duration::from_secs(30)).expect("executor");
+    let conversation = Conversation::default();
+    let transport = MediaTransportCapabilities {
+        files_api: true,
+        server_video_read: true,
+        inline_video_file: false,
+    };
+
+    let video_source = Arc::new(SyntheticStream::new(16 * 1024, 0x42));
+    let media_source = MediaByteSource::new(
+        video_source,
+        "sha256:4200000000000000000000000000000000000000000000000000000000000000".into(),
+        16 * 1024,
+    );
+    let user_video = Message::User {
+        content: vec![
+            ContentPart::Text {
+                text: "inspect this video".into(),
+                provider_options: None,
+            },
+            ContentPart::File {
+                data: FileData::Source(media_source),
+                media_type: "video/mp4".into(),
+                provider_options: None,
+            },
+        ],
+        provider_options: None,
+    };
+
+    // Turn 1
+    let req1 = responses_request(&base_url, transport, vec![user_video.clone()]);
+    {
+        let mut stream = executor
+            .stream_in_conversation(req1, CancellationToken::new(), Some(conversation.clone()))
+            .await
+            .expect("turn 1 stream");
+        while let Some(item) = stream.next().await {
+            item.expect("turn 1 event");
+        }
+    }
+    let assistant_reply = Message::Assistant {
+        content: vec![maka_agent_facts::model::prompt::AssistantPart::Text {
+            text: "saw video".into(),
+            provider_options: None,
+        }],
+        provider_options: None,
+    };
+    let replay1: maka_agent_facts::model::prompt_source::Prompt =
+        vec![user_video.clone(), assistant_reply.clone()].into();
+    assert!(conversation.confirm(&replay1, &[], Some("resp_1")).await);
+    close_ws1.notify_one();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(file_uploads.load(Ordering::SeqCst), 1);
+
+    // Turn 2: continuation triggers lane.prepare skip > 0, closed WS forces full fallback,
+    // then missing-file error frame triggers eviction + re-upload + fresh full WS retry on same lane.
+    let req2 = responses_request(
+        &base_url,
+        transport,
+        vec![
+            user_video,
+            assistant_reply,
+            Message::User {
+                content: vec![ContentPart::Text {
+                    text: "follow-up turn".into(),
+                    provider_options: None,
+                }],
+                provider_options: None,
+            },
+        ],
+    );
+    {
+        let mut stream = executor
+            .stream_in_conversation(req2, CancellationToken::new(), Some(conversation.clone()))
+            .await
+            .expect("turn 2 stream");
+        while let Some(item) = stream.next().await {
+            item.expect("turn 2 event");
+        }
+    }
+
+    server.await.unwrap();
+    assert_eq!(file_uploads.load(Ordering::SeqCst), 2);
+    let frames = ws_requests.lock().await;
+    assert_eq!(frames.len(), 3);
+    // Turn 2 full fallback kept cached file-1 (NOT empty "") and video_read tool.
+    assert_eq!(frames[1]["input"][0]["content"][1]["file_id"], "file-1");
+    assert!(
+        frames[1]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["type"] == "video_read")
+    );
+    // Turn 2 missing-file retry stayed on WS lane, cleared previous_response_id, and sent file-2.
+    assert!(frames[2].get("previous_response_id").is_none());
+    assert_eq!(frames[2]["input"][0]["content"][1]["file_id"], "file-2");
+    assert!(
+        frames[2]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["type"] == "video_read")
+    );
+}

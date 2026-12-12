@@ -131,7 +131,9 @@ impl DriverModel {
         if frozen.accepted != self.source.accepted {
             return Err(unsupported("summary-source-model-changed"));
         }
-        let model = tokio::select! {biased;_=self.cancellation.cancelled()=>return Err(RunError::Cancelled),value=self.source.capture()=>value?};
+        let mut model = tokio::select! {biased;_=self.cancellation.cancelled()=>return Err(RunError::Cancelled),value=self.source.capture()=>value?};
+        let provenance: Value = reader.decode(view.run, &request.provenance).await?;
+        validate_model_input_policy(&provenance, &mut model)?;
         let adapter = self.executor.binding(&model.provider)?;
         if !same_adapter(adapter.source(), &frozen.adapter)
             || preparation::route_identity(&model.provider)? != frozen.route_identity
@@ -139,7 +141,8 @@ impl DriverModel {
             return Err(unsupported("summary-source-adapter-changed"));
         }
         let evidence: maka_agent_facts::context::RequestContextEvidence =
-            reader.decode(view.run, &request.provenance).await?;
+            serde_json::from_value(provenance)
+                .map_err(|error| RunError::InvalidInput(error.to_string()))?;
         let options = reader
             .compaction_options(view.run, evidence.compaction_request.as_ref())
             .await?;

@@ -5292,7 +5292,9 @@ impl DriverModel {
         {
             return Err(unsupported("recovery-contract-version"));
         }
-        let model = self.request_source(frozen)?.capture().await?;
+        let mut model = self.request_source(frozen)?.capture().await?;
+        let provenance: Value = self.decode(view.run, &request.provenance).await?;
+        validate_model_input_policy(&provenance, &mut model)?;
         let binding = self.executor.binding(&model.provider)?;
         let Some(contract) = recovery.contract.as_ref() else {
             return Err(unsupported("provider-effects-or-unproved-adapter"));
@@ -5568,16 +5570,16 @@ async fn flush_assistant(
     Ok(())
 }
 
-fn validate_model_input_policy(
+fn validate_provider_input_policy(
     provenance: &Value,
-    model: &mut maka_agent_engine::PreparedModel,
+    provider: &mut maka_model::ProviderConfig,
 ) -> Result<(), RunError> {
     let original = provenance
         .get("modelInputPolicy")
         .ok_or_else(|| unsupported("original-model-input-policy"))?;
     if original.get("modalities").is_some() {
         if original
-            != &json!({"modalities": model.input_modalities(), "imageInput": model.provider.image_input})
+            != &json!({"modalities": provider.input_modalities, "imageInput": provider.image_input})
         {
             return Err(super::driver::source_authority_changed(
                 "original model input policy changed",
@@ -5588,16 +5590,23 @@ fn validate_model_input_policy(
     // Pre-audio/video frozen requests recorded {"vision": bool, "imageInput": ...}; preserve their
     // exact original authority without granting audio/video modalities or Files API transport.
     if original
-        != &json!({"vision": model.input_modalities().image, "imageInput": model.provider.image_input})
+        != &json!({"vision": provider.input_modalities.image, "imageInput": provider.image_input})
     {
         return Err(super::driver::source_authority_changed(
             "original model input policy changed",
         ));
     }
-    model.provider.input_modalities.audio = false;
-    model.provider.input_modalities.video = false;
-    model.provider.media_transport = Default::default();
+    provider.input_modalities.audio = false;
+    provider.input_modalities.video = false;
+    provider.media_transport = Default::default();
     Ok(())
+}
+
+fn validate_model_input_policy(
+    provenance: &Value,
+    model: &mut maka_agent_engine::PreparedModel,
+) -> Result<(), RunError> {
+    validate_provider_input_policy(provenance, &mut model.provider)
 }
 
 fn same_adapter(current: &SourceRevision, original: &SourceRevision) -> bool {
