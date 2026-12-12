@@ -115,7 +115,10 @@ export function RoleSelect(props: {
     const ws = props.workspace();
     const isOpen = open();
     stopWatch();
-    if (!isOpen) return;
+    if (!isOpen) {
+      hovered.set(null);
+      return;
+    }
     const gen = ++watchGen;
     const input = ws ? { workspace: ws } : {};
     if (typeof host.subscribe === 'function') {
@@ -167,12 +170,17 @@ export function RoleSelect(props: {
       .filter((r): r is RoleSummary => Boolean(r && r.availability.kind === 'available'));
   };
   const recentSet = () => new Set(recentRoles().map((r) => r.slug));
-  const otherRoles = () => visibleRoles().filter((r) => !recentSet().has(r.slug));
+  const otherRoles = () => {
+    const recent = recentSet();
+    return visibleRoles().filter((r) => !recent.has(r.slug));
+  };
   const previewRole = () => hovered() ?? props.selected() ?? visibleRoles()[0] ?? null;
   const widePreview = () => windowSize().width >= 680;
   const showPreview = () => widePreview() && Boolean(previewRole());
   const current = () => props.selected();
   const iconOnly = () => useToolbarCompact();
+  const maxPopupHeight = () => Math.min(380, Math.max(0, windowSize().height - 32));
+  const previewMinHeight = () => Math.min(218, Math.max(0, maxPopupHeight() - 8 - lineWidth() * 2));
 
   const renderRoleRow = (role: RoleSummary) => {
     const unavailable = role.availability.kind !== 'available';
@@ -226,7 +234,6 @@ export function RoleSelect(props: {
       onOpenChange={({ open: next }) => {
         if (!props.disabled?.()) {
           open.set(next);
-          if (!next) hovered.set(null);
         }
       }}
       placement="top"
@@ -242,7 +249,7 @@ export function RoleSelect(props: {
       popupStyle={{
         ...floatingStyle(),
         width: Math.min(showPreview() ? 520 : 280, Math.max(0, windowSize().width - 16)),
-        maxHeight: Math.min(380, Math.max(0, windowSize().height - 32)),
+        maxHeight: maxPopupHeight(),
       }}
       trigger={
         <Button
@@ -296,7 +303,7 @@ export function RoleSelect(props: {
     >
       <View style={{ flexDirection: 'row', gap: 4, minHeight: 0, flexShrink: 1 }}>
         <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
-          <Scroll style={{ minHeight: 0, flexShrink: 1 }}>
+          <Scroll style={{ flexGrow: 1, flexShrink: 1, minHeight: 0 }}>
             <View style={{ gap: 2 }}>
               <If when={!!current()}>
                 <Button
@@ -308,7 +315,12 @@ export function RoleSelect(props: {
                   style={menuRowStyle()}
                   focusVisibleStyle={menuRowHoverStyle()}
                 >
-                  <Text style={{ ...captionTextStyle, color: C.secondary, flex: 1 }}>
+                  <Text
+                    style={[
+                      { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
+                      { numberOfLines: 1, textOverflow: 'ellipsis' },
+                    ]}
+                  >
                     {tr('None (keep settings)')}
                   </Text>
                 </Button>
@@ -354,7 +366,12 @@ export function RoleSelect(props: {
             focusVisibleStyle={menuRowHoverStyle()}
           >
             <Icon name="plus" size={13} color={C.accentText} />
-            <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
+            <Text
+              style={[
+                { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
+              ]}
+            >
               {tr('New role from current settings')}
             </Text>
           </Button>
@@ -363,42 +380,54 @@ export function RoleSelect(props: {
         <If when={showPreview()}>
           <View
             style={{
+              width: lineWidth(),
+              backgroundColor: C.line,
+              marginVertical: 4,
+              pointerEvents: 'none',
+            }}
+          />
+          <View
+            style={{
+              position: 'relative',
               width: 220,
-              borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
-              padding: 12,
-              gap: 6,
-              backgroundColor: C.surface,
-              borderRadius: radius(8),
+              flexShrink: 0,
+              minHeight: previewMinHeight(),
             }}
           >
-            <Text style={{ ...captionTextStyle, color: C.text }}>{previewRole()!.name}</Text>
-            <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-              @{previewRole()!.slug} ·{' '}
-              {previewRole()!.scope === 'project' ? tr('Project') : tr('Personal')}
-            </Text>
-            <If when={!!previewRole()!.description}>
-              <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
-                {previewRole()!.description}
-              </Text>
-            </If>
-            <View style={{ gap: 3, paddingTop: 4 }}>
-              <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-                {tr('Model')}: {backendSummary(previewRole()!)}
-              </Text>
-              <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-                {tr('Permissions')}: {permissionSummary(previewRole()!)}
-              </Text>
-              <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-                {tr('Workspace')}:{' '}
-                {previewRole()!.workspace === 'worktree' ? tr('Worktree') : tr('Same directory')}
-              </Text>
-              <If when={(previewRole()!.skills?.length ?? 0) > 0}>
-                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-                  {tr('Skills')}: {(previewRole()!.skills ?? []).join(', ')}
-                </Text>
-              </If>
-            </View>
+            <Each of={previewRole() ? [previewRole()!] : []} key={(r) => `${r.location}:${r.slug}`}>
+              {(r) => (
+                <Scroll style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 }}>
+                  <View style={{ padding: 12, gap: 6 }}>
+                    <Text style={{ ...captionTextStyle, color: C.text }}>{r().name}</Text>
+                    <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                      @{r().slug} · {r().scope === 'project' ? tr('Project') : tr('Personal')}
+                    </Text>
+                    <If when={!!r().description}>
+                      <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
+                        {r().description}
+                      </Text>
+                    </If>
+                    <View style={{ gap: 3, paddingTop: 4 }}>
+                      <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                        {tr('Model')}: {backendSummary(r())}
+                      </Text>
+                      <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                        {tr('Permissions')}: {permissionSummary(r())}
+                      </Text>
+                      <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                        {tr('Workspace')}:{' '}
+                        {r().workspace === 'worktree' ? tr('Worktree') : tr('Same directory')}
+                      </Text>
+                      <If when={(r().skills?.length ?? 0) > 0}>
+                        <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                          {tr('Skills')}: {(r().skills ?? []).join(', ')}
+                        </Text>
+                      </If>
+                    </View>
+                  </View>
+                </Scroll>
+              )}
+            </Each>
           </View>
         </If>
       </View>
