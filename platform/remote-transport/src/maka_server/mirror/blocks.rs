@@ -778,7 +778,7 @@ mod tests {
                 message_id: "m-long".into(),
                 sequence: 513,
                 role: "assistant".into(),
-                body_text: "longprefixalpha ".to_owned() + &"x".repeat(64 * 1024 - 16),
+                body_text: "longprefixalpha ".to_owned() + &"x".repeat(64 * 1024 - 17) + " ",
                 created_at_ms: Some(5130),
             },
             offset: 0,
