@@ -48,7 +48,10 @@ impl Owner {
         scope: &Scope,
         target: &str,
     ) -> Result<(), String> {
-        match self.interaction_rejection(scope, target).await? {
+        match self
+            .interaction_rejection(scope, target, None, None)
+            .await?
+        {
             None => Ok(()),
             Some(reason) => Err(format!(
                 "Interaction access rejected: {}",
@@ -61,6 +64,8 @@ impl Owner {
         &self,
         scope: &Scope,
         target: &str,
+        request_id: Option<&str>,
+        operation: Option<&RecoveryRef>,
     ) -> Result<Option<InteractionRejection>, String> {
         if !self.owns(target) {
             return Ok(Some(InteractionRejection::Unavailable));
@@ -78,6 +83,35 @@ impl Owner {
         }
         match &scope.identity {
             Identity::Remote { .. } => Ok(None),
+            Identity::Native if self.settings.bot => {
+                let (Some(request_id), Some(operation)) = (request_id, operation) else {
+                    return Ok(Some(InteractionRejection::NotYourChild));
+                };
+                let authorized = self
+                    .configuration
+                    .channel_inbox_authorized_respond_operation(
+                        self.data_source.deployment,
+                        target.to_owned(),
+                        request_id.to_owned(),
+                        operation.operation,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if !authorized {
+                    return Ok(Some(InteractionRejection::NotYourChild));
+                }
+                let allowed_target = self.bot.is(target)
+                    || session
+                        .configuration
+                        .parent_session_id
+                        .as_deref()
+                        .is_some_and(|parent| self.bot.is(parent));
+                if allowed_target {
+                    Ok(None)
+                } else {
+                    Ok(Some(InteractionRejection::NotYourChild))
+                }
+            }
             Identity::Agent { execution, .. }
                 if session.configuration.parent_session_id.as_deref()
                     == Some(execution.session_id.as_str())
@@ -90,6 +124,27 @@ impl Owner {
             }
             _ => Ok(Some(InteractionRejection::NotYourChild)),
         }
+    }
+
+    async fn is_desktop_only_channel_interaction(
+        &self,
+        request: &InteractionRequest,
+    ) -> Result<bool, String> {
+        if crate::owner::channels::is_desktop_only_settings_approval(request) {
+            return Ok(true);
+        }
+        if let InteractionRequest::SessionApproval {
+            session_id,
+            request_id,
+            ..
+        } = request
+            && let Some(child) = self.find_interaction(session_id, request_id).await?
+        {
+            return Ok(crate::owner::channels::is_desktop_only_settings_approval(
+                &child.request,
+            ));
+        }
+        Ok(false)
     }
 
     pub async fn respond(
@@ -145,7 +200,15 @@ impl Owner {
         scope: &Scope,
         native_access: Option<&dyn NativeCallAccess>,
     ) -> Result<NativeMutation<InteractionResult>, String> {
-        if let Some(reason) = self.interaction_rejection(scope, &input.session_id).await? {
+        if let Some(reason) = self
+            .interaction_rejection(
+                scope,
+                &input.session_id,
+                Some(&input.request_id),
+                Some(operation),
+            )
+            .await?
+        {
             return Ok(NativeMutation::Returned(InteractionResult::Rejected {
                 reason,
             }));
@@ -161,6 +224,15 @@ impl Owner {
         if input.answer.validate_for_request(&record.request).is_err() {
             return Ok(NativeMutation::Returned(InteractionResult::Rejected {
                 reason: InteractionRejection::InvalidAnswer,
+            }));
+        }
+        if matches!(scope.identity, Identity::Native)
+            && self
+                .is_desktop_only_channel_interaction(&record.request)
+                .await?
+        {
+            return Ok(NativeMutation::Returned(InteractionResult::Rejected {
+                reason: InteractionRejection::HumanActionRequired,
             }));
         }
         if let Some(execution) = scope.identity.agent() {

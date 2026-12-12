@@ -134,6 +134,30 @@ impl Bot {
 }
 
 impl Owner {
+    pub(in crate::owner) async fn active_watched_workers(
+        &self,
+        bot: &str,
+    ) -> Result<Vec<(String, Option<String>)>, String> {
+        let watches = self.bot.watches().await.map_err(|e| e.to_string())?;
+        let mut workers = Vec::new();
+        for (worker, _, _) in watches {
+            let stored = self
+                .store
+                .get_session::<StoredSessionConfiguration>(&worker)
+                .await
+                .map_err(|_| "agent_store_unavailable")?;
+            let Some(stored) = stored.filter(|stored| {
+                !stored.archived && stored.configuration.parent_session_id.as_deref() == Some(bot)
+            }) else {
+                continue;
+            };
+            let title = (!stored.configuration.title.trim().is_empty())
+                .then(|| stored.configuration.title.clone());
+            workers.push((worker, title));
+        }
+        Ok(workers)
+    }
+
     pub(in crate::owner) async fn prepare_bot_watch(
         &self,
         scope: &maka_capabilities::call::Scope,
