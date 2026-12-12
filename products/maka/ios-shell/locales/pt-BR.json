@@ -773,6 +773,7 @@
   "No skills match this search.": "Nenhuma habilidade corresponde a esta busca.",
   "Selected": "Selecionadas",
   "Failed": "Falhou",
+  "Group by project": "Agrupar por projeto",
   "All projects": "Todos os projetos",
   "Clear project filter": "Limpar filtro de projeto",
   "No projects in loaded chats": "Nenhum projeto nas conversas carregadas"

@@ -773,6 +773,7 @@
   "No skills match this search.": "没有符合搜索条件的技能。",
   "Selected": "已选",
   "Failed": "失败",
+  "Group by project": "按项目分组",
   "All projects": "所有项目",
   "Clear project filter": "清除项目筛选",
   "No projects in loaded chats": "已加载的聊天中没有项目"

@@ -773,6 +773,7 @@
   "No skills match this search.": "Nessuna competenza corrisponde a questa ricerca.",
   "Selected": "Selezionate",
   "Failed": "Non riuscito",
+  "Group by project": "Raggruppa per progetto",
   "All projects": "Tutti i progetti",
   "Clear project filter": "Rimuovi filtro progetto",
   "No projects in loaded chats": "Nessun progetto nelle chat caricate"

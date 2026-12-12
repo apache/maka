@@ -773,6 +773,7 @@
   "No skills match this search.": "По этому запросу навыки не найдены.",
   "Selected": "Выбрано",
   "Failed": "Ошибка",
+  "Group by project": "Группировать по проектам",
   "All projects": "Все проекты",
   "Clear project filter": "Сбросить фильтр по проекту",
   "No projects in loaded chats": "В загруженных чатах нет проектов"

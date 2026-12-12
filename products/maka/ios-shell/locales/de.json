@@ -773,6 +773,7 @@
   "No skills match this search.": "Keine Fähigkeiten entsprechen dieser Suche.",
   "Selected": "Ausgewählt",
   "Failed": "Fehlgeschlagen",
+  "Group by project": "Nach Projekt gruppieren",
   "All projects": "Alle Projekte",
   "Clear project filter": "Projektfilter entfernen",
   "No projects in loaded chats": "Keine Projekte in den geladenen Chats"
