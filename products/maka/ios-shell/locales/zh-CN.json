@@ -775,5 +775,12 @@
   "Failed": "失败",
   "All projects": "所有项目",
   "Clear project filter": "清除项目筛选",
-  "No projects in loaded chats": "已加载的聊天中没有项目"
+  "No projects in loaded chats": "已加载的聊天中没有项目",
+  "Fork conversation": "分支对话",
+  "Fork from this turn": "从本轮创建分支",
+  "Fork · {title}": "分支 · {title}",
+  "Creating fork…": "正在创建分支对话…",
+  "Could not fork the conversation.": "无法分叉会话。",
+  "The Host cannot copy this history yet. Fork a completed turn, or wait for the current turn to finish.": "主机暂时无法复制此历史。请分叉一个已完成的轮次，或等待当前轮次结束。",
+  "Could not confirm the fork. Check Chats before trying again.": "无法确认是否已创建分支，请先查看对话列表再试。"
 }

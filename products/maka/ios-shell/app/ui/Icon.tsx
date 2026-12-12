@@ -222,6 +222,7 @@ const glyphs = {
     { tag: 'line', x1: 4.5, y1: 12, x2: 15, y2: 12 },
     { tag: 'line', x1: 4.5, y1: 17, x2: 12, y2: 17 },
   ],
+  fork: [{ tag: 'path', d: 'M12 21v-5c0-5-7-4-7-9V3m7 13c0-5 7-4 7-9V3M2 6l3-3 3 3m8 0 3-3 3 3' }],
   sideQuestion: [
     { tag: 'path', d: 'M4 5v6a4 4 0 0 0 4 4h5' },
     {

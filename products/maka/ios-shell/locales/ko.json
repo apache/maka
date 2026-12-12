@@ -775,5 +775,12 @@
   "Failed": "실패",
   "All projects": "모든 프로젝트",
   "Clear project filter": "프로젝트 필터 해제",
-  "No projects in loaded chats": "불러온 채팅에 프로젝트가 없습니다"
+  "No projects in loaded chats": "불러온 채팅에 프로젝트가 없습니다",
+  "Fork conversation": "대화 분기",
+  "Fork from this turn": "이 턴에서 분기",
+  "Fork · {title}": "분기 · {title}",
+  "Creating fork…": "분기 생성 중…",
+  "Could not fork the conversation.": "대화를 분기할 수 없습니다.",
+  "The Host cannot copy this history yet. Fork a completed turn, or wait for the current turn to finish.": "Host가 아직 이 기록을 복사할 수 없습니다. 완료된 턴에서 분기하거나 현재 턴이 끝날 때까지 기다리세요.",
+  "Could not confirm the fork. Check Chats before trying again.": "분기 생성 여부를 확인할 수 없습니다. 다시 시도하기 전에 대화 목록을 확인하세요."
 }

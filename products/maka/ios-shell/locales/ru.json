@@ -775,5 +775,12 @@
   "Failed": "Ошибка",
   "All projects": "Все проекты",
   "Clear project filter": "Сбросить фильтр по проекту",
-  "No projects in loaded chats": "В загруженных чатах нет проектов"
+  "No projects in loaded chats": "В загруженных чатах нет проектов",
+  "Fork conversation": "Разветвить диалог",
+  "Fork from this turn": "Разветвить с этого хода",
+  "Fork · {title}": "Ветка · {title}",
+  "Creating fork…": "Создание ответвления…",
+  "Could not fork the conversation.": "Не удалось разветвить диалог.",
+  "The Host cannot copy this history yet. Fork a completed turn, or wait for the current turn to finish.": "Хост пока не может скопировать эту историю. Создайте ветку из завершённого хода или дождитесь окончания текущего.",
+  "Could not confirm the fork. Check Chats before trying again.": "Не удалось подтвердить создание ветки. Проверьте список чатов перед повторной попыткой."
 }

@@ -775,5 +775,12 @@
   "Failed": "失敗",
   "All projects": "すべてのプロジェクト",
   "Clear project filter": "プロジェクトの絞り込みを解除",
-  "No projects in loaded chats": "読み込んだチャットにプロジェクトはありません"
+  "No projects in loaded chats": "読み込んだチャットにプロジェクトはありません",
+  "Fork conversation": "会話をフォーク",
+  "Fork from this turn": "このターンからフォーク",
+  "Fork · {title}": "フォーク · {title}",
+  "Creating fork…": "フォークを作成中…",
+  "Could not fork the conversation.": "会話をフォークできませんでした。",
+  "The Host cannot copy this history yet. Fork a completed turn, or wait for the current turn to finish.": "ホストはまだこの履歴をコピーできません。完了済みのターンからフォークするか、現在のターンが終わるまでお待ちください。",
+  "Could not confirm the fork. Check Chats before trying again.": "フォークを確認できません。再試行の前にチャット一覧を確認してください。"
 }

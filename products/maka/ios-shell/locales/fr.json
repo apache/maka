@@ -775,5 +775,12 @@
   "Failed": "Échec",
   "All projects": "Tous les projets",
   "Clear project filter": "Effacer le filtre de projet",
-  "No projects in loaded chats": "Aucun projet dans les discussions chargées"
+  "No projects in loaded chats": "Aucun projet dans les discussions chargées",
+  "Fork conversation": "Forker la conversation",
+  "Fork from this turn": "Forker depuis ce tour",
+  "Fork · {title}": "Fork · {title}",
+  "Creating fork…": "Création de la branche…",
+  "Could not fork the conversation.": "Impossible de créer une branche de la conversation.",
+  "The Host cannot copy this history yet. Fork a completed turn, or wait for the current turn to finish.": "Le Host ne peut pas encore copier cet historique. Forkez un tour terminé ou attendez la fin du tour en cours.",
+  "Could not confirm the fork. Check Chats before trying again.": "Création de la branche non confirmée. Vérifiez les discussions avant de réessayer."
 }
