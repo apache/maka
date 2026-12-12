@@ -104,7 +104,7 @@ fn candidate_preserves_root_authority_and_drains_on_owner_loss_or_released_idle(
                 .unwrap(),
         );
         let deadline = Instant::now() + STARTUP_WAIT;
-        let registration = fixture.wait_for_registration(deadline);
+        let registration = fixture.wait_for_registration_until(deadline);
         let ready = matches!(end, End::Standalone).then(|| read_ready(&mut fixture, deadline));
         #[cfg(unix)]
         let standalone_socket = ready.as_ref().map(|ready| {
@@ -436,7 +436,11 @@ impl CandidateFixture {
         }
     }
 
-    pub fn wait_for_registration(&mut self, deadline: Instant) -> Value {
+    pub fn wait_for_registration(&mut self) -> Value {
+        self.wait_for_registration_until(Instant::now() + STARTUP_WAIT)
+    }
+
+    fn wait_for_registration_until(&mut self, deadline: Instant) -> Value {
         loop {
             if let Ok(bytes) = fs::read(&self.registration) {
                 return serde_json::from_slice(&bytes).unwrap();

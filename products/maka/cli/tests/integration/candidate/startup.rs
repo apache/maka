@@ -51,7 +51,7 @@ fn wsl_stdio_starts_host_with_the_login_shell_path() {
             .spawn()
             .unwrap(),
     );
-    fixture.wait_for_registration(Instant::now() + STARTUP_WAIT);
+    fixture.wait_for_registration();
     let discovery = discovery::read(&fixture.root).unwrap();
     let environment = fs::read(format!("/proc/{}/environ", discovery.pid.get())).unwrap();
     let mut entries = environment.split(|&byte| byte == 0);
@@ -131,7 +131,7 @@ fn start(directory: &Path) -> CandidateFixture {
             .spawn()
             .unwrap(),
     );
-    fixture.wait_for_registration(Instant::now() + STARTUP_WAIT);
+    fixture.wait_for_registration();
     fixture
 }
 
