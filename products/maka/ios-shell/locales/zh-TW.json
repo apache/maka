@@ -533,6 +533,9 @@
   "Settings": "設定",
   "Shadowed": "已被覆蓋",
   "Share or export full reply…": "分享或匯出完整回覆…",
+  "Select messages": "選擇多則訊息",
+  "Select message": "選擇訊息",
+  "Deselect message": "取消選擇訊息",
   "Share or export selection…": "分享或匯出所選文字…",
   "Share text": "分享文字",
   "Export Markdown (.md)": "匯出為 Markdown（.md）",
@@ -841,8 +844,5 @@
   "Send": "傳送",
   "Insert": "插入",
   "Could not load prompt templates.": "無法載入快捷提示詞。",
-  "Send template only": "只傳送快捷提示詞",
-  "Select messages": "選擇多則訊息",
-  "Select message": "選擇訊息",
-  "Deselect message": "取消選擇訊息"
+  "Send template only": "只傳送快捷提示詞"
 }

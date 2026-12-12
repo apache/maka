@@ -1817,9 +1817,9 @@ export function ChatScreen(
               >
                 <MessageBody
                   rootId={rootId}
+                  row={row()}
                   selecting={selection.active()}
                   onSelectMessages={props.onSelectMessages}
-                  row={row()}
                   limitReached={quoteLimitReached()}
                   onQuote={quoteMessage}
                 />

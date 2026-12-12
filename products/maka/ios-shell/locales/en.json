@@ -533,6 +533,9 @@
   "Settings": "Settings",
   "Shadowed": "Shadowed",
   "Share or export full reply…": "Share or export full reply…",
+  "Select messages": "Select messages",
+  "Select message": "Select message",
+  "Deselect message": "Deselect message",
   "Share or export selection…": "Share or export selection…",
   "Share text": "Share text",
   "Export Markdown (.md)": "Export Markdown (.md)",
@@ -841,8 +844,5 @@
   "Send": "Send",
   "Insert": "Insert",
   "Could not load prompt templates.": "Could not load prompt templates.",
-  "Send template only": "Send template only",
-  "Select messages": "Select messages",
-  "Select message": "Select message",
-  "Deselect message": "Deselect message"
+  "Send template only": "Send template only"
 }

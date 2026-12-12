@@ -533,6 +533,9 @@
   "Settings": "Réglages",
   "Shadowed": "Masqué",
   "Share or export full reply…": "Partager ou exporter toute la réponse…",
+  "Select messages": "Sélectionner des messages",
+  "Select message": "Sélectionner le message",
+  "Deselect message": "Désélectionner le message",
   "Share or export selection…": "Partager ou exporter la sélection…",
   "Share text": "Partager le texte",
   "Export Markdown (.md)": "Exporter en Markdown (.md)",
@@ -841,8 +844,5 @@
   "Send": "Envoyer",
   "Insert": "Insérer",
   "Could not load prompt templates.": "Impossible de charger les modèles de prompts.",
-  "Send template only": "Envoyer uniquement le modèle",
-  "Select messages": "Sélectionner des messages",
-  "Select message": "Sélectionner le message",
-  "Deselect message": "Désélectionner le message"
+  "Send template only": "Envoyer uniquement le modèle"
 }

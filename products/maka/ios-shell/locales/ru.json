@@ -533,6 +533,9 @@
   "Settings": "Настройки",
   "Shadowed": "Перекрыто",
   "Share or export full reply…": "Поделиться ответом целиком или экспортировать…",
+  "Select messages": "Выбрать сообщения",
+  "Select message": "Выбрать сообщение",
+  "Deselect message": "Снять выбор с сообщения",
   "Share or export selection…": "Поделиться выделенным текстом или экспортировать…",
   "Share text": "Поделиться текстом",
   "Export Markdown (.md)": "Экспорт в Markdown (.md)",
@@ -841,8 +844,5 @@
   "Send": "Отправить",
   "Insert": "Вставить",
   "Could not load prompt templates.": "Не удалось загрузить шаблоны промптов.",
-  "Send template only": "Отправить только шаблон",
-  "Select messages": "Выбрать сообщения",
-  "Select message": "Выбрать сообщение",
-  "Deselect message": "Снять выбор с сообщения"
+  "Send template only": "Отправить только шаблон"
 }
