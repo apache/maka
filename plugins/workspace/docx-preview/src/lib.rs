@@ -27,8 +27,6 @@ use quick_xml::{
     Reader, XmlVersion,
     events::{BytesRef, BytesStart, Event},
 };
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     io::{self, BufReader, Read, Seek, SeekFrom},
@@ -36,8 +34,6 @@ use std::{
 };
 use zip::{ZipArchive, result::ZipError};
 
-/// Maximum total `.docx` archive file size permitted for preview (64 MiB).
-pub const MAX_DOCX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum ZIP central directory entries permitted in a `.docx` archive.
 pub const MAX_DOCX_ZIP_ENTRIES: usize = 8_192;
 /// Maximum uncompressed bytes permitted for a single whitelisted OOXML XML part (16 MiB).
@@ -65,9 +61,7 @@ const WHITELIST_STYLES: &str = "word/styles.xml";
 const WHITELIST_NUMBERING: &str = "word/numbering.xml";
 const WHITELIST_CORE: &str = "docProps/core.xml";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[schemars(rename = "AgentDocxInvalidReason")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocxInvalidReason {
     CorruptArchive,
     MissingDocument,
@@ -94,7 +88,6 @@ pub enum DocxParseError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DocxParseLimits {
-    pub max_archive_bytes: u64,
     pub max_zip_entries: usize,
     pub max_xml_bytes: u64,
     pub max_output_bytes: usize,
@@ -103,7 +96,6 @@ pub struct DocxParseLimits {
 impl Default for DocxParseLimits {
     fn default() -> Self {
         Self {
-            max_archive_bytes: MAX_DOCX_ARCHIVE_BYTES,
             max_zip_entries: MAX_DOCX_ZIP_ENTRIES,
             max_xml_bytes: MAX_DOCX_XML_BYTES,
             max_output_bytes: MAX_DOCX_OUTPUT_BYTES,
@@ -130,9 +122,6 @@ pub fn parse_docx_with_limits<R: Read + Seek>(
     let archive_len = reader
         .seek(SeekFrom::End(0))
         .map_err(|_| DocxParseError::Invalid(DocxInvalidReason::CorruptArchive))?;
-    if archive_len > limits.max_archive_bytes {
-        return Err(DocxParseError::Invalid(DocxInvalidReason::XmlTooLarge));
-    }
     reader
         .seek(SeekFrom::Start(0))
         .map_err(|_| DocxParseError::Invalid(DocxInvalidReason::CorruptArchive))?;
@@ -165,28 +154,28 @@ pub fn parse_docx_with_limits<R: Read + Seek>(
     let rels = match entries.rels {
         Some(idx) => {
             let bytes = read_xml_entry_bounded(&mut archive, idx, limits.max_xml_bytes, cancel)?;
-            parse_rels(&bytes, cancel)?
+            parse_optional_xml(parse_rels(&bytes, cancel))?
         }
         None => HashMap::new(),
     };
     let styles = match entries.styles {
         Some(idx) => {
             let bytes = read_xml_entry_bounded(&mut archive, idx, limits.max_xml_bytes, cancel)?;
-            parse_styles(&bytes, cancel)?
+            parse_optional_xml(parse_styles(&bytes, cancel))?
         }
         None => StylesTable::default(),
     };
     let numbering = match entries.numbering {
         Some(idx) => {
             let bytes = read_xml_entry_bounded(&mut archive, idx, limits.max_xml_bytes, cancel)?;
-            parse_numbering(&bytes, cancel)?
+            parse_optional_xml(parse_numbering(&bytes, cancel))?
         }
         None => NumberingTable::default(),
     };
     let core = match entries.core {
         Some(idx) => {
             let bytes = read_xml_entry_bounded(&mut archive, idx, limits.max_xml_bytes, cancel)?;
-            parse_core_props(&bytes, cancel)?
+            parse_optional_xml(parse_core_props(&bytes, cancel))?
         }
         None => CoreProps::default(),
     };
@@ -211,6 +200,14 @@ pub fn parse_docx_with_limits<R: Read + Seek>(
         word_count,
         truncated,
     })
+}
+
+fn parse_optional_xml<T: Default>(res: Result<T, DocxParseError>) -> Result<T, DocxParseError> {
+    match res {
+        Ok(value) => Ok(value),
+        Err(DocxParseError::Invalid(DocxInvalidReason::MalformedXml)) => Ok(T::default()),
+        Err(err) => Err(err),
+    }
 }
 
 #[derive(Default)]
@@ -481,7 +478,6 @@ struct BoundedCancelReader<'a, R: Read> {
     max_bytes: u64,
     bytes_read: u64,
     exceeded: bool,
-    cancelled: bool,
     cancel: &'a AtomicBool,
 }
 
@@ -492,7 +488,6 @@ impl<'a, R: Read> BoundedCancelReader<'a, R> {
             max_bytes,
             bytes_read: 0,
             exceeded: false,
-            cancelled: false,
             cancel,
         }
     }
@@ -501,7 +496,6 @@ impl<'a, R: Read> BoundedCancelReader<'a, R> {
 impl<R: Read> Read for BoundedCancelReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.cancel.load(Ordering::Relaxed) {
-            self.cancelled = true;
             // Must not use ErrorKind::Interrupted: quick-xml retries Interrupted in a tight loop.
             return Err(io::Error::other("docx_cancelled"));
         }
@@ -838,7 +832,7 @@ impl StylesTable {
             let Some(def) = self.paragraph.get(id) else {
                 break;
             };
-            if def.monospace || def.name.as_deref().is_some_and(is_code_label) {
+            if def.name.as_deref().is_some_and(is_code_label) {
                 return true;
             }
             current = def.based_on.as_deref();
@@ -1065,7 +1059,7 @@ fn apply_style_element(
         "i" if in_rpr => current.italic = Some(attr_bool_toggle(e)),
         "strike" | "dstrike" if in_rpr => current.strike = Some(attr_bool_toggle(e)),
         "rFonts" if in_rpr => {
-            for attr_name in ["ascii", "hAnsi", "cs"] {
+            for attr_name in ["ascii", "hAnsi"] {
                 if let Some(font) = attr_local(e, attr_name)
                     && is_monospace_font(&font)
                 {
@@ -1358,7 +1352,6 @@ struct DocumentParser {
     table: TableState,
 
     paragraph_depth: usize,
-    in_paragraph: bool,
     in_ppr: bool,
     in_numpr: bool,
     in_pbdr: bool,
@@ -1396,7 +1389,6 @@ impl DocumentParser {
             table_depth: 0,
             table: TableState::default(),
             paragraph_depth: 0,
-            in_paragraph: false,
             in_ppr: false,
             in_numpr: false,
             in_pbdr: false,
@@ -1455,10 +1447,8 @@ impl DocumentParser {
                 Ok(Event::Eof) => break,
                 Ok(_) => {}
                 Err(_) => {
+                    check_cancel(cancel)?;
                     let inner = reader.into_inner().into_inner();
-                    if inner.cancelled {
-                        return Err(DocxParseError::Cancelled);
-                    }
                     if inner.exceeded {
                         return Err(DocxParseError::Invalid(DocxInvalidReason::XmlTooLarge));
                     }
@@ -1467,10 +1457,8 @@ impl DocumentParser {
             }
         }
 
+        check_cancel(cancel)?;
         let inner = reader.into_inner().into_inner();
-        if inner.cancelled {
-            return Err(DocxParseError::Cancelled);
-        }
         if inner.exceeded {
             return Err(DocxParseError::Invalid(DocxInvalidReason::XmlTooLarge));
         }
@@ -1536,7 +1524,6 @@ impl DocumentParser {
             "p" => {
                 self.paragraph_depth += 1;
                 if self.paragraph_depth == 1 {
-                    self.in_paragraph = true;
                     self.in_ppr = false;
                     self.in_numpr = false;
                     self.in_pbdr = false;
@@ -1545,18 +1532,18 @@ impl DocumentParser {
                     self.field_link = FieldHyperlinkState::default();
                 }
             }
-            "pPr" if self.in_paragraph => self.in_ppr = true,
+            "pPr" if self.paragraph_depth == 1 => self.in_ppr = true,
             "numPr" if self.in_ppr => self.in_numpr = true,
             "pBdr" if self.in_ppr => self.in_pbdr = true,
-            "hyperlink" if self.in_paragraph => {
+            "hyperlink" if self.paragraph_depth == 1 => {
                 let url = attr_local(e, "id").and_then(|id| self.rels.get(&id).cloned());
                 self.hyperlink_stack.push(url);
             }
-            "fldSimple" if self.in_paragraph => {
+            "fldSimple" if self.paragraph_depth == 1 => {
                 let url = attr_local(e, "instr").and_then(|instr| parse_hyperlink_instr(&instr));
                 self.hyperlink_stack.push(url);
             }
-            "r" if self.in_paragraph => {
+            "r" if self.paragraph_depth == 1 => {
                 self.in_run = true;
                 self.in_rpr = false;
                 self.in_text = false;
@@ -1647,7 +1634,7 @@ impl DocumentParser {
                     }
                 }
                 "rFonts" => {
-                    for attr_name in ["ascii", "hAnsi", "cs"] {
+                    for attr_name in ["ascii", "hAnsi"] {
                         if let Some(font) = attr_local(e, attr_name)
                             && is_monospace_font(&font)
                         {
@@ -1754,7 +1741,7 @@ impl DocumentParser {
                     self.run_text.clear();
                 }
             }
-            "hyperlink" | "fldSimple" if self.in_paragraph => {
+            "hyperlink" | "fldSimple" if self.paragraph_depth == 1 => {
                 self.hyperlink_stack.pop();
             }
             "numPr" => self.in_numpr = false,
@@ -1767,7 +1754,6 @@ impl DocumentParser {
             "p" if self.paragraph_depth > 0 => {
                 self.paragraph_depth -= 1;
                 if self.paragraph_depth == 0 {
-                    self.in_paragraph = false;
                     self.in_ppr = false;
                     self.in_numpr = false;
                     self.in_pbdr = false;
@@ -2494,19 +2480,28 @@ mod tests {
         .expect_err("must reject XML bomb");
         assert_eq!(err, DocxParseError::Invalid(DocxInvalidReason::XmlTooLarge));
 
-        let oversize_archive = parse_docx_with_limits(
-            Cursor::new(bomb_bytes),
-            DocxParseLimits {
-                max_archive_bytes: 32,
-                ..DocxParseLimits::default()
-            },
-            &AtomicBool::new(false),
-        )
-        .expect_err("must reject oversize archive");
-        assert_eq!(
-            oversize_archive,
-            DocxParseError::Invalid(DocxInvalidReason::XmlTooLarge)
-        );
+        // Image-heavy .docx (> 64 MiB total archive) parses cleanly because word/media/* is never read.
+        let mut large_cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut large_cursor);
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zip.start_file("word/media/hero.bin", stored).unwrap();
+            let zero_mb = vec![0_u8; 1024 * 1024];
+            for _ in 0..65 {
+                zip.write_all(&zero_mb).unwrap();
+            }
+            let deflated =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            let doc = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Image-heavy deck</w:t></w:r></w:p></w:body></w:document>"#;
+            zip.start_file("word/document.xml", deflated).unwrap();
+            zip.write_all(doc.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+        let large_bytes = large_cursor.into_inner();
+        assert!(large_bytes.len() > 64 * 1024 * 1024);
+        let large_parsed =
+            parse_docx(Cursor::new(large_bytes), &AtomicBool::new(false)).expect("parse >64MiB");
+        assert_eq!(large_parsed.markdown, "Image-heavy deck");
 
         let mut spoofed_eocd = vec![0_u8; 22];
         spoofed_eocd[0..4].copy_from_slice(b"PK\x05\x06");
@@ -2794,5 +2789,73 @@ mod tests {
         };
         let err = parse_docx(reader, &cancel).expect_err("must cancel cleanly");
         assert_eq!(err, DocxParseError::Cancelled);
+    }
+
+    #[test]
+    fn courier_body_style_stays_prose_and_malformed_aux_xml_degrades_gracefully() {
+        let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:styleId="Normal">
+    <w:name w:val="Normal"/>
+    <w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New" w:cs="Courier New"/></w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="CodeBlock">
+    <w:name w:val="Code"/>
+  </w:style>
+</w:styles>"#;
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Normal"/></w:pPr>
+      <w:r><w:rPr><w:b/></w:rPr><w:t>Legal clause</w:t></w:r>
+      <w:r><w:t xml:space="preserve"> with </w:t></w:r>
+      <w:r><w:rPr><w:rFonts w:cs="Courier New"/></w:rPr><w:t>cs fallback</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="CodeBlock"/></w:pPr>
+      <w:r><w:t>fn main() {}</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let bytes = build_docx(&[
+            ("word/styles.xml", styles),
+            ("docProps/core.xml", "<cp:coreProperties><dc:title>unclosed"),
+            ("word/document.xml", document),
+        ]);
+        let parsed = parse_docx(Cursor::new(bytes), &AtomicBool::new(false)).expect("parse");
+        assert!(
+            parsed
+                .markdown
+                .contains("**Legal clause** with cs fallback")
+        );
+        assert!(!parsed.markdown.contains("`cs fallback`"));
+        assert!(parsed.markdown.contains("```\nfn main() {}\n```"));
+        assert_eq!(parsed.title, None);
+
+        // Malformed styles.xml also degrades cleanly, while oversized styles.xml still fails.
+        let bad_styles_bytes = build_docx(&[
+            ("word/styles.xml", "<w:styles><broken"),
+            ("word/document.xml", document),
+        ]);
+        let degraded =
+            parse_docx(Cursor::new(bad_styles_bytes), &AtomicBool::new(false)).expect("degrade");
+        assert!(degraded.markdown.contains("**Legal clause**"));
+
+        let huge_styles = format!("<w:styles><!--{}--></w:styles>", "X".repeat(2048));
+        let bomb_styles_bytes = build_docx(&[
+            ("word/styles.xml", &huge_styles),
+            ("word/document.xml", document),
+        ]);
+        let err = parse_docx_with_limits(
+            Cursor::new(bomb_styles_bytes),
+            DocxParseLimits {
+                max_xml_bytes: 512,
+                ..DocxParseLimits::default()
+            },
+            &AtomicBool::new(false),
+        )
+        .expect_err("oversized auxiliary xml must still fail");
+        assert_eq!(err, DocxParseError::Invalid(DocxInvalidReason::XmlTooLarge));
     }
 }

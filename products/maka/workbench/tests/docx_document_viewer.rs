@@ -94,10 +94,8 @@ fn docx_opens_with_native_markdown_headings_table_truncation_and_error_states() 
     app.press("role:button[Open Truncated DOCX]").unwrap();
     app.wait_for("text:Grace Hopper · 52,000 words · 420 paragraphs · Truncated")
         .unwrap();
-    app.wait_for(
-        "text:This Word document was truncated for preview. Open in the default app to view the full document.",
-    )
-    .unwrap();
+    app.wait_for("text:This Word document was truncated for preview.")
+        .unwrap();
     app.wait_for("text:/Executive summary excerpt/").unwrap();
 
     app.press("role:button[Open Empty DOCX]").unwrap();
@@ -111,16 +109,12 @@ fn docx_opens_with_native_markdown_headings_table_truncation_and_error_states() 
     .unwrap();
 
     app.press("role:button[Open Corrupt DOCX]").unwrap();
-    app.wait_for(
-        "text:This Word document appears to be corrupted or unreadable. Try opening it in the default app.",
-    )
-    .unwrap();
+    app.wait_for("text:This Word document appears to be corrupted or unreadable.")
+        .unwrap();
 
     app.press("role:button[Open Oversize XML DOCX]").unwrap();
-    app.wait_for(
-        "text:This Word document is too large to preview safely. Open it in the default app instead.",
-    )
-    .unwrap();
+    app.wait_for("text:This Word document is too large to preview safely.")
+        .unwrap();
 }
 
 #[test]
@@ -133,8 +127,6 @@ fn docx_renders_safely_in_terminal_idiom() {
     app.wait_for("text:/OOXML Parser/").unwrap();
 
     app.press("role:button[Open Truncated DOCX]").unwrap();
-    app.wait_for(
-        "text:This Word document was truncated for preview. Open in the default app to view the full document.",
-    )
-    .unwrap();
+    app.wait_for("text:This Word document was truncated for preview.")
+        .unwrap();
 }

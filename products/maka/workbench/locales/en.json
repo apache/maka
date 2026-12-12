@@ -4454,8 +4454,8 @@
   "{paragraphs} paragraphs": "{paragraphs} paragraphs",
   "Truncated": "Truncated",
   "This Word document has no readable text.": "This Word document has no readable text.",
-  "This Word document was truncated for preview. Open in the default app to view the full document.": "This Word document was truncated for preview. Open in the default app to view the full document.",
+  "This Word document was truncated for preview.": "This Word document was truncated for preview.",
   "This Word document is password-protected or encrypted and cannot be previewed.": "This Word document is password-protected or encrypted and cannot be previewed.",
-  "This Word document is too large to preview safely. Open it in the default app instead.": "This Word document is too large to preview safely. Open it in the default app instead.",
-  "This Word document appears to be corrupted or unreadable. Try opening it in the default app.": "This Word document appears to be corrupted or unreadable. Try opening it in the default app."
+  "This Word document is too large to preview safely.": "This Word document is too large to preview safely.",
+  "This Word document appears to be corrupted or unreadable.": "This Word document appears to be corrupted or unreadable."
 }

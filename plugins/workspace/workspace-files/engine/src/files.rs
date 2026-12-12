@@ -37,11 +37,11 @@ mod candidates;
 mod fuzzy;
 mod preview;
 pub use preview::{FileCapture, FileContent, FileSnapshot};
-mod docx;
-pub use crate::docx::{DocxInvalidReason, MAX_DOCX_OUTPUT_BYTES, MAX_DOCX_XML_BYTES};
-pub use docx::{DocxPreviewCapture, DocxPreviewDocument};
 mod range;
-pub use range::{FileRangeCapture, FileRangeSlice, MAX_RANGE_BASE64_BYTES, MAX_RANGE_BYTES};
+pub use range::{
+    FileRangeCapture, FileRangeSlice, MAX_RANGE_BASE64_BYTES, MAX_RANGE_BYTES, RegularFileCapture,
+    RegularFileSnapshot,
+};
 
 const PAGE_SIZE: usize = 128;
 const MAX_PAGE_BYTES: usize = 512 * 1024;

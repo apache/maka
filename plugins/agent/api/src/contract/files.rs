@@ -18,9 +18,8 @@
  */
 
 pub use maka_fs_tools::files::{
-    DocxInvalidReason, FileChange, FileContent, FileCursor, FileEntry, FileKind, FilePage,
-    FileUnavailable, MAX_DOCX_OUTPUT_BYTES, MAX_DOCX_XML_BYTES, MAX_RANGE_BASE64_BYTES,
-    MAX_RANGE_BYTES,
+    FileChange, FileContent, FileCursor, FileEntry, FileKind, FilePage, FileUnavailable,
+    MAX_RANGE_BASE64_BYTES, MAX_RANGE_BYTES,
 };
 
 const _: () = assert!(MAX_RANGE_BYTES == 262_144);
@@ -196,17 +195,24 @@ pub enum FileRangeResult {
     },
 }
 
+/// Reason a `.docx` archive could not be extracted for preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentDocxInvalidReason")]
+pub enum DocxInvalidReason {
+    CorruptArchive,
+    MissingDocument,
+    MalformedXml,
+    XmlTooLarge,
+}
+
 /// One bounded read-only OOXML (`.docx`) preview extraction request.
-/// A version is a consistency precondition, never read authority.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentDocxPreviewRead")]
 pub struct DocxPreviewRead {
     pub session_id: String,
     pub path: FileReadPath,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 71, max = 71), regex(pattern = "^sha256:[a-f0-9]{64}$"))]
-    pub expected_version: Option<String>,
 }
 
 /// Extracted Markdown and metadata from an authorized `.docx` file.

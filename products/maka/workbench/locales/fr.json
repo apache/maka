@@ -4454,8 +4454,8 @@
   "{paragraphs} paragraphs": "{paragraphs} paragraphes",
   "Truncated": "Tronqué",
   "This Word document has no readable text.": "Ce document Word ne contient aucun texte lisible.",
-  "This Word document was truncated for preview. Open in the default app to view the full document.": "Ce document Word a été tronqué pour l’aperçu. Ouvrez-le dans l’application par défaut pour consulter le document complet.",
+  "This Word document was truncated for preview.": "Ce document Word a été tronqué pour l’aperçu.",
   "This Word document is password-protected or encrypted and cannot be previewed.": "Ce document Word est protégé par mot de passe ou chiffré et ne peut pas être prévisualisé.",
-  "This Word document is too large to preview safely. Open it in the default app instead.": "Ce document Word est trop volumineux pour un aperçu sécurisé. Ouvrez-le plutôt dans l’application par défaut.",
-  "This Word document appears to be corrupted or unreadable. Try opening it in the default app.": "Ce document Word semble corrompu ou illisible. Essayez de l’ouvrir dans l’application par défaut."
+  "This Word document is too large to preview safely.": "Ce document Word est trop volumineux pour un aperçu sécurisé.",
+  "This Word document appears to be corrupted or unreadable.": "Ce document Word semble corrompu ou illisible."
 }

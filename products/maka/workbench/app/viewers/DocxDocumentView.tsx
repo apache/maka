@@ -105,7 +105,7 @@ function hasMatchingLeadingHeading(markdown: string, title: string): boolean {
 
 export function DocxDocumentView(props: {
   view(): DocxFileView;
-  onRefresh(): void;
+  onRefresh?: () => void;
   openInDefaultApp?: () => Promise<void>;
   statusBanner?: JSX.Element;
   externalPathLabel?: JSX.Element;
@@ -191,16 +191,18 @@ export function DocxDocumentView(props: {
     <View style={{ flex: 1, minHeight: 0, gap: 6 }}>
       <View
         style={{
-          flexDirection: 'row',
-          alignItems: 'center',
-          gap: 6,
+          gap: 4,
           paddingBottom: 4,
           borderBottomWidth: lineWidth(),
           borderBottomColor: C.line,
         }}
       >
-        <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-          {props.externalPathLabel}
+        <If when={Boolean(props.externalPathLabel)}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', minWidth: 0 }}>
+            {props.externalPathLabel}
+          </View>
+        </If>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
           <Text
             tooltip={textTooltip(metaTooltip)}
             style={{
@@ -214,41 +216,43 @@ export function DocxDocumentView(props: {
           >
             {metaLine()}
           </Text>
-        </View>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-          <Button
-            accessibilityLabel={isCopied() ? tr('Copied') : tr('Copy document text')}
-            tooltip={textTooltip(() => (isCopied() ? tr('Copied') : tr('Copy document text')))}
-            disabled={!hasContent() || copying()}
-            onPress={copyDocument}
-            style={{
-              ...controlStyle(),
-              minHeight: 28,
-              paddingHorizontal: 7,
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-            focusStyle={controlFocusStyle()}
-          >
-            <Icon name={isCopied() ? 'check' : 'copy'} size={14} color={C.secondary} />
-          </Button>
-          <Button
-            accessibilityLabel={tr('Refresh current file')}
-            tooltip={textTooltip(() => tr('Refresh current file'))}
-            onPress={props.onRefresh}
-            style={{
-              ...controlStyle(),
-              minHeight: 28,
-              paddingHorizontal: 7,
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-            focusStyle={controlFocusStyle()}
-          >
-            <Icon name="refresh" size={14} color={C.secondary} />
-          </Button>
-          {props.revealButton}
-          {props.openExternalButton}
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            <Button
+              accessibilityLabel={isCopied() ? tr('Copied') : tr('Copy document text')}
+              tooltip={textTooltip(() => (isCopied() ? tr('Copied') : tr('Copy document text')))}
+              disabled={!hasContent() || copying()}
+              onPress={copyDocument}
+              style={{
+                ...controlStyle(),
+                minHeight: 28,
+                paddingHorizontal: 7,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+              focusStyle={controlFocusStyle()}
+            >
+              <Icon name={isCopied() ? 'check' : 'copy'} size={14} color={C.secondary} />
+            </Button>
+            <If when={Boolean(props.onRefresh)}>
+              <Button
+                accessibilityLabel={tr('Refresh current file')}
+                tooltip={textTooltip(() => tr('Refresh current file'))}
+                onPress={() => props.onRefresh?.()}
+                style={{
+                  ...controlStyle(),
+                  minHeight: 28,
+                  paddingHorizontal: 7,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+                focusStyle={controlFocusStyle()}
+              >
+                <Icon name="refresh" size={14} color={C.secondary} />
+              </Button>
+            </If>
+            {props.revealButton}
+            {props.openExternalButton}
+          </View>
         </View>
       </View>
 
@@ -257,9 +261,7 @@ export function DocxDocumentView(props: {
       <If when={props.view().truncated}>
         <InlineCallout
           tone="warning"
-          message={tr(
-            'This Word document was truncated for preview. Open in the default app to view the full document.',
-          )}
+          message={tr('This Word document was truncated for preview.')}
           action={
             openDefault
               ? {

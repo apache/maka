@@ -42094,8 +42094,7 @@ export const contracts: {
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
             title: 'AgentDocxPreviewRead',
-            description:
-              'One bounded read-only OOXML (`.docx`) preview extraction request.\nA version is a consistency precondition, never read authority.',
+            description: 'One bounded read-only OOXML (`.docx`) preview extraction request.',
             type: 'object',
             properties: {
               sessionId: {
@@ -42103,12 +42102,6 @@ export const contracts: {
               },
               path: {
                 $ref: '#/$defs/FileReadPath',
-              },
-              expectedVersion: {
-                type: ['string', 'null'],
-                minLength: 71,
-                maxLength: 71,
-                pattern: '^sha256:[a-f0-9]{64}$',
               },
             },
             additionalProperties: false,
@@ -42285,6 +42278,7 @@ export const contracts: {
                 enum: ['file', 'directory', 'symlink', 'other'],
               },
               AgentDocxInvalidReason: {
+                description: 'Reason a `.docx` archive could not be extracted for preview.',
                 type: 'string',
                 enum: ['corrupt_archive', 'missing_document', 'malformed_xml', 'xml_too_large'],
               },

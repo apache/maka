@@ -4454,8 +4454,8 @@
   "{paragraphs} paragraphs": "{paragraphs} Absätze",
   "Truncated": "Gekürzt",
   "This Word document has no readable text.": "Dieses Word-Dokument enthält keinen lesbaren Text.",
-  "This Word document was truncated for preview. Open in the default app to view the full document.": "Dieses Word-Dokument wurde für die Vorschau gekürzt. Öffnen Sie es in der Standard-App, um das vollständige Dokument anzuzeigen.",
+  "This Word document was truncated for preview.": "Dieses Word-Dokument wurde für die Vorschau gekürzt.",
   "This Word document is password-protected or encrypted and cannot be previewed.": "Dieses Word-Dokument ist passwortgeschützt oder verschlüsselt und kann nicht in der Vorschau angezeigt werden.",
-  "This Word document is too large to preview safely. Open it in the default app instead.": "Dieses Word-Dokument ist zu groß für eine sichere Vorschau. Öffnen Sie es stattdessen in der Standard-App.",
-  "This Word document appears to be corrupted or unreadable. Try opening it in the default app.": "Dieses Word-Dokument scheint beschädigt oder unlesbar zu sein. Versuchen Sie, es in der Standard-App zu öffnen."
+  "This Word document is too large to preview safely.": "Dieses Word-Dokument ist zu groß für eine sichere Vorschau.",
+  "This Word document appears to be corrupted or unreadable.": "Dieses Word-Dokument scheint beschädigt oder unlesbar zu sein."
 }

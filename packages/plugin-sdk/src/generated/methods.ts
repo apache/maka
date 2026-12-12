@@ -1639,6 +1639,9 @@ export type AgentReadDocxPreviewInput_FileReadPath =
       absolute: string;
     };
 export type AgentReadDocxPreviewOutput_AgentFileKind = 'file' | 'directory' | 'symlink' | 'other';
+/**
+ * Reason a `.docx` archive could not be extracted for preview.
+ */
 export type AgentReadDocxPreviewOutput_AgentDocxInvalidReason =
   | 'corrupt_archive'
   | 'missing_document'
@@ -5746,12 +5749,10 @@ export interface ServiceMethods {
       mode: 'query';
       /**
        * One bounded read-only OOXML (`.docx`) preview extraction request.
-       * A version is a consistency precondition, never read authority.
        */
       input: {
         sessionId: string;
         path: AgentReadDocxPreviewInput_FileReadPath;
-        expectedVersion?: string | null;
       };
       /**
        * Extracted Markdown and metadata from an authorized `.docx` file.

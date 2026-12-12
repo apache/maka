@@ -37,8 +37,6 @@ flate2 = { version = "1.1.11", default-features = false, features = ["rust_backe
 gix = { workspace = true, features = ["status", "worktree-mutation"] }
 ignore = "0.4.35"
 imagesize.workspace = true
-quick-xml = { version = "0.42", default-features = false }
-zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 serde.workspace = true
 schemars.workspace = true
 serde_json.workspace = true

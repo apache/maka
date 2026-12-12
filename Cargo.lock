@@ -6900,6 +6900,7 @@ dependencies = [
  "maka-code-runtime",
  "maka-computer-use",
  "maka-config",
+ "maka-docx-preview",
  "maka-event-log",
  "maka-external-agent",
  "maka-files-native",
@@ -7376,6 +7377,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "maka-docx-preview"
+version = "0.3.0"
+dependencies = [
+ "quick-xml 0.42.0",
+ "zip",
+]
+
+[[package]]
 name = "maka-eval"
 version = "0.3.0"
 dependencies = [
@@ -7507,7 +7516,6 @@ dependencies = [
  "maka-plugin-core",
  "maka-sandbox",
  "notify",
- "quick-xml 0.42.0",
  "rustix 1.1.6",
  "schemars 1.2.3",
  "serde",
@@ -7518,7 +7526,6 @@ dependencies = [
  "tokio-util",
  "uuid",
  "windows-sys 0.61.2",
- "zip",
 ]
 
 [[package]]

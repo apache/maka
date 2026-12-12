@@ -22,7 +22,7 @@ use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use maka_capabilities::call::Scope;
 use maka_fs_tools::files::{
-    Directory, DocxPreviewCapture, FileCapture, FileRangeCapture, MAX_RANGE_BYTES, Watch,
+    Directory, FileCapture, FileRangeCapture, MAX_RANGE_BYTES, RegularFileCapture, Watch,
 };
 use maka_host_runtime::application::Context;
 use std::{io, path::Path};
@@ -445,15 +445,37 @@ impl Owner {
                     .capture_sandbox(&original, scope.sandbox_floor())
                     .await?;
                 let capture = worktrees::blocking(&scope, &owner.stop, move |cancel| {
-                    let version = input.expected_version.as_deref();
+                    fn parse<R: io::Read + io::Seek>(
+                        file: &mut R,
+                        cancel: &std::sync::atomic::AtomicBool,
+                    ) -> io::Result<
+                        Result<maka_docx_preview::ParsedDocx, maka_docx_preview::DocxParseError>,
+                    > {
+                        match maka_docx_preview::parse_docx(file, cancel) {
+                            Ok(doc) => Ok(Ok(doc)),
+                            Err(maka_docx_preview::DocxParseError::Cancelled) => {
+                                Err(io::Error::other("files_cancelled"))
+                            }
+                            Err(err) => Ok(Err(err)),
+                        }
+                    }
                     match &input.path {
                         FileReadPath::Workspace(path) => {
                             let policy = read_policy(&sandbox)?;
-                            directory.read_permitted_docx(path, version, policy.as_ref(), &cancel)
+                            directory.read_permitted_regular_file(
+                                path,
+                                policy.as_ref(),
+                                &cancel,
+                                |file, _| parse(file, &cancel),
+                            )
                         }
                         FileReadPath::External { absolute } => {
                             require_local_preview_workspace(&sandbox)?;
-                            Directory::read_external_docx(Path::new(absolute), version, &cancel)
+                            Directory::read_external_regular_file(
+                                Path::new(absolute),
+                                &cancel,
+                                |file, _| parse(file, &cancel),
+                            )
                         }
                     }
                     .map_err(file_failure)
@@ -463,26 +485,36 @@ impl Owner {
                     .check_file_session(&input.session_id, &original, &scope)
                     .await?;
                 Ok(match capture? {
-                    DocxPreviewCapture::Ready(doc) => DocxPreviewResult::Ready {
-                        version: doc.version,
-                        bytes: doc.bytes,
-                        markdown: doc.markdown,
-                        title: doc.title,
-                        author: doc.author,
-                        paragraph_count: doc.paragraph_count,
-                        word_count: doc.word_count,
-                        truncated: doc.truncated,
+                    RegularFileCapture::Ready(snapshot) => match snapshot.value {
+                        Ok(doc) => DocxPreviewResult::Ready {
+                            version: snapshot.version,
+                            bytes: snapshot.bytes,
+                            markdown: doc.markdown,
+                            title: doc.title,
+                            author: doc.author,
+                            paragraph_count: doc.paragraph_count,
+                            word_count: doc.word_count,
+                            truncated: doc.truncated,
+                        },
+                        Err(maka_docx_preview::DocxParseError::Encrypted) => {
+                            DocxPreviewResult::Encrypted {
+                                bytes: snapshot.bytes,
+                            }
+                        }
+                        Err(maka_docx_preview::DocxParseError::Invalid(reason)) => {
+                            DocxPreviewResult::Invalid {
+                                bytes: snapshot.bytes,
+                                reason: map_docx_invalid_reason(reason),
+                            }
+                        }
+                        Err(maka_docx_preview::DocxParseError::Cancelled) => {
+                            return Err("agent_files_cancelled".into());
+                        }
                     },
-                    DocxPreviewCapture::Absent => DocxPreviewResult::Absent,
-                    DocxPreviewCapture::Changed => DocxPreviewResult::Changed,
-                    DocxPreviewCapture::Unsupported { file_kind } => {
+                    RegularFileCapture::Absent => DocxPreviewResult::Absent,
+                    RegularFileCapture::Changed => DocxPreviewResult::Changed,
+                    RegularFileCapture::Unsupported { file_kind } => {
                         DocxPreviewResult::Unsupported { file_kind }
-                    }
-                    DocxPreviewCapture::Encrypted { bytes } => {
-                        DocxPreviewResult::Encrypted { bytes }
-                    }
-                    DocxPreviewCapture::Invalid { bytes, reason } => {
-                        DocxPreviewResult::Invalid { bytes, reason }
                     }
                 })
             })
@@ -1025,6 +1057,15 @@ fn read_policy(
 
 // Only backend-owned static causes cross the service boundary. OS paths and
 // arbitrary error Display strings never become a client error or log payload.
+fn map_docx_invalid_reason(reason: maka_docx_preview::DocxInvalidReason) -> DocxInvalidReason {
+    match reason {
+        maka_docx_preview::DocxInvalidReason::CorruptArchive => DocxInvalidReason::CorruptArchive,
+        maka_docx_preview::DocxInvalidReason::MissingDocument => DocxInvalidReason::MissingDocument,
+        maka_docx_preview::DocxInvalidReason::MalformedXml => DocxInvalidReason::MalformedXml,
+        maka_docx_preview::DocxInvalidReason::XmlTooLarge => DocxInvalidReason::XmlTooLarge,
+    }
+}
+
 fn file_failure(error: io::Error) -> String {
     let cause = match error.to_string().as_str() {
         "files_invalid_path" => "agent_files_invalid_path",

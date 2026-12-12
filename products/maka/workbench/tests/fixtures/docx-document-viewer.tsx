@@ -31,16 +31,13 @@ function makeDocxModel(
   responder: () => DocxPreviewOutput,
   options?: { withOpenDefault?: boolean },
 ) {
-  let openDefaultCount = 0;
   const host = {
     localFolderPicker: Boolean(options?.withOpenDefault),
     async query(_endpoint: string, method: string) {
       if (method === 'readDocxPreview') return responder();
       throw new Error(`unexpected query ${method}`);
     },
-    async openWorkspaceFile() {
-      openDefaultCount += 1;
-    },
+    async openWorkspaceFile() {},
     async revealWorkspaceFile() {},
   } as unknown as Host;
 
@@ -52,15 +49,11 @@ function makeDocxModel(
   };
   const model = createCurrentFile(host, target);
   model.activate();
-  return {
-    model,
-    openDefaultCount: () => openDefaultCount,
-  };
+  return { model };
 }
 
 mount(() => {
   const scenario = signal<ScenarioKey>('rich');
-  const openCount = signal(0);
   let richRev = 1;
 
   const richFixture = makeDocxModel(
@@ -209,7 +202,6 @@ mount(() => {
         >
           <Text>Open Oversize XML DOCX</Text>
         </View>
-        <Text>{String(openCount())}</Text>
       </View>
 
       <If when={scenario() === 'rich'}>

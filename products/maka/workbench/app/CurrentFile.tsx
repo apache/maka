@@ -606,13 +606,9 @@ export function CurrentFile(props: {
           );
         }
         if (value.reason === 'xml_too_large') {
-          return tr(
-            'This Word document is too large to preview safely. Open it in the default app instead.',
-          );
+          return tr('This Word document is too large to preview safely.');
         }
-        return tr(
-          'This Word document appears to be corrupted or unreadable. Try opening it in the default app.',
-        );
+        return tr('This Word document appears to be corrupted or unreadable.');
       case 'unsupported':
         return tr('This {kind} cannot be previewed.', {
           kind:
@@ -779,10 +775,12 @@ export function CurrentFile(props: {
             return (
               <DocxDocumentView
                 view={() => value() as DocxFileView}
-                onRefresh={inputAction(model.refresh, null)}
+                onRefresh={model.externalPath ? inputAction(model.refresh, null) : undefined}
                 openInDefaultApp={model.openInDefaultApp}
                 statusBanner={<CapturedFileStatus model={model} />}
-                externalPathLabel={<ExternalPathLabel path={model.externalPath} />}
+                externalPathLabel={
+                  model.externalPath ? <ExternalPathLabel path={model.externalPath} /> : undefined
+                }
                 revealButton={<RevealFile model={model} />}
                 openExternalButton={<OpenExternalFile model={model} />}
               />

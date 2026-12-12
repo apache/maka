@@ -4454,8 +4454,8 @@
   "{paragraphs} paragraphs": "{paragraphs} абз.",
   "Truncated": "Обрезано",
   "This Word document has no readable text.": "В этом документе Word нет читаемого текста.",
-  "This Word document was truncated for preview. Open in the default app to view the full document.": "Этот документ Word был обрезан для предпросмотра. Откройте его в приложении по умолчанию, чтобы увидеть полностью.",
+  "This Word document was truncated for preview.": "Этот документ Word был обрезан для предпросмотра.",
   "This Word document is password-protected or encrypted and cannot be previewed.": "Этот документ Word защищён паролем или зашифрован и не может быть показан в предпросмотре.",
-  "This Word document is too large to preview safely. Open it in the default app instead.": "Этот документ Word слишком велик для безопасного предпросмотра. Откройте его в приложении по умолчанию.",
-  "This Word document appears to be corrupted or unreadable. Try opening it in the default app.": "Этот документ Word повреждён или не читается. Попробуйте открыть его в приложении по умолчанию."
+  "This Word document is too large to preview safely.": "Этот документ Word слишком велик для безопасного предпросмотра.",
+  "This Word document appears to be corrupted or unreadable.": "Этот документ Word повреждён или не читается."
 }
