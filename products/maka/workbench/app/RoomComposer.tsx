@@ -185,10 +185,7 @@ export function RoomComposer(props: {
   const roles = signal<RoleSummary[]>([]);
   const choice = signal(0);
   const searching = signal(false);
-  const selection = signal(
-    { start: 0, end: 0 },
-    { equals: (a, b) => a.start === b.start && a.end === b.end },
-  );
+  const selection = signal({ start: 0, end: 0 });
   const dismissedAt = signal<number | null>(null);
   const historyCursor = signal<PromptHistoryCursor | null>(null);
   const editor = signal<ComposerEditor | null>(null);
