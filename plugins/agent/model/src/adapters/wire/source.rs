@@ -424,7 +424,7 @@ pub(in crate::adapters) enum MediaKind {
     Text,
     Other,
 }
-async fn starts_with(
+pub(in crate::adapters) async fn starts_with(
     text: &TextSource,
     expected: &[u8],
     budget: Arc<dyn SourceBudget>,

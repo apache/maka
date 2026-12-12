@@ -139,6 +139,67 @@ async fn emit(
     }
     Ok(())
 }
+#[allow(clippy::too_many_arguments)]
+async fn prepare_missing_file_retry(
+    retry_req: &ModelRequest,
+    frozen_for_retry: Option<&Arc<dyn maka_agent_ports::model::FrozenPrompt>>,
+    plaintext: Option<maka_agent_facts::model::PlaintextResponses>,
+    quota_scope: QuotaScope,
+    transport: &Shared,
+    network: &dyn maka_agent_ports::model::Transport,
+    idle_timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Result<
+    (
+        super::files::StagedFiles,
+        super::body::RequestBody,
+        Decoder,
+        Option<maka_agent_ports::model::RequestSource>,
+    ),
+    ModelError,
+> {
+    let mut reopened_request = retry_req.clone();
+    let mut reopened_source = if let Some(frozen) = frozen_for_retry {
+        let reopened = frozen.open(cancellation.clone()).await?;
+        reopened_request.prompt = reopened.prompt;
+        Some(maka_agent_ports::model::RequestSource {
+            frozen: frozen.clone(),
+            cleanup: reopened.cleanup,
+        })
+    } else {
+        None
+    };
+    let prepared = async {
+        let staged = super::files::stage_request(
+            &reopened_request,
+            &transport.files,
+            network,
+            idle_timeout,
+            cancellation,
+        )
+        .await?;
+        let body = super::body::RequestBody::new(&reopened_request, plaintext, 0, staged.clone())
+            .map_err(|error| failure(error, quota_scope))?
+            .full();
+        let decoder =
+            Decoder::new(plaintext, &reopened_request.tools).operation(reopened_request.operation);
+        Ok((staged, body, decoder))
+    }
+    .await;
+    match prepared {
+        Ok((staged, body, decoder)) => Ok((staged, body, decoder, reopened_source)),
+        Err(error) => {
+            if let Some(active_source) = reopened_source.take() {
+                active_source.cleanup.close().await.map_err(|close_error| {
+                    tracing::error!(stage = "responses_missing_file_retry_source_close", error = %close_error, "cleanup unconfirmed");
+                    ModelError::CleanupUnconfirmed
+                })?;
+            }
+            Err(error)
+        }
+    }
+}
+
 async fn run(
     request: ModelRequest,
     skip: usize,
@@ -265,33 +326,17 @@ async fn run(
                                 return Err(err);
                             };
                             retried_missing_file = true;
-                            let mut reopened_request = retry_req.clone();
-                            if let Some(frozen) = frozen_for_retry.as_ref() {
-                                let reopened = frozen.open(cancellation.clone()).await?;
-                                reopened_request.prompt = reopened.prompt;
-                                source = Some(maka_agent_ports::model::RequestSource {
-                                    frozen: frozen.clone(),
-                                    cleanup: reopened.cleanup,
-                                });
-                            }
-                            staged = super::files::stage_request(
-                                &reopened_request,
-                                &transport.files,
+                            (staged, body, decoder, source) = prepare_missing_file_retry(
+                                retry_req,
+                                frozen_for_retry.as_ref(),
+                                plaintext,
+                                quota_scope,
+                                &transport,
                                 network.as_ref(),
                                 idle_timeout,
                                 &cancellation,
                             )
                             .await?;
-                            body = super::body::RequestBody::new(
-                                &reopened_request,
-                                plaintext,
-                                0,
-                                staged.clone(),
-                            )
-                            .map_err(|error| failure(error, quota_scope))?
-                            .full();
-                            decoder = Decoder::new(plaintext, &reopened_request.tools)
-                                .operation(reopened_request.operation);
                         }
                         Err(err) => return Err(err),
                     }
@@ -355,29 +400,17 @@ async fn run(
                 transport
                     .files
                     .evict_for_error(&staged.reused_entries, &err);
-                let mut reopened_request = retry_req.clone();
-                if let Some(frozen) = frozen_for_retry.as_ref() {
-                    let reopened = frozen.open(cancellation.clone()).await?;
-                    reopened_request.prompt = reopened.prompt;
-                    source = Some(maka_agent_ports::model::RequestSource {
-                        frozen: frozen.clone(),
-                        cleanup: reopened.cleanup,
-                    });
-                }
-                staged = super::files::stage_request(
-                    &reopened_request,
-                    &transport.files,
+                (staged, body, decoder, source) = prepare_missing_file_retry(
+                    retry_req,
+                    frozen_for_retry.as_ref(),
+                    plaintext,
+                    quota_scope,
+                    &transport,
                     network.as_ref(),
                     idle_timeout,
                     &cancellation,
                 )
                 .await?;
-                body =
-                    super::body::RequestBody::new(&reopened_request, plaintext, 0, staged.clone())
-                        .map_err(|error| failure(error, quota_scope))?
-                        .full();
-                decoder = Decoder::new(plaintext, &reopened_request.tools)
-                    .operation(reopened_request.operation);
             }
             other => return other,
         }

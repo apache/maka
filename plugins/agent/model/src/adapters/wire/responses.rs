@@ -210,6 +210,57 @@ async fn media(
                 .await;
             }
             if media_transport.inline_video_file {
+                let filename =
+                    if source::starts_with(&media.media_type, b"video/webm", budget.clone())
+                        .await
+                        .map_err(failure)?
+                    {
+                        "video.webm"
+                    } else if source::starts_with(
+                        &media.media_type,
+                        b"video/quicktime",
+                        budget.clone(),
+                    )
+                    .await
+                    .map_err(failure)?
+                    {
+                        "video.mov"
+                    } else if source::starts_with(
+                        &media.media_type,
+                        b"video/x-matroska",
+                        budget.clone(),
+                    )
+                    .await
+                    .map_err(failure)?
+                    {
+                        "video.mkv"
+                    } else if source::starts_with(&media.media_type, b"video/ogg", budget.clone())
+                        .await
+                        .map_err(failure)?
+                    {
+                        "video.ogv"
+                    } else if source::starts_with(&media.media_type, b"video/mpeg", budget.clone())
+                        .await
+                        .map_err(failure)?
+                    {
+                        "video.mpeg"
+                    } else if source::starts_with(&media.media_type, b"video/3gpp", budget.clone())
+                        .await
+                        .map_err(failure)?
+                    {
+                        "video.3gp"
+                    } else if source::starts_with(
+                        &media.media_type,
+                        b"video/x-msvideo",
+                        budget.clone(),
+                    )
+                    .await
+                    .map_err(failure)?
+                    {
+                        "video.avi"
+                    } else {
+                        "video.mp4"
+                    };
                 let data = vec![
                     literal(b"\"data:"),
                     F::Text(media.media_type),
@@ -221,7 +272,7 @@ async fn media(
                     vec![
                         ("type", text(generated("input_file"))),
                         ("file_data", data),
-                        ("filename", text(generated("video.mp4"))),
+                        ("filename", text(generated(filename))),
                     ],
                     budget,
                 )
