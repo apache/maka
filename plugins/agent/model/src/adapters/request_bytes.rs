@@ -48,6 +48,7 @@ pub(crate) async fn encoded_request_bytes(
             headers: request.provider.headers.clone(),
             body_overlay: request.provider.body_overlay.clone(),
             request_compression: request.provider.request_compression,
+            media_transport: request.provider.media_transport,
         },
         prompt: crate::reasoning::normalize(request.prompt.clone(), &request.provider.kind)?,
         tools: request.tools.clone(),
@@ -67,8 +68,13 @@ pub(crate) async fn encoded_request_bytes(
         input.provider.kind,
         ProviderKind::OpenaiResponses | ProviderKind::OpenResponses(_)
     ) {
-        let body = super::responses::body::RequestBody::new(&input, plaintext, 0)
-            .map_err(|error| ModelError::Adapter(error.to_string()))?;
+        let body = super::responses::body::RequestBody::new(
+            &input,
+            plaintext,
+            0,
+            super::responses::files::StagedFiles::default(),
+        )
+        .map_err(|error| ModelError::Adapter(error.to_string()))?;
         let mut chunks = body.clone().websocket();
         let mut bytes = 0_u64;
         while let Some(chunk) = chunks.next().await {

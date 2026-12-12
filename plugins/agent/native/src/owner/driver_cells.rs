@@ -2745,12 +2745,20 @@ impl maka_code_runtime::ImageAuthorizer for RunImageAuthorizer {
         &self,
         image: &maka_agent_facts::tool_output::ImageOutput,
     ) -> Result<(), maka_code_runtime::ImageAuthorizationError> {
+        self.verify_media(image, maka_agent_facts::artifact::ArtifactKind::Image)
+    }
+
+    fn verify_media(
+        &self,
+        image: &maka_agent_facts::tool_output::ImageOutput,
+        expected_kind: maka_agent_facts::artifact::ArtifactKind,
+    ) -> Result<(), maka_code_runtime::ImageAuthorizationError> {
         let artifacts = self.artifacts.clone();
         let run = self.run;
         let image = image.clone();
         let (reply, observed) = std::sync::mpsc::sync_channel(1);
         self.runtime.spawn(async move {
-            let _ = reply.send(artifacts.verify_cell_image(run, image).await);
+            let _ = reply.send(artifacts.verify_cell_media(run, image, expected_kind).await);
         });
         let result = observed.recv().map_err(|_| {
             maka_code_runtime::ImageAuthorizationError::Unavailable(

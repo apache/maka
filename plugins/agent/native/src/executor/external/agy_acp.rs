@@ -35,7 +35,7 @@ and edit workspace files, run commands, coordinate sessions and Rooms, ask the u
 (AskUserQuestion), and manage automation. Pass maka:// resource URIs directly to Maka's Read tool. \
 For read-only local attachment files or prior conversation context files provided in the prompt \
 outside the workspace, use Antigravity's built-in read_file tool (which natively supports text, \
-images, PDFs, video, and audio), since Maka's Read tool only decodes UTF-8 text and common images \
+images, PDFs, video, and audio), since Maka's Read tool does not decode PDFs \
 and sandboxed workspace modes deny Host private task directories. Otherwise, avoid Antigravity's \
 built-in file, terminal, and interactive question tools. You can use the built-in search_web for \
 web searches. Do not spawn subagents or leave background processes or tasks running. Maka shuts \
@@ -265,6 +265,13 @@ impl Protocol<'_> {
                 "agy must support ACP 1 with HTTP MCP".into(),
             ));
         }
+        let supports_image = initialized.pointer("/agentCapabilities/promptCapabilities/image")
+            == Some(&Value::Bool(true));
+        let supports_audio = initialized.pointer("/agentCapabilities/promptCapabilities/audio")
+            == Some(&Value::Bool(true));
+        let supports_embedded = initialized
+            .pointer("/agentCapabilities/promptCapabilities/embeddedContext")
+            == Some(&Value::Bool(true));
         let system_prompt_append = supports_system_prompt_append(&initialized);
         let system_prompt = system_prompt_append
             .then(|| system_prompt_text(instructions, self.journal.has_delivered_instructions()));
@@ -295,7 +302,15 @@ impl Protocol<'_> {
         }
         let model = select_model(io, &session, opened, self.request, &mut setup_title).await?;
         let message = string(self.request, "/message")?;
-        let blocks = prompt_blocks(message, &self.request["images"]).await?;
+        let blocks = prompt_blocks(
+            message,
+            &self.request["images"],
+            &self.request["files"],
+            supports_image,
+            supports_audio,
+            supports_embedded,
+        )
+        .await?;
         self.bridge.admit()?;
         let setup_title = setup_title.and_then(|(id, title)| (id == session).then_some(title));
         Ok((session, blocks, model, system_prompt_append, setup_title))
@@ -464,19 +479,118 @@ fn active_model(config: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-async fn prompt_blocks(message: &str, images: &Value) -> Result<Vec<Value>, Error> {
-    let mut blocks = vec![json!({"type":"text","text":message})];
+async fn prompt_blocks(
+    message: &str,
+    images: &Value,
+    files: &Value,
+    supports_image: bool,
+    supports_audio: bool,
+    supports_embedded: bool,
+) -> Result<Vec<Value>, Error> {
+    let mut text = message.to_owned();
+    let mut remaining_frame_bytes =
+        attachments::MAX_ACP_INLINE_FRAME_BYTES.saturating_sub(text.len() as u64);
+    let mut media_blocks = Vec::new();
+    let mut fallback_files = Vec::new();
+
     for image in images.as_array().into_iter().flatten() {
         let path = string(image, "/path")?;
         let mime = string(image, "/mediaType")?;
-        let bytes = tokio::fs::read(path)
+        let meta = tokio::fs::metadata(path)
             .await
-            .map_err(|error| Error::Provider(format!("Cannot read agy ACP image: {error}")))?;
-        let data = tokio::task::spawn_blocking(move || STANDARD.encode(bytes))
-            .await
-            .map_err(|error| Error::Provider(format!("Cannot encode agy ACP image: {error}")))?;
-        blocks.push(json!({"type":"image","data":data,"mimeType":mime}));
+            .map_err(|error| Error::Provider(format!("Cannot stat agy ACP image: {error}")))?;
+        let frame_cost = attachments::inline_media_frame_cost(meta.len());
+        if supports_image && frame_cost <= remaining_frame_bytes {
+            remaining_frame_bytes = remaining_frame_bytes.saturating_sub(frame_cost);
+            let bytes = tokio::fs::read(path)
+                .await
+                .map_err(|error| Error::Provider(format!("Cannot read agy ACP image: {error}")))?;
+            let data = tokio::task::spawn_blocking(move || STANDARD.encode(bytes))
+                .await
+                .map_err(|error| {
+                    Error::Provider(format!("Cannot encode agy ACP image: {error}"))
+                })?;
+            media_blocks.push(json!({"type":"image","data":data,"mimeType":mime}));
+        } else {
+            let name = std::path::Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("image")
+                .to_owned();
+            fallback_files.push(attachments::MaterializedFile {
+                name,
+                mime_type: mime.to_owned(),
+                bytes: meta.len(),
+                path: path.to_owned(),
+            });
+        }
     }
+
+    for file in files.as_array().into_iter().flatten() {
+        let name = string(file, "/name")?;
+        let mime = string(file, "/mimeType")?;
+        let path = string(file, "/path")?;
+        let bytes_len = file
+            .get("bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::MAX);
+        let frame_cost = attachments::inline_media_frame_cost(bytes_len);
+        let within_budget = frame_cost <= remaining_frame_bytes;
+        if mime.starts_with("audio/") && within_budget && (supports_audio || supports_embedded) {
+            remaining_frame_bytes = remaining_frame_bytes.saturating_sub(frame_cost);
+            let bytes = tokio::fs::read(path)
+                .await
+                .map_err(|error| Error::Provider(format!("Cannot read agy ACP audio: {error}")))?;
+            let data = tokio::task::spawn_blocking(move || STANDARD.encode(bytes))
+                .await
+                .map_err(|error| {
+                    Error::Provider(format!("Cannot encode agy ACP audio: {error}"))
+                })?;
+            if supports_audio {
+                media_blocks.push(json!({"type":"audio","data":data,"mimeType":mime}));
+            } else {
+                let uri = reqwest::Url::from_file_path(path)
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|()| format!("file://{path}"));
+                media_blocks.push(json!({
+                    "type":"resource",
+                    "resource":{"uri":uri,"mimeType":mime,"blob":data}
+                }));
+            }
+        } else if (mime.starts_with("video/") || mime == "application/pdf")
+            && within_budget
+            && supports_embedded
+        {
+            remaining_frame_bytes = remaining_frame_bytes.saturating_sub(frame_cost);
+            let bytes = tokio::fs::read(path)
+                .await
+                .map_err(|error| Error::Provider(format!("Cannot read agy ACP media: {error}")))?;
+            let data = tokio::task::spawn_blocking(move || STANDARD.encode(bytes))
+                .await
+                .map_err(|error| {
+                    Error::Provider(format!("Cannot encode agy ACP media: {error}"))
+                })?;
+            let uri = reqwest::Url::from_file_path(path)
+                .map(|u| u.to_string())
+                .unwrap_or_else(|()| format!("file://{path}"));
+            media_blocks.push(json!({
+                "type":"resource",
+                "resource":{"uri":uri,"mimeType":mime,"blob":data}
+            }));
+        } else {
+            fallback_files.push(attachments::MaterializedFile {
+                name: name.to_owned(),
+                mime_type: mime.to_owned(),
+                bytes: bytes_len,
+                path: path.to_owned(),
+            });
+        }
+    }
+
+    attachments::append_file_summary(&mut text, &fallback_files);
+    let mut blocks = Vec::with_capacity(1 + media_blocks.len());
+    blocks.push(json!({"type":"text","text":text}));
+    blocks.extend(media_blocks);
     Ok(blocks)
 }
 

@@ -50,6 +50,10 @@ pub(crate) enum Input {
         mime: String,
         uri: Option<String>,
     },
+    Audio {
+        data: String,
+        mime: String,
+    },
 }
 
 struct Pending {
@@ -65,9 +69,13 @@ pub struct Message {
     pub text: String,
     pub attachments: Vec<String>,
 }
+enum PreparedData {
+    Bytes(Vec<u8>),
+    File(io::ValidatedFile),
+}
 struct Prepared {
     name: String,
-    bytes: Vec<u8>,
+    data: PreparedData,
 }
 pub async fn prepare(
     client: &Client,
@@ -79,16 +87,24 @@ pub async fn prepare(
     let mut prepared = Vec::with_capacity(pending.len());
     for item in pending {
         active(cancel)?;
-        let bytes = match item.source {
-            Source::Bytes(bytes) => bytes,
-            Source::File(path) => io::read(path, cancel).await?,
+        let data = match item.source {
+            Source::Bytes(bytes) => {
+                if bytes.is_empty() {
+                    return Err("Invalid attachment byte length".into());
+                }
+                PreparedData::Bytes(bytes)
+            }
+            Source::File(path) => {
+                let file = io::open_validated(path, cancel).await?;
+                if file.bytes == 0 {
+                    return Err("Invalid attachment byte length".into());
+                }
+                PreparedData::File(file)
+            }
         };
-        if bytes.is_empty() {
-            return Err("Invalid attachment byte length".into());
-        }
         prepared.push(Prepared {
             name: item.name,
-            bytes,
+            data,
         });
     }
     for item in prepared {
@@ -172,6 +188,17 @@ fn validate(blocks: Vec<Input>) -> Result<(Message, Vec<Pending>), crate::Error>
                 });
                 None
             }
+            Input::Audio { data, mime } => {
+                if !mime.starts_with("audio/") {
+                    return Err("Invalid audio MIME type".into());
+                }
+                pending.push(Pending {
+                    name: "audio".into(),
+                    mime: Some(mime),
+                    source: Source::Bytes(decode(&data)?),
+                });
+                None
+            }
         };
         if let Some(text) = text {
             text_bytes = text_bytes
@@ -183,10 +210,16 @@ fn validate(blocks: Vec<Input>) -> Result<(Message, Vec<Pending>), crate::Error>
     }
     for item in &mut pending {
         metadata(&item.name)?;
-        item.name = artifact::normalize_name(&item.name);
         if let Some(mime) = &item.mime {
             metadata(mime)?;
+            if !item.name.contains('.')
+                && let Some(ext) = extension_for_mime(mime)
+            {
+                item.name.push('.');
+                item.name.push_str(ext);
+            }
         }
+        item.name = artifact::normalize_name(&item.name);
     }
     let mut text = String::new();
     text.try_reserve(text_bytes)?;
@@ -203,6 +236,39 @@ fn validate(blocks: Vec<Input>) -> Result<(Message, Vec<Pending>), crate::Error>
         },
         pending,
     ))
+}
+
+fn extension_for_mime(mime: &str) -> Option<&'static str> {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "image/png" => Some("png"),
+        "image/jpeg" => Some("jpg"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        "audio/wav" | "audio/x-wav" => Some("wav"),
+        "audio/mpeg" | "audio/mp3" => Some("mp3"),
+        "audio/mp4" | "audio/x-m4a" => Some("m4a"),
+        "audio/ogg" => Some("ogg"),
+        "audio/flac" => Some("flac"),
+        "audio/webm" => Some("webm"),
+        "audio/aac" => Some("aac"),
+        "audio/aiff" => Some("aiff"),
+        "video/mp4" => Some("mp4"),
+        "video/webm" => Some("webm"),
+        "video/quicktime" => Some("mov"),
+        "video/x-msvideo" => Some("avi"),
+        "video/x-matroska" => Some("mkv"),
+        "video/3gpp" => Some("3gp"),
+        "video/x-flv" => Some("flv"),
+        "video/ogg" => Some("ogv"),
+        "application/pdf" => Some("pdf"),
+        _ => None,
+    }
 }
 
 fn metadata(value: &str) -> Result<(), crate::Error> {
@@ -274,5 +340,25 @@ mod tests {
         );
         assert_eq!(validate(vec![link; 9]).unwrap().1.len(), 9);
         assert!(validate(vec![block(serde_json::json!({"type":"resource_link", "uri":"file:///tmp/a?query", "name":"file"}))]).is_err());
+    }
+    #[test]
+    fn audio_and_embedded_video_blocks_preserve_mime_extensions() {
+        let (_, files) = validate(vec![
+            block(serde_json::json!({"type":"audio", "data":"UklGRg==", "mimeType":"audio/wav"})),
+            block(serde_json::json!({"type":"resource", "resource":{"uri":"memory://local/clip", "blob":"AAAAIGZ0eXA=", "mimeType":"video/mp4"}})),
+        ])
+        .unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].name, "audio.wav");
+        assert_eq!(files[0].mime.as_deref(), Some("audio/wav"));
+        assert_eq!(files[1].name, "clip.mp4");
+        assert_eq!(files[1].mime.as_deref(), Some("video/mp4"));
+        assert!(
+            validate(vec![Input::Audio {
+                data: "UklGRg==".into(),
+                mime: "video/mp4".into(),
+            }])
+            .is_err()
+        );
     }
 }

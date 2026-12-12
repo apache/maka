@@ -34,6 +34,8 @@ pub(super) struct Catalog {
 }
 
 struct Source {
+    fingerprint: Option<probe_cache::ProbeFingerprint>,
+    probe_epoch: u64,
     checked: Option<Instant>,
     refreshing: bool,
     last_failed: bool,
@@ -72,24 +74,123 @@ impl Catalog {
         }
     }
 
-    pub(super) fn prepare(
-        &mut self,
+    pub(super) fn is_hot(&self, cwd: &str, runtimes: &[ExternalRuntime]) -> bool {
+        if self.cwd.as_deref() != Some(cwd) {
+            return false;
+        }
+        runtimes.iter().all(|runtime| {
+            self.sources.get(runtime).is_some_and(|source| {
+                source.refreshing
+                    || source
+                        .checked
+                        .is_some_and(|checked| checked.elapsed() < Duration::from_secs(30))
+            })
+        })
+    }
+
+    pub(super) fn is_current_probe(
+        &self,
+        generation: u64,
+        runtime: &ExternalRuntime,
+        probe_epoch: u64,
+    ) -> bool {
+        generation == self.generation
+            && self
+                .sources
+                .get(runtime)
+                .is_some_and(|source| source.probe_epoch == probe_epoch)
+    }
+
+    pub(super) fn needs_hydration(
+        &self,
         cwd: &str,
-        runtimes: impl Iterator<Item = ExternalRuntime>,
-        refresh: bool,
-    ) -> (u64, Vec<ExternalRuntime>) {
+        runtime: &ExternalRuntime,
+        fingerprint: Option<&probe_cache::ProbeFingerprint>,
+    ) -> bool {
+        if self.cwd.as_deref() != Some(cwd) {
+            return true;
+        }
+        let Some(source) = self.sources.get(runtime) else {
+            return true;
+        };
+        if source.fingerprint.as_ref() != fingerprint {
+            return true;
+        }
+        source.value.is_none() && source.checked.is_none() && !source.refreshing
+    }
+
+    pub(super) fn prepare_cwd(&mut self, cwd: &str) {
         if self.cwd.as_deref() != Some(cwd) {
             self.cwd = Some(cwd.into());
             self.generation += 1;
             self.sources.clear();
         }
+    }
+
+    pub(super) fn reconcile_fingerprint(
+        &mut self,
+        runtime: &ExternalRuntime,
+        fingerprint: Option<&probe_cache::ProbeFingerprint>,
+    ) {
+        let Some(source) = self.sources.get_mut(runtime) else {
+            return;
+        };
+        let changed = match (&source.fingerprint, fingerprint) {
+            (Some(existing), Some(current)) => existing != current,
+            (Some(_), None) => true,
+            (None, Some(_)) => {
+                source.value.is_some() || source.checked.is_some() || source.refreshing
+            }
+            (None, None) => false,
+        };
+        if changed {
+            source.fingerprint = fingerprint.cloned();
+            source.probe_epoch = source.probe_epoch.saturating_add(1);
+            source.refreshing = false;
+            source.checked = None;
+            source.last_failed = false;
+            source.value = None;
+            source.latest = None;
+        }
+    }
+
+    pub(super) fn seed_stale(
+        &mut self,
+        runtime: ExternalRuntime,
+        fingerprint: Option<probe_cache::ProbeFingerprint>,
+        value: Value,
+    ) {
+        let source = self.sources.entry(runtime).or_insert_with(|| Source {
+            fingerprint: None,
+            probe_epoch: 0,
+            checked: None,
+            refreshing: false,
+            last_failed: false,
+            value: None,
+            latest: None,
+        });
+        if source.value.is_none() && source.checked.is_none() && !source.refreshing {
+            source.fingerprint = fingerprint;
+            source.value = Some(value);
+        }
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        cwd: &str,
+        runtimes: impl Iterator<Item = (ExternalRuntime, Option<probe_cache::ProbeFingerprint>)>,
+        refresh: bool,
+    ) -> (u64, Vec<(ExternalRuntime, u64)>) {
+        self.prepare_cwd(cwd);
         let mut work = Vec::new();
         if refresh {
-            for runtime in runtimes {
+            for (runtime, fingerprint) in runtimes {
                 let source = self
                     .sources
                     .entry(runtime.clone())
                     .or_insert_with(|| Source {
+                        fingerprint: fingerprint.clone(),
+                        probe_epoch: 0,
                         checked: None,
                         refreshing: false,
                         last_failed: false,
@@ -101,8 +202,9 @@ impl Catalog {
                         .checked
                         .is_none_or(|checked| checked.elapsed() >= Duration::from_secs(30))
                 {
+                    source.fingerprint = fingerprint;
                     source.refreshing = true;
-                    work.push(runtime);
+                    work.push((runtime, source.probe_epoch));
                 }
             }
         }
@@ -113,14 +215,19 @@ impl Catalog {
         &mut self,
         generation: u64,
         runtime: ExternalRuntime,
+        probe_epoch: u64,
+        fingerprint: Option<probe_cache::ProbeFingerprint>,
         result: Result<Value, Error>,
-    ) {
+    ) -> bool {
         if generation != self.generation {
-            return;
+            return false;
         }
         let Some(source) = self.sources.get_mut(&runtime) else {
-            return;
+            return false;
         };
+        if source.probe_epoch != probe_epoch {
+            return false;
+        }
         source.refreshing = false;
         source.checked = Some(Instant::now());
         match result {
@@ -133,6 +240,9 @@ impl Catalog {
                 if failed {
                     tracing::warn!(runtime = runtime.as_str(), detail = %value, "Native model discovery failed; retaining the last catalog");
                 }
+                if !failed {
+                    source.fingerprint = fingerprint;
+                }
                 if !failed || source.value.is_none() {
                     source.value = Some(value);
                 }
@@ -143,6 +253,7 @@ impl Catalog {
                 tracing::warn!(runtime = runtime.as_str(), %error, "Native model discovery failed")
             }
         }
+        true
     }
 
     pub(super) fn snapshot(&self, selected: Option<&ExternalRuntime>) -> (Vec<Value>, bool, bool) {
@@ -243,28 +354,98 @@ fn project_status_record(
 mod tests {
     use super::*;
 
+    fn test_fp(mtime_secs: u64) -> probe_cache::ProbeFingerprint {
+        probe_cache::ProbeFingerprint {
+            runtime: "antigravity".into(),
+            binary_path: "/usr/local/bin/agy".into(),
+            binary_mtime_secs: mtime_secs,
+            binary_mtime_nanos: 0,
+            binary_size: 4096,
+            config_digest: "b".repeat(64),
+        }
+    }
+
     #[test]
     fn fresh_prepare_publish_and_invalidate_schedule_refreshes_without_clock_underflow() {
         let mut catalog = Catalog::default();
         let runtime = ExternalRuntime::Native(NativeRuntime::Codex);
 
-        let (generation, work) = catalog.prepare("cwd", [runtime.clone()].into_iter(), true);
-        assert_eq!(work, vec![runtime.clone()]);
+        let (generation, work) =
+            catalog.prepare("cwd", [(runtime.clone(), None)].into_iter(), true);
+        assert_eq!(work, vec![(runtime.clone(), 0)]);
 
-        catalog.publish(
+        assert!(catalog.publish(
             generation,
             runtime.clone(),
+            0,
+            None,
             Ok(serde_json::json!({
                 "installation": {"kind": "available"},
                 "models": {"models": []},
             })),
-        );
+        ));
 
-        let (_, second) = catalog.prepare("cwd", [runtime.clone()].into_iter(), true);
+        let (_, second) = catalog.prepare("cwd", [(runtime.clone(), None)].into_iter(), true);
         assert!(second.is_empty());
 
         catalog.invalidate();
-        let (_, refreshed) = catalog.prepare("cwd", [runtime.clone()].into_iter(), true);
-        assert_eq!(refreshed, vec![runtime]);
+        let (_, refreshed) = catalog.prepare("cwd", [(runtime.clone(), None)].into_iter(), true);
+        assert_eq!(refreshed, vec![(runtime, 0)]);
+    }
+
+    #[test]
+    fn reconcile_fingerprint_bumps_probe_epoch_and_drops_stale_publish() {
+        let mut catalog = Catalog::default();
+        let runtime = ExternalRuntime::Native(NativeRuntime::Antigravity);
+        let fp1 = test_fp(100);
+        let fp2 = test_fp(200);
+
+        catalog.prepare_cwd("cwd");
+        catalog.seed_stale(
+            runtime.clone(),
+            Some(fp1.clone()),
+            serde_json::json!({"installation": {"kind": "available"}, "models": {"kind": "ok", "models": [{"id": "v1"}]}}),
+        );
+        let (generation, work1) = catalog.prepare(
+            "cwd",
+            [(runtime.clone(), Some(fp1.clone()))].into_iter(),
+            true,
+        );
+        assert_eq!(work1, vec![(runtime.clone(), 0)]);
+
+        catalog.reconcile_fingerprint(&runtime, Some(&fp2));
+        let (_, work2) = catalog.prepare(
+            "cwd",
+            [(runtime.clone(), Some(fp2.clone()))].into_iter(),
+            true,
+        );
+        assert_eq!(work2, vec![(runtime.clone(), 1)]);
+
+        assert!(!catalog.publish(
+            generation,
+            runtime.clone(),
+            0,
+            Some(fp1),
+            Ok(serde_json::json!({"installation": {"kind": "available"}, "models": {"kind": "ok", "models": [{"id": "stale-v1"}]}})),
+        ));
+        let (vals, refreshing, _) = catalog.snapshot(Some(&runtime));
+        assert!(vals.is_empty());
+        assert!(refreshing);
+
+        assert!(catalog.publish(
+            generation,
+            runtime.clone(),
+            1,
+            Some(fp2),
+            Ok(serde_json::json!({"installation": {"kind": "available"}, "models": {"kind": "ok", "models": [{"id": "v2"}]}})),
+        ));
+        let (vals, refreshing, _) = catalog.snapshot(Some(&runtime));
+        assert!(!refreshing);
+        assert_eq!(vals[0]["models"]["models"][0]["id"], "v2");
+
+        catalog.reconcile_fingerprint(&runtime, None);
+        let (vals, refreshing, _) = catalog.snapshot(Some(&runtime));
+        assert!(vals.is_empty());
+        assert!(!refreshing);
     }
 }

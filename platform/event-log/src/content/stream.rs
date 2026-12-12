@@ -197,6 +197,84 @@ fn validate_stream_header(digest: &str, bytes: u64) -> Result<i32, StoreError> {
     })
 }
 
+/// Stream an already-compressed or raw immutable payload outside SQLite,
+/// computing or verifying SHA-256 without spending CPU on zstd compression.
+pub fn prepare_stream_raw(
+    expected_digest: Option<&str>,
+    bytes: u64,
+    reader: &mut dyn Read,
+) -> Result<PreparedStreamContent, StoreError> {
+    if let Some(digest) = expected_digest {
+        validate_stream_header(digest, bytes)?;
+    }
+    let size = i32::try_from(bytes).map_err(|_| {
+        StoreError::InvalidTransition(
+            "immutable content exceeds SQLite incremental Blob length limit".into(),
+        )
+    })?;
+    let length = size as usize;
+    if length <= SEEKABLE_FRAME_BYTES {
+        let mut buf = vec![0_u8; length];
+        reader.read_exact(&mut buf)?;
+        if reader.read(&mut [0_u8; 1])? != 0 {
+            return Err(StoreError::InvalidTransition(
+                "immutable content stream exceeds its declared byte length".into(),
+            ));
+        }
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&buf)));
+        if let Some(expected) = expected_digest
+            && digest != expected
+        {
+            return Err(StoreError::InvalidTransition(
+                "immutable content stream does not match its declared digest".into(),
+            ));
+        }
+        return Ok(PreparedStreamContent {
+            digest,
+            size,
+            payload: PreparedPayload::Inline {
+                bytes: buf,
+                encoding: ENCODING_RAW,
+                logical_bytes: None,
+            },
+        });
+    }
+
+    let mut hash = Sha256::new();
+    let mut chunk_buf = [0_u8; 64 * 1024];
+    let mut staged = StagingSink::new();
+    let mut remaining = length;
+    while remaining > 0 {
+        let take = chunk_buf.len().min(remaining);
+        reader.read_exact(&mut chunk_buf[..take])?;
+        hash.update(&chunk_buf[..take]);
+        staged.write_all(&chunk_buf[..take])?;
+        remaining -= take;
+    }
+    if reader.read(&mut [0_u8; 1])? != 0 {
+        return Err(StoreError::InvalidTransition(
+            "immutable content stream exceeds its declared byte length".into(),
+        ));
+    }
+    let digest = format!("sha256:{}", hex::encode(hash.finalize()));
+    if let Some(expected) = expected_digest
+        && digest != expected
+    {
+        return Err(StoreError::InvalidTransition(
+            "immutable content stream does not match its declared digest".into(),
+        ));
+    }
+    Ok(PreparedStreamContent {
+        digest,
+        size,
+        payload: PreparedPayload::Staged {
+            sink: staged,
+            encoding: ENCODING_RAW,
+            logical_bytes: None,
+        },
+    })
+}
+
 /// Verify and compress an immutable content stream completely outside any SQLite
 /// transaction so foreground imports do not hold `BEGIN IMMEDIATE` across zstd CPU
 /// work or temporary staging I/O.

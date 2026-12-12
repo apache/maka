@@ -311,6 +311,39 @@ impl ApiProvider {
                 .and_then(|capabilities| capabilities.web_search)
                 .or(Some(web_search));
         }
+        let is_canonical_endpoint =
+            canonical_endpoint.as_deref() == Some(configuration.base_url.as_str());
+        let media_transport = match route.kind {
+            maka_agent_ports::model::ProviderKind::OpenaiResponses
+                if self.id == "openai" && is_canonical_endpoint =>
+            {
+                maka_agent_facts::configuration::MediaTransportCapabilities {
+                    files_api: true,
+                    server_video_read: true,
+                    inline_video_file: false,
+                }
+            }
+            maka_agent_ports::model::ProviderKind::OpenaiResponses if self.id == "magpie" => {
+                maka_agent_facts::configuration::MediaTransportCapabilities {
+                    files_api: false,
+                    server_video_read: false,
+                    inline_video_file: true,
+                }
+            }
+            _ => maka_agent_facts::configuration::MediaTransportCapabilities::default(),
+        };
+        if matches!(
+            route.kind,
+            maka_agent_ports::model::ProviderKind::OpenaiResponses
+                | maka_agent_ports::model::ProviderKind::OpenResponses(_)
+        ) && !media_transport.files_api
+            && !media_transport.inline_video_file
+            && let Some(modalities) = info.modalities.as_mut()
+        {
+            modalities
+                .input
+                .retain(|m| *m != maka_agent_facts::configuration::ModelModality::Video);
+        }
         let model = Model {
             adapter,
             protocol: route.kind,
@@ -320,6 +353,7 @@ impl ApiProvider {
             provider_options: options,
             main_output_limit: output,
             request_compression: configuration.request_compression,
+            media_transport,
         };
         model.validate().map_err(|_| Error::InvalidPreparedModel)?;
         Ok(model)

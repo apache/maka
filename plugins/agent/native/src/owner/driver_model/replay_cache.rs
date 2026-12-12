@@ -41,7 +41,7 @@ pub(super) struct StepPromptPrefix {
     pub baseline: Option<ContentRef>,
     pub covered_through: u64,
     pub target_digest: String,
-    pub allows_image_input: bool,
+    pub input_modalities: maka_agent_facts::configuration::InputModalities,
     pub language: maka_agent_facts::language::Language,
     pub system: Option<maka_agent_facts::execution::SystemPrompt>,
     pub previous_checkpoint_id: Option<String>,
@@ -487,7 +487,8 @@ const fn tree_entry_bytes<K, V>() -> usize {
 
 #[derive(Default)]
 struct ToolOutputs {
-    entries: BTreeMap<(FactId, bool), Arc<ReplayedTool>>,
+    entries:
+        BTreeMap<(FactId, maka_agent_facts::configuration::InputModalities), Arc<ReplayedTool>>,
     entries_bytes: usize,
 }
 
@@ -520,7 +521,10 @@ impl ReplayedTool {
         };
         let mut size = size_of::<Self>()
             + 2 * size_of::<usize>()
-            + tree_entry_bytes::<(FactId, bool), Arc<Self>>()
+            + tree_entry_bytes::<
+                (FactId, maka_agent_facts::configuration::InputModalities),
+                Arc<Self>,
+            >()
             + content.capacity() * size_of::<ToolResult>()
             + provider_options.as_ref().map_or(Some(0), json_heap_bytes)?;
         for result in content {
@@ -697,7 +701,7 @@ impl ReplayCache {
     pub(super) async fn tool_result(
         &self,
         resources: &maka_model::ModelPreparationResources,
-        key: Option<(FactId, bool)>,
+        key: Option<(FactId, maka_agent_facts::configuration::InputModalities)>,
         project: impl Future<Output = Result<Option<ReplayedTool>, RunError>>,
     ) -> Result<Option<Arc<ReplayedTool>>, RunError> {
         let cached = key.and_then(|key| {

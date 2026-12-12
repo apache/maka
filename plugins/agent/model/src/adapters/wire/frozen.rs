@@ -469,12 +469,17 @@ fn emit<'a>(
                         .await?;
                     }
                 }
-                WireOptions::Responses { plaintext, options } => {
+                WireOptions::Responses {
+                    plaintext,
+                    options,
+                    media_transport,
+                } => {
                     let mut cursor = responses::open(
                         recipe,
                         encoding.language,
                         *plaintext,
                         options,
+                        *media_transport,
                         budget.clone(),
                     );
                     let mut first = true;

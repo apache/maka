@@ -18,10 +18,11 @@
  */
 use super::*;
 use maka_agent_facts::{
-    attachment::StorageRef,
+    artifact::ArtifactKind,
+    attachment::{StorageRef, is_native_media_mime},
     cells::{CellEvent, CellId},
     durable::RunSpec,
-    tool_output::ImageOutput,
+    tool_output::{AudioOutput, ImageOutput, VideoOutput},
 };
 use maka_event_log::connection::Query;
 use rusqlite::Connection;
@@ -65,6 +66,8 @@ struct PriorOutput {
 enum OutputKind {
     Text,
     Image,
+    Audio,
+    Video,
     Media,
 }
 #[derive(Deserialize)]
@@ -72,6 +75,8 @@ enum OutputKind {
 struct Output {
     kind: OutputKind,
     image: Option<ImageOutput>,
+    audio: Option<AudioOutput>,
+    video: Option<VideoOutput>,
     #[serde(rename = "text")]
     _text: Option<IgnoredAny>,
     #[serde(rename = "content")]
@@ -97,6 +102,10 @@ struct ProjectionPartView {
     kind: Option<String>,
     #[serde(default)]
     image: Option<ImageOutput>,
+    #[serde(default)]
+    audio: Option<AudioOutput>,
+    #[serde(default)]
+    video: Option<VideoOutput>,
 }
 
 impl ProjectionView {
@@ -106,10 +115,19 @@ impl ProjectionView {
         }
         self.parts
             .into_iter()
-            .filter_map(|part| {
-                (part.kind.as_deref() == Some("artifact"))
-                    .then_some(part.image)
-                    .flatten()
+            .filter_map(|part| match part.kind.as_deref() {
+                Some("artifact") => part.image,
+                Some("audio") => part.audio.map(|audio| ImageOutput {
+                    mime_type: audio.mime_type,
+                    reference: audio.reference,
+                    detail: None,
+                }),
+                Some("video") => part.video.map(|video| ImageOutput {
+                    mime_type: video.mime_type,
+                    reference: video.reference,
+                    detail: None,
+                }),
+                _ => None,
             })
             .collect()
     }
@@ -121,20 +139,40 @@ enum InvalidImagePolicy {
     Skip,
 }
 
-fn extract_cell_outputs(content: Vec<Output>) -> Result<Vec<ImageOutput>, StoreError> {
-    let mut images = Vec::new();
+fn extract_cell_outputs(
+    content: Vec<Output>,
+) -> Result<Vec<(ArtifactKind, ImageOutput)>, StoreError> {
+    let mut media = Vec::new();
     for output in content {
-        match (output.kind, output.image) {
-            (OutputKind::Image, Some(image)) => images.push(image),
-            (OutputKind::Text | OutputKind::Media, None) => {}
+        match (output.kind, output.image, output.audio, output.video) {
+            (OutputKind::Image, Some(image), None, None) => {
+                media.push((ArtifactKind::Image, image));
+            }
+            (OutputKind::Audio, None, Some(audio), None) => media.push((
+                ArtifactKind::Audio,
+                ImageOutput {
+                    mime_type: audio.mime_type,
+                    reference: audio.reference,
+                    detail: None,
+                },
+            )),
+            (OutputKind::Video, None, None, Some(video)) => media.push((
+                ArtifactKind::Video,
+                ImageOutput {
+                    mime_type: video.mime_type,
+                    reference: video.reference,
+                    detail: None,
+                },
+            )),
+            (OutputKind::Text | OutputKind::Media, None, None, None) => {}
             _ => {
                 return Err(invalid(
-                    "Cell image descriptor differs from its output kind",
+                    "Cell media descriptor differs from its output kind",
                 ));
             }
         }
     }
-    Ok(images)
+    Ok(media)
 }
 
 pub(super) fn bind_projected(
@@ -144,6 +182,12 @@ pub(super) fn bind_projected(
     bindings: &[tool::ProjectedImageBinding],
 ) -> Result<(), StoreError> {
     for binding in bindings {
+        let typed: Vec<(ArtifactKind, ImageOutput)> = binding
+            .images
+            .iter()
+            .cloned()
+            .map(|img| (ArtifactKind::from_mime(&img.mime_type), img))
+            .collect();
         bind_images(
             c,
             run,
@@ -152,7 +196,7 @@ pub(super) fn bind_projected(
             binding.revision,
             &binding.source,
             &binding.origin,
-            &binding.images,
+            &typed,
             false,
             InvalidImagePolicy::Skip,
         )?;
@@ -242,7 +286,7 @@ fn bind_images(
     revision: u64,
     source: &ContentRef,
     origin: &tool::BindingOrigin,
-    images: &[ImageOutput],
+    images: &[(ArtifactKind, ImageOutput)],
     rebind_in_run: bool,
     on_invalid: InvalidImagePolicy,
 ) -> Result<(), StoreError> {
@@ -261,15 +305,23 @@ fn bind_images(
     };
     let session_scope = ArtifactReadScope::from(session.clone());
     let mut seen = BTreeSet::new();
-    for image in images {
-        let (material, relative_path, already_in_run) =
-            match verify_image(c, run, spec, &run_scope, &session, &session_scope, image) {
-                Ok(verified) => verified,
-                Err(StoreError::InvalidTransition(_)) if on_invalid == InvalidImagePolicy::Skip => {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
+    for (expected_kind, image) in images {
+        let (material, relative_path, already_in_run) = match verify_image(
+            c,
+            run,
+            spec,
+            &run_scope,
+            &session,
+            &session_scope,
+            image,
+            *expected_kind,
+        ) {
+            Ok(verified) => verified,
+            Err(StoreError::InvalidTransition(_)) if on_invalid == InvalidImagePolicy::Skip => {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if already_in_run && !rebind_in_run {
             continue;
         }
@@ -292,6 +344,7 @@ fn bind_images(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_image(
     c: &Connection,
     run: RunId,
@@ -300,6 +353,7 @@ fn verify_image(
     session: &SessionScope,
     session_scope: &ArtifactReadScope,
     image: &ImageOutput,
+    expected_kind: ArtifactKind,
 ) -> Result<(read::Material, String, bool), StoreError> {
     let StorageRef::SessionFile {
         session_id,
@@ -339,13 +393,32 @@ fn verify_image(
             },
         },
     };
-    if material.record.artifact.mime_type.as_deref() != Some(image.mime_type.as_str()) {
-        return Err(invalid("Cell image MIME differs from original artifact"));
+    let Some(artifact_mime) = material.record.artifact.mime_type.as_deref() else {
+        return Err(invalid("Cell media MIME differs from original artifact"));
+    };
+    let normalized_artifact = maka_agent_facts::attachment::normalize_media_mime(artifact_mime);
+    let normalized_requested = maka_agent_facts::attachment::normalize_media_mime(&image.mime_type);
+    if normalized_artifact != normalized_requested {
+        return Err(invalid("Cell media MIME differs from original artifact"));
     }
-    if material.record.artifact.kind != maka_agent_facts::artifact::ArtifactKind::Image
-        || maka_agent_facts::tool_output::normalize_image_mime(&image.mime_type).is_none()
-    {
-        return Err(invalid("Cell image requires a supported image artifact"));
+    let supported = match expected_kind {
+        ArtifactKind::Image => {
+            maka_agent_facts::tool_output::normalize_image_mime(&normalized_requested).is_some()
+        }
+        ArtifactKind::Audio => {
+            maka_agent_facts::tool_output::audio::valid_mime(&normalized_requested)
+        }
+        ArtifactKind::Video => is_native_media_mime(&normalized_requested),
+        ArtifactKind::File | ArtifactKind::Diff | ArtifactKind::Html | ArtifactKind::Pdf => false,
+    };
+    if material.record.artifact.kind != expected_kind || !supported {
+        let msg = match expected_kind {
+            ArtifactKind::Image => "Cell image requires a supported image artifact",
+            ArtifactKind::Audio => "Cell audio requires a supported audio artifact",
+            ArtifactKind::Video => "Cell video requires a supported video artifact",
+            _ => "Cell media requires a supported image, audio, or video artifact",
+        };
+        return Err(invalid(msg));
     }
     Ok((material, relative_path.clone(), already_in_run))
 }
@@ -353,6 +426,7 @@ fn verify_image(
 pub(super) struct VerifyImage {
     pub run: RunId,
     pub image: ImageOutput,
+    pub expected_kind: ArtifactKind,
 }
 
 impl Query for VerifyImage {
@@ -383,6 +457,7 @@ impl Query for VerifyImage {
             &session,
             &session_scope,
             &self.image,
+            self.expected_kind,
         )?;
         Ok(())
     }

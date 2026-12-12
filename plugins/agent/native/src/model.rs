@@ -476,6 +476,11 @@ impl Source {
             provider: ProviderConfig {
                 adapter: Some(model.adapter),
                 connection_id: Some(self.accepted.binding.connection_id.clone()),
+                input_modalities: maka_agent_facts::configuration::InputModalities::resolve(
+                    model.info.modalities.as_ref(),
+                    Some(&capabilities),
+                ),
+                media_transport: model.media_transport,
                 capabilities,
                 image_input: model.info.image_input.clone(),
                 kind: model.protocol,

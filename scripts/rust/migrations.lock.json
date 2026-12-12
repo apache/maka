@@ -377,6 +377,10 @@
       "plugins/agent/state/migrations/0095_narrow_catalog_revision_triggers.sql": {
         "version": 95,
         "sha384": "d7de83c5634e6f7781874343512d83b3be925dc5ee6020d088c67ab73ad5019a4f3105f5fdb77911bf8fd3f93c16100b"
+      },
+      "plugins/agent/state/migrations/0096_artifact_media_kinds.sql": {
+        "version": 96,
+        "sha384": "ba4c61fc54b277a2846b1cf81e2e0320e77b0c2fdded82db45a247137a58f76319f834ea6f6e20f8a033ad4e984cc755"
       }
     },
     "checkpoint-repository": {

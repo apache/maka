@@ -284,12 +284,17 @@ impl ChatWirePrefix {
                         });
                     }
                 }
-                WireOptions::Responses { plaintext, options } => {
+                WireOptions::Responses {
+                    plaintext,
+                    options,
+                    media_transport,
+                } => {
                     let mut encoded = responses::open(
                         recipe,
                         encoding.language,
                         *plaintext,
                         options,
+                        *media_transport,
                         budget.clone(),
                     );
                     while let Some(item) = encoded.next().await? {

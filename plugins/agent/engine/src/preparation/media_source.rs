@@ -123,6 +123,242 @@ impl MediaSource<'_> {
             },
         }
     }
+
+    pub async fn chunk(
+        &self,
+        id: String,
+        offset: u64,
+        limit: u32,
+    ) -> Result<Option<maka_agent_state::artifacts::ArtifactChunk>, StoreError> {
+        match self {
+            Self::Live { artifacts, scope } => {
+                artifacts.chunk(scope.clone(), id, offset, limit).await
+            }
+            Self::LiveWithSession { artifacts, run } => {
+                match artifacts
+                    .chunk(run.clone(), id.clone(), offset, limit)
+                    .await?
+                {
+                    Some(chunk) => Ok(Some(chunk)),
+                    None => artifacts.chunk(session_scope(run), id, offset, limit).await,
+                }
+            }
+            Self::Snapshot { snapshot, scope } => match scope {
+                ArtifactReadScope::Run { scope } => {
+                    snapshot
+                        .artifact_chunk(
+                            scope.owner.clone(),
+                            scope.session.clone(),
+                            Some(scope.run),
+                            id,
+                            offset,
+                            limit,
+                        )
+                        .await
+                }
+                ArtifactReadScope::Session { scope } => {
+                    snapshot
+                        .artifact_chunk(
+                            scope.owner.clone(),
+                            scope.session.clone(),
+                            None,
+                            id,
+                            offset,
+                            limit,
+                        )
+                        .await
+                }
+            },
+        }
+    }
+
+    pub async fn byte_source(
+        &self,
+        id: String,
+        expected: PublishedArtifact,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> Result<maka_agent_facts::model::prompt::MediaByteSource, StoreError> {
+        let backing = match self {
+            Self::Live { artifacts, scope } => OwnedMediaBacking::Live {
+                artifacts: (*artifacts).clone(),
+                scope: scope.clone(),
+            },
+            Self::LiveWithSession { artifacts, run } => {
+                let scope = if artifacts.get(run.clone(), id.clone()).await?.is_some() {
+                    ArtifactReadScope::from(run.clone())
+                } else {
+                    ArtifactReadScope::from(session_scope(run))
+                };
+                OwnedMediaBacking::Live {
+                    artifacts: (*artifacts).clone(),
+                    scope,
+                }
+            }
+            Self::Snapshot { snapshot, scope } => OwnedMediaBacking::Snapshot {
+                snapshot: (*snapshot).clone(),
+                scope: scope.clone(),
+            },
+        };
+        let digest = expected.payload.digest.clone();
+        let bytes = expected.payload.bytes;
+        let source = std::sync::Arc::new(ArtifactByteSource {
+            backing,
+            id,
+            expected,
+            cancellation,
+        });
+        Ok(maka_agent_facts::model::prompt::MediaByteSource::new(
+            source, digest, bytes,
+        ))
+    }
+}
+
+#[derive(Clone)]
+enum OwnedMediaBacking {
+    Live {
+        artifacts: ArtifactStore,
+        scope: ArtifactReadScope,
+    },
+    Snapshot {
+        snapshot: Snapshot,
+        scope: ArtifactReadScope,
+    },
+}
+
+struct ArtifactByteSource {
+    backing: OwnedMediaBacking,
+    id: String,
+    expected: PublishedArtifact,
+    cancellation: tokio_util::sync::CancellationToken,
+}
+
+struct ArtifactByteCursor {
+    backing: OwnedMediaBacking,
+    id: String,
+    expected: PublishedArtifact,
+    cancellation: tokio_util::sync::CancellationToken,
+    offset: u64,
+}
+
+impl maka_agent_facts::model::prompt_source::source::ByteSource for ArtifactByteSource {
+    fn len(&self) -> Option<u64> {
+        Some(self.expected.payload.bytes)
+    }
+
+    fn sha256(&self) -> Option<[u8; 32]> {
+        let hex = self.expected.payload.digest.strip_prefix("sha256:")?;
+        if hex.len() != 64 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for (slot, pair) in out.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+            let hi = (pair[0] as char).to_digit(16)?;
+            let lo = (pair[1] as char).to_digit(16)?;
+            *slot = ((hi << 4) | lo) as u8;
+        }
+        Some(out)
+    }
+
+    fn open(
+        &self,
+        _budget: std::sync::Arc<dyn maka_agent_facts::model::prompt_source::source::SourceBudget>,
+    ) -> Box<dyn maka_agent_facts::model::prompt_source::source::ByteCursor> {
+        Box::new(ArtifactByteCursor {
+            backing: self.backing.clone(),
+            id: self.id.clone(),
+            expected: self.expected.clone(),
+            cancellation: self.cancellation.clone(),
+            offset: 0,
+        })
+    }
+}
+
+impl maka_agent_facts::model::prompt_source::source::ByteCursor for ArtifactByteCursor {
+    fn read_chunk(
+        &mut self,
+        mut buffer: maka_agent_facts::model::prompt_source::source::ChargedBuffer,
+    ) -> maka_agent_facts::model::prompt_source::source::ReadSource<'_> {
+        Box::pin(async move {
+            if self.cancellation.is_cancelled() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "media read cancelled",
+                ));
+            }
+            let total = self.expected.payload.bytes;
+            if self.offset >= total {
+                return Ok(maka_agent_facts::model::prompt_source::source::SourceRead {
+                    buffer,
+                    bytes_read: 0,
+                    eof: true,
+                });
+            }
+            let remaining = total - self.offset;
+            let cap = buffer.as_mut().len();
+            let want = usize::try_from(remaining.min(cap as u64)).unwrap_or(cap);
+            let limit = u32::try_from(want).unwrap_or(u32::MAX);
+            let chunk = match &self.backing {
+                OwnedMediaBacking::Live { artifacts, scope } => {
+                    artifacts
+                        .chunk(scope.clone(), self.id.clone(), self.offset, limit)
+                        .await
+                }
+                OwnedMediaBacking::Snapshot { snapshot, scope } => match scope {
+                    ArtifactReadScope::Run { scope } => {
+                        snapshot
+                            .artifact_chunk(
+                                scope.owner.clone(),
+                                scope.session.clone(),
+                                Some(scope.run),
+                                self.id.clone(),
+                                self.offset,
+                                limit,
+                            )
+                            .await
+                    }
+                    ArtifactReadScope::Session { scope } => {
+                        snapshot
+                            .artifact_chunk(
+                                scope.owner.clone(),
+                                scope.session.clone(),
+                                None,
+                                self.id.clone(),
+                                self.offset,
+                                limit,
+                            )
+                            .await
+                    }
+                },
+            }
+            .map_err(|error| std::io::Error::other(error.to_string()))?
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "media unavailable at original cut",
+                )
+            })?;
+            if chunk.record != self.expected {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "media changed after capture",
+                ));
+            }
+            let n = chunk.bytes.len();
+            if n == 0 && self.offset < total {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "media truncated",
+                ));
+            }
+            buffer.as_mut()[..n].copy_from_slice(&chunk.bytes);
+            self.offset += n as u64;
+            Ok(maka_agent_facts::model::prompt_source::source::SourceRead {
+                buffer,
+                bytes_read: n,
+                eof: self.offset >= total,
+            })
+        })
+    }
 }
 
 fn session_scope(run: &ArtifactScope) -> SessionScope {

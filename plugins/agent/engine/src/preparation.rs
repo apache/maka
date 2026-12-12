@@ -566,7 +566,7 @@ pub async fn project_input(
     scope: &maka_agent_state::artifacts::SessionScope,
     content: &maka_agent_facts::input::MessageInput,
     language: Language,
-    vision: bool,
+    modalities: maka_agent_facts::configuration::InputModalities,
     steering: bool,
     origin: Option<&maka_agent_facts::message::MessageOrigin>,
     resources: &maka_model::ModelPreparationResources,
@@ -579,7 +579,7 @@ pub async fn project_input(
         },
         content,
         language,
-        vision,
+        modalities,
         steering,
         origin,
         resources,
@@ -596,14 +596,14 @@ pub async fn project_input_from(
     media: MediaSource<'_>,
     content: &maka_agent_facts::input::MessageInput,
     language: Language,
-    vision: bool,
+    modalities: maka_agent_facts::configuration::InputModalities,
     steering: bool,
     origin: Option<&maka_agent_facts::message::MessageOrigin>,
-    resources: &maka_model::ModelPreparationResources,
+    _resources: &maka_model::ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<maka_model::prompt::Message, RunError> {
     use maka_agent_facts::attachment::{AttachmentKind, StorageRef};
-    use maka_model::prompt::{ContentPart, FileData, Message};
+    use maka_model::prompt::{ContentPart, Message};
     let mut message = history::user::project(
         content,
         &history::resources::Resources::native(media.session()),
@@ -614,13 +614,31 @@ pub async fn project_input_from(
     let Message::User { content: parts, .. } = &mut message else {
         unreachable!()
     };
-    let mut remaining = resources.policy().staging_bytes;
     for attachment in content.attachments.iter().flatten().filter(|attachment| {
-        attachment.kind == AttachmentKind::Image
-            || attachment.mime_type.starts_with("audio/")
+        matches!(
+            attachment.kind,
+            AttachmentKind::Image
+                | AttachmentKind::Audio
+                | AttachmentKind::Video
+                | AttachmentKind::Pdf
+        ) || attachment.mime_type.starts_with("audio/")
+            || attachment.mime_type.starts_with("video/")
             || attachment.mime_type == "application/pdf"
     }) {
-        if attachment.kind == AttachmentKind::Image && !vision {
+        if !modalities.allows_mime(&attachment.mime_type) {
+            if attachment.kind != AttachmentKind::Image {
+                let resource_ref = attachment.storage_ref.resource_ref();
+                parts.push(ContentPart::text(
+                    history::images::unsupported_media_notice(
+                        language,
+                        &attachment.mime_type,
+                        Some(&attachment.name),
+                        Some(attachment.bytes),
+                        resource_ref.as_deref(),
+                        modalities.image,
+                    ),
+                ));
+            }
             continue;
         }
         let StorageRef::SessionFile {
@@ -645,18 +663,16 @@ pub async fn project_input_from(
             .artifact
             .validate_attachment(attachment)
             .map_err(|error| RunError::InvalidInput(error.into()))?;
-        let data = read_media(
+        let data = stage_media_source(
             &media,
             relative_path.clone(),
             record,
             &attachment.mime_type,
-            attachment.mime_type.starts_with("audio/"),
-            &mut remaining,
             cancellation,
         )
         .await?;
         parts.push(ContentPart::File {
-            data: FileData::Data(data),
+            data,
             media_type: attachment.mime_type.clone(),
             provider_options: None,
         });
@@ -704,7 +720,7 @@ pub async fn project_returned_tool(
     scope: &maka_agent_state::artifacts::ArtifactScope,
     returned: &ReturnedToolResult,
     language: Language,
-    vision: bool,
+    modalities: maka_agent_facts::configuration::InputModalities,
     resources: &maka_model::ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<maka_model::prompt::ToolOutput, RunError> {
@@ -715,7 +731,7 @@ pub async fn project_returned_tool(
         },
         returned,
         language,
-        vision,
+        modalities,
         resources,
         cancellation,
     )
@@ -726,7 +742,7 @@ pub async fn project_returned_tool_from(
     media: MediaSource<'_>,
     returned: &ReturnedToolResult,
     language: Language,
-    vision: bool,
+    modalities: maka_agent_facts::configuration::InputModalities,
     resources: &maka_model::ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<maka_model::prompt::ToolOutput, RunError> {
@@ -735,7 +751,7 @@ pub async fn project_returned_tool_from(
         &returned.projection,
         returned.is_error,
         language,
-        vision,
+        modalities,
         resources,
         cancellation,
     )
@@ -747,12 +763,12 @@ pub async fn project_durable_projection(
     projection: &maka_agent_facts::tool_output::DurableToolProjection,
     is_error: bool,
     language: Language,
-    vision: bool,
-    resources: &maka_model::ModelPreparationResources,
+    modalities: maka_agent_facts::configuration::InputModalities,
+    _resources: &maka_model::ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<maka_model::prompt::ToolOutput, RunError> {
     use maka_agent_facts::tool_output::{DurableToolProjection, ProjectionPart};
-    use maka_model::prompt::{ContentPart, FileData, ToolOutput};
+    use maka_model::prompt::{ContentPart, ToolOutput};
     projection
         .validate(media.session())
         .map_err(|error| RunError::InvalidInput(error.into()))?;
@@ -764,7 +780,6 @@ pub async fn project_durable_projection(
         ),
         DurableToolProjection::Content { parts } => {
             let mut content = Vec::with_capacity(parts.len());
-            let mut remaining = resources.policy().staging_bytes;
             if is_error {
                 content.push(ContentPart::text("Tool reported an error:"));
             }
@@ -773,7 +788,7 @@ pub async fn project_durable_projection(
                     ProjectionPart::Text { text } => content.push(ContentPart::text(text.clone())),
                     ProjectionPart::Artifact { image } => {
                         content.push(image_reference(&image.reference)?);
-                        if !vision {
+                        if !modalities.image {
                             content.push(ContentPart::text(history::images::no_vision(language)));
                             continue;
                         }
@@ -781,13 +796,11 @@ pub async fn project_durable_projection(
                             &media,
                             &image.reference,
                             &image.mime_type,
-                            false,
-                            &mut remaining,
                             cancellation,
                         )
                         .await?;
                         content.push(ContentPart::File {
-                            data: FileData::Data(data),
+                            data,
                             media_type: image.mime_type.clone(),
                             provider_options: image
                                 .detail
@@ -795,18 +808,58 @@ pub async fn project_durable_projection(
                         });
                     }
                     ProjectionPart::Audio { audio } => {
+                        if !modalities.audio {
+                            let uri = audio.reference.resource_ref();
+                            content.push(ContentPart::text(
+                                history::images::unsupported_media_notice(
+                                    language,
+                                    &audio.mime_type,
+                                    None,
+                                    None,
+                                    uri.as_deref(),
+                                    modalities.image,
+                                ),
+                            ));
+                            continue;
+                        }
                         let data = projection_media_from(
                             &media,
                             &audio.reference,
                             &audio.mime_type,
-                            true,
-                            &mut remaining,
                             cancellation,
                         )
                         .await?;
                         content.push(ContentPart::File {
-                            data: FileData::Data(data),
+                            data,
                             media_type: audio.mime_type.clone(),
+                            provider_options: None,
+                        });
+                    }
+                    ProjectionPart::Video { video } => {
+                        if !modalities.video {
+                            let uri = video.reference.resource_ref();
+                            content.push(ContentPart::text(
+                                history::images::unsupported_media_notice(
+                                    language,
+                                    &video.mime_type,
+                                    None,
+                                    None,
+                                    uri.as_deref(),
+                                    modalities.image,
+                                ),
+                            ));
+                            continue;
+                        }
+                        let data = projection_media_from(
+                            &media,
+                            &video.reference,
+                            &video.mime_type,
+                            cancellation,
+                        )
+                        .await?;
+                        content.push(ContentPart::File {
+                            data,
+                            media_type: video.mime_type.clone(),
                             provider_options: None,
                         });
                     }
@@ -841,10 +894,8 @@ async fn projection_media_from(
     media: &MediaSource<'_>,
     reference: &maka_agent_facts::attachment::StorageRef,
     mime: &str,
-    audio: bool,
-    remaining: &mut usize,
     cancellation: &CancellationToken,
-) -> Result<String, RunError> {
+) -> Result<maka_model::prompt::FileData, RunError> {
     let maka_agent_facts::attachment::StorageRef::SessionFile {
         session_id,
         relative_path,
@@ -863,81 +914,86 @@ async fn projection_media_from(
         .get(relative_path.clone())
         .await?
         .ok_or_else(|| RunError::InvalidInput("tool media unavailable at original cut".into()))?;
-    read_media(
-        media,
-        relative_path.clone(),
-        record,
-        mime,
-        audio,
-        remaining,
-        cancellation,
-    )
-    .await
+    stage_media_source(media, relative_path.clone(), record, mime, cancellation).await
 }
 
-async fn read_media(
+async fn stage_media_source(
     media: &MediaSource<'_>,
     id: String,
     expected: maka_agent_facts::artifact::PublishedArtifact,
     mime: &str,
-    audio: bool,
-    remaining: &mut usize,
     cancellation: &CancellationToken,
-) -> Result<String, RunError> {
-    use base64::Engine as _;
-    let length = usize::try_from(expected.payload.bytes)
-        .map_err(|_| RunError::InvalidInput("media size overflow".into()))?;
-    *remaining = remaining
-        .checked_sub(
-            length
-                .checked_mul(3)
-                .ok_or_else(|| RunError::InvalidInput("media size overflow".into()))?,
-        )
-        .ok_or_else(|| RunError::InvalidInput("media exceeds preparation staging limit".into()))?;
-    let mime = mime.to_owned();
-    let cancellation = cancellation.clone();
-    media
-        .with_content(id, move |record, reader| -> Result<String, RunError> {
-            if cancellation.is_cancelled() {
-                return Err(RunError::Cancelled);
-            }
-            if record != &expected.artifact
-                || record.mime_type.as_deref() != Some(mime.as_str())
-                || record.size_bytes != expected.payload.bytes
-            {
-                return Err(RunError::InvalidInput("media changed after capture".into()));
-            }
-            let mut bytes = vec![0; length];
-            reader.read_exact(&mut bytes)?;
-            if bytes.is_empty()
-                || maka_agent_facts::artifact::content_digest(&bytes) != expected.payload.digest
-            {
-                return Err(RunError::InvalidInput("media digest changed".into()));
-            }
-            if if audio {
-                !maka_agent_facts::tool_output::audio::valid_mime(&mime)
-            } else {
-                maka_agent_facts::attachment::sniff_binary_mime(&bytes) != Some(mime.as_str())
-            } {
-                let reason = "media MIME does not match bytes".into();
-                return Err(if !audio && mime.starts_with("image/") {
-                    RunError::InvalidImage(reason)
-                } else {
-                    RunError::InvalidInput(reason)
-                });
-            }
-            Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
-        })
+) -> Result<maka_model::prompt::FileData, RunError> {
+    if cancellation.is_cancelled() {
+        return Err(RunError::Cancelled);
+    }
+    if expected.payload.bytes == 0 {
+        return Err(RunError::InvalidInput("media payload is empty".into()));
+    }
+    let normalized = maka_agent_facts::attachment::normalize_media_mime(mime);
+    if expected
+        .artifact
+        .mime_type
+        .as_deref()
+        .map(maka_agent_facts::attachment::normalize_media_mime)
+        .as_deref()
+        != Some(normalized.as_str())
+        || expected.artifact.size_bytes != expected.payload.bytes
+    {
+        return Err(RunError::InvalidInput("media changed after capture".into()));
+    }
+    let head_len = u32::try_from(expected.payload.bytes.min(64 * 1024)).unwrap_or(64 * 1024);
+    let head = media
+        .chunk(id.clone(), 0, head_len)
         .await?
-        .ok_or_else(|| RunError::InvalidInput("media unavailable at original cut".into()))?
+        .ok_or_else(|| RunError::InvalidInput("media unavailable at original cut".into()))?;
+    if head.record != expected {
+        return Err(RunError::InvalidInput("media changed after capture".into()));
+    }
+    let sniffed = maka_agent_facts::attachment::sniff_binary_mime(&head.bytes);
+    let mime_ok = if normalized.starts_with("audio/") {
+        maka_agent_facts::tool_output::audio::valid_mime(&normalized)
+            && (sniffed.is_none()
+                || sniffed.is_some_and(|s| s.starts_with("audio/") || s.starts_with("video/")))
+    } else if normalized.starts_with("video/") {
+        maka_agent_facts::tool_output::audio::valid_video_mime(&normalized)
+            && (sniffed.is_none()
+                || sniffed.is_some_and(|s| s.starts_with("video/") || s.starts_with("audio/")))
+    } else {
+        sniffed == Some(normalized.as_str())
+    };
+    if !mime_ok {
+        let reason = "media MIME does not match bytes".into();
+        return Err(if normalized.starts_with("image/") {
+            RunError::InvalidImage(reason)
+        } else {
+            RunError::InvalidInput(reason)
+        });
+    }
+    let source = media
+        .byte_source(id, expected, cancellation.clone())
+        .await?;
+    Ok(maka_model::prompt::FileData::Source(source))
 }
 
 pub fn route_identity(provider: &maka_model::ProviderConfig) -> Result<String, RunError> {
     // Credential refresh and lossless HTTP content coding must not change replay
     // identity; the caller reauthorizes and encodes transport separately.
-    digest(
-        &serde_json::json!({"adapter":provider.adapter,"kind":provider.kind,"model":provider.model,"baseUrl":provider.base_url,"headers":provider.headers,"imageInput":provider.image_input,"bodyOverlay":provider.body_overlay}),
-    )
+    let mut payload = serde_json::json!({
+        "adapter": provider.adapter,
+        "kind": provider.kind,
+        "model": provider.model,
+        "baseUrl": provider.base_url,
+        "headers": provider.headers,
+        "imageInput": provider.image_input,
+        "bodyOverlay": provider.body_overlay,
+    });
+    if provider.media_transport
+        != maka_agent_facts::configuration::MediaTransportCapabilities::default()
+    {
+        payload["mediaTransport"] = serde_json::json!(provider.media_transport);
+    }
+    digest(&payload)
 }
 
 mod cell_notification;

@@ -1,0 +1,589 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::*;
+use maka_agent_api::external::ExternalUsageLimits;
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const CACHE_FILE_NAME: &str = ".external-probe-cache-v1.json";
+const CACHE_VERSION: u32 = 1;
+const MAX_CACHE_FILE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct ProbeFingerprint {
+    pub runtime: String,
+    pub binary_path: String,
+    pub binary_mtime_secs: u64,
+    pub binary_mtime_nanos: u32,
+    pub binary_size: u64,
+    pub config_digest: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PersistedEntry {
+    fingerprint: ProbeFingerprint,
+    cached_at_unix_ms: u64,
+    snapshot: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PersistedProbeFile {
+    version: u32,
+    root_id: String,
+    #[serde(default)]
+    catalog: Vec<PersistedEntry>,
+    #[serde(default)]
+    usage_limits: Vec<PersistedEntry>,
+}
+
+impl PersistedProbeFile {
+    fn empty(root_id: &str) -> Self {
+        Self {
+            version: CACHE_VERSION,
+            root_id: root_id.to_owned(),
+            catalog: Vec::new(),
+            usage_limits: Vec::new(),
+        }
+    }
+}
+
+struct ProbeCacheState {
+    loaded: bool,
+    file: PersistedProbeFile,
+}
+
+pub(super) struct ProbeCache {
+    root_path: PathBuf,
+    root_id: String,
+    state: tokio::sync::Mutex<ProbeCacheState>,
+}
+
+impl ProbeCache {
+    pub(super) fn new(root_path: PathBuf, root_id: String) -> Self {
+        let file = PersistedProbeFile::empty(&root_id);
+        Self {
+            root_path,
+            root_id,
+            state: tokio::sync::Mutex::new(ProbeCacheState {
+                loaded: false,
+                file,
+            }),
+        }
+    }
+
+    pub(super) fn file_path(&self) -> PathBuf {
+        self.root_path.join(CACHE_FILE_NAME)
+    }
+
+    async fn ensure_loaded(&self, state: &mut ProbeCacheState) {
+        if state.loaded {
+            return;
+        }
+        let path = self.file_path();
+        let root_id = self.root_id.clone();
+        let loaded = tokio::task::spawn_blocking(move || load_disk_file(&path, &root_id))
+            .await
+            .ok()
+            .flatten();
+        state.loaded = true;
+        if let Some(file) = loaded {
+            state.file = file;
+        }
+    }
+
+    pub(super) async fn get_catalog(&self, fingerprint: &ProbeFingerprint) -> Option<Value> {
+        let mut state = self.state.lock().await;
+        self.ensure_loaded(&mut state).await;
+        state
+            .file
+            .catalog
+            .iter()
+            .find(|entry| &entry.fingerprint == fingerprint)
+            .map(|entry| entry.snapshot.clone())
+    }
+
+    pub(super) async fn get_usage_limits(&self, fingerprint: &ProbeFingerprint) -> Option<Value> {
+        let mut state = self.state.lock().await;
+        self.ensure_loaded(&mut state).await;
+        state
+            .file
+            .usage_limits
+            .iter()
+            .find(|entry| &entry.fingerprint == fingerprint)
+            .map(|entry| entry.snapshot.clone())
+    }
+
+    pub(super) async fn store_catalog(
+        &self,
+        fingerprint: ProbeFingerprint,
+        snapshot: &Value,
+        stop: &CancellationToken,
+    ) {
+        let Some(validated) = validate_catalog_snapshot(&fingerprint.runtime, snapshot) else {
+            return;
+        };
+        self.store_entry(true, fingerprint, validated, stop).await;
+    }
+
+    pub(super) async fn store_usage_limits(
+        &self,
+        fingerprint: ProbeFingerprint,
+        snapshot: &Value,
+        stop: &CancellationToken,
+    ) {
+        let Some(validated) = validate_usage_limits_snapshot(snapshot) else {
+            return;
+        };
+        self.store_entry(false, fingerprint, validated, stop).await;
+    }
+
+    async fn store_entry(
+        &self,
+        is_catalog: bool,
+        fingerprint: ProbeFingerprint,
+        snapshot: Value,
+        stop: &CancellationToken,
+    ) {
+        if stop.is_cancelled() {
+            return;
+        }
+        let mut state = self.state.lock().await;
+        if stop.is_cancelled() {
+            return;
+        }
+        self.ensure_loaded(&mut state).await;
+        if stop.is_cancelled() {
+            return;
+        }
+        let entry = PersistedEntry {
+            fingerprint,
+            cached_at_unix_ms: now_unix_ms(),
+            snapshot,
+        };
+        if is_catalog {
+            upsert_entry(&mut state.file.catalog, entry);
+        } else {
+            upsert_entry(&mut state.file.usage_limits, entry);
+        }
+        let Some(bytes) = serialize_bounded(&mut state.file) else {
+            return;
+        };
+        let root_path = self.root_path.clone();
+        let stop_flag = stop.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if stop_flag.is_cancelled() {
+                return;
+            }
+            if let Err(error) = write_atomic(&root_path, CACHE_FILE_NAME, &bytes) {
+                tracing::debug!(%error, "Failed to persist external probe cache");
+            }
+        })
+        .await;
+    }
+}
+
+pub(super) async fn compute_fingerprint(
+    runtime: &ExternalRuntime,
+    display_name: &str,
+    command: &NativeCommand,
+    cwd: &str,
+) -> Option<ProbeFingerprint> {
+    let runtime::Resolution::Native(resolved) = runtime::resolve(command, cwd).await else {
+        return None;
+    };
+    let binary_path = tokio::fs::canonicalize(&resolved.executable)
+        .await
+        .unwrap_or(resolved.executable);
+    let metadata = tokio::fs::metadata(&binary_path).await.ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    let entrypoint = script_entrypoint_fingerprint(command, cwd).await;
+
+    // Hash command.env instead of storing it so configured credentials never touch disk.
+    let digest_input = serde_json::to_vec(&(
+        "maka.external-probe-config.v1",
+        runtime.as_str(),
+        display_name,
+        cwd,
+        &command.executable,
+        &command.args,
+        &command.env,
+        &entrypoint,
+    ))
+    .ok()?;
+    let config_digest = hex::encode(Sha256::digest(digest_input));
+
+    Some(ProbeFingerprint {
+        runtime: runtime.as_str().to_owned(),
+        binary_path: binary_path.to_string_lossy().into_owned(),
+        binary_mtime_secs: modified.as_secs(),
+        binary_mtime_nanos: modified.subsec_nanos(),
+        binary_size: metadata.len(),
+        config_digest,
+    })
+}
+
+async fn script_entrypoint_fingerprint(
+    command: &NativeCommand,
+    cwd: &str,
+) -> Option<(String, u64, u64, u32)> {
+    let first_arg = command.args.first()?;
+    if first_arg.is_empty() || first_arg.starts_with('-') {
+        return None;
+    }
+    let raw = Path::new(first_arg);
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        Path::new(cwd).join(raw)
+    };
+    let metadata = tokio::fs::metadata(&candidate).await.ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let canonical = tokio::fs::canonicalize(&candidate)
+        .await
+        .unwrap_or(candidate);
+    let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some((
+        canonical.to_string_lossy().into_owned(),
+        metadata.len(),
+        modified.as_secs(),
+        modified.subsec_nanos(),
+    ))
+}
+
+fn upsert_entry(entries: &mut Vec<PersistedEntry>, entry: PersistedEntry) {
+    entries.retain(|existing| {
+        !(existing.fingerprint.runtime == entry.fingerprint.runtime
+            && existing.fingerprint.config_digest == entry.fingerprint.config_digest)
+    });
+    entries.push(entry);
+}
+
+fn serialize_bounded(file: &mut PersistedProbeFile) -> Option<Vec<u8>> {
+    loop {
+        let bytes = serde_json::to_vec(file).ok()?;
+        if bytes.len() <= MAX_CACHE_FILE_BYTES {
+            return Some(bytes);
+        }
+        let oldest_catalog = file
+            .catalog
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, e)| e.cached_at_unix_ms)
+            .map(|(idx, e)| (idx, e.cached_at_unix_ms));
+        let oldest_usage = file
+            .usage_limits
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, e)| e.cached_at_unix_ms)
+            .map(|(idx, e)| (idx, e.cached_at_unix_ms));
+        match (oldest_catalog, oldest_usage) {
+            (Some((ci, ct)), Some((ui, ut))) => {
+                if ct <= ut {
+                    file.catalog.remove(ci);
+                } else {
+                    file.usage_limits.remove(ui);
+                }
+            }
+            (Some((ci, _)), None) => {
+                file.catalog.remove(ci);
+            }
+            (None, Some((ui, _))) => {
+                file.usage_limits.remove(ui);
+            }
+            (None, None) => return None,
+        }
+    }
+}
+
+fn load_disk_file(path: &Path, expected_root_id: &str) -> Option<PersistedProbeFile> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_CACHE_FILE_BYTES as u64 {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() > MAX_CACHE_FILE_BYTES {
+        return None;
+    }
+    let mut parsed: PersistedProbeFile = match serde_json::from_slice(&bytes) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            tracing::warn!(%error, "Ignoring corrupted external probe cache JSON");
+            return None;
+        }
+    };
+    if parsed.version != CACHE_VERSION || parsed.root_id != expected_root_id {
+        return None;
+    }
+    parsed.catalog.retain_mut(|entry| {
+        match validate_catalog_snapshot(&entry.fingerprint.runtime, &entry.snapshot) {
+            Some(validated) => {
+                entry.snapshot = validated;
+                true
+            }
+            None => false,
+        }
+    });
+    parsed.usage_limits.retain_mut(
+        |entry| match validate_usage_limits_snapshot(&entry.snapshot) {
+            Some(validated) => {
+                entry.snapshot = validated;
+                true
+            }
+            None => false,
+        },
+    );
+    Some(parsed)
+}
+
+fn write_atomic(dir: &Path, filename: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp_path = dir.join(format!("{filename}.tmp.{}", uuid::Uuid::new_v4().simple()));
+    let dst_path = dir.join(filename);
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = options.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_data()?;
+        drop(file);
+        fs::rename(&tmp_path, &dst_path)
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn validate_catalog_snapshot(expected_runtime: &str, value: &Value) -> Option<Value> {
+    if value.get("runtime").and_then(Value::as_str) != Some(expected_runtime) {
+        return None;
+    }
+    if value.pointer("/installation/kind").and_then(Value::as_str) != Some("available") {
+        return None;
+    }
+    if !matches!(
+        value
+            .pointer("/authentication/kind")
+            .and_then(Value::as_str),
+        Some("authenticated" | "unknown" | "unsupported")
+    ) {
+        return None;
+    }
+    match value.pointer("/models/kind").and_then(Value::as_str) {
+        Some("ok") => {
+            value.pointer("/models/models").and_then(Value::as_array)?;
+        }
+        Some("unsupported") => {}
+        _ => return None,
+    }
+    Some(value.clone())
+}
+
+fn validate_usage_limits_snapshot(value: &Value) -> Option<Value> {
+    let ExternalUsageLimits::Ready { limits, .. } =
+        serde_json::from_value::<ExternalUsageLimits>(value.clone()).ok()?
+    else {
+        return None;
+    };
+    if limits.iter().any(|limit| limit.validate().is_err()) {
+        return None;
+    }
+    serde_json::to_value(ExternalUsageLimits::Ready {
+        limits,
+        refreshing: false,
+    })
+    .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_fingerprint(runtime: &str, mtime_secs: u64) -> ProbeFingerprint {
+        ProbeFingerprint {
+            runtime: runtime.into(),
+            binary_path: format!("/usr/local/bin/{runtime}"),
+            binary_mtime_secs: mtime_secs,
+            binary_mtime_nanos: 0,
+            binary_size: 4096,
+            config_digest: "a".repeat(64),
+        }
+    }
+
+    #[test]
+    fn validate_catalog_rejects_unhealthy_states_and_preserves_acp_fields() {
+        let err_models = serde_json::json!({
+            "runtime": "antigravity",
+            "installation": {"kind": "available"},
+            "authentication": {"kind": "unknown"},
+            "models": {"kind": "error", "detail": "failed"}
+        });
+        assert!(validate_catalog_snapshot("antigravity", &err_models).is_none());
+
+        let unauth = serde_json::json!({
+            "runtime": "codex",
+            "installation": {"kind": "available"},
+            "authentication": {"kind": "unauthenticated"},
+            "models": {"kind": "ok", "models": []}
+        });
+        assert!(validate_catalog_snapshot("codex", &unauth).is_none());
+
+        let acp = serde_json::json!({
+            "runtime": "custom-acp",
+            "name": "Custom ACP",
+            "protocolVersion": "ACP v2",
+            "usageLimits": true,
+            "installation": {"kind": "available", "version": "1.2.3"},
+            "authentication": {"kind": "authenticated", "source": "acp"},
+            "models": {
+                "kind": "ok",
+                "models": [
+                    {"id": "m1", "displayName": "Model 1", "isDefault": true}
+                ]
+            }
+        });
+        let validated = validate_catalog_snapshot("custom-acp", &acp).expect("valid ACP catalog");
+        assert_eq!(validated["models"]["models"][0]["isDefault"], true);
+    }
+
+    #[test]
+    fn validate_usage_limits_uses_canonical_type_and_clears_refreshing() {
+        assert!(
+            validate_usage_limits_snapshot(&serde_json::json!({"kind": "unavailable"})).is_none()
+        );
+        assert!(
+            validate_usage_limits_snapshot(&serde_json::json!({"kind": "unsupported"})).is_none()
+        );
+        let invalid = serde_json::json!({
+            "kind": "ready",
+            "limits": [{"kind": "window", "usedPercent": -1.0}]
+        });
+        assert!(validate_usage_limits_snapshot(&invalid).is_none());
+
+        let valid = serde_json::json!({
+            "kind": "ready",
+            "refreshing": true,
+            "limits": [
+                {
+                    "kind": "window",
+                    "label": "Gemini",
+                    "period": {"kind": "duration", "seconds": 18000},
+                    "resetsAt": 1700000000u64,
+                    "usedPercent": 25.0,
+                    "models": ["Gemini 3 Pro"]
+                }
+            ]
+        });
+        let clean = validate_usage_limits_snapshot(&valid).expect("valid usage limits");
+        assert_eq!(clean["kind"], "ready");
+        assert!(clean.get("refreshing").is_none());
+        assert_eq!(clean["limits"][0]["usedPercent"], 25.0);
+    }
+
+    #[tokio::test]
+    async fn corrupt_json_and_wrong_root_id_fall_back_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(CACHE_FILE_NAME), b"{corrupt json").unwrap();
+
+        let cache = ProbeCache::new(dir.path().to_path_buf(), "root-1".into());
+        let fp = test_fingerprint("antigravity", 100);
+        assert!(cache.get_catalog(&fp).await.is_none());
+        assert!(cache.get_usage_limits(&fp).await.is_none());
+
+        let stop = CancellationToken::new();
+        let snapshot = serde_json::json!({
+            "runtime": "antigravity",
+            "installation": {"kind": "available"},
+            "authentication": {"kind": "unknown", "source": "agy models"},
+            "models": {"kind": "ok", "models": [{"id": "m1", "displayName": "M1"}]}
+        });
+        cache.store_catalog(fp.clone(), &snapshot, &stop).await;
+
+        let same_root = ProbeCache::new(dir.path().to_path_buf(), "root-1".into());
+        assert_eq!(
+            same_root.get_catalog(&fp).await.unwrap()["models"]["models"][0]["id"],
+            "m1"
+        );
+
+        let other_root = ProbeCache::new(dir.path().to_path_buf(), "root-2".into());
+        assert!(other_root.get_catalog(&fp).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn fingerprint_hashes_env_secrets_and_invalidates_on_binary_mtime_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("fake-agy");
+        fs::write(&bin, b"#!/bin/sh\necho v1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut env = BTreeMap::new();
+        env.insert("SECRET_API_KEY".into(), "sk-super-secret-12345".into());
+        let cmd = NativeCommand {
+            executable: bin.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            env,
+        };
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let runtime = ExternalRuntime::Native(NativeRuntime::Antigravity);
+
+        let fp1 = compute_fingerprint(&runtime, "Antigravity", &cmd, &cwd)
+            .await
+            .expect("fingerprint");
+        let serialized = serde_json::to_string(&fp1).unwrap();
+        assert!(!serialized.contains("sk-super-secret-12345"));
+        assert!(!serialized.contains("SECRET_API_KEY"));
+
+        let file = OpenOptions::new().write(true).open(&bin).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
+        drop(file);
+        let fp2 = compute_fingerprint(&runtime, "Antigravity", &cmd, &cwd)
+            .await
+            .expect("fingerprint after mtime bump");
+        assert_ne!(fp1, fp2);
+        assert_eq!(fp1.binary_size, fp2.binary_size);
+    }
+}
