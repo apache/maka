@@ -23,6 +23,7 @@ import {
   createAnimatedValue,
   effect,
   Image,
+  inputAction,
   List,
   reduceMotion,
   Scroll,
@@ -87,14 +88,13 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
     const state = props.preview.state();
     return state?.kind === 'ready' ? state.url : null;
   };
-  const share = async () => {
-    const source = url();
-    const file = info();
-    if (!source || !file || sharing()) return;
+  const share = async (source: string | null) => {
+    const state = props.preview.state();
+    if (state?.kind !== 'ready' || state.url !== source || sharing()) return;
     sharing.set(true);
     shareFailed.set(false);
     try {
-      await iosAttachments.share(source, file.name);
+      await iosAttachments.share(source, state.request.info.name);
     } catch (cause) {
       console.warn('Could not share attachment', cause);
       if (url() === source) shareFailed.set(true);
@@ -340,7 +340,7 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
           <Button
             disabled={sharing() || !url()}
             accessibilityLabel={shareLabel()}
-            onPress={() => void share()}
+            onPress={inputAction(share, url())}
             activeStyle={{ backgroundColor: token('image-viewer-pressed') }}
             style={{
               ...previewGlass(true),

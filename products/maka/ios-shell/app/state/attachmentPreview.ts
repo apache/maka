@@ -31,21 +31,22 @@ import { historyAddressKey } from './chat';
 
 export type { AgentAttachmentImageSource } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 
-type AttachmentLocation =
-  | { kind: 'local'; url: string }
-  | { kind: 'remote'; source: AgentAttachmentImageSource };
-type Attachment = { info: AttachmentInfo; location: AttachmentLocation };
+type Local = { location: { kind: 'local'; url: string } };
+type Remote = { location: { kind: 'remote'; source: AgentAttachmentImageSource } };
+type Attachment = (Local | Remote) & { info: AttachmentInfo };
 type Gallery = { items: readonly Attachment[]; index: number };
 type ReplyImage = {
   location: { kind: 'remote'; source: Extract<AgentAttachmentImageSource, { kind: 'artifact' }> };
   info?: never;
 };
 type Preview = (Attachment | ReplyImage) & { draftKey?: number; gallery?: Gallery };
-type PreviewState = { request: Preview } & (
-  | { kind: 'loading' }
-  | { kind: 'ready'; url: string }
-  | { kind: 'failed' }
-);
+type PreviewState =
+  | { kind: 'loading' | 'failed'; request: Preview }
+  | { kind: 'ready'; request: Preview & Attachment; url: string };
+
+function isRemote(preview: Preview): preview is Preview & Remote {
+  return preview.location.kind === 'remote';
+}
 
 const maxPreviewBytes = 32 * 1024 * 1024;
 function pageLimit(info: AttachmentInfo) {
@@ -363,11 +364,11 @@ export function createAttachmentPreview(
   async function open(preview: Preview) {
     if (!active()) return;
     cancelDownload();
-    const { location } = preview;
-    if (location.kind === 'local') {
-      state.set({ request: preview, kind: 'ready', url: location.url });
+    if (!isRemote(preview)) {
+      state.set({ request: preview, kind: 'ready', url: preview.location.url });
       return;
     }
+    const { location } = preview;
     const epoch = generation();
     if (epoch === undefined) {
       state.set({ request: preview, kind: 'failed' });
@@ -375,12 +376,14 @@ export function createAttachmentPreview(
     }
     const key = keyFor(location.source);
     const expectedSource = JSON.stringify(sourceKey(location.source));
-    const cached = preview.info && verifiedEntry(key, expectedSource, preview.info);
-    if (cached) {
-      cache.delete(key);
-      cache.set(key, cached);
-      state.set({ request: preview, kind: 'ready', url: cached.url });
-      return;
+    if (preview.info) {
+      const cached = verifiedEntry(key, expectedSource, preview.info);
+      if (cached) {
+        cache.delete(key);
+        cache.set(key, cached);
+        state.set({ request: preview, kind: 'ready', url: cached.url });
+        return;
+      }
     }
     const previous = cache.get(key);
     const download: Download = {};
