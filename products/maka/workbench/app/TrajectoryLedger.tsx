@@ -45,6 +45,7 @@ import {
   trajectoryHitTest,
   trajectoryOverlaps,
   trajectoryRecordKind,
+  trajectoryRequestThroughput,
   trajectorySelectionFromRange,
   trajectorySelectionRange,
   trajectoryTokenBreakdown,
@@ -1524,11 +1525,9 @@ export function TrajectoryRequestInspector(props: {
       firstTokenAt != null && finished && finished.at >= firstTokenAt
         ? finished.at - firstTokenAt
         : undefined;
-    const outTokens = finished?.usage?.output_tokens ?? undefined;
+    const speed = trajectoryRequestThroughput(finished);
     const throughput =
-      outTokens != null && outTokens > 0 && genMs != null && genMs >= 50
-        ? tr('{speed} tok/s', { speed: formatDecimal((outTokens * 1000) / genMs, 1, 1) })
-        : undefined;
+      speed != null ? tr('{speed} tok/s', { speed: formatDecimal(speed, 1, 1) }) : undefined;
 
     return [
       {

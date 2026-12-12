@@ -35,6 +35,7 @@ const request: AgentHistoryRequest = {
   finished: {
     at: 6_184_000,
     outcome: 'success',
+    modelTimeMs: 6_184_000,
     usage: { input_tokens: 3_146, output_tokens: 984 },
   },
 };
