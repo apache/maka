@@ -75,6 +75,11 @@ pub struct ImportedToolResult {
     pub result: ToolResultSource,
 }
 
+pub enum OperationOutcomeDisplay {
+    Json(JsonSource),
+    Text(SourceBytes),
+}
+
 enum OutputSource {
     Inline(JsonSource),
     Operation {
@@ -680,6 +685,74 @@ impl ToolResultReader {
         Ok(self.operation_source(reply_source, &budget).await?.0)
     }
 
+    pub async fn operation_outcome_display(
+        &self,
+        reply: &maka_agent_facts::operation::RecordedOperationReply,
+        budget: Arc<dyn SourceBudget>,
+    ) -> io::Result<OperationOutcomeDisplay> {
+        use maka_agent_facts::operation::RecordedOperationResult as Res;
+        use maka_plugin_core::operation::{NotExecutedProof, OperationOutcome as Out, Receipt};
+        let inline_text = |text: &str| {
+            Ok(OperationOutcomeDisplay::Text(SourceBytes::Inline(
+                text.as_bytes().to_vec().into(),
+            )))
+        };
+        match &reply.receipt {
+            Receipt::Recorded {
+                outcome: Out::Returned { result },
+                ..
+            } => match result {
+                Res::Success { value } => {
+                    let encoded = serde_json::to_vec(value).map_err(io::Error::other)?;
+                    Ok(OperationOutcomeDisplay::Json(JsonSource::new(
+                        SourceBytes::Inline(encoded.into()),
+                    )))
+                }
+                Res::Failure { diagnostic } => inline_text(diagnostic),
+                Res::Referenced { content, is_error } => {
+                    let original = self
+                        .referenced_operation_result(content, *is_error, 8 * 1024, &budget)
+                        .await?;
+                    if *is_error {
+                        let diagnostic = required(&original, &["diagnostic"], &budget)
+                            .await?
+                            .text()?;
+                        Ok(OperationOutcomeDisplay::Text(pull::text::bytes(
+                            diagnostic, budget,
+                        )))
+                    } else {
+                        Ok(OperationOutcomeDisplay::Json(
+                            required(&original, &["value"], &budget).await?.source,
+                        ))
+                    }
+                }
+            },
+            Receipt::Recorded {
+                outcome: Out::Unknown { diagnostic },
+                ..
+            }
+            | Receipt::Unavailable { diagnostic } => inline_text(diagnostic),
+            Receipt::Recorded {
+                outcome:
+                    Out::NotExecuted {
+                        proof: NotExecutedProof::ProviderPreventedBeforeStart,
+                    },
+                ..
+            } => Ok(OperationOutcomeDisplay::Text(literal(
+                b"operation prevented before start",
+            ))),
+            Receipt::Recorded {
+                outcome: Out::Unresolved,
+                ..
+            } => Ok(OperationOutcomeDisplay::Text(literal(
+                b"operation outcome unresolved",
+            ))),
+            Receipt::NotRecorded => Ok(OperationOutcomeDisplay::Text(literal(
+                b"operation receipt not recorded",
+            ))),
+        }
+    }
+
     pub async fn cell_report(
         &self,
         reference: &ContentRef,
@@ -764,6 +837,28 @@ impl ToolResultReader {
         ])
     }
 
+    async fn referenced_operation_result(
+        &self,
+        reference: &ContentRef,
+        is_error: bool,
+        inline_limit: u64,
+        budget: &Arc<dyn SourceBudget>,
+    ) -> io::Result<JsonSource> {
+        let original = self.inline_or_source(reference, inline_limit).await?;
+        let mut fields = json::ObjectCursor::open(original.clone(), budget.clone()).await?;
+        let Some((kind, Some(0))) = fields.next_named(["kind"].into_iter()).await? else {
+            return Err(invalid("original operation result has no kind"));
+        };
+        drop(fields);
+        let expected = if is_error { "failure" } else { "success" };
+        if !json::text_eq(&kind.value.text()?, expected, budget.clone()).await? {
+            return Err(invalid(
+                "original operation result differs from its receipt",
+            ));
+        }
+        Ok(original)
+    }
+
     pub(super) async fn operation_source(
         &self,
         reply: JsonSource,
@@ -800,18 +895,9 @@ impl ToolResultReader {
             budget.clone(),
         )
         .await?;
-        let original = self.inline_or_source(&reference, inline_limit).await?;
-        let mut fields = json::ObjectCursor::open(original.clone(), budget.clone()).await?;
-        let Some((kind, Some(0))) = fields.next_named(["kind"].into_iter()).await? else {
-            return Err(invalid("original operation result has no kind"));
-        };
-        drop(fields);
-        let expected = if is_error { "failure" } else { "success" };
-        if !json::text_eq(&kind.value.text()?, expected, budget.clone()).await? {
-            return Err(invalid(
-                "original operation result differs from its receipt",
-            ));
-        }
+        let original = self
+            .referenced_operation_result(&reference, is_error, inline_limit, budget)
+            .await?;
         let reference = required(&reply, &["reference"], budget).await?.source;
         let cleanup = required(&reply, &["receipt", "cleanup"], budget)
             .await?

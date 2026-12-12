@@ -63,6 +63,42 @@ pub use metrics::{
 
 pub const CONTENT_READ_BATCH_SIZE: usize = 64;
 
+pub fn tool_locator(record: &RecordedFact) -> Option<(String, bool)> {
+    sql::tool_locator(record)
+}
+
+pub(in crate::session_history) fn group_canonical_tool_positions(
+    rows: Vec<(String, String, u64, u64, String, u64, bool)>,
+) -> Result<
+    std::collections::BTreeMap<String, Vec<maka_agent_facts::history_snapshot::SnapshotPosition>>,
+    StoreError,
+> {
+    use maka_agent_facts::history_snapshot::SnapshotPosition;
+    let mut grouped: std::collections::BTreeMap<String, Vec<(u64, u64, SnapshotPosition)>> =
+        Default::default();
+    for (id, run, sequence, admission_sequence, fact, item_index, internal) in rows {
+        grouped.entry(id).or_default().push((
+            sequence,
+            item_index,
+            SnapshotPosition::Canonical {
+                run: sql::identity(run)?,
+                sequence,
+                admission_sequence,
+                fact: sql::identity(fact)?,
+                item_index,
+                internal,
+            },
+        ));
+    }
+    Ok(grouped
+        .into_iter()
+        .map(|(id, mut items)| {
+            items.sort_unstable_by_key(|(seq, idx, _)| (*seq, *idx));
+            (id, items.into_iter().map(|(_, _, pos)| pos).collect())
+        })
+        .collect())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HistoryScope {
