@@ -83,6 +83,7 @@
   "This computer is connected, and Agent conversations are not enabled on it.": "這部電腦已連接，但尚未啟用 Agent 對話功能。",
   "This iPhone": "這部 iPhone",
   "This iPhone Peer ID": "這部 iPhone Peer ID",
+  "This conversation is busy. Check pending requests and queued messages.": "對話忙碌中，請檢查待處理的要求與隊列中的訊息。",
   "This message is no longer queued.": "此訊息已離開隊列。",
   "This turn cannot accept this message right now. It remains queued.": "本輪暫時無法接收此訊息，訊息仍在隊列中。",
   "Token Budget (Optional)": "Token 預算（可選填）",

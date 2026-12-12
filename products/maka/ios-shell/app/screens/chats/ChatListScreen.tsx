@@ -123,6 +123,18 @@ function formatRelativeTime(timestampMs: number): string {
   }
 }
 
+async function confirmDelete(title: string, computer: string) {
+  const { action } = await AlertDialog.show({
+    title: tr('Delete conversation?'),
+    description: tr('“{title}” on {computer} will be permanently deleted.', { title, computer }),
+    actions: [
+      { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+      { id: 'delete', label: tr('Delete'), role: 'destructive' },
+    ],
+  });
+  return action === 'delete';
+}
+
 function SessionRow(props: {
   item: ScopedSession;
   divider: boolean;
@@ -156,23 +168,6 @@ function SessionRow(props: {
   const statusKind = () => {
     if (s().activity === 'waiting') return 'waiting' as const;
     return null;
-  };
-
-  const confirmDelete = async () => {
-    const { action } = await AlertDialog.show({
-      title: tr('Delete conversation?'),
-      description: tr('“{title}” on {computer} will be permanently deleted.', {
-        title: s().title,
-        computer: props.item.hostName,
-      }),
-      actions: [
-        { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
-        { id: 'delete', label: tr('Delete'), role: 'destructive' },
-      ],
-    });
-    if (action === 'delete') {
-      await deleteSession(props.item);
-    }
   };
 
   const rowTrigger = (
@@ -291,7 +286,7 @@ function SessionRow(props: {
         onSelect={({ id }) => {
           if (id === 'pin') void togglePinSession(props.item);
           else if (id === 'rename') props.onRequestRename(props.item);
-          else if (id === 'delete') void confirmDelete();
+          else if (id === 'delete') void deleteSession(props.item, confirmDelete);
         }}
         trigger={rowTrigger}
       />
