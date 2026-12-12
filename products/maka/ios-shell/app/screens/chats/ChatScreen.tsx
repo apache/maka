@@ -93,10 +93,10 @@ import {
   connectSavedHost,
   hostById,
   hostConnectionProgress,
-  hostConnectionState,
   hostStatusKind,
   hostStatusText,
   isHostConnected,
+  manualHostConnection,
   openChatLink,
   savedHosts,
   showToast,
@@ -1970,60 +1970,53 @@ export function ChatScreen(
         alignItems: 'center',
         justifyContent: 'center',
       }) as const;
-    const composerItems = (): MenuButtonItem[] => [
-      ...(canReconnect() && primaryAction().kind !== 'reconnect'
-        ? [{ id: 'reconnect', label: tr('Reconnect'), icon: 'arrow.clockwise' }]
-        : []),
-      ...(attachments ? attachmentPickerItems(!attachments.canPick()) : []),
-      ...(hasChatSettings()
-        ? [
-            {
-              id: 'templates',
-              label: tr('Prompt templates'),
-              icon: 'text.badge.plus',
-              disabled: pickerBlocked('templates'),
-            },
-          ]
-        : []),
-      ...(!sideDraft && !ctrl.isRoom()
-        ? [
-            ...(primaryAction().kind !== 'dictate'
-              ? [
-                  {
-                    id: 'dictate',
-                    label: tr('Dictate message'),
-                    icon: 'mic',
-                    disabled: !hostOnline() || composing() || ctrl.sending(),
-                  },
-                ]
-              : []),
-            {
-              id: 'commands',
-              label: tr('Commands'),
-              icon: 'command',
-              disabled: !hostOnline() || pickerBlocked('commands'),
-            },
-          ]
-        : []),
-      ...(compact() && attachmentCount()
-        ? [
-            {
-              id: 'attachments',
-              label: attachmentLabel(),
-              icon: attachmentFailed() ? 'exclamationmark.triangle' : 'paperclip',
-            },
-          ]
-        : []),
-      ...(compact() && hasReferences()
-        ? [{ id: 'quotes', label: tr('Quote'), icon: 'quote.bubble' }]
-        : []),
-      ...(hasPendingDock() && !inlineDock()
-        ? [{ id: 'pending', label: pendingDockLabel(), icon: 'tray' }]
-        : []),
-      ...(compact() && showLatest()
-        ? [{ id: 'latest', label: tr('Scroll to latest'), icon: 'arrow.down' }]
-        : []),
-    ];
+    const composerItems = (): MenuButtonItem[] => {
+      const items = attachments ? attachmentPickerItems(!attachments.canPick()) : [];
+      if (canReconnect() && primaryAction().kind !== 'reconnect')
+        items.unshift({ id: 'reconnect', label: tr('Reconnect'), icon: 'arrow.clockwise' });
+      if (hasChatSettings())
+        items.push({
+          id: 'templates',
+          label: tr('Prompt templates'),
+          icon: 'text.badge.plus',
+          disabled: pickerBlocked('templates'),
+        });
+      if (!sideDraft && !ctrl.isRoom()) {
+        if (primaryAction().kind !== 'dictate')
+          items.push({
+            id: 'dictate',
+            label: tr('Dictate message'),
+            icon: 'mic',
+            disabled: !hostOnline() || composing() || ctrl.sending(),
+          });
+        items.push({
+          id: 'commands',
+          label: tr('Commands'),
+          icon: 'command',
+          disabled: !hostOnline() || pickerBlocked('commands'),
+        });
+      }
+      if (!compact()) return items;
+      return [
+        ...items,
+        ...(attachmentCount()
+          ? [
+              {
+                id: 'attachments',
+                label: attachmentLabel(),
+                icon: attachmentFailed() ? 'exclamationmark.triangle' : 'paperclip',
+              },
+            ]
+          : []),
+        ...(hasReferences() ? [{ id: 'quotes', label: tr('Quote'), icon: 'quote.bubble' }] : []),
+        ...(hasPendingDock() && !inlineDock()
+          ? [{ id: 'pending', label: pendingDockLabel(), icon: 'tray' }]
+          : []),
+        ...(showLatest()
+          ? [{ id: 'latest', label: tr('Scroll to latest'), icon: 'arrow.down' }]
+          : []),
+      ];
+    };
     const quoteStrip = () => (
       <DraftQuoteStrip
         quotes={quotes()}
@@ -2050,9 +2043,7 @@ export function ChatScreen(
     );
 
     const primaryAction = computed(() => {
-      const host = hostConnectionState(rootId);
-      if ('autoReconnect' in host && host.autoReconnect === false)
-        return { kind: 'reconnect' } as const;
+      if (manualHostConnection(rootId)) return { kind: 'reconnect' } as const;
       const run = ctrl.runTarget();
       if (dictation.active())
         return { kind: 'finish', enabled: dictation.recording()?.phase === 'listening' } as const;
@@ -2171,9 +2162,9 @@ export function ChatScreen(
         ('enabled' in action && !action.enabled)
       );
     };
-    const canAskInMenu = () => !sideDraft && canAskFromTray() && primaryAction().kind === 'send';
+    const canAskInMenu = () => primaryAction().kind === 'send' && !disabled() && canAskFromTray();
     const composerMenu = (): MenuButtonItem[] => {
-      if (primaryAction().kind !== 'send' || disabled()) return [];
+      if (primaryAction().kind !== 'send' || !hostOnline()) return [];
       const actions = runActions();
       return [
         ...(actions && !actions.queue.disabled ? [actions.queue] : []),
