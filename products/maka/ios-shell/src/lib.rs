@@ -31,6 +31,7 @@ pub fn ios_bundle() -> Bundle {
     let mut caps = Capabilities::default();
     caps.clipboard = true;
     caps.picker = true;
+    caps.share = true;
     caps.speech = true;
     caps.status_bar = true;
     let mut open_url = nsh_core::access::OpenUrlGrant::default();
@@ -123,5 +124,48 @@ pub fn run() {
             support_dir: Some(support_dir),
             ..AppOptions::default()
         },
+    );
+}
+
+#[cfg(all(test, not(target_os = "ios")))]
+#[test]
+fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
+    use serde_json::json;
+    use std::path::Path;
+
+    let out = tempfile::tempdir().unwrap();
+    let fixture = maka_ui_build::compile_cached_with_modules(
+        Path::new("tests/shareReply.tsx"),
+        out.path(),
+        Some(Path::new("../../..")),
+        "fixture",
+        vec![
+            nsh_extra::registry().into(),
+            nsh_system_controls::registry().into(),
+        ],
+    )
+    .unwrap();
+    let mut bundle = ios_bundle();
+    let caps = bundle.policy.declared.as_ref().unwrap();
+    assert!(caps.fs.read.is_empty());
+    assert_eq!(caps.host, bridge::ALLOWED_HOST_CALLS);
+    bundle.code = nsh_engine::BundleCode::Source(std::fs::read_to_string(fixture.module).unwrap());
+    let mut app = nsh_testing::Headless::start(EngineConfig {
+        ui_sets: ui_sets(None),
+        ..EngineConfig::new(bundle)
+    })
+    .unwrap();
+    app.wait_for("text:ready").unwrap();
+    app.set_clipboard(Some("sentinel".into()));
+    let fake = "nsh-extra/share";
+    app.call_fake(fake, "answer", &[json!({"action":"dismissed"})])
+        .unwrap();
+    assert_eq!(app.call_fake(fake, "shares", &[]).unwrap(), json!([]));
+    app.press("role:button[Share full reply…]").unwrap();
+    app.wait_for("text:closed").unwrap();
+    assert_eq!(app.screen().clipboard(), Some("sentinel"));
+    assert_eq!(
+        app.call_fake(fake, "shares", &[]).unwrap(),
+        json!([{"text":"Hello world\n\nSummary\n\n完毕","title":null,"url":null,"files":[],"anchored":false}])
     );
 }

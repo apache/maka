@@ -37,7 +37,7 @@ nsh-base.workspace = true
 nsh-core.workspace = true
 nsh-engine = { workspace = true, features = ["crypto", "js-core"] }
 nsh-system-controls.workspace = true
-nsh-extra = { path = "../../../third-party/nsh/crates/nsh-extra", features = ["speech"] }
+nsh-extra = { path = "../../../third-party/nsh/crates/nsh-extra", features = ["share", "speech"] }
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 sha2.workspace = true
@@ -50,7 +50,7 @@ uuid.workspace = true
 [build-dependencies]
 maka-ui-build.workspace = true
 nsh-system-controls.workspace = true
-nsh-extra = { path = "../../../third-party/nsh/crates/nsh-extra", features = ["speech"] }
+nsh-extra = { path = "../../../third-party/nsh/crates/nsh-extra", features = ["share", "speech"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 block2 = "0.6.2"
@@ -74,6 +74,7 @@ nsh-platform-ios = { path = "../../../third-party/nsh/crates/nsh-platform-ios", 
 
 [target.'cfg(not(target_os = "ios"))'.dev-dependencies]
 nsh-testing = { path = "../../../third-party/nsh/crates/nsh-testing" }
+maka-ui-build.workspace = true
 maka-agent-api.workspace = true
 maka-agent-facts.workspace = true
 maka-agent-native.workspace = true
