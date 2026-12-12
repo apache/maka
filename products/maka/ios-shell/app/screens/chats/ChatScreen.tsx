@@ -39,15 +39,7 @@ import {
   type JSX,
   type ListRef,
 } from 'nsh';
-import {
-  ContextMenu,
-  Input,
-  MenuButton,
-  NavPage,
-  Sheet,
-  TextView,
-  type MenuButtonItem,
-} from 'nsh/base';
+import { Input, MenuButton, NavPage, Sheet, TextView, type MenuButtonItem } from 'nsh/base';
 import { InputAccessoryView } from 'nsh/mobile';
 import {
   approvalControls,
@@ -101,6 +93,7 @@ import {
   connectSavedHost,
   hostById,
   hostConnectionProgress,
+  hostConnectionState,
   hostStatusKind,
   hostStatusText,
   isHostConnected,
@@ -1977,7 +1970,7 @@ export function ChatScreen(
         justifyContent: 'center',
       }) as const;
     const composerItems = (): MenuButtonItem[] => [
-      ...(canReconnect()
+      ...(canReconnect() && primaryAction().kind !== 'reconnect'
         ? [{ id: 'reconnect', label: tr('Reconnect'), icon: 'arrow.clockwise' }]
         : []),
       ...(attachments ? attachmentPickerItems(!attachments.canPick()) : []),
@@ -2056,6 +2049,9 @@ export function ChatScreen(
     );
 
     const primaryAction = computed(() => {
+      const host = hostConnectionState(rootId);
+      if ('autoReconnect' in host && host.autoReconnect === false)
+        return { kind: 'reconnect' } as const;
       const run = ctrl.runTarget();
       if (dictation.active())
         return { kind: 'finish', enabled: dictation.recording()?.phase === 'listening' } as const;
@@ -2100,18 +2096,20 @@ export function ChatScreen(
     const pressPrimary = () => {
       const pressed = pressedAt;
       pressedAt = undefined;
-      if ((pressed !== undefined && pressed !== revision) || !props.active() || !hostOnline())
-        return;
+      if ((pressed !== undefined && pressed !== revision) || !props.active() || disabled()) return;
       const action = primaryAction();
       switch (action.kind) {
+        case 'reconnect':
+          void connectSavedHost(rootId);
+          break;
         case 'dictate':
           dictation.start();
           break;
         case 'finish':
-          if (action.enabled) dictation.finish();
+          dictation.finish();
           break;
         case 'send':
-          if (action.enabled) send('steer', action.run ?? undefined);
+          send('steer', action.run ?? undefined);
           break;
         case 'stop':
           void ctrl.stopRun(action.run);
@@ -2123,6 +2121,8 @@ export function ChatScreen(
     };
     const glyph = () => {
       switch (primaryAction().kind) {
+        case 'reconnect':
+          return 'refresh';
         case 'dictate':
           return 'mic';
         case 'finish':
@@ -2140,6 +2140,8 @@ export function ChatScreen(
     };
     const actionLabel = () => {
       switch (primaryAction().kind) {
+        case 'reconnect':
+          return tr('Reconnect');
         case 'dictate':
           return tr('Dictate message');
         case 'finish':
@@ -2155,7 +2157,7 @@ export function ChatScreen(
         case 'continuing':
           return tr('Continuing reply…');
         default:
-          return tr('Send message');
+          return isRunning() && !sideDraft ? tr('Steer now') : tr('Send message');
       }
     };
     const disabled = () => {
@@ -2163,7 +2165,7 @@ export function ChatScreen(
       return (
         action.kind === 'stopping' ||
         action.kind === 'continuing' ||
-        !hostOnline() ||
+        (!hostOnline() && action.kind !== 'reconnect') ||
         ('enabled' in action && !action.enabled)
       );
     };
@@ -2748,17 +2750,30 @@ export function ChatScreen(
                     maxHeight: compact() ? composerInputHeight() : inputLimit(),
                   }}
                 />
-                <If when={composerMenu().length > 0} else={primaryButton()}>
-                  <ContextMenu
-                    trigger={primaryButton()}
+                <If when={composerMenu().length > 0}>
+                  <MenuButton
+                    testID="chat-send-options"
+                    accessibilityLabel={tr('More')}
+                    activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+                    style={{
+                      width: 44,
+                      height: 44,
+                      marginVertical: -4,
+                      borderRadius: 22,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
                     items={composerMenu()}
                     onSelect={({ id }) => {
                       if (id === 'ask-side' && props.active() && canAskInMenu())
                         askSide(traySource);
                       else selectRunAction(id);
                     }}
-                  />
+                  >
+                    <Icon name="more" color={token('glass-foreground')} size={20} />
+                  </MenuButton>
                 </If>
+                {primaryButton()}
               </View>
             </View>
           </View>

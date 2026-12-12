@@ -146,7 +146,7 @@ export function DictationStatus(props: { recording: Recording }) {
             minWidth: 0,
             color: token('glass-muted'),
             numberOfLines: 1,
-            textOverflow: 'ellipsis',
+            textOverflow: 'ellipsis-start',
           }}
         >
           {props.recording.text}
