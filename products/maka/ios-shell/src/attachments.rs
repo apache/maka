@@ -108,6 +108,29 @@ impl Drop for UploadAttempt {
 }
 
 #[nsh_core::element::class]
+struct DocumentPreview {
+    name: &'static str,
+    cancel: CancellationToken,
+}
+
+impl Drop for DocumentPreview {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[nsh_core::element::class]
+impl DocumentPreview {
+    pub fn present(&self, blob: PickedBlob) -> Later<()> {
+        Later::new(media::preview_document(
+            blob.0,
+            self.name,
+            self.cancel.clone(),
+        ))
+    }
+}
+
+#[nsh_core::element::class]
 struct IosAttachments {
     host: Option<AttachmentHost>,
     attempts: Attempts,
@@ -151,6 +174,13 @@ impl IosAttachments {
 
     pub fn playback(&self, blob: PickedBlob, mime_type: String) -> Later<Instance<Playback>> {
         Later::new(media::playback(blob.0, mime_type))
+    }
+
+    pub fn document_preview(&self, mime_type: String) -> Option<Instance<DocumentPreview>> {
+        Some(Instance::new(DocumentPreview {
+            name: media::document_name(&mime_type)?,
+            cancel: CancellationToken::new(),
+        }))
     }
 
     pub fn share(&self, blob: PickedBlob, name: String) -> Later<()> {

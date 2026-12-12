@@ -1,0 +1,185 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::{error, file_url, presenter};
+use block2::RcBlock;
+use dispatch2::{DispatchQueue, MainThreadBound};
+use nsh_core::element::JsError;
+use objc2::{
+    DefinedClass, MainThreadMarker, MainThreadOnly, class, define_class, msg_send,
+    rc::{Retained, Weak},
+    runtime::AnyObject,
+};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSURL};
+use objc2_ui_kit::UIViewController;
+use std::{cell::Cell, path::Path};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+#[link(name = "QuickLook", kind = "framework")]
+unsafe extern "C" {}
+
+struct Item {
+    url: Retained<NSURL>,
+    closed: Cell<Option<oneshot::Sender<()>>>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "MakaDocumentPreviewSource"]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Item]
+    struct Source;
+
+    // SAFETY: NSObject implements the inherited protocol methods.
+    unsafe impl NSObjectProtocol for Source {}
+
+    impl Source {
+        #[unsafe(method(numberOfPreviewItemsInPreviewController:))]
+        fn count(&self, _: &UIViewController) -> isize {
+            1
+        }
+
+        #[unsafe(method_id(previewController:previewItemAtIndex:))]
+        fn item(&self, _: &UIViewController, _: isize) -> Retained<NSURL> {
+            self.ivars().url.clone()
+        }
+
+        #[unsafe(method(previewController:shouldOpenURL:forPreviewItem:))]
+        fn open_link(&self, _: &UIViewController, _: &NSURL, _: &AnyObject) -> bool {
+            false
+        }
+
+        #[unsafe(method(previewControllerDidDismiss:))]
+        fn closed(&self, _: &UIViewController) {
+            self.finish();
+        }
+
+        #[unsafe(method(presentationControllerDidDismiss:))]
+        fn dismissed(&self, _: &AnyObject) {
+            self.finish();
+        }
+    }
+);
+
+impl Source {
+    fn finish(&self) {
+        if let Some(done) = self.ivars().closed.take() {
+            let _ = done.send(());
+        }
+    }
+}
+
+struct Presentation {
+    controller: Retained<UIViewController>,
+    // Quick Look's data source and delegate are both weak.
+    _source: Retained<Source>,
+}
+
+fn dismiss(controller: &UIViewController) {
+    if !controller.isBeingDismissed()
+        && let Some(parent) = controller.presentingViewController()
+    {
+        parent.dismissViewControllerAnimated_completion(false, None);
+    }
+}
+
+impl Drop for Presentation {
+    fn drop(&mut self) {
+        // UIKit can ignore dismissal during presentation; the completion handles that race.
+        if !self.controller.isBeingPresented() {
+            dismiss(&self.controller);
+        }
+    }
+}
+
+fn present(
+    mtm: MainThreadMarker,
+    path: &Path,
+    closed: oneshot::Sender<()>,
+    cancel: CancellationToken,
+) -> Result<MainThreadBound<Presentation>, JsError> {
+    let top = presenter(mtm)?;
+    let url = file_url(path);
+    let class = class!(QLPreviewController);
+    // SAFETY: NSURL conforms to QLPreviewItem; this class is a UIViewController subclass.
+    let controller: Retained<UIViewController> = unsafe {
+        let supported: bool = msg_send![class, canPreviewItem: &*url];
+        if !supported {
+            return Err(error("Unsupported Quick Look document"));
+        }
+        msg_send![class, new]
+    };
+    let source = Source::alloc(mtm).set_ivars(Item {
+        url,
+        closed: Cell::new(Some(closed)),
+    });
+    // SAFETY: Source implements the required Quick Look selectors and lives through dismissal.
+    let source = unsafe {
+        let source: Retained<Source> = msg_send![super(source), init];
+        let _: () = msg_send![&controller, setDelegate: &*source];
+        let _: () = msg_send![&controller, setDataSource: &*source];
+        if let Some(sheet) = controller.presentationController() {
+            let _: () = msg_send![&sheet, setDelegate: &*source];
+        }
+        source
+    };
+    let weak = Weak::from_retained(&controller);
+    let shown = RcBlock::new(move || {
+        if cancel.is_cancelled()
+            && let Some(controller) = weak.load()
+        {
+            dismiss(&controller);
+        }
+    });
+    top.presentViewController_animated_completion(&controller, true, Some(&shown));
+    if controller.presentingViewController().is_none() {
+        return Err(error("Could not present Quick Look"));
+    }
+    Ok(MainThreadBound::new(
+        Presentation {
+            controller,
+            _source: source,
+        },
+        mtm,
+    ))
+}
+
+pub(in crate::media) async fn show(path: &Path, cancel: CancellationToken) -> Result<(), JsError> {
+    let (tx, rx) = oneshot::channel();
+    let (closed, dismissed) = oneshot::channel();
+    let path = path.to_owned();
+    let pending = cancel.clone();
+    DispatchQueue::main().exec_async(move || {
+        if !pending.is_cancelled() && !tx.is_closed() {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            let _ = tx.send(present(mtm, &path, closed, pending));
+        }
+    });
+    let presentation = rx.await.map_err(error)??;
+    let result = cancel.run_until_cancelled(dismissed).await;
+    let (released, release) = oneshot::channel();
+    DispatchQueue::main().exec_async(move || {
+        drop(presentation);
+        let _ = released.send(());
+    });
+    release.await.map_err(error)?;
+    result.transpose().map_err(error)?;
+    Ok(())
+}

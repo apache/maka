@@ -43,6 +43,10 @@ declare module 'maka/host' {
       blobUrl: string,
       mimeType: string,
     ): Promise<{ readonly path: string; dispose(): void }>;
+    documentPreview(mimeType: string): {
+      present(blobUrl: string): Promise<void>;
+      dispose(): void;
+    } | null;
     share(blobUrl: string, name: string): Promise<void>;
     upload(
       rootId: string,

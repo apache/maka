@@ -73,6 +73,47 @@ impl StagedFile {
     }
 }
 
+pub(crate) fn document_name(mime: &str) -> Option<&'static str> {
+    match mime {
+        "application/pdf" => Some("Document.pdf"),
+        "text/plain" | "text/markdown" | "text/csv" | "application/json" => Some("Document.txt"),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
+            Some("Document.docx")
+        }
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => {
+            Some("Document.xlsx")
+        }
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) async fn preview_document(
+    blob: ImageData,
+    name: &'static str,
+    cancel: CancellationToken,
+) -> Result<(), JsError> {
+    if !(1..=32 * 1024 * 1024).contains(&blob.bytes().len()) {
+        return Err(error("Invalid document size"));
+    }
+    let file = StagedFile::write(name.into(), blob).await?;
+    let result = ios::quick_look::show(&file.path, cancel).await;
+    blocking(move || file._directory.close())
+        .await
+        .map_err(error)?
+        .map_err(error)?;
+    result
+}
+
+#[cfg(not(target_os = "ios"))]
+pub(crate) async fn preview_document(
+    _: ImageData,
+    _: &'static str,
+    _: CancellationToken,
+) -> Result<(), JsError> {
+    Err(error("Quick Look requires iOS"))
+}
+
 fn video_name(mime: &str) -> Result<&'static str, JsError> {
     match mime {
         "video/mp4" | "video/x-m4v" => Ok("clip.mp4"),

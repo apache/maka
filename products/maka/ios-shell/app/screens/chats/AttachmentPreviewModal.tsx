@@ -81,8 +81,10 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
   const zoomed = signal(false);
   const image = () => isPreviewableImage(info()?.mimeType ?? '');
   const video = () => isVideo(info()?.mimeType ?? '');
-  const sharing = signal(false);
-  const shareFailed = signal(false);
+  const document = signal<ReturnType<typeof iosAttachments.documentPreview>>(null);
+  const action = signal<'preview' | 'share' | 'previewFailed' | 'shareFailed' | null>(null);
+  const sharing = () => action() === 'share' || action() === 'preview';
+  const shareFailed = () => action() === 'shareFailed';
   const drag = createAnimatedValue(0);
   const url = () => {
     const state = props.preview.state();
@@ -91,15 +93,26 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
   const share = async (source: string | null) => {
     const state = props.preview.state();
     if (state?.kind !== 'ready' || state.url !== source || sharing()) return;
-    sharing.set(true);
-    shareFailed.set(false);
+    action.set('share');
     try {
       await iosAttachments.share(source, state.request.info.name);
+      action.set(null);
     } catch (cause) {
       console.warn('Could not share attachment', cause);
-      if (url() === source) shareFailed.set(true);
-    } finally {
-      sharing.set(false);
+      action.set(props.preview.state() === state ? 'shareFailed' : null);
+    }
+  };
+  const quickLook = async (source: string) => {
+    const handle = document();
+    if (!handle || source !== url() || sharing()) return;
+    action.set('preview');
+    try {
+      await handle.present(source);
+      if (document() === handle) action.set(null);
+    } catch (cause) {
+      if (document() !== handle) return;
+      console.warn('Could not preview document', cause);
+      action.set('previewFailed');
     }
   };
   const size = signal({ width: 0, height: 0 });
@@ -110,8 +123,14 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
     zoomed.set(false);
   });
   effect(() => {
-    props.preview.state()?.request;
-    shareFailed.set(false);
+    const state = props.preview.state();
+    const handle =
+      state?.kind === 'ready' && !image() && !video()
+        ? iosAttachments.documentPreview(state.request.info.mimeType)
+        : null;
+    document.set(handle);
+    action.update((current) => (current === 'share' ? current : null));
+    cleanup(() => handle?.dispose());
   });
   const content = () => (
     <If
@@ -192,6 +211,37 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
                       >
                         {info()?.name}
                       </Text>
+                      <If when={document()}>
+                        <Button
+                          testID="chat-document-quick-look"
+                          disabled={sharing()}
+                          accessibilityLabel={tr('Quick Look')}
+                          onPress={inputAction(quickLook, file())}
+                          activeStyle={{ backgroundColor: token('image-viewer-pressed') }}
+                          style={{
+                            ...previewGlass(true),
+                            minHeight: spacing.rowMinHeight,
+                            justifyContent: 'center',
+                            paddingHorizontal: 20,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              ...type.subheadlineMedium,
+                              color: token('image-viewer-foreground'),
+                            }}
+                          >
+                            {action() === 'preview' ? tr('Loading…') : tr('Quick Look')}
+                          </Text>
+                        </Button>
+                      </If>
+                      <If when={action() === 'previewFailed'}>
+                        <Text
+                          style={{ ...type.footnote, color: token('image-viewer-destructive') }}
+                        >
+                          {tr('Could not preview document')}
+                        </Text>
+                      </If>
                     </View>
                   }
                 >

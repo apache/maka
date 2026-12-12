@@ -718,6 +718,8 @@
   "Could not compress video": "비디오를 압축할 수 없음",
   "Attachment preview": "첨부 파일 미리보기",
   "Could not load attachment": "첨부 파일을 불러올 수 없음",
+  "Quick Look": "훑어보기",
+  "Could not preview document": "문서를 미리 볼 수 없음",
   "Could not play video": "비디오를 재생할 수 없음",
   "Share or save": "공유 또는 저장",
   "Original image": "원본 이미지",

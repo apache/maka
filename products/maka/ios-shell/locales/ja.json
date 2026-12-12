@@ -718,6 +718,8 @@
   "Could not compress video": "ビデオを圧縮できませんでした",
   "Attachment preview": "添付ファイルのプレビュー",
   "Could not load attachment": "添付ファイルを読み込めませんでした",
+  "Quick Look": "クイックルック",
+  "Could not preview document": "書類をプレビューできませんでした",
   "Could not play video": "ビデオを再生できませんでした",
   "Share or save": "共有または保存",
   "Original image": "元の画像",
