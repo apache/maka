@@ -77,11 +77,20 @@ function Fixture() {
   ]);
 
   nshHost.on('catalog-tick', (value: unknown) => {
-    const patch = value as { id: string; activity: BrowserSession['activity'] };
+    const patch = value as {
+      id: string;
+      activity: BrowserSession['activity'];
+      title?: string;
+    };
     sessions.set(
       sessions().map((session) =>
         session.id === patch.id
-          ? { ...session, activity: patch.activity, revision: session.revision + 1 }
+          ? {
+              ...session,
+              activity: patch.activity,
+              title: patch.title ?? session.title,
+              revision: session.revision + 1,
+            }
           : session,
       ),
     );

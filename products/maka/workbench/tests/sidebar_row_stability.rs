@@ -138,10 +138,14 @@ fn catalog_update_keeps_sidebar_row_mounted_and_clears_hover_on_leave() {
     recording.store(1, Ordering::Release);
     app.send_host_event(
         "catalog-tick",
-        serde_json::json!({ "id": "s-working", "activity": "idle" }),
+        serde_json::json!({
+            "id": "s-working",
+            "activity": "idle",
+            "title": "Working review (idle)"
+        }),
     )
     .unwrap();
-    app.wait(Duration::from_millis(120)).unwrap();
+    app.wait_for("text:Working review (idle)").unwrap();
     recording.store(0, Ordering::Release);
 
     app.hover(row_b).unwrap();

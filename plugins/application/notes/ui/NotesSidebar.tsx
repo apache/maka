@@ -564,223 +564,118 @@ export function NotesDocList(props: NotesDocListProps) {
         </If>
 
         <Each of={personalRows()} key={(r) => r.key}>
-          {(row) => (
-            <If
-              when={row().kind === 'folder'}
-              else={(() => {
-                const noteRow = () => row() as Extract<PersonalRow, { kind: 'note' }>;
-                const selected = () => props.isPersonalSelected(noteRow().note.id);
-                const dragged = () => isDraggedNote(noteRow().note.id);
-                const currentDir = () => folderOf(noteRow().note.id);
-                const moveDestinations = computed(() => {
-                  if (!props.onMoveNote) return [] as { folder: string; label: string }[];
-                  const dir = currentDir();
-                  const out: { folder: string; label: string }[] = [];
-                  if (dir !== '') out.push({ folder: '', label: tr('Notes') });
-                  for (const f of allPersonalFolders()) {
-                    if (f !== dir) out.push({ folder: f, label: f });
-                  }
-                  return out;
-                });
-                const dragHandlers = dropSession.draggableProps(
-                  () => ({
-                    kind: 'note' as const,
-                    id: noteRow().note.id,
-                    title: noteRow().note.title,
-                  }),
-                  () => ({
-                    label: noteRow().note.title,
-                    icon: 'note' as const,
-                    disabled: !props.onMoveNote,
-                  }),
-                );
-                const nestedFolder = currentDir();
-                const nestedFolderName = nestedFolder.split('/').at(-1) ?? nestedFolder;
-                const rowView = (
+          {(row) => {
+            if (row().kind === 'folder') {
+              const folderRow = () => row() as Extract<PersonalRow, { kind: 'folder' }>;
+              const hovered = () => isFolderHovered(folderRow().path);
+              const dragged = () => isDraggedFolder(folderRow().path);
+              const folderDragHandlers = dropSession.draggableProps(
+                () => ({
+                  kind: 'folder' as const,
+                  path: folderRow().path,
+                  name: folderRow().name,
+                }),
+                () => ({
+                  label: folderRow().name,
+                  icon: 'folder' as const,
+                  disabled: !props.onMoveFolder,
+                }),
+              );
+              return (
+                <View
+                  ref={dropSession.registerTarget(
+                    `folder:${folderRow().path}`,
+                    { kind: 'folder', path: folderRow().path, name: folderRow().name },
+                    { label: folderRow().name, priority: 10, clip: 'scroll' },
+                  )}
+                  style={{
+                    minHeight: 28,
+                    paddingLeft: 6 + folderRow().depth * 14,
+                    paddingRight: 4,
+                    borderRadius: radius(8),
+                    borderWidth: lineWidth(),
+                    borderColor: hovered() ? C.accent : 'transparent',
+                    backgroundColor: hovered() ? stateLayer('selected') : 'transparent',
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 4,
+                    opacity: dragged() ? 0.35 : 1,
+                  }}
+                >
                   <View
-                    ref={
-                      nestedFolder
-                        ? dropSession.registerTarget(
-                            `note-folder:${noteRow().note.id}`,
-                            { kind: 'folder', path: nestedFolder, name: nestedFolderName },
-                            { label: nestedFolderName, priority: 8, clip: 'scroll' },
-                          )
-                        : undefined
-                    }
-                    {...dragHandlers}
+                    {...folderDragHandlers}
                     style={{
-                      borderRadius: radius(8),
-                      opacity: dragged() ? 0.35 : 1,
+                      flex: 1,
+                      minWidth: 0,
+                      flexDirection: 'row',
+                      alignItems: 'center',
                     }}
                   >
                     <Button
-                      accessibilityLabel={noteRow().note.title}
-                      onPress={() => props.onOpenPersonal(noteRow().note.id)}
+                      accessibilityLabel={folderRow().path}
+                      onPress={() => togglePersonalFolder(folderRow().path)}
                       style={{
-                        minHeight: 28,
-                        paddingLeft: 8 + noteRow().depth * 14,
-                        paddingRight: 8,
-                        borderRadius: radius(8),
-                        backgroundColor: selected() ? stateLayer('selected') : 'transparent',
+                        flex: 1,
+                        minWidth: 0,
+                        minHeight: 26,
                         flexDirection: 'row',
                         alignItems: 'center',
-                        gap: 6,
-                        cursor: props.onMoveNote ? (dragged() ? 'grabbing' : 'grab') : 'pointer',
+                        gap: 5,
+                        cursor: props.onMoveFolder ? (dragged() ? 'grabbing' : 'grab') : 'pointer',
                       }}
                     >
-                      <Icon name="note" size={13} color={selected() ? C.accentText : C.muted} />
+                      <Icon
+                        name={folderRow().collapsed ? 'right' : 'down'}
+                        size={11}
+                        color={hovered() ? C.accentText : C.muted}
+                      />
+                      <Icon
+                        name={folderRow().collapsed ? 'folder' : 'folderOpen'}
+                        size={13}
+                        color={hovered() ? C.accentText : C.secondary}
+                      />
                       <Text
                         style={[
                           {
                             ...captionTextStyle,
-                            color: selected() ? C.text : C.secondary,
+                            color: hovered() ? C.accentText : C.text,
+                            fontWeight: fontWeights.medium,
                             flex: 1,
                             minWidth: 0,
                           },
                           { numberOfLines: 1 },
                         ]}
                       >
-                        {noteRow().note.title}
+                        {folderRow().name}
                       </Text>
+                      <If when={folderRow().noteCount > 0}>
+                        <Text style={{ ...captionTextStyle, color: C.muted }}>
+                          {folderRow().noteCount}
+                        </Text>
+                      </If>
                     </Button>
                   </View>
-                );
-                return (
-                  <ContextMenu
-                    disabled={moveDestinations().length === 0}
-                    offset={4}
-                    margin={8}
-                    popupStyle={{ ...floatingStyle(), minWidth: 180 }}
-                    trigger={rowView}
-                  >
-                    <Each of={moveDestinations()} key={(d) => d.folder || '__root__'}>
-                      {(dest) => (
-                        <MenuItem
-                          accessibilityLabel={`${tr('Move note')} → ${dest().label}`}
-                          onSelect={() => void props.onMoveNote?.(noteRow().note.id, dest().folder)}
-                          style={menuRowStyle()}
-                          hoverStyle={menuRowHoverStyle()}
-                          focusStyle={menuRowHoverStyle()}
-                        >
-                          <Icon
-                            name={dest().folder ? 'folder' : 'note'}
-                            size={13}
-                            color={C.secondary}
-                          />
-                          <Text
-                            style={[
-                              { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
-                              { numberOfLines: 1 },
-                            ]}
-                          >
-                            {`${tr('Move note')} → ${dest().label}`}
-                          </Text>
-                        </MenuItem>
-                      )}
-                    </Each>
-                  </ContextMenu>
-                );
-              })()}
-            >
-              {(() => {
-                const folderRow = () => row() as Extract<PersonalRow, { kind: 'folder' }>;
-                const hovered = () => isFolderHovered(folderRow().path);
-                const dragged = () => isDraggedFolder(folderRow().path);
-                const folderDragHandlers = dropSession.draggableProps(
-                  () => ({
-                    kind: 'folder' as const,
-                    path: folderRow().path,
-                    name: folderRow().name,
-                  }),
-                  () => ({
-                    label: folderRow().name,
-                    icon: 'folder' as const,
-                    disabled: !props.onMoveFolder,
-                  }),
-                );
-                return (
-                  <View
-                    ref={dropSession.registerTarget(
-                      `folder:${folderRow().path}`,
-                      { kind: 'folder', path: folderRow().path, name: folderRow().name },
-                      { label: folderRow().name, priority: 10, clip: 'scroll' },
-                    )}
+                  <Button
+                    accessibilityLabel={tr('New note in {folder}', {
+                      folder: folderRow().name,
+                    })}
+                    onPress={() => props.onCreateNew(folderRow().path)}
                     style={{
-                      minHeight: 28,
-                      paddingLeft: 6 + folderRow().depth * 14,
-                      paddingRight: 4,
-                      borderRadius: radius(8),
-                      borderWidth: lineWidth(),
-                      borderColor: hovered() ? C.accent : 'transparent',
-                      backgroundColor: hovered() ? stateLayer('selected') : 'transparent',
-                      flexDirection: 'row',
+                      width: 22,
+                      height: 22,
+                      borderRadius: radius(6),
                       alignItems: 'center',
-                      gap: 4,
-                      opacity: dragged() ? 0.35 : 1,
+                      justifyContent: 'center',
                     }}
                   >
-                    <View
-                      {...folderDragHandlers}
-                      style={{
-                        flex: 1,
-                        minWidth: 0,
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                      }}
-                    >
-                      <Button
-                        accessibilityLabel={folderRow().path}
-                        onPress={() => togglePersonalFolder(folderRow().path)}
-                        style={{
-                          flex: 1,
-                          minWidth: 0,
-                          minHeight: 26,
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          gap: 5,
-                          cursor: props.onMoveFolder
-                            ? dragged()
-                              ? 'grabbing'
-                              : 'grab'
-                            : 'pointer',
-                        }}
-                      >
-                        <Icon
-                          name={folderRow().collapsed ? 'right' : 'down'}
-                          size={11}
-                          color={hovered() ? C.accentText : C.muted}
-                        />
-                        <Icon
-                          name={folderRow().collapsed ? 'folder' : 'folderOpen'}
-                          size={13}
-                          color={hovered() ? C.accentText : C.secondary}
-                        />
-                        <Text
-                          style={[
-                            {
-                              ...captionTextStyle,
-                              color: hovered() ? C.accentText : C.text,
-                              fontWeight: fontWeights.medium,
-                              flex: 1,
-                              minWidth: 0,
-                            },
-                            { numberOfLines: 1 },
-                          ]}
-                        >
-                          {folderRow().name}
-                        </Text>
-                        <If when={folderRow().noteCount > 0}>
-                          <Text style={{ ...captionTextStyle, color: C.muted }}>
-                            {folderRow().noteCount}
-                          </Text>
-                        </If>
-                      </Button>
-                    </View>
+                    <Icon name="plus" size={11} color={C.muted} />
+                  </Button>
+                  <If when={folderRow().empty && Boolean(props.onDeleteFolder)}>
                     <Button
-                      accessibilityLabel={tr('New note in {folder}', {
+                      accessibilityLabel={tr('Delete empty folder {folder}', {
                         folder: folderRow().name,
                       })}
-                      onPress={() => props.onCreateNew(folderRow().path)}
+                      onPress={() => void props.onDeleteFolder?.(folderRow().path)}
                       style={{
                         width: 22,
                         height: 22,
@@ -789,30 +684,125 @@ export function NotesDocList(props: NotesDocListProps) {
                         justifyContent: 'center',
                       }}
                     >
-                      <Icon name="plus" size={11} color={C.muted} />
+                      <Icon name="trash" size={11} color={C.muted} />
                     </Button>
-                    <If when={folderRow().empty && Boolean(props.onDeleteFolder)}>
-                      <Button
-                        accessibilityLabel={tr('Delete empty folder {folder}', {
-                          folder: folderRow().name,
-                        })}
-                        onPress={() => void props.onDeleteFolder?.(folderRow().path)}
-                        style={{
-                          width: 22,
-                          height: 22,
-                          borderRadius: radius(6),
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                        }}
+                  </If>
+                </View>
+              );
+            }
+            const noteRow = () => row() as Extract<PersonalRow, { kind: 'note' }>;
+            const selected = () => props.isPersonalSelected(noteRow().note.id);
+            const dragged = () => isDraggedNote(noteRow().note.id);
+            const currentDir = () => folderOf(noteRow().note.id);
+            const moveDestinations = computed(() => {
+              if (!props.onMoveNote) return [] as { folder: string; label: string }[];
+              const dir = currentDir();
+              const out: { folder: string; label: string }[] = [];
+              if (dir !== '') out.push({ folder: '', label: tr('Notes') });
+              for (const f of allPersonalFolders()) {
+                if (f !== dir) out.push({ folder: f, label: f });
+              }
+              return out;
+            });
+            const dragHandlers = dropSession.draggableProps(
+              () => ({
+                kind: 'note' as const,
+                id: noteRow().note.id,
+                title: noteRow().note.title,
+              }),
+              () => ({
+                label: noteRow().note.title,
+                icon: 'note' as const,
+                disabled: !props.onMoveNote,
+              }),
+            );
+            const nestedFolder = currentDir();
+            const nestedFolderName = nestedFolder.split('/').at(-1) ?? nestedFolder;
+            const rowView = (
+              <View
+                ref={
+                  nestedFolder
+                    ? dropSession.registerTarget(
+                        `note-folder:${noteRow().note.id}`,
+                        { kind: 'folder', path: nestedFolder, name: nestedFolderName },
+                        { label: nestedFolderName, priority: 8, clip: 'scroll' },
+                      )
+                    : undefined
+                }
+                {...dragHandlers}
+                style={{
+                  borderRadius: radius(8),
+                  opacity: dragged() ? 0.35 : 1,
+                }}
+              >
+                <Button
+                  accessibilityLabel={noteRow().note.title}
+                  onPress={() => props.onOpenPersonal(noteRow().note.id)}
+                  style={{
+                    minHeight: 28,
+                    paddingLeft: 8 + noteRow().depth * 14,
+                    paddingRight: 8,
+                    borderRadius: radius(8),
+                    backgroundColor: selected() ? stateLayer('selected') : 'transparent',
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                    cursor: props.onMoveNote ? (dragged() ? 'grabbing' : 'grab') : 'pointer',
+                  }}
+                >
+                  <Icon name="note" size={13} color={selected() ? C.accentText : C.muted} />
+                  <Text
+                    style={[
+                      {
+                        ...captionTextStyle,
+                        color: selected() ? C.text : C.secondary,
+                        flex: 1,
+                        minWidth: 0,
+                      },
+                      { numberOfLines: 1 },
+                    ]}
+                  >
+                    {noteRow().note.title}
+                  </Text>
+                </Button>
+              </View>
+            );
+            return (
+              <ContextMenu
+                disabled={moveDestinations().length === 0}
+                offset={4}
+                margin={8}
+                popupStyle={{ ...floatingStyle(), minWidth: 180 }}
+                trigger={rowView}
+              >
+                <Each of={moveDestinations()} key={(d) => d.folder || '__root__'}>
+                  {(dest) => (
+                    <MenuItem
+                      accessibilityLabel={`${tr('Move note')} → ${dest().label}`}
+                      onSelect={() => void props.onMoveNote?.(noteRow().note.id, dest().folder)}
+                      style={menuRowStyle()}
+                      hoverStyle={menuRowHoverStyle()}
+                      focusStyle={menuRowHoverStyle()}
+                    >
+                      <Icon
+                        name={dest().folder ? 'folder' : 'note'}
+                        size={13}
+                        color={C.secondary}
+                      />
+                      <Text
+                        style={[
+                          { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
+                          { numberOfLines: 1 },
+                        ]}
                       >
-                        <Icon name="trash" size={11} color={C.muted} />
-                      </Button>
-                    </If>
-                  </View>
-                );
-              })()}
-            </If>
-          )}
+                        {`${tr('Move note')} → ${dest().label}`}
+                      </Text>
+                    </MenuItem>
+                  )}
+                </Each>
+              </ContextMenu>
+            );
+          }}
         </Each>
 
         <If when={personalRows().length === 0 && filterQuery().trim().length > 0}>
