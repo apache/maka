@@ -272,6 +272,12 @@ impl ToolCatalog {
         self.clone()
     }
 
+    pub fn definition(&self, name: &str) -> Option<&ToolDefinition> {
+        self.entries
+            .get(name)
+            .map(|entry| entry.definition.as_ref())
+    }
+
     pub fn definitions(&self) -> impl Iterator<Item = &ToolDefinition> {
         self.entries.values().map(|entry| entry.definition.as_ref())
     }

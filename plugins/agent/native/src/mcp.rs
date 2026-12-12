@@ -343,9 +343,6 @@ impl LiveBinding {
     pub(crate) fn name(&self) -> &str {
         &self.definition.name
     }
-    pub(crate) fn description(&self) -> &str {
-        &self.definition.description
-    }
     pub(crate) fn invoke_background(
         &self,
         input: serde_json::Value,
