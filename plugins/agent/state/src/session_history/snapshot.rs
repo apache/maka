@@ -484,7 +484,13 @@ impl Snapshot {
     pub(super) async fn executor_view(
         &self,
         run: RunId,
-    ) -> Result<(crate::fold::RunView, ExecutorTranscript), StoreError> {
+    ) -> Result<
+        (
+            std::sync::Arc<crate::fold::RunView>,
+            std::sync::Arc<ExecutorTranscript>,
+        ),
+        StoreError,
+    > {
         self.data.query(read::ExecutorView(self.clone(), run)).await
     }
     pub async fn terminated(

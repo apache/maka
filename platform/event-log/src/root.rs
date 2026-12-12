@@ -73,7 +73,10 @@ struct Marker {
 type MountedIdentity = (u64, u64);
 
 /// Owns the durable root lease. It cannot be cloned or fabricated.
+static NEXT_ROOT_INSTANCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub struct RootOwner {
+    instance_id: u64,
     configuration_policy_gate: std::sync::Arc<tokio::sync::RwLock<()>>,
     runtime_policy_revision: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
     capability_changes: tokio::sync::watch::Sender<()>,
@@ -273,6 +276,7 @@ impl RootOwner {
         let (marker_file, marker_identity, marker_bytes) =
             open_verified_marker(&marker_path, &marker)?;
         Ok(Self {
+            instance_id: NEXT_ROOT_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             configuration_policy_gate: Default::default(),
             runtime_policy_revision: std::sync::Arc::new(tokio::sync::watch::channel(0).0),
             capability_changes: tokio::sync::watch::channel(()).0,
@@ -307,6 +311,9 @@ impl RootOwner {
     }
     pub fn root_id(&self) -> &str {
         &self.marker.root_id
+    }
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
     }
     pub fn control_directory(&self) -> &Path {
         &self.control_directory

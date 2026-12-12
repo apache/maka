@@ -31,6 +31,7 @@ use maka_agent_state::{
 };
 use maka_event_log::{
     projects::ProjectRecord,
+    root::RootOwner,
     root_store::{DataWriter, RootStore},
     sessions::{CatalogFilter, CatalogScope},
 };
@@ -46,12 +47,13 @@ use maka_remote_transport::maka_server::{
     MakaServerClient, MirrorActivity, MirrorApproval, MirrorApprovals, MirrorDelta, MirrorProject,
     MirrorPush, MirrorPushed, MirrorSession, MirrorSessionKind, MirrorSyncPolicy,
 };
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io,
-    path::Path,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{sync::watch, time::Instant};
@@ -60,6 +62,9 @@ use uuid::Uuid;
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(2);
 const PROJECT_REFRESH: Duration = Duration::from_secs(30);
+const CHECKPOINT_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+const CHECKPOINT_FILE: &str = "mirror-sync-checkpoint.json";
+const CHECKPOINT_VERSION: u32 = 1;
 const ENDPOINT: &str = maka_agent_api::EXPORT;
 
 #[derive(Default, PartialEq, Eq, Deserialize)]
@@ -93,6 +98,212 @@ impl Settings {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MirrorSyncCheckpoint {
+    version: u32,
+    server_key: String,
+    cursor: Uuid,
+    projects: BTreeMap<String, Option<MirrorProject>>,
+    sessions: BTreeMap<String, Option<KnownSession>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MirrorSyncCheckpointRef<'a> {
+    version: u32,
+    server_key: &'a str,
+    cursor: Uuid,
+    projects: BTreeMap<&'a str, Option<&'a MirrorProject>>,
+    sessions: BTreeMap<&'a str, Option<&'a KnownSession>>,
+}
+
+struct CheckpointStore {
+    root: Arc<RootOwner>,
+    path: PathBuf,
+    server_key: String,
+    persisted_cursor: Option<Uuid>,
+    last_persisted: Option<Instant>,
+}
+
+enum CheckpointLoad {
+    Missing,
+    Loaded(MirrorSyncCheckpoint),
+    Corrupt(String),
+    Io(io::Error),
+}
+
+impl CheckpointStore {
+    fn new(root: Arc<RootOwner>, server_key: String) -> Self {
+        let path = root.canonical_path().join(CHECKPOINT_FILE);
+        Self {
+            root,
+            path,
+            server_key,
+            persisted_cursor: None,
+            last_persisted: None,
+        }
+    }
+
+    async fn load(&mut self, membership: &Membership) -> Option<MirrorSyncCheckpoint> {
+        let path = self.path.clone();
+        let outcome = match tokio::task::spawn_blocking(move || match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<MirrorSyncCheckpoint>(&bytes) {
+                Ok(checkpoint) => CheckpointLoad::Loaded(checkpoint),
+                Err(error) => CheckpointLoad::Corrupt(error.to_string()),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => CheckpointLoad::Missing,
+            Err(error) => CheckpointLoad::Io(error),
+        })
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                log::debug!("could not join derived mirror sync checkpoint loader: {error}");
+                return None;
+            }
+        };
+        match outcome {
+            CheckpointLoad::Missing => None,
+            CheckpointLoad::Io(error) => {
+                log::debug!("could not read derived mirror sync checkpoint: {error}");
+                None
+            }
+            CheckpointLoad::Loaded(checkpoint)
+                if checkpoint.version == CHECKPOINT_VERSION
+                    && (checkpoint.server_key == self.server_key
+                        || (membership.config_sync_key.is_none()
+                            && membership
+                                .server_urls
+                                .iter()
+                                .any(|url| url == &checkpoint.server_key))) =>
+            {
+                self.persisted_cursor = Some(checkpoint.cursor);
+                self.last_persisted = Some(Instant::now());
+                Some(checkpoint)
+            }
+            CheckpointLoad::Loaded(_) => {
+                log::debug!("discarding mirror sync checkpoint with mismatched version or server");
+                self.clear().await;
+                None
+            }
+            CheckpointLoad::Corrupt(error) => {
+                log::debug!("discarding corrupt derived mirror sync checkpoint: {error}");
+                self.clear().await;
+                None
+            }
+        }
+    }
+
+    async fn save(
+        &mut self,
+        cursor: Option<Uuid>,
+        projects: &BTreeMap<String, Option<Arc<MirrorProject>>>,
+        sessions: &BTreeMap<String, Option<Arc<KnownSession>>>,
+        force: bool,
+    ) {
+        let Some(cursor) = cursor else {
+            return;
+        };
+        if self.persisted_cursor == Some(cursor) {
+            return;
+        }
+        if !force
+            && self
+                .last_persisted
+                .is_some_and(|at| at.elapsed() < CHECKPOINT_FLUSH_INTERVAL)
+        {
+            return;
+        }
+        let projects_snap: Vec<(String, Option<Arc<MirrorProject>>)> = projects
+            .iter()
+            .map(|(id, project)| (id.clone(), project.as_ref().map(Arc::clone)))
+            .collect();
+        let sessions_snap: Vec<(String, Option<Arc<KnownSession>>)> = sessions
+            .iter()
+            .map(|(id, session)| (id.clone(), session.as_ref().map(Arc::clone)))
+            .collect();
+        if let Err(error) = write_checkpoint_atomic(
+            self.root.clone(),
+            self.path.clone(),
+            self.server_key.clone(),
+            cursor,
+            projects_snap,
+            sessions_snap,
+        )
+        .await
+        {
+            log::warn!("failed to persist derived mirror sync checkpoint: {error}");
+            return;
+        }
+        self.persisted_cursor = Some(cursor);
+        self.last_persisted = Some(Instant::now());
+    }
+
+    async fn clear(&mut self) {
+        self.persisted_cursor = None;
+        self.last_persisted = None;
+        if let Err(error) = remove_checkpoint_atomic(self.root.clone(), self.path.clone()).await {
+            log::debug!("failed to clear derived mirror sync checkpoint: {error}");
+        }
+    }
+}
+
+async fn write_checkpoint_atomic(
+    root: Arc<RootOwner>,
+    path: PathBuf,
+    server_key: String,
+    cursor: Uuid,
+    projects: Vec<(String, Option<Arc<MirrorProject>>)>,
+    sessions: Vec<(String, Option<Arc<KnownSession>>)>,
+) -> io::Result<()> {
+    tokio::task::spawn_blocking(move || -> io::Result<()> {
+        root.validate_current()?;
+        let payload = serde_json::to_vec(&MirrorSyncCheckpointRef {
+            version: CHECKPOINT_VERSION,
+            server_key: &server_key,
+            cursor,
+            projects: projects
+                .iter()
+                .map(|(id, project)| (id.as_str(), project.as_deref()))
+                .collect(),
+            sessions: sessions
+                .iter()
+                .map(|(id, session)| (id.as_str(), session.as_deref()))
+                .collect(),
+        })
+        .map_err(io::Error::other)?;
+        let dir = path.parent().unwrap_or_else(|| root.canonical_path());
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(&payload)?;
+        file.as_file().sync_all()?;
+        file.persist(&path).map_err(|error| error.error)?;
+        #[cfg(unix)]
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+async fn remove_checkpoint_atomic(root: Arc<RootOwner>, path: PathBuf) -> io::Result<()> {
+    tokio::task::spawn_blocking(move || -> io::Result<()> {
+        root.validate_current()?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        #[cfg(unix)]
+        if let Some(dir) = path.parent() {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
 pub(super) async fn run(
     host: &Host,
     store: &RootStore,
@@ -101,24 +312,55 @@ pub(super) async fn run(
     membership: &Membership,
     stop: &CancellationToken,
 ) {
-    let settings_path = host.root_owner().canonical_path().join("mirror.json");
+    let root = host.root_owner().clone();
+    let settings_path = root.canonical_path().join("mirror.json");
+    let fallback_key = client.server_url();
+    let server_key = membership
+        .config_sync_key
+        .as_deref()
+        .unwrap_or(fallback_key.as_str())
+        .to_owned();
+    let mut checkpoint_store = CheckpointStore::new(root, server_key);
+    let hydrated = if membership.no_mirror {
+        None
+    } else {
+        checkpoint_store.load(membership).await
+    };
+    let (cursor, projects, sessions) = match hydrated {
+        Some(checkpoint) => (
+            Some(checkpoint.cursor),
+            checkpoint
+                .projects
+                .into_iter()
+                .map(|(id, project)| (id, project.map(Arc::new)))
+                .collect(),
+            checkpoint
+                .sessions
+                .into_iter()
+                .map(|(id, session)| (id, session.map(Arc::new)))
+                .collect(),
+        ),
+        None => (None, BTreeMap::new(), BTreeMap::new()),
+    };
     let mut source = None;
     let mut publisher = Publisher {
         client,
         token: &membership.host_token,
-        cursor: None,
-        projects: BTreeMap::new(),
-        sessions: BTreeMap::new(),
+        cursor,
+        projects,
+        sessions,
         settings: None,
         server_policy: MirrorSyncPolicy::default(),
         project_refresh: Instant::now(),
         catalog_dirty: true,
         project_records: Vec::new(),
+        checkpoint: Some(checkpoint_store),
     };
     let mut delay = SYNC_INTERVAL;
     loop {
         let result = stop
             .run_until_cancelled(async {
+                let cursor_at_tick_start = publisher.cursor;
                 let settings = if membership.no_mirror {
                     Settings {
                         disabled: true,
@@ -131,6 +373,8 @@ pub(super) async fn run(
                 if settings.disabled {
                     if status {
                         publisher.disable().await?;
+                    } else {
+                        publisher.reset_local_state().await;
                     }
                     source = None;
                     return Ok(());
@@ -145,14 +389,20 @@ pub(super) async fn run(
                     );
                 }
                 let source = source.as_mut().expect("opened mirror source");
-                if publisher.server_policy.paused {
+                let step = if publisher.server_policy.paused {
                     publisher.retract_while_paused(source, settings).await
                 } else {
                     publisher.refresh(source, settings, status).await
-                }
+                };
+                // Flush throttled checkpoints immediately once activity settles on an idle tick.
+                let settled = step.is_ok() && publisher.cursor == cursor_at_tick_start;
+                publisher.persist_checkpoint(settled).await;
+                step
             })
             .await;
         match result {
+            // Do not persist a checkpoint when cancelled mid-tick: an in-flight session push
+            // may have advanced self.cursor before updating self.sessions.
             None => return,
             Some(Ok(())) => delay = SYNC_INTERVAL,
             Some(Err(error)) => {
@@ -161,7 +411,10 @@ pub(super) async fn run(
             }
         }
         tokio::select! {
-            () = stop.cancelled() => return,
+            () = stop.cancelled() => {
+                publisher.persist_checkpoint(true).await;
+                return;
+            }
             () = tokio::time::sleep(delay) => {}
         }
     }
@@ -270,6 +523,8 @@ impl<'a> Source<'a> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CatalogSession {
     session: MirrorSession,
     revision: u64,
@@ -322,6 +577,8 @@ impl CatalogSession {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct KnownSession {
     item: CatalogSession,
     approvals_revision: Option<u64>,
@@ -332,13 +589,14 @@ struct Publisher<'a> {
     client: &'a MakaServerClient,
     token: &'a str,
     cursor: Option<Uuid>,
-    projects: BTreeMap<String, Option<MirrorProject>>,
-    sessions: BTreeMap<String, Option<KnownSession>>,
+    projects: BTreeMap<String, Option<Arc<MirrorProject>>>,
+    sessions: BTreeMap<String, Option<Arc<KnownSession>>>,
     settings: Option<Settings>,
     server_policy: MirrorSyncPolicy,
     project_refresh: Instant,
     catalog_dirty: bool,
     project_records: Vec<ProjectRecord>,
+    checkpoint: Option<CheckpointStore>,
 }
 
 impl Publisher<'_> {
@@ -363,6 +621,7 @@ impl Publisher<'_> {
                 .collect();
             self.project_refresh = Instant::now();
             self.catalog_dirty = true;
+            self.clear_checkpoint().await;
         }
         Ok(status.mirror_enabled)
     }
@@ -403,7 +662,29 @@ impl Publisher<'_> {
         if !matches!(reply, MirrorPushed::Disabled) {
             return Err("unexpected Maka Server mirror disable response".into());
         }
+        self.reset_local_state().await;
         Ok(())
+    }
+
+    async fn reset_local_state(&mut self) {
+        self.cursor = None;
+        self.projects.clear();
+        self.sessions.clear();
+        self.clear_checkpoint().await;
+    }
+
+    async fn persist_checkpoint(&mut self, force: bool) {
+        if let Some(store) = self.checkpoint.as_mut() {
+            store
+                .save(self.cursor, &self.projects, &self.sessions, force)
+                .await;
+        }
+    }
+
+    async fn clear_checkpoint(&mut self) {
+        if let Some(store) = self.checkpoint.as_mut() {
+            store.clear().await;
+        }
     }
 
     async fn retract_while_paused(
@@ -484,25 +765,36 @@ impl Publisher<'_> {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-            for (_, item) in sessions {
-                let already_mirrored = self.sessions.contains_key(&item.session.session_id);
-                let active = item.session.activity != MirrorActivity::Idle;
-                // Only skip uploading sessions that are not yet on the server; for already-mirrored
-                // sessions, always deliver metadata updates (such as archiving) so the server
-                // enforces policy with its own clock and rotates synced_cursor on deletion.
-                if !already_mirrored
-                    && !self.server_policy.permits_session(
-                        &item.session.session_id,
-                        item.session.archived,
-                        active,
-                        item.session.updated_at_ms,
-                        now_ms,
-                    )
-                {
-                    continue;
+            let mut agent_client: Option<Client> = None;
+            let loop_result: Result<(), HostError> = async {
+                for (_, item) in sessions {
+                    let already_mirrored = self.sessions.contains_key(&item.session.session_id);
+                    let active = item.session.activity != MirrorActivity::Idle;
+                    // Only skip uploading sessions that are not yet on the server; for already-mirrored
+                    // sessions, always deliver metadata updates (such as archiving) so the server
+                    // enforces policy with its own clock and rotates synced_cursor on deletion.
+                    if !already_mirrored
+                        && !self.server_policy.permits_session(
+                            &item.session.session_id,
+                            item.session.archived,
+                            active,
+                            item.session.updated_at_ms,
+                            now_ms,
+                        )
+                    {
+                        continue;
+                    }
+                    self.refresh_session(source, &mut agent_client, item)
+                        .await?;
+                    self.persist_checkpoint(false).await;
                 }
-                self.refresh_session(source, item).await?;
+                Ok(())
             }
+            .await;
+            if let Some(mut client) = agent_client {
+                let _ = client.close().await;
+            }
+            loop_result?;
             self.catalog_dirty = false;
         }
         if self.cursor.is_none() || !enabled && self.cursor == previous_cursor {
@@ -540,7 +832,7 @@ impl Publisher<'_> {
             .filter(|project| {
                 self.projects
                     .get(&project.project_id)
-                    .and_then(Option::as_ref)
+                    .and_then(|existing| existing.as_deref())
                     != Some(project)
             })
             .collect();
@@ -553,7 +845,7 @@ impl Publisher<'_> {
             self.projects.extend(
                 projects
                     .iter()
-                    .map(|project| (project.project_id.clone(), Some(project.clone()))),
+                    .map(|project| (project.project_id.clone(), Some(Arc::new(project.clone())))),
             );
         }
         Ok(())
@@ -562,21 +854,32 @@ impl Publisher<'_> {
     async fn refresh_session(
         &mut self,
         source: &Source<'_>,
+        agent_client: &mut Option<Client>,
         mut item: CatalogSession,
     ) -> Result<(), HostError> {
         let id = item.session.session_id.clone();
-        // Retain the old read fences if a local read or push fails.
+        let cursor_before = self.cursor;
+        // Retain the old read fences only while no partial delta has reached the server.
         let mut old = self.sessions.get_mut(&id).and_then(Option::take);
-        match self.update_session(source, &mut item, old.as_mut()).await {
+        match self
+            .update_session(
+                source,
+                agent_client,
+                &mut item,
+                old.as_mut().map(Arc::make_mut),
+            )
+            .await
+        {
             Ok(Some((history, approvals_revision))) => {
-                let history = history.or_else(|| old.and_then(|known| known.history));
+                let history =
+                    history.or_else(|| old.and_then(|known| Arc::unwrap_or_clone(known).history));
                 self.sessions.insert(
                     id,
-                    Some(KnownSession {
+                    Some(Arc::new(KnownSession {
                         item,
                         approvals_revision,
                         history,
-                    }),
+                    })),
                 );
                 Ok(())
             }
@@ -586,7 +889,14 @@ impl Publisher<'_> {
                 Ok(())
             }
             Err(error) => {
-                self.sessions.insert(id, old);
+                if self.cursor == cursor_before {
+                    self.sessions.insert(id, old);
+                } else {
+                    // Partial deltas already advanced the server cursor; mark this session
+                    // unknown so the next refresh or restart forces full reconciliation.
+                    self.sessions.insert(id, None);
+                    self.catalog_dirty = true;
+                }
                 Err(error)
             }
         }
@@ -595,6 +905,7 @@ impl Publisher<'_> {
     async fn update_session(
         &mut self,
         source: &Source<'_>,
+        agent_client: &mut Option<Client>,
         item: &mut CatalogSession,
         old: Option<&mut KnownSession>,
     ) -> Result<Option<(Option<HistoryState>, Option<u64>)>, HostError> {
@@ -650,7 +961,10 @@ impl Publisher<'_> {
         }
         let history = if needs_history {
             let previous = old.and_then(|known| known.history.as_mut());
-            match self.history(source, &item.session, previous).await? {
+            match self
+                .history(source, agent_client, &item.session, previous)
+                .await?
+            {
                 HistoryUpdate::Published(state) => Some(state),
                 HistoryUpdate::Unchanged => None,
                 HistoryUpdate::Excluded => {
@@ -767,5 +1081,227 @@ pub(super) async fn query<T: DeserializeOwned>(
             call.close().await?;
             Err(format!("unexpected reply for Agent {method}").into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use history::{AgentHistory, Checkpoint, RoomCut, RoomHistory};
+    use maka_agent_facts::history::HistoryRowAddress;
+    use maka_agent_ports::session::history::{Cursor, HistoryField};
+    use maka_agent_state::session_history::HistoryCut;
+    use maka_event_log::root::RootNamespaces;
+
+    fn test_root(dir: &Path) -> Arc<RootOwner> {
+        Arc::new(
+            RootOwner::create(
+                &dir.join("root"),
+                &RootNamespaces {
+                    ownership: dir.join("owners"),
+                    control: dir.join("control"),
+                },
+            )
+            .unwrap(),
+        )
+    }
+
+    fn sample_sessions() -> BTreeMap<String, Option<KnownSession>> {
+        let mut checkpoints = BTreeMap::new();
+        checkpoints.insert(
+            42,
+            Checkpoint {
+                cursor: Cursor {
+                    field: HistoryField::Body,
+                    position: HistoryRowAddress::Live {
+                        sequence: 42,
+                        fact: maka_agent_facts::durable::FactId::new(),
+                        item_index: 0,
+                    },
+                    offset: 128,
+                },
+                count: 7,
+            },
+        );
+        let mut sessions = BTreeMap::new();
+        sessions.insert(
+            "agent-1".into(),
+            Some(KnownSession {
+                item: CatalogSession {
+                    session: MirrorSession {
+                        session_id: "agent-1".into(),
+                        project_id: Some("proj-1".into()),
+                        title: "Alpha".into(),
+                        kind: MirrorSessionKind::Agent,
+                        activity: MirrorActivity::Idle,
+                        archived: false,
+                        pending_approvals_count: 0,
+                        updated_at_ms: 1_700_000_000_000,
+                    },
+                    revision: 5,
+                    tail: Some("msg-1".into()),
+                    late_evidence: false,
+                    late_sequence: Some(42),
+                },
+                approvals_revision: Some(2),
+                history: Some(HistoryState::Agent(AgentHistory {
+                    cut: HistoryCut {
+                        owner: serde_json::from_value(serde_json::json!({
+                            "deployment": Uuid::new_v4(),
+                            "namespace": [Uuid::new_v4()]
+                        }))
+                        .unwrap(),
+                        session: "agent-1".into(),
+                        through_sequence: 42,
+                        digest: "sha256:abc".into(),
+                    },
+                    checkpoints,
+                })),
+            }),
+        );
+        sessions.insert(
+            "room-1".into(),
+            Some(KnownSession {
+                item: CatalogSession {
+                    session: MirrorSession {
+                        session_id: "room-1".into(),
+                        project_id: None,
+                        title: "Room".into(),
+                        kind: MirrorSessionKind::Room,
+                        activity: MirrorActivity::Idle,
+                        archived: false,
+                        pending_approvals_count: 0,
+                        updated_at_ms: 1_700_000_000_100,
+                    },
+                    revision: 3,
+                    tail: Some("rm-1".into()),
+                    late_evidence: false,
+                    late_sequence: None,
+                },
+                approvals_revision: None,
+                history: Some(HistoryState::Room(RoomHistory {
+                    cut: RoomCut {
+                        through: 10,
+                        revision: 3,
+                        amendments: [7u8; 32],
+                    },
+                    tail: Some("rm-1".into()),
+                    count: 4,
+                })),
+            }),
+        );
+        sessions
+    }
+
+    fn test_membership(server_url: &str, config_sync_key: Option<String>) -> Membership {
+        let mut membership: Membership = serde_json::from_value(serde_json::json!({
+            "rootId": "a".repeat(64),
+            "peerId": "b".repeat(64),
+            "serverUrl": server_url,
+            "hostToken": "test-host-token",
+            "relayUrls": [],
+            "relayAuthToken": null,
+            "allowInsecureHttp": true,
+            "trust": "system"
+        }))
+        .unwrap();
+        membership.config_sync_key = config_sync_key;
+        membership
+    }
+
+    fn wrap_projects(
+        projects: &BTreeMap<String, Option<MirrorProject>>,
+    ) -> BTreeMap<String, Option<Arc<MirrorProject>>> {
+        projects
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone().map(Arc::new)))
+            .collect()
+    }
+
+    fn wrap_sessions(
+        sessions: &BTreeMap<String, Option<KnownSession>>,
+    ) -> BTreeMap<String, Option<Arc<KnownSession>>> {
+        sessions
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone().map(Arc::new)))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn checkpoint_store_roundtrip_throttle_and_invalid_drop() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = test_root(temp.path());
+        let server_key = "builtin:/tmp/maka-server".to_owned();
+        let membership = test_membership("http://127.0.0.1:9999", Some(server_key.clone()));
+        let cursor = Uuid::new_v4();
+        let projects = BTreeMap::from([(
+            "proj-1".to_owned(),
+            Some(MirrorProject {
+                project_id: "proj-1".into(),
+                name: "Maka".into(),
+                path: Some("/work/maka".into()),
+                repo_identity: None,
+                updated_at_ms: 1_700_000_000_000,
+            }),
+        )]);
+        let sessions = sample_sessions();
+        let projects_arc = wrap_projects(&projects);
+        let sessions_arc = wrap_sessions(&sessions);
+
+        let mut store = CheckpointStore::new(root.clone(), server_key.clone());
+        store
+            .save(Some(cursor), &projects_arc, &sessions_arc, false)
+            .await;
+        assert_eq!(store.persisted_cursor, Some(cursor));
+        assert!(store.path.exists());
+
+        // Immediate non-forced save within CHECKPOINT_FLUSH_INTERVAL is coalesced.
+        let cursor2 = Uuid::new_v4();
+        store
+            .save(Some(cursor2), &projects_arc, &sessions_arc, false)
+            .await;
+        assert_eq!(store.persisted_cursor, Some(cursor));
+
+        // Forced save (e.g. idle settle or shutdown) flushes immediately.
+        store
+            .save(Some(cursor2), &projects_arc, &sessions_arc, true)
+            .await;
+        assert_eq!(store.persisted_cursor, Some(cursor2));
+
+        let mut reloaded = CheckpointStore::new(root.clone(), server_key.clone());
+        let cp = reloaded
+            .load(&membership)
+            .await
+            .expect("expected valid checkpoint");
+        assert_eq!(cp.cursor, cursor2);
+        assert_eq!(cp.projects, projects);
+        assert_eq!(cp.sessions, sessions);
+        assert_eq!(reloaded.persisted_cursor, Some(cursor2));
+
+        let mut other_server = CheckpointStore::new(root.clone(), "https://other.example".into());
+        let other_membership = test_membership("https://other.example", None);
+        assert!(other_server.load(&other_membership).await.is_none());
+        assert!(!other_server.path.exists());
+
+        std::fs::write(&store.path, b"{not-valid-json").unwrap();
+        let mut corrupt = CheckpointStore::new(root.clone(), server_key.clone());
+        assert!(corrupt.load(&membership).await.is_none());
+        assert!(!corrupt.path.exists());
+
+        std::fs::write(
+            &store.path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": CHECKPOINT_VERSION + 1,
+                "serverKey": server_key,
+                "cursor": cursor2,
+                "projects": {},
+                "sessions": {},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut wrong_version = CheckpointStore::new(root.clone(), server_key);
+        assert!(wrong_version.load(&membership).await.is_none());
+        assert!(!wrong_version.path.exists());
     }
 }
