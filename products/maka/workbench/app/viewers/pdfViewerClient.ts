@@ -131,8 +131,6 @@ const RANGE_CHUNK_SIZE = 65536;
 const MAX_RANGE_REQUEST_BYTES = 256 * 1024;
 const EVICT_DISTANCE_PAGES = 12;
 const MAX_CACHED_TEXT_PAGES = 64;
-const MAX_EAGER_SEARCH_PAGES = 100;
-const LARGE_PDF_SEARCH_RADIUS = 50;
 const MAX_SEARCH_MATCHES = 1000;
 const CONTAINER_HORIZONTAL_PADDING = 40;
 
@@ -589,7 +587,11 @@ async function renderPage(record: PageRecord, docId: number): Promise<void> {
     canvas.style.height = Math.floor(viewport.height) + 'px';
 
     const ctx = canvas.getContext('2d', { alpha: false });
-    if (!ctx) return;
+    if (!ctx) {
+      record.rendering = false;
+      record.renderingScale = 0;
+      return;
+    }
 
     const transform = dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined;
     const renderTask = page.render({
@@ -853,16 +855,8 @@ async function runSearch(query: string): Promise<void> {
 
   const needle = trimmed.toLowerCase();
   const matches: SearchMatch[] = [];
-  // On very large documents, bound the search window around currentPage so a search
-  // does not defeat on-demand range loading by pulling hundreds of pages at once.
-  const scanStart =
-    pages.length > MAX_EAGER_SEARCH_PAGES ? Math.max(1, currentPage - LARGE_PDF_SEARCH_RADIUS) : 1;
-  const scanEnd =
-    pages.length > MAX_EAGER_SEARCH_PAGES
-      ? Math.min(pages.length, currentPage + LARGE_PDF_SEARCH_RADIUS)
-      : pages.length;
 
-  for (let p = scanStart; p <= scanEnd; p += 1) {
+  for (let p = 1; p <= pages.length; p += 1) {
     if (gen !== searchGeneration || docId !== activeDocId || !pdfDoc) return;
     let pageText: string;
     try {
@@ -886,7 +880,7 @@ async function runSearch(query: string): Promise<void> {
       if (matches.length >= MAX_SEARCH_MATCHES) break;
     }
     if (matches.length >= MAX_SEARCH_MATCHES) break;
-    if ((p - scanStart) % 8 === 7) {
+    if ((p - 1) % 8 === 7) {
       sendToHost({
         type: 'search_state',
         docId,
@@ -901,7 +895,8 @@ async function runSearch(query: string): Promise<void> {
 
   if (gen !== searchGeneration || docId !== activeDocId) return;
   searchMatches = matches;
-  activeMatchIndex = matches.length > 0 ? 0 : -1;
+  const firstFromCurrent = matches.findIndex((m) => m.pageNumber >= currentPage);
+  activeMatchIndex = matches.length > 0 ? (firstFromCurrent >= 0 ? firstFromCurrent : 0) : -1;
   sendToHost({
     type: 'search_state',
     docId,
