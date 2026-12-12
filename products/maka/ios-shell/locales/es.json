@@ -713,6 +713,8 @@
   "Could not load attachment": "No se pudo cargar el archivo",
   "Could not play video": "No se pudo reproducir el vídeo",
   "Share or save": "Compartir o guardar",
+  "Original image": "Imagen original",
+  "Save to Photos or share…": "Guardar en Fotos o compartir…",
   "Could not share attachment": "No se pudo compartir el archivo",
   "Save photos and videos you choose to your photo library.": "Guardar en tu fototeca las fotos y los vídeos que elijas.",
   "Remove {name}": "Quitar {name}",

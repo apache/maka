@@ -713,6 +713,8 @@
   "Could not load attachment": "无法加载附件",
   "Could not play video": "无法播放视频",
   "Share or save": "分享或保存",
+  "Original image": "原图",
+  "Save to Photos or share…": "存到相册或分享…",
   "Could not share attachment": "无法分享附件",
   "Save photos and videos you choose to your photo library.": "将你选择的照片和视频保存到系统相册。",
   "Remove {name}": "移除 {name}",

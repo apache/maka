@@ -1016,12 +1016,15 @@ export function ChatScreen(
     duration: attachmentPreview.duration,
   };
   const openDraftPreview = (item: DraftAttachment) => {
-    const location = item.local
-      ? { kind: 'local' as const, url: item.local.url }
-      : item.kind === 'ready'
-        ? { kind: 'remote' as const, source: { kind: 'uploaded' as const, id: item.info.id } }
-        : undefined;
-    if (location) openPreview({ info: item.info, draftKey: item.key, location });
+    const draft = { info: item.info, draftKey: item.key };
+    if (item.local) {
+      openPreview({ ...draft, location: { kind: 'local', url: item.local.url } });
+    } else if (item.kind === 'ready') {
+      openPreview({
+        ...draft,
+        location: { kind: 'remote', source: { kind: 'uploaded', id: item.info.id } },
+      });
+    }
   };
   effect(() => {
     const image = attachmentPreview.state()?.request;
@@ -1570,6 +1573,9 @@ export function ChatScreen(
       <MessageBody
         rootId={rootId}
         row={props.row}
+        onPreviewImage={(id) =>
+          openPreview({ location: { kind: 'remote', source: { kind: 'artifact', id } } })
+        }
         limitReached={quoteLimitReached()}
         onQuote={quoteMessage}
         onAskSide={
