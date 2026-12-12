@@ -42,7 +42,7 @@ unsafe extern "C" {
     static AVAudioEngineConfigurationChangeNotification: &'static NSString;
 }
 
-pub(super) struct Observers([Retained<ProtocolObject<dyn NSObjectProtocol>>; 3]);
+pub struct Observers([Retained<ProtocolObject<dyn NSObjectProtocol>>; 3]);
 
 impl Observers {
     pub(super) fn new(
@@ -113,7 +113,7 @@ impl Drop for Observers {
 
 // Record silences playback even after deactivation. Restore the previous
 // category on every exit after setCategory succeeds.
-pub(super) struct AudioSession {
+pub struct AudioSession {
     pub(super) session: Retained<AnyObject>,
     category: Retained<NSString>,
     mode: Retained<NSString>,
@@ -122,7 +122,15 @@ pub(super) struct AudioSession {
 }
 
 impl AudioSession {
-    pub(super) fn record() -> Result<Self, SpeechError> {
+    pub fn observe(
+        &self,
+        engine: &AnyObject,
+        interrupted: impl Fn() + Send + Sync + 'static,
+    ) -> Observers {
+        Observers::new(&self.session, engine, interrupted)
+    }
+
+    pub fn record() -> Result<Self, SpeechError> {
         let class = AnyClass::get(c"AVAudioSession").ok_or(SpeechError::AudioCapture)?;
         // SAFETY: documented AVAudioSession getters on the main thread.
         let (session, category, mode, options) = unsafe {

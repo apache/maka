@@ -57,6 +57,8 @@ fn ui_sets(bridge: Option<&bridge::HostBridge>) -> Vec<nsh_core::element::Regist
         nsh_system_controls::registry(),
         nsh_extra::registry(),
         attachments::registry(bridge.map(bridge::HostBridge::attachment_host)),
+        #[cfg(target_os = "ios")]
+        bridge::dictation::registry(bridge),
     ]
 }
 

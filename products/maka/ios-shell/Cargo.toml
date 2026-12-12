@@ -50,11 +50,13 @@ uuid.workspace = true
 
 [build-dependencies]
 cc = "1"
+nsh-core.workspace = true
 maka-ui-build.workspace = true
 nsh-system-controls.workspace = true
 nsh-extra = { path = "../../../third-party/nsh/crates/nsh-extra", features = ["speech"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
+base64 = "0.23.1"
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
 objc2 = "0.6.5"

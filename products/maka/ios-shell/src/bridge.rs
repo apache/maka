@@ -17,7 +17,11 @@
  * under the License.
  */
 
+#[cfg(target_os = "ios")]
+pub(crate) mod dictation;
 mod operation;
+#[cfg(any(target_os = "ios", test))]
+mod wav;
 
 use maka_remote_client::{
     DeviceIdentity, FleetRouter, HostProfile, MirrorRequest, PairingNameError,

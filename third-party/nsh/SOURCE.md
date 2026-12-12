@@ -82,6 +82,7 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
 
 - **Diff controls:** DiffView reserves scroll padding for floating iOS chrome and reports hunk bounds and scroll offsets in content coordinates. Changing padding moves hunk bounds but does not itself scroll the view. The iOS quote view opts in to tap selection in the code as well as the gutter; both report the displayed file number separately from the diff's internal text index.
 - **iOS dictation:** The iOS shell registers only `nsh-extra`’s Speech feature.
+  The iOS shell also reuses the Rust audio session and interruption observers for explicit Host dictation without invoking Speech recognition.
   Its iOS backend rejects recognizers without on-device support, requires
   on-device recognition, reports stop failures/timeouts instead of promoting partial
   text, and restores the prior audio session configuration after recording.

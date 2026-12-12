@@ -810,6 +810,7 @@ export function ChatScreen(
   const hasContent = () => ctrl.hasDraftEdits() || composing();
   const generation = computed(() => activeHostInfo(rootId)?.generation);
   const dictation = createDictation(
+    rootId,
     () =>
       props.active() && !sideDraft && !ctrl.isRoom() && !ctrl.sending() ? generation() : undefined,
     (text) => {

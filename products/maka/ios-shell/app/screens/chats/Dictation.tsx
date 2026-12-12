@@ -30,17 +30,19 @@ import {
   View,
 } from 'nsh';
 import { Speech, type SpeechSession } from 'nsh-extra';
+import { iosDictation } from 'maka/ios';
+import { dictationSource } from '../../state/dictation';
 import { tr } from '../../locale';
 import { motion, type } from '../../theme/tokens';
 import { Icon } from '../../ui';
 
-type Recording = {
-  session: SpeechSession;
-  phase: 'starting' | 'listening' | 'finishing';
-  text: string;
-};
+type Session = Pick<SpeechSession, 'stop' | 'abort'>;
+type Recording =
+  | { phase: 'starting'; session?: Session }
+  | { phase: 'listening' | 'finishing'; session: Session; text: string; cloud: boolean };
 
 export function createDictation(
+  rootId: string,
   generation: () => number | undefined,
   append: (text: string) => void,
   report: (message: string) => void,
@@ -49,7 +51,7 @@ export function createDictation(
   function cancel() {
     const current = recording();
     recording.set(null);
-    current?.session.abort();
+    current?.session?.abort();
   }
   const owner = computed(() => (lifecycle() === 'background' ? undefined : generation()));
   effect(() => {
@@ -65,17 +67,72 @@ export function createDictation(
     }
   });
 
-  function start() {
-    if (recording() || owner() === undefined || lifecycle() !== 'active') return;
-    const session = Speech.start();
-    recording.set({ session, phase: 'starting', text: '' });
-    session.on('start', () => {
-      if (recording()?.session === session)
-        recording.set({ session, phase: 'listening', text: '' });
-    });
+  async function start() {
+    const id = owner();
+    if (recording() || id === undefined || lifecycle() !== 'active') return;
+    const pending = { phase: 'starting' } as const;
+    recording.set(pending);
+    let source: Awaited<ReturnType<typeof dictationSource>>;
+    try {
+      source = await dictationSource(rootId, id);
+    } catch {
+      if (recording() === pending) {
+        recording.set(null);
+        report(tr('DeepSeek dictation is unavailable. Check the connection in General.'));
+      }
+      return;
+    }
+    if (recording() !== pending) return;
+    if (owner() !== id || lifecycle() !== 'active') return cancel();
+
+    function listen(session: Session, cloud: boolean) {
+      const current = recording();
+      if (current?.phase === 'starting' && current.session === session)
+        recording.set({ session, phase: 'listening', text: '', cloud });
+    }
+    if (source) {
+      let session: ReturnType<typeof iosDictation.open> | undefined;
+      let text: string;
+      try {
+        const opened = iosDictation.open(rootId, id, source.connectionId, source.revision);
+        session = opened;
+        recording.set({ session, phase: 'starting' });
+        text = (await opened.run(() => listen(opened, true))).trim();
+      } catch (cause) {
+        const current = recording();
+        if (!current || (session ? current.session !== session : current !== pending)) return;
+        recording.set(null);
+        const error = cause instanceof Error ? cause.message : String(cause);
+        if (error === 'not-allowed')
+          report(tr('Allow microphone access in iOS Settings to dictate.'));
+        else if (error === 'no-speech') report(tr('No speech detected.'));
+        else if (error === 'limit') report(tr('Recording exceeded two minutes and was discarded.'));
+        else if (current.phase === 'finishing')
+          report(tr('DeepSeek transcription failed. The recording won’t be resent.'));
+        else report(tr('Dictation stopped. Try again.'));
+        return;
+      }
+      if (recording()?.session !== session) return;
+      if (owner() !== id) return cancel();
+      recording.set(null);
+      if (text) append(text);
+      else report(tr('No speech detected.'));
+      return;
+    }
+    let session: SpeechSession;
+    try {
+      session = Speech.start();
+    } catch {
+      recording.set(null);
+      report(tr('On-device dictation is unavailable. You can still type.'));
+      return;
+    }
+    recording.set({ session, phase: 'starting' });
+    session.on('start', () => listen(session, false));
     session.on('result', ({ text }) => {
       const current = recording();
-      if (current?.session === session) recording.set({ ...current, text });
+      if (current?.session === session && current.phase !== 'starting')
+        recording.set({ ...current, text });
     });
     session.on('end', ({ text, error }) => {
       if (recording()?.session !== session) return;
@@ -105,16 +162,18 @@ export function createDictation(
   return { recording, active, start, cancel, finish };
 }
 
+function status(current: Recording) {
+  if (current.phase === 'starting') return tr('Starting dictation…');
+  if (current.phase === 'finishing')
+    return current.cloud ? tr('Transcribing with DeepSeek…') : tr('Finishing dictation…');
+  return current.cloud ? tr('Recording for DeepSeek…') : tr('Listening…');
+}
+
 export function DictationStatus(props: { recording: Recording }) {
   const fade = reduceMotion()
     ? undefined
     : createMotion({ enter: 'fadeIn', duration: motion.fast });
-  const status = () =>
-    props.recording.phase === 'starting'
-      ? tr('Starting dictation…')
-      : props.recording.phase === 'finishing'
-        ? tr('Finishing dictation…')
-        : tr('Listening…');
+  const transcript = () => (props.recording.phase === 'listening' ? props.recording.text : '');
   return (
     <View
       style={{
@@ -136,9 +195,9 @@ export function DictationStatus(props: { recording: Recording }) {
           textOverflow: 'ellipsis',
         }}
       >
-        {status()}
+        {status(props.recording)}
       </Text>
-      <If when={props.recording.phase === 'listening' && props.recording.text}>
+      <If when={transcript()}>
         <Text
           style={{
             ...type.subheadline,
@@ -149,7 +208,7 @@ export function DictationStatus(props: { recording: Recording }) {
             textOverflow: 'ellipsis-start',
           }}
         >
-          {props.recording.text}
+          {transcript()}
         </Text>
       </If>
     </View>
