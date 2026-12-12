@@ -23,14 +23,13 @@ import type {
   AgentProject,
   AgentProjectCursor,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
-import { sameValue } from '../../../../plugins/shared/value';
 import { tr } from './locale';
 import { createSettingsDiscard } from './settingsDiscard';
 import { settingsRejection, type SettingsOperations } from './settingsOperations';
 import { createText, errorMessage, errorText, message, UiError } from './text';
 
 type Section = 'always' | 'automatic';
-type Scope = Input<'agent', 'memorySection'>['scope'];
+type Scope = Exclude<Input<'agent', 'memorySection'>['scope'], { kind: 'project' }>;
 type Change = Input<'agent', 'changeMemory'>;
 type Result = Output<'agent', 'changeMemory'>;
 type Page = Output<'agent', 'memorySection'>;
@@ -280,13 +279,13 @@ export function createMemorySettings(
       });
     }
 
-    async function finish(result: Result, success: Parameters<typeof message>[0]) {
+    async function finish(result: Result, success: Parameters<typeof message>[0], target: Scope) {
       switch (result.kind) {
         case 'conflict': {
           const edit = editing();
           if (edit?.original) {
             const latest = await host.query('agent', 'memory', {
-              scope: scope(),
+              scope: target,
               id: edit.original.id,
             });
             draft.set({ ...edit, latest });
@@ -323,8 +322,13 @@ export function createMemorySettings(
     function change(edit: Change['edit'], success: Parameters<typeof message>[0], target?: Scope) {
       return operations.run(async () => {
         const current = scope();
-        if (target && !sameValue(target, current)) throw new UiError('Projects are unavailable.');
-        const input: Change = { scope: target ?? current, edit };
+        if (
+          target &&
+          (target.kind !== current.kind ||
+            (target.kind === 'registered_project' && target.projectId !== projectId()))
+        )
+          throw new UiError('Projects are unavailable.');
+        const input: Change = { scope: current, edit };
         try {
           let result = await operations.mutate('agent', 'changeMemory', input);
           if (result.kind === 'retryable' && result.reason.includes('requires resolution.')) {
@@ -337,7 +341,7 @@ export function createMemorySettings(
                 resolution,
               });
           }
-          await finish(result, success);
+          await finish(result, success, current);
         } catch (reason) {
           if (errorMessage(reason)?.includes('pinned memory exceeds'))
             throw new UiError('Shorten this memory or unpin another one to free up space.');

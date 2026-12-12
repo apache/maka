@@ -3588,7 +3588,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             Attachments::new(),
         )
         .await;
-        let global_memory_policy = manifest.migrations["configuration-rust.sqlite"].contains(&98);
+        let global_memory_policy = manifest.migrations["configuration-rust.sqlite"].contains(&12);
         assert_eq!(prefs["memory"]["enabled"], global_memory_policy, "{prefs}");
         assert_eq!(prefs["memory"]["agentReadEnabled"], global_memory_policy, "{prefs}");
         assert_eq!(
@@ -5400,7 +5400,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             "cold startup must apply the unified Settings migration",
         );
         assert!(
-            upgraded_migrations["configuration-rust.sqlite"].contains(&98),
+            upgraded_migrations["configuration-rust.sqlite"].contains(&12),
             "cold startup must migrate global memory consent",
         );
         assert!(

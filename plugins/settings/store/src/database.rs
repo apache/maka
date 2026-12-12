@@ -98,9 +98,9 @@ static MIGRATIONS: &[Migration] = &[
         include_str!("../migrations/0011_channel_proactive_routing.sql"),
     ),
     Migration::sql(
-        98,
+        12,
         "require consent for global memory extraction",
-        include_str!("../migrations/0098_global_memory_extraction.sql"),
+        include_str!("../migrations/0012_global_memory_extraction.sql"),
     ),
 ];
 

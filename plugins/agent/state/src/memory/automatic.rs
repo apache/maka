@@ -293,7 +293,7 @@ impl Status {
 pub enum Selection {
     Inherit(String, PermissionBasis),
     Enable(String, PermissionBasis),
-    Disable(Option<(String, PermissionBasis)>),
+    Disable(Option<PermissionBasis>),
 }
 
 pub struct Set {
@@ -343,7 +343,7 @@ impl Statement for Set {
             changed = revocation::disable(c, &owner, &self.session)?;
         }
         if let Selection::Disable(initial) = &self.selection {
-            if let Some((project, basis)) = initial
+            if let Some(basis) = initial
                 && current.is_none()
                 && eligible_session(c, &self.owner, &self.session, backend)?
             {
@@ -352,8 +352,8 @@ impl Statement for Set {
                 }
                 c.prepare_cached(
                     "INSERT INTO agent_memory_automatic_sessions(owner,session,enabled,epoch,master_epoch,enabled_after,settled_through,project,permission_basis)
-                     VALUES(?1,?2,0,1,?3,0,0,?4,?5)"
-                )?.execute(params![owner, self.session, master_epoch, project, serde_json::to_string(basis)?])?;
+                     VALUES(?1,?2,0,1,?3,0,0,'',?4)"
+                )?.execute(params![owner, self.session, master_epoch, serde_json::to_string(basis)?])?;
                 changed = true;
             } else if changed || current.is_some_and(|(_, previous, _)| previous < master_epoch) {
                 c.prepare_cached(

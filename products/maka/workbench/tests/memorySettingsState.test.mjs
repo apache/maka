@@ -98,6 +98,23 @@ test('delete confirms the displayed revision even after a foreground refresh wit
   assert.equal(group.page().records[0].revision, 2);
 });
 
+test('saving a draft follows the refreshed worktree of the same registered project', async (t) => {
+  const { data, owner, group } = await settings(t);
+  group.add();
+  owner.changeBody('Project only');
+  const path = '/other-worktree';
+  data.projects = [{ ...project, path }];
+  await owner.refresh();
+  data.replies.push(compare, { kind: 'saved' });
+  await group.save();
+  const input = {
+    scope: { ...scope, path },
+    edit: { kind: 'create_always', body: 'Project only' },
+  };
+  assert.deepEqual(data.changes, [input, { ...input, resolution: { model } }]);
+  assert.equal(group.editing(), null);
+});
+
 test('a project without conversations uses the default model and keeps a skipped draft', async (t) => {
   const { data, owner, group } = await settings(t);
   group.add();

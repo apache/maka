@@ -514,8 +514,8 @@ fn disabling_without_an_inheritable_session_is_idempotent() {
         selection: Selection::Disable(initial),
         authority: std::sync::Arc::new(()),
     };
-    let unavailable = disable(None).execute(&db).unwrap();
-    assert!(!unavailable.value.enabled && !unavailable.changed);
+    let excluded = disable(None).execute(&db).unwrap();
+    assert!(!excluded.value.enabled && !excluded.changed);
     for patch in [
         json!({"tools":[]}),
         json!({"tools":null,"backend":{"kind":"executor"}}),
@@ -527,9 +527,7 @@ fn disabling_without_an_inheritable_session_is_idempotent() {
         )
         .unwrap();
         for _ in 0..2 {
-            let result = disable(Some(("project".into(), spec.permission_basis)))
-                .execute(&db)
-                .unwrap();
+            let result = disable(Some(spec.permission_basis)).execute(&db).unwrap();
             assert!(!result.value.enabled && !result.changed);
             assert_eq!(result.value.epoch, 0);
         }
@@ -552,14 +550,18 @@ fn global_grants_fence_old_history_and_a_concurrent_session_opt_out() {
     };
     let inherit = || Selection::Inherit("project".into(), spec.permission_basis);
     let in_flight = change(1, inherit());
-    let disabled = change(
-        1,
-        Selection::Disable(Some(("project".into(), spec.permission_basis))),
-    )
-    .execute(&db)
-    .unwrap()
-    .value;
+    let disabled = change(1, Selection::Disable(Some(spec.permission_basis)))
+        .execute(&db)
+        .unwrap()
+        .value;
     assert!(!disabled.enabled);
+    drop(db);
+    let db = open_database(&temp.path().join("state.sqlite"));
+    let repeated = change(1, Selection::Disable(Some(spec.permission_basis)))
+        .execute(&db)
+        .unwrap();
+    assert!(!repeated.changed && !repeated.value.enabled);
+    assert_eq!(repeated.value.epoch, disabled.epoch);
     let stale = in_flight.execute(&db).unwrap();
     assert!(!stale.changed && !stale.value.enabled);
     assert_eq!(stale.value.epoch, disabled.epoch);
@@ -834,14 +836,16 @@ fn legacy_memory_conflicts_are_removed_without_losing_other_extraction_results()
     let active = Uuid::new_v4();
     let pending = Uuid::new_v4();
     let owner = serde_json::to_string(&spec.owner).unwrap();
-    for (id, state, body) in [
-        (active, "active", "Original preference"),
-        (pending, "unresolved", "Discarded suggestion"),
+    let requested = Uuid::new_v4();
+    for (id, mode, state, body) in [
+        (active, "auto_recall", "active", "Original preference"),
+        (pending, "auto_recall", "unresolved", "Discarded suggestion"),
+        (requested, "user_recall", "unresolved", "Discarded request"),
     ] {
         let id = id.to_string();
         db.execute(
-            "INSERT INTO agent_memories VALUES(?1,'personal',?2,1,1,'auto_recall',?3,1,1)",
-            params![owner, id, state],
+            "INSERT INTO agent_memories VALUES(?1,'personal',?2,1,1,?3,?4,1,1)",
+            params![owner, id, mode, state],
         )
         .unwrap();
         db.execute("INSERT INTO agent_memory_versions(namespace,scope,id,revision,body,source,digest,disposition)
@@ -860,7 +864,14 @@ fn legacy_memory_conflicts_are_removed_without_losing_other_extraction_results()
     .unwrap();
     let conflict = json!({"kind":"unresolved","id":pending,"revision":1});
     let created = json!({"kind":"created","id":active,"revision":1});
-    for (after, results) in [(0, json!([conflict])), (1, json!([conflict, created]))] {
+    let retired = json!({"kind":"evidence_added","id":requested,"revision":2});
+    let preserved = json!({"kind":"evidence_added","id":active,"revision":2});
+    for (after, results) in [
+        (0, json!([conflict])),
+        (1, json!([conflict, created])),
+        (2, json!([retired])),
+        (3, json!([conflict, preserved, retired])),
+    ] {
         let result = json!({"kind":"committed","results":results});
         db.execute("INSERT INTO agent_memory_automatic_receipts(owner,session,after_sequence,through_sequence,outcome,attempts,result)
             VALUES(?1,?2,?3,?3+1,'saved',1,?4)",params![owner,spec.session_id,after,result.to_string()]).unwrap();
@@ -876,15 +887,22 @@ fn legacy_memory_conflicts_are_removed_without_losing_other_extraction_results()
     .unwrap()
     .0
     .receipts;
-    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts.len(), 4);
     assert!(matches!(receipts[0].outcome, AutomaticMemoryOutcome::Saved));
     assert!(matches!(receipts[1].outcome, AutomaticMemoryOutcome::Empty));
+    assert!(matches!(receipts[2].outcome, AutomaticMemoryOutcome::Saved));
+    assert!(matches!(receipts[3].outcome, AutomaticMemoryOutcome::Empty));
     let skipped = json!({"kind":"skipped_conflict"});
     assert_eq!(
         json!(receipts[0].result)["results"],
-        json!([skipped, created])
+        json!([skipped, preserved, skipped])
     );
     assert_eq!(json!(receipts[1].result)["results"], json!([skipped]));
+    assert_eq!(
+        json!(receipts[2].result)["results"],
+        json!([skipped, created])
+    );
+    assert_eq!(json!(receipts[3].result)["results"], json!([skipped]));
     for table in [
         "agent_memories",
         "agent_memory_versions",
@@ -1012,7 +1030,25 @@ fn automatic_conflicts_advance_coverage_without_becoming_candidates() {
         resolution::{Commit, ExtractionGuard, Inspect, Judgment, Relation},
     };
     use maka_agent_facts::memory::{MemoryEdit, MemoryWrite};
-    for mixed in [false, true] {
+    for (followup, relation, saved) in [
+        (None, Relation::Independent, false),
+        (
+            Some("Use short review notes."),
+            Relation::Independent,
+            false,
+        ),
+        (
+            Some("Prefer concise review notes."),
+            Relation::Equivalent,
+            false,
+        ),
+        (
+            Some("Document reviews in notes."),
+            Relation::Supplement,
+            true,
+        ),
+        (Some("Keep full notes."), Relation::Conflict, true),
+    ] {
         let db = open_database(std::path::Path::new(":memory:"));
         let (run, spec) = admit_message(&db, true);
         let cut =
@@ -1076,8 +1112,8 @@ fn automatic_conflicts_advance_coverage_without_becoming_candidates() {
             ),
         };
         let mut writes = vec![propose("Use short review notes.")];
-        if mixed {
-            writes.push(propose("Document reviews in notes."));
+        if let Some(body) = followup {
+            writes.push(propose(body));
         }
         let snapshot = inspect(&writes);
         assert_eq!(snapshot.candidates.len(), 1);
@@ -1086,11 +1122,12 @@ fn automatic_conflicts_advance_coverage_without_becoming_candidates() {
         let judgments = comparisons
             .unresolved()
             .into_iter()
-            .map(|(i, _)| Judgment {
-                relation: if i == 0 {
-                    Relation::Conflict
-                } else {
-                    Relation::Supplement
+            .map(|(i, j)| Judgment {
+                relation: match (i, j) {
+                    (0, 0) => Relation::Conflict,
+                    (1, 0) => Relation::Independent,
+                    (1, 1) => relation.clone(),
+                    _ => unreachable!(),
                 },
                 replacement_quote: None,
             })
@@ -1128,9 +1165,15 @@ fn automatic_conflicts_advance_coverage_without_becoming_candidates() {
             json!(result)["results"][0],
             json!({"kind":"skipped_conflict"})
         );
+        if followup.is_some() {
+            assert_eq!(
+                json!(result)["results"][1]["kind"],
+                if saved { "created" } else { "skipped_conflict" }
+            );
+        }
         let after = inspect(&writes);
-        assert_eq!(after.revision, revision + u64::from(mixed));
-        assert_eq!(after.candidates.len(), writes.len());
+        assert_eq!(after.revision, revision + u64::from(saved));
+        assert_eq!(after.candidates.len(), 1 + usize::from(saved));
         assert!(
             after
                 .candidates
@@ -1155,7 +1198,7 @@ fn automatic_conflicts_advance_coverage_without_becoming_candidates() {
         assert_eq!(status.settled_through, cut.through_sequence);
         assert_eq!(status.receipts.len(), 1);
         assert!(matches!(
-            (mixed, &status.receipts[0].outcome),
+            (saved, &status.receipts[0].outcome),
             (true, AutomaticMemoryOutcome::Saved) | (false, AutomaticMemoryOutcome::Empty)
         ));
     }

@@ -290,6 +290,34 @@ async fn verify_saved_evidence(client: &Client, session: &str, original: u64, re
     );
 }
 
+async fn verify_offline_opt_out(client: &Client, sandbox: &Sandbox, connection: &Value) {
+    let workspace = sandbox.directory.path().join("opt-out");
+    let offline = sandbox.directory.path().join("offline");
+    tokio::fs::create_dir(&workspace).await.unwrap();
+    let agent =
+        |method: &'static str, input| call(client, "agent", method, input, Attachments::new());
+    let created = agent("create", json!({
+        "title":"Offline opt-out","automaticTitle":false,"labels":[],
+        "workspace":{"kind":"directory","path":workspace},
+        "backend":{"kind":"model","connectionId":connection,"modelId":"gpt-4.1","thinkingLevel":null}
+    })).await;
+    let session = &created["session"]["id"];
+    let read = || agent("automaticMemory", json!({"sessionId":session}));
+    let inherited = read().await;
+    assert_eq!(inherited["enabled"], true, "{inherited}");
+    assert_eq!(inherited["epoch"], 0, "{inherited}");
+    tokio::fs::rename(&workspace, &offline).await.unwrap();
+    let disabled = agent(
+        "setAutomaticMemory",
+        json!({"sessionId":session,"enabled":false}),
+    )
+    .await;
+    tokio::fs::rename(&offline, &workspace).await.unwrap();
+    assert_eq!(disabled["enabled"], false, "{disabled}");
+    assert_eq!(disabled["epoch"], 1, "{disabled}");
+    assert_eq!(read().await, disabled);
+}
+
 async fn verify_memory_sections(
     client: &Client,
     workspace: &std::path::Path,
@@ -386,17 +414,18 @@ async fn verify_memory_sections(
 
     let replacement = "I prefer teal-covered-input for this project.";
     let model = json!({"connectionId":connection,"modelId":"gpt-4.1"});
-    for resolution in [
+    let resolutions = [
         json!({"model":model}),
         json!({"sessionId":session,"model":model}),
-    ] {
-        let propose = agent(
-            "changeMemory",
-            json!({
-                "scope":scope,"edit":{"kind":"create_always","body":replacement},
-                "resolution":resolution
-            }),
-        );
+    ];
+    let proposal = |resolution: &Value| {
+        json!({
+            "scope":scope,"edit":{"kind":"create_always","body":replacement},
+            "resolution":resolution
+        })
+    };
+    for resolution in &resolutions {
+        let propose = agent("changeMemory", proposal(resolution));
         let (skipped, ()) = tokio::join!(propose, async {
             let post = next_post(
                 requests,
@@ -411,6 +440,41 @@ async fn verify_memory_sections(
             post.finish(r#"[[{"relation":"conflict","replacement_quote":null}]]"#);
         });
         assert_eq!(skipped, json!({"kind":"skipped_conflict"}));
+    }
+    set_global_memory(client, false).await;
+    for resolution in &resolutions {
+        let mut mutation = client
+            .call(
+                "agent",
+                "changeMemory".into(),
+                proposal(resolution),
+                Attachments::new(),
+            )
+            .await
+            .unwrap();
+        mutation.start().await.unwrap();
+        assert!(matches!(
+            mutation.receive().await.unwrap(),
+            Reply::Prepared { .. }
+        ));
+        let terminal = tokio::select! {
+            reply = mutation.confirm(json!({"purpose":"memory-consent"})) => reply.unwrap(),
+            _ = requests.recv() => panic!("memory disabled but provider called for {resolution}"),
+        };
+        terminal.cleanup().unwrap().as_ref().unwrap();
+        let Reply::Mutation { reply, .. } = terminal else {
+            panic!("unexpected reply for {resolution}: {terminal:?}");
+        };
+        match reply.receipt {
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Failure { diagnostic },
+                    },
+                cleanup: OperationCleanup::Confirmed,
+            } => assert!(diagnostic.contains("agent_memory_disabled"), "{diagnostic}"),
+            other => panic!("expected memory consent failure for {resolution}: {other:?}"),
+        }
     }
     let original = page("always", &Value::Null).await;
     assert_eq!(original["records"][0]["id"], extracted["id"]);
@@ -898,6 +962,7 @@ async fn exercise(scenario: Scenario) {
         } else { None };
         assert!(requests.try_recv().is_err(), "the Run sent a duplicate provider request");
         if matches!(scenario, Scenario::WithinRun { image: false }) {
+            verify_offline_opt_out(&client, &sandbox, connection).await;
             verify_memory_sections(&client, &sandbox.workspace, session, connection, &mut requests).await;
         }
         let history = call(&client, "agent", "history", history_tail, Attachments::new()).await;

@@ -46,6 +46,12 @@ impl Owner {
         master_epoch: u64,
         captured_project: Option<&str>,
     ) -> Result<Option<u64>, String> {
+        if grant
+            .as_ref()
+            .is_some_and(|g| !g.enabled && g.master_epoch == master_epoch)
+        {
+            return Ok(None);
+        }
         let basis = configuration.permission_basis();
         let resolved;
         let project = match captured_project {
@@ -224,37 +230,10 @@ impl Owner {
                 .await?;
             automatic::Selection::Enable(project.location, session.configuration.permission_basis())
         } else {
-            let (room, existing) = writer
-                .query(automatic::SendState {
-                    owner: self.run_owner(),
-                    session: input.session_id.clone(),
-                })
-                .await
-                .map_err(|e| e.to_string())?;
-            let initial = if existing.is_none()
-                && !room
-                && self.can_inherit_automatic_memory(&input.session_id).await?
-            {
-                match self
-                    .project_memory_scope(&input.session_id, &session.configuration)
-                    .await
-                {
-                    Ok(project) => {
-                        Some((project.location, session.configuration.permission_basis()))
-                    }
-                    Err(error)
-                        if matches!(
-                            error.as_str(),
-                            "agent_workspace_unavailable" | "agent_memory_workspace_changed"
-                        ) =>
-                    {
-                        None
-                    }
-                    Err(error) => return Err(error),
-                }
-            } else {
-                None
-            };
+            let initial = self
+                .can_inherit_automatic_memory(&input.session_id)
+                .await?
+                .then(|| session.configuration.permission_basis());
             automatic::Selection::Disable(initial)
         };
         let authority = self

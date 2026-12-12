@@ -58,6 +58,13 @@ fn management(scope: &Scope) -> Result<(), String> {
     Ok(())
 }
 
+async fn check_memory_consent(config: &maka_config::ConfigurationStore) -> Result<(), String> {
+    let (enabled, _) = config.memory_state().await.map_err(|e| e.to_string())?;
+    enabled
+        .then_some(())
+        .ok_or_else(|| "agent_memory_disabled".into())
+}
+
 struct MemoryProject {
     path: std::path::PathBuf,
     directory: cap_std::fs::Dir,
@@ -971,31 +978,27 @@ impl Owner {
                             }
                             None => (auxiliary::Execution::RootOnly, "agent:memory".to_owned()),
                         };
-                        let authorize_send: Option<maka_model::SendAuthorization> = if let Some(authority) = authority {
-                            Some(Arc::new(move || {
+                        let authorize_send: maka_model::SendAuthorization = if let Some(authority) = authority {
+                            Arc::new(move || {
                                 let authority = Arc::clone(&authority);
                                 Box::pin(async move {
                                     authority.check().await.map_err(maka_model::ModelError::LocalAuthorization)
                                 })
-                            }))
-                        } else if matches!(execution, auxiliary::Execution::RootOnly) {
+                            })
+                        } else {
                             let config = owner.configuration.clone();
-                            Some(Arc::new(move || {
+                            Arc::new(move || {
                                 let config = config.clone();
                                 Box::pin(async move {
-                                    let (enabled, _) = config.memory_state().await
-                                        .map_err(|e| maka_model::ModelError::LocalAuthorization(e.to_string()))?;
-                                    enabled.then_some(()).ok_or_else(|| maka_model::ModelError::LocalAuthorization("agent_memory_disabled".into()))
+                                    check_memory_consent(&config).await.map_err(maka_model::ModelError::LocalAuthorization)
                                 })
-                            }))
-                        } else {
-                            None
+                            })
                         };
                         let binding = source.accepted.binding.clone();
                         let purpose = maka_agent_facts::context::ModelPurpose::Main;
                         let admission = match origin {
                             MemoryGenerationOrigin::Application { reference, dispatch } => auxiliary::Admission::Operation {
-                                authorize_send,
+                                authorize_send: Some(authorize_send),
                                 final_answer_only: true,
                                 reference,
                                 attempt: std::num::NonZeroU32::new(attempt),
@@ -1007,7 +1010,7 @@ impl Owner {
                             },
                             MemoryGenerationOrigin::Automatic { execution: source, operation, claim_attempt } => auxiliary::Admission::Source {
                                 source: maka_agent_facts::accounting::AuxiliarySource::MemoryExtraction { execution: source, operation, claim_attempt, attempt },
-                                authorize_send,
+                                authorize_send: Some(authorize_send),
                                 final_answer_only: true,
                                 execution,
                                 binding,
@@ -1156,28 +1159,21 @@ impl Owner {
         if self.stop.is_cancelled() || scope.cancellation.is_cancelled() {
             return Err(auxiliary::failed("memory resolution cancelled"));
         }
-        let Some(session) = session else {
-            if self.store.checkpoint_execution().is_some() {
-                return Err(auxiliary::failed("agent_memory_session_required"));
-            }
-            let (enabled, _) = self
-                .configuration
-                .memory_state()
+        if let Some(session) = session {
+            let session = self
+                .scoped_session(scope, session)
                 .await
                 .map_err(auxiliary::failed)?;
-            return enabled
-                .then_some(())
-                .ok_or_else(|| auxiliary::failed("agent_memory_disabled"));
-        };
-        let session = self
-            .scoped_session(scope, session)
-            .await
-            .map_err(auxiliary::failed)?;
-        if session.configuration.incognito {
-            return Err(auxiliary::failed(
-                "memory resolution cannot use an incognito session",
-            ));
+            if session.configuration.incognito {
+                return Err(auxiliary::failed(
+                    "memory resolution cannot use an incognito session",
+                ));
+            }
+        } else if self.store.checkpoint_execution().is_some() {
+            return Err(auxiliary::failed("agent_memory_session_required"));
         }
-        Ok(())
+        check_memory_consent(&self.configuration)
+            .await
+            .map_err(auxiliary::failed)
     }
 }

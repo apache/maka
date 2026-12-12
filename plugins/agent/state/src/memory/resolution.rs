@@ -777,8 +777,16 @@ impl Commit {
         sources: &[MemorySource],
         grants: Option<&[ExtractionGrant]>,
     ) -> Result<Vec<MemoryResult>, StoreError> {
+        enum Prior<'a> {
+            Assertion(Candidate),
+            SkippedConflict {
+                digest: String,
+                metadata: &'a MemoryMetadata,
+            },
+            NoAssertion,
+        }
         let mut results = Vec::new();
-        let mut batch = Vec::<Option<Candidate>>::new();
+        let mut batch = Vec::new();
         for (index, write) in self.writes.iter().enumerate() {
             let grant = grants.map(|grants| &grants[index]);
             let automatic = grant.map_or_else(
@@ -830,7 +838,7 @@ impl Commit {
                     c.execute("WITH RECURSIVE related(id,assertion) AS (SELECT id,revision FROM agent_memory_versions WHERE namespace=?1 AND scope=?2 AND id=?3 UNION SELECT r.id,r.assertion FROM agent_memory_relations r JOIN related x ON r.target=x.id AND r.target_assertion=x.assertion WHERE r.namespace=?1 AND r.scope=?2) UPDATE agent_memories SET state='suppressed',mode='user_recall',revision=revision+1 WHERE namespace=?1 AND scope=?2 AND (id,assertion) IN (SELECT id,assertion FROM related) AND state<>'suppressed'",params![self.scope.namespace,self.scope.location,id.0.to_string()])?;
                 }
                 results.push(result);
-                batch.push(None);
+                batch.push(Prior::NoAssertion);
                 continue;
             };
             if target(&write.edit).is_none()
@@ -839,20 +847,32 @@ impl Commit {
                 let mut other = self.assertion(c, &id, assertion)?;
                 other.body = text.into();
                 results.push(MemoryResult::Suppressed);
-                batch.push(Some(other));
+                batch.push(Prior::Assertion(other));
                 continue;
             }
             let mut equivalent = None;
             let mut replace = None;
             let mut conflicts = Vec::new();
             let mut suppressed = None;
+            let digest = matching::digest(text);
+            let mut matches_skipped = false;
             for (j, judgment) in self.decisions[index].iter().enumerate() {
                 let other = if j < self.snapshot.candidates.len() {
-                    Some(&self.snapshot.candidates[j])
+                    &self.snapshot.candidates[j]
                 } else {
-                    batch[j - self.snapshot.candidates.len()].as_ref()
+                    match &batch[j - self.snapshot.candidates.len()] {
+                        Prior::Assertion(other) => other,
+                        Prior::SkippedConflict {
+                            digest: previous,
+                            metadata,
+                        } => {
+                            matches_skipped |= matches!(judgment.relation, Relation::Equivalent)
+                                || (meta == *metadata && &digest == previous);
+                            continue;
+                        }
+                        Prior::NoAssertion => continue,
+                    }
                 };
-                let Some(other) = other else { continue };
                 // Earlier writes can protect, correct or delete a snapshot assertion.
                 let mut refreshed;
                 let other = if index > 0 {
@@ -867,7 +887,7 @@ impl Commit {
                 }
                 let identical = meta == &other.metadata && c.query_row(
                     "SELECT EXISTS(SELECT 1 FROM agent_memory_matches WHERE namespace=? AND scope=? AND id=? AND assertion=? AND digest=?)",
-                    params![self.scope.namespace, self.scope.location, other.id.0.to_string(), other.assertion.0 as i64, matching::digest(text)],
+                    params![self.scope.namespace, self.scope.location, other.id.0.to_string(), other.assertion.0 as i64, digest],
                     |r| r.get::<_, bool>(0),
                 )?;
                 let relation = if identical {
@@ -960,7 +980,7 @@ impl Commit {
             }
             if let Some(other) = suppressed {
                 results.push(MemoryResult::Suppressed);
-                batch.push(Some(other));
+                batch.push(Prior::Assertion(other));
                 continue;
             }
             if equivalent.is_some() && replace.is_some() {
@@ -969,9 +989,15 @@ impl Commit {
             if let Some(current) = equivalent.as_ref().or(replace.as_ref()) {
                 conflicts.retain(|(id, restricted)| *id != current.id || !restricted);
             }
-            if !conflicts.is_empty() || self.has_active_restore_target(c, &write.edit)? {
+            if matches_skipped
+                || !conflicts.is_empty()
+                || self.has_active_restore_target(c, &write.edit)?
+            {
                 results.push(MemoryResult::SkippedConflict);
-                batch.push(None);
+                batch.push(Prior::SkippedConflict {
+                    digest,
+                    metadata: meta,
+                });
                 continue;
             }
             let source = &sources[index];
@@ -1045,7 +1071,7 @@ impl Commit {
                 pinned::check_budget(c, &self.scope)?;
             }
             results.push(result);
-            batch.push(Some(current));
+            batch.push(Prior::Assertion(current));
         }
         Ok(results)
     }
