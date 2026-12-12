@@ -196,6 +196,12 @@ pub fn prepare_applications(
         })
         .collect()
 }
+
+pub(crate) enum SourceCommit {
+    InitializeLaunch(serde_json::Value),
+    AtRevision(u64),
+}
+
 impl EventLog {
     fn application_domain(&self) -> Result<String, StoreError> {
         self.root_owner
@@ -230,7 +236,25 @@ impl EventLog {
         expected_revision: u64,
         prepared: PreparedApplication,
     ) -> Result<LoadedDeployment, StoreError> {
+        self.commit_source(
+            deployment,
+            SourceCommit::AtRevision(expected_revision),
+            prepared,
+        )
+        .await
+    }
+
+    pub(crate) async fn commit_source(
+        &self,
+        deployment: Uuid,
+        commit: SourceCommit,
+        prepared: PreparedApplication,
+    ) -> Result<LoadedDeployment, StoreError> {
         let domain = self.application_domain()?;
+        let (expected_revision, configuration) = match commit {
+            SourceCommit::InitializeLaunch(value) => (0, Some(serde_json::to_string(&value)?)),
+            SourceCommit::AtRevision(revision) => (revision, None),
+        };
         if deployment.is_nil() || expected_revision >= 9_007_199_254_740_991 {
             return Err(invalid("invalid deployment or exhausted revision"));
         }
@@ -272,6 +296,9 @@ impl EventLog {
                     }
                 }
                 tx.execute("INSERT INTO application_source_packages VALUES (?, ?, ?, ?)", params![&id, revision as i64, &reference.id, &reference.revision])?;
+            }
+            if let Some(configuration) = configuration {
+                tx.execute("INSERT INTO application_launch (singleton,deployment,configuration,pending) VALUES (1,?,?,NULL)", params![&id, configuration])?;
             }
             tx.commit().map_err(StoreError::CommitUnknown)?;
             commits.topic(crate::CommitTopic::Deployments);
