@@ -97,7 +97,7 @@ impl Recall {
         .resolve()
         .map_err(|error| preparation(error.to_string()))?;
         if matches!(
-            expected.artifact.effective_kind(),
+            expected.artifact.kind,
             ArtifactKind::Audio | ArtifactKind::Video
         ) && page.has_explicit_line_range()
         {
@@ -172,14 +172,13 @@ impl Recall {
             let output = artifacts.with_content(source_scope, input.artifact_id,
                 move |record, source| -> Result<ToolSuccess, ToolError> {
                     if record != &expected.artifact { return Err(failed("Original attachment changed")); }
-                    let effective_kind = record.effective_kind();
-                    if matches!(effective_kind, ArtifactKind::Audio | ArtifactKind::Video) {
+                    if matches!(record.kind, ArtifactKind::Audio | ArtifactKind::Video) {
                         let mime = record
                             .mime_type
                             .as_deref()
                             .ok_or_else(|| failed("Attachment media type unavailable"))?;
                         let normalized = maka_agent_facts::attachment::normalize_media_mime(mime);
-                        return Ok(ToolSuccess::from(if effective_kind == ArtifactKind::Audio {
+                        return Ok(ToolSuccess::from(if record.kind == ArtifactKind::Audio {
                             ToolOutput::Audio(maka_agent_facts::tool_output::AudioOutput {
                                 mime_type: normalized,
                                 reference: copied_ref,
@@ -202,7 +201,7 @@ impl Recall {
                     if u64::try_from(bytes.len()).map_err(failed)? != record.size_bytes {
                         return Err(failed("Attachment content length changed"));
                     }
-                    if effective_kind == ArtifactKind::Image {
+                    if record.kind == ArtifactKind::Image {
                         let mime = record.mime_type.as_ref().ok_or_else(|| failed("Attachment media type unavailable"))?;
                         if !matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp") {
                             return Err(failed("Read supports PNG, JPEG, GIF and WebP images"));

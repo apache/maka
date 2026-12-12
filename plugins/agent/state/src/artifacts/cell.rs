@@ -411,7 +411,7 @@ fn verify_image(
         ArtifactKind::Video => is_native_media_mime(&normalized_requested),
         ArtifactKind::File | ArtifactKind::Diff | ArtifactKind::Html | ArtifactKind::Pdf => false,
     };
-    if material.record.artifact.effective_kind() != expected_kind || !supported {
+    if material.record.artifact.kind != expected_kind || !supported {
         let msg = match expected_kind {
             ArtifactKind::Image => "Cell image requires a supported image artifact",
             ArtifactKind::Audio => "Cell audio requires a supported audio artifact",

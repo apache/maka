@@ -40,7 +40,7 @@ pub async fn read(
             .map_err(failed)?
     {
         let record = &chunk.record.artifact;
-        let kind = record.effective_kind();
+        let kind = record.kind;
         if kind == ArtifactKind::Pdf {
             return Err(failed("PDF attachments cannot be decoded by Read"));
         }
@@ -113,10 +113,7 @@ pub async fn read(
                     bytes,
                     mime_type: mime_type.to_owned(),
                 })
-            } else if matches!(
-                record.effective_kind(),
-                ArtifactKind::Audio | ArtifactKind::Video
-            ) {
+            } else if matches!(record.kind, ArtifactKind::Audio | ArtifactKind::Video) {
                 Err(failed(
                     "Cross-session audio/video attachment read requires same-session reference",
                 ))

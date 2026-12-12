@@ -38,7 +38,7 @@ enum Origin {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Registration {
+pub(crate) struct Registration {
     schema_version: u32,
     owner: RunOwner,
     operation: String,

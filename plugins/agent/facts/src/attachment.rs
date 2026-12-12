@@ -944,7 +944,7 @@ mod tests {
         let video_trak = box_atom(b"trak", &box_atom(b"mdia", &box_atom(b"hdlr", &hdlr_vide)));
         let mut moov_body = audio_trak;
         moov_body.extend(video_trak);
-        let mut file = box_atom(b"ftyp", b"mp42    ");
+        let mut file = box_atom(b"ftyp", b"mp42\x00\x00\x00\x00");
         file.extend(box_atom(b"moov", &moov_body));
         let probed = probe_media_mime(file.len() as u64, |off, len| {
             let start = off as usize;
@@ -956,21 +956,21 @@ mod tests {
     }
 
     #[test]
-    fn artifact_effective_kind_and_legacy_immutable_pair_validation() {
+    fn migrated_video_artifact_accepts_legacy_immutable_attachment_ref_and_rejects_unmigrated_file()
+    {
         use crate::artifact::{Artifact, ArtifactKind, ArtifactSource};
-        let legacy_audio_art = Artifact {
+        let mut video_art = Artifact {
             id: "a1".into(),
             session_id: "s1".into(),
             turn_id: "t1".into(),
             created_at: 1,
             name: "clip.ts".into(),
-            kind: ArtifactKind::File,
+            kind: ArtifactKind::Video,
             size_bytes: 128,
             mime_type: Some("video/mp2t".into()),
             source: ArtifactSource::UserUpload,
             summary: None,
         };
-        assert_eq!(legacy_audio_art.effective_kind(), ArtifactKind::Video);
         let legacy_code_ref = AttachmentRef {
             kind: AttachmentKind::Code,
             name: "clip.ts".into(),
@@ -981,21 +981,16 @@ mod tests {
                 relative_path: "a1".into(),
             },
         };
-        assert!(
-            legacy_audio_art
-                .validate_attachment(&legacy_code_ref)
-                .is_ok()
-        );
+        assert!(video_art.validate_attachment(&legacy_code_ref).is_ok());
+
+        video_art.kind = ArtifactKind::File;
+        assert!(video_art.validate_attachment(&legacy_code_ref).is_err());
         // Mismatched new Audio/Video ref against legacy File artifact must still fail.
         let forged_video_ref = AttachmentRef {
             kind: AttachmentKind::Video,
             ..legacy_code_ref.clone()
         };
-        assert!(
-            legacy_audio_art
-                .validate_attachment(&forged_video_ref)
-                .is_err()
-        );
+        assert!(video_art.validate_attachment(&forged_video_ref).is_err());
     }
 
     #[test]
