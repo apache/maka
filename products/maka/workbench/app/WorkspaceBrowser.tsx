@@ -3070,6 +3070,405 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       ? 'time'
                       : null;
               const nestedOffset = () => (inProject() ? projectIndent : 0);
+              const row = (
+                <View
+                  ref={
+                    isRemote()
+                      ? undefined
+                      : sessionDrop.registerTarget(
+                          `drop:row:${key()}`,
+                          { kind: 'row', sessionId: key() },
+                          { priority: 15, clip: 'list' },
+                        )
+                  }
+                  style={{
+                    flexDirection: 'row',
+                    height: itemHeight(),
+                    paddingVertical: compact() ? 0 : 2,
+                    // Under the conversation that created it.
+                    paddingLeft: nested() ? nestInset + nestedOffset() : 0,
+                  }}
+                >
+                  <If when={nested()}>
+                    <GuideLine
+                      last={() => lastNestedRows().has(key())}
+                      height={itemHeight}
+                      offset={nestedOffset}
+                    />
+                  </If>
+                  <View
+                    onMouseEnter={() => hovered.set(true)}
+                    onMouseLeave={() => hovered.set(false)}
+                    onFocusIn={() => focusedWithin.set(true)}
+                    onFocusOut={() => focusedWithin.set(false)}
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      flexDirection: 'row',
+                      borderRadius: radius(8),
+                      ...(platform.idiom === 'terminal'
+                        ? {}
+                        : current()
+                          ? selectedRowStyle()
+                          : {
+                              backgroundColor: props.beside?.().includes(key())
+                                ? stateLayer('selected')
+                                : hovered()
+                                  ? stateLayer('quiet')
+                                  : 'transparent',
+                            }),
+                    }}
+                  >
+                    <View
+                      {...sessionDrop.draggableProps(
+                        () => localSession()!,
+                        () => ({
+                          label: session()?.title || tr('Untitled conversation'),
+                          icon: 'conversation',
+                          disabled:
+                            isRemote() ||
+                            !localSession() ||
+                            localSession()!.archived ||
+                            isBubble() ||
+                            browser.filter() !== 'all' ||
+                            props.connectionLost() ||
+                            groupBusy(),
+                        }),
+                      )}
+                      style={{ flex: 1, minWidth: 0, flexDirection: 'row' }}
+                    >
+                      <Button
+                        accessibilityLabel={
+                          isRemote() && entry()?.root
+                            ? tr('{title} on {computer}', {
+                                title: session()?.title || tr('Untitled conversation'),
+                                computer: entry()!.root!.name,
+                              })
+                            : tr('Open conversation {title}', {
+                                title: session()?.title || tr('Untitled conversation'),
+                              })
+                        }
+                        disabled={!session()}
+                        selected={highlightedId() === key()}
+                        tooltip={
+                          platform.idiom === 'terminal'
+                            ? undefined
+                            : textTooltip(() => {
+                                if (isMirrored()) return tr('Offline mirror · Read only');
+                                const parentLabel = creatorTitle();
+                                return parentLabel
+                                  ? tr('From {title}', { title: parentLabel })
+                                  : botWorker()
+                                    ? tr('From {title}', { title: tr('Maka Bot') })
+                                    : undefined;
+                              })
+                        }
+                        onPress={() => {
+                          if (isRemote()) {
+                            selectSequence += 1;
+                            invalidateRemoteActionIntent();
+                            props.fleet?.openSession(entry()!.ref);
+                            return;
+                          }
+                          inputAction(select, { id: key(), origin: props.selected() })();
+                        }}
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          paddingLeft: inProject() && !nested() ? 8 + projectIndent : 8,
+                          paddingRight:
+                            platform.idiom === 'terminal' || isBubble()
+                              ? 8
+                              : Math.max(48, Math.ceil(40 * fontScale()) + 8),
+                          paddingVertical: isTwoLine() ? 4 : 0,
+                          justifyContent: 'center',
+                          gap: isTwoLine() ? 2 : 0,
+                          borderRadius: radius(8),
+                          opacity: sessionDrop.state()?.item.id === key() ? 0.35 : 1,
+                          backgroundColor:
+                            platform.idiom === 'terminal'
+                              ? highlightedId() === key()
+                                ? C.line
+                                : C.surface
+                              : 'transparent',
+                        }}
+                        hoverStyle={
+                          platform.idiom === 'terminal' ? { backgroundColor: C.line } : undefined
+                        }
+                        activeStyle={{ backgroundColor: stateLayer('press') }}
+                        focusStyle={quietFocusStyle()}
+                      >
+                        <View
+                          style={[
+                            { flexDirection: 'row', alignItems: 'center', gap: 6 },
+                            { pointerEvents: 'none' },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              platform.idiom === 'terminal'
+                                ? {
+                                    color:
+                                      current() || session()?.hasUnread ? C.accentText : C.text,
+                                    flex: 1,
+                                  }
+                                : {
+                                    color: C.text,
+                                    fontWeight: current() ? fontWeights.medium : undefined,
+                                    flex: 1,
+                                    minWidth: 0,
+                                  },
+                              { numberOfLines: 1 },
+                            ]}
+                          >
+                            {session()?.title || tr('Untitled conversation')}
+                          </Text>
+                          <If when={bubbleWaiting()}>
+                            <Text
+                              style={[
+                                {
+                                  ...captionTextStyle,
+                                  color: C.accentText,
+                                  fontWeight: fontWeights.medium,
+                                  flexShrink: 0,
+                                },
+                                { numberOfLines: 1 },
+                              ]}
+                            >
+                              {sessionStatusCaption.waiting}
+                            </Text>
+                          </If>
+                          <If when={platform.idiom !== 'terminal' && botWorker()}>
+                            <Icon name="bot" color={C.muted} />
+                          </If>
+                          <If when={platform.idiom === 'terminal' && session()?.hasUnread}>
+                            <Icon name="unread" color={C.accentText} />
+                          </If>
+                        </View>
+                        <If when={isTwoLine()}>
+                          <View
+                            style={[
+                              {
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 4,
+                                minWidth: 0,
+                              },
+                              { pointerEvents: 'none' },
+                            ]}
+                          >
+                            <Each
+                              of={subtitleTokens().map((token, idx) => ({ token, idx }))}
+                              key={(item) => `${item.idx}:${item.token.kind}`}
+                            >
+                              {(item) => {
+                                const tok = () => item().token;
+                                const computerTok = () => {
+                                  const t = tok();
+                                  return t.kind === 'computer' ? t : null;
+                                };
+                                const labelText = () => {
+                                  const t = tok();
+                                  return t.kind === 'computer' ? t.name : t.text;
+                                };
+                                return (
+                                  <View
+                                    style={{
+                                      flexDirection: 'row',
+                                      alignItems: 'center',
+                                      gap: 4,
+                                      flexShrink: tok().kind === 'text' ? 1 : 0,
+                                      minWidth: 0,
+                                    }}
+                                  >
+                                    <If when={item().idx > 0}>
+                                      <Text
+                                        style={{
+                                          ...menuDetailTextStyle,
+                                          color: C.muted,
+                                          flexShrink: 0,
+                                        }}
+                                      >
+                                        ·
+                                      </Text>
+                                    </If>
+                                    <If when={computerTok() !== null}>
+                                      <Icon
+                                        name={
+                                          computerTok()!.rootKind === 'wsl' ? 'terminal' : 'globe'
+                                        }
+                                        size={11}
+                                        color={computerTok()!.offline ? C.warning : C.muted}
+                                      />
+                                    </If>
+                                    <Text
+                                      style={[
+                                        {
+                                          ...menuDetailTextStyle,
+                                          color:
+                                            tok().kind === 'waiting'
+                                              ? C.accentText
+                                              : computerTok()?.offline
+                                                ? C.warning
+                                                : C.muted,
+                                          fontWeight:
+                                            tok().kind === 'waiting'
+                                              ? fontWeights.medium
+                                              : undefined,
+                                          flexShrink: tok().kind === 'text' ? 1 : 0,
+                                          minWidth: 0,
+                                        },
+                                        { numberOfLines: 1 },
+                                      ]}
+                                    >
+                                      {labelText()}
+                                    </Text>
+                                  </View>
+                                );
+                              }}
+                            </Each>
+                          </View>
+                        </If>
+                        <If when={platform.idiom === 'terminal'}>
+                          <Text
+                            style={[
+                              { color: C.muted, ...menuDetailTextStyle },
+                              { numberOfLines: 1 },
+                            ]}
+                          >
+                            {props.connectionLost() || browser.error()
+                              ? ''
+                              : session()?.activity === 'waiting'
+                                ? `${sessionStatusCaption.waiting} · `
+                                : session()?.activity === 'working' || session()?.hasActiveChildren
+                                  ? `${sessionStatusCaption.working} · `
+                                  : ''}
+                            {session() && branchCaption(session()!)
+                              ? `${branchCaption(session()!)} · `
+                              : ''}
+                            {session()?.workspace.path.split('/').filter(Boolean).at(-1) ||
+                              session()?.workspace.path}
+                          </Text>
+                        </If>
+                      </Button>
+                    </View>
+                    <If when={platform.idiom !== 'terminal' && lane() !== null && !actionsShown()}>
+                      <If
+                        when={lane() === 'time'}
+                        else={
+                          <View
+                            style={[
+                              {
+                                position: 'absolute',
+                                right: 8,
+                                top: 0,
+                                ...(isTwoLine() ? { height: 28 } : { bottom: 0 }),
+                                width: 16,
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                              },
+                              { pointerEvents: 'none' },
+                            ]}
+                          >
+                            <If
+                              when={lane() === 'working'}
+                              else={
+                                <View
+                                  style={{
+                                    width: 6,
+                                    height: 6,
+                                    borderRadius: 3,
+                                    backgroundColor: C.accent,
+                                  }}
+                                />
+                              }
+                            >
+                              <LoadingIndicator size={12} label={sessionStatusCaption.working} />
+                            </If>
+                          </View>
+                        }
+                      >
+                        <View
+                          accessibilityElementsHidden
+                          style={[
+                            {
+                              position: 'absolute',
+                              right: 8,
+                              top: 0,
+                              ...(isTwoLine() ? { height: 28 } : { bottom: 0 }),
+                              justifyContent: 'center',
+                            },
+                            { pointerEvents: 'none' },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              {
+                                ...menuDetailTextStyle,
+                                color: C.muted,
+                                textAlign: 'right',
+                                fontVariant: ['tabular-nums'],
+                              },
+                              { numberOfLines: 1 },
+                            ]}
+                          >
+                            {formatSidebarRelativeTime(updatedAt(), relativeTimeNow(), tr('now'))}
+                          </Text>
+                        </View>
+                      </If>
+                    </If>
+                    <If when={canOpenMenu()}>
+                      <Menu
+                        offset={4}
+                        margin={8}
+                        align="end"
+                        popupStyle={floatingStyle()}
+                        onOpenChange={({ open }) => menuOpen.set(open)}
+                        trigger={
+                          <Button
+                            accessibilityLabel={tr('Actions for {title}', {
+                              title: session()?.title || tr('Untitled conversation'),
+                            })}
+                            disabled={!session()}
+                            style={[
+                              {
+                                ...(platform.idiom === 'terminal'
+                                  ? {
+                                      width: 32,
+                                      alignSelf: isTwoLine() ? 'flex-start' : 'stretch',
+                                      height: isTwoLine() ? 28 : undefined,
+                                    }
+                                  : {
+                                      position: 'absolute',
+                                      right: 0,
+                                      top: 0,
+                                      width: 32,
+                                      ...(isTwoLine() ? { height: 28 } : { bottom: 0 }),
+                                    }),
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                borderRadius: radius(8),
+                                opacity: actionsShown() ? 1 : 0,
+                              },
+                              { pointerEvents: actionsShown() ? 'auto' : 'none' },
+                            ]}
+                            surface="subtle"
+                            // Closing the menu returns focus here, and a click elsewhere
+                            // keeps it, so the desktop shows focus as the icon alone.
+                            focusStyle={
+                              platform.idiom === 'terminal' ? controlFocusStyle() : { opacity: 1 }
+                            }
+                          >
+                            <Icon name="more" color={C.muted} />
+                          </Button>
+                        }
+                      >
+                        {menuItems()}
+                      </Menu>
+                    </If>
+                  </View>
+                </View>
+              );
               return (
                 <View>
                   <If
@@ -3096,425 +3495,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     margin={8}
                     popupStyle={floatingStyle()}
                     onOpenChange={({ open }) => menuOpen.set(open)}
-                    trigger={
-                      <View
-                        ref={
-                          isRemote()
-                            ? undefined
-                            : sessionDrop.registerTarget(
-                                `drop:row:${key()}`,
-                                { kind: 'row', sessionId: key() },
-                                { priority: 15, clip: 'list' },
-                              )
-                        }
-                        style={{
-                          flexDirection: 'row',
-                          height: itemHeight(),
-                          paddingVertical: compact() ? 0 : 2,
-                          // Under the conversation that created it.
-                          paddingLeft: nested() ? nestInset + nestedOffset() : 0,
-                        }}
-                      >
-                        <If when={nested()}>
-                          <GuideLine
-                            last={() => lastNestedRows().has(key())}
-                            height={itemHeight}
-                            offset={nestedOffset}
-                          />
-                        </If>
-                        <View
-                          onMouseEnter={() => hovered.set(true)}
-                          onMouseLeave={() => hovered.set(false)}
-                          onFocusIn={() => focusedWithin.set(true)}
-                          onFocusOut={() => focusedWithin.set(false)}
-                          style={{
-                            flex: 1,
-                            minWidth: 0,
-                            flexDirection: 'row',
-                            borderRadius: radius(8),
-                            ...(platform.idiom === 'terminal'
-                              ? {}
-                              : current()
-                                ? selectedRowStyle()
-                                : {
-                                    backgroundColor: props.beside?.().includes(key())
-                                      ? stateLayer('selected')
-                                      : hovered()
-                                        ? stateLayer('quiet')
-                                        : 'transparent',
-                                  }),
-                          }}
-                        >
-                          <View
-                            {...sessionDrop.draggableProps(
-                              () => localSession()!,
-                              () => ({
-                                label: session()?.title || tr('Untitled conversation'),
-                                icon: 'conversation',
-                                disabled:
-                                  isRemote() ||
-                                  !localSession() ||
-                                  localSession()!.archived ||
-                                  isBubble() ||
-                                  browser.filter() !== 'all' ||
-                                  props.connectionLost() ||
-                                  groupBusy(),
-                              }),
-                            )}
-                            style={{ flex: 1, minWidth: 0, flexDirection: 'row' }}
-                          >
-                            <Button
-                              accessibilityLabel={
-                                isRemote() && entry()?.root
-                                  ? tr('{title} on {computer}', {
-                                      title: session()?.title || tr('Untitled conversation'),
-                                      computer: entry()!.root!.name,
-                                    })
-                                  : tr('Open conversation {title}', {
-                                      title: session()?.title || tr('Untitled conversation'),
-                                    })
-                              }
-                              disabled={!session()}
-                              selected={highlightedId() === key()}
-                              tooltip={
-                                platform.idiom === 'terminal'
-                                  ? undefined
-                                  : textTooltip(() => {
-                                      if (isMirrored()) return tr('Offline mirror · Read only');
-                                      const parentLabel = creatorTitle();
-                                      return parentLabel
-                                        ? tr('From {title}', { title: parentLabel })
-                                        : botWorker()
-                                          ? tr('From {title}', { title: tr('Maka Bot') })
-                                          : undefined;
-                                    })
-                              }
-                              onPress={() => {
-                                if (isRemote()) {
-                                  selectSequence += 1;
-                                  invalidateRemoteActionIntent();
-                                  props.fleet?.openSession(entry()!.ref);
-                                  return;
-                                }
-                                inputAction(select, { id: key(), origin: props.selected() })();
-                              }}
-                              style={{
-                                flex: 1,
-                                minWidth: 0,
-                                paddingLeft: inProject() && !nested() ? 8 + projectIndent : 8,
-                                paddingRight:
-                                  platform.idiom === 'terminal' || isBubble()
-                                    ? 8
-                                    : Math.max(48, Math.ceil(40 * fontScale()) + 8),
-                                paddingVertical: isTwoLine() ? 4 : 0,
-                                justifyContent: 'center',
-                                gap: isTwoLine() ? 2 : 0,
-                                borderRadius: radius(8),
-                                opacity: sessionDrop.state()?.item.id === key() ? 0.35 : 1,
-                                backgroundColor:
-                                  platform.idiom === 'terminal'
-                                    ? highlightedId() === key()
-                                      ? C.line
-                                      : C.surface
-                                    : 'transparent',
-                              }}
-                              hoverStyle={
-                                platform.idiom === 'terminal'
-                                  ? { backgroundColor: C.line }
-                                  : undefined
-                              }
-                              activeStyle={{ backgroundColor: stateLayer('press') }}
-                              focusStyle={quietFocusStyle()}
-                            >
-                              <View
-                                style={[
-                                  { flexDirection: 'row', alignItems: 'center', gap: 6 },
-                                  { pointerEvents: 'none' },
-                                ]}
-                              >
-                                <Text
-                                  style={[
-                                    platform.idiom === 'terminal'
-                                      ? {
-                                          color:
-                                            current() || session()?.hasUnread
-                                              ? C.accentText
-                                              : C.text,
-                                          flex: 1,
-                                        }
-                                      : {
-                                          color: C.text,
-                                          fontWeight: current() ? fontWeights.medium : undefined,
-                                          flex: 1,
-                                          minWidth: 0,
-                                        },
-                                    { numberOfLines: 1 },
-                                  ]}
-                                >
-                                  {session()?.title || tr('Untitled conversation')}
-                                </Text>
-                                <If when={bubbleWaiting()}>
-                                  <Text
-                                    style={[
-                                      {
-                                        ...captionTextStyle,
-                                        color: C.accentText,
-                                        fontWeight: fontWeights.medium,
-                                        flexShrink: 0,
-                                      },
-                                      { numberOfLines: 1 },
-                                    ]}
-                                  >
-                                    {sessionStatusCaption.waiting}
-                                  </Text>
-                                </If>
-                                <If when={platform.idiom !== 'terminal' && botWorker()}>
-                                  <Icon name="bot" color={C.muted} />
-                                </If>
-                                <If when={platform.idiom === 'terminal' && session()?.hasUnread}>
-                                  <Icon name="unread" color={C.accentText} />
-                                </If>
-                              </View>
-                              <If when={isTwoLine()}>
-                                <View
-                                  style={[
-                                    {
-                                      flexDirection: 'row',
-                                      alignItems: 'center',
-                                      gap: 4,
-                                      minWidth: 0,
-                                    },
-                                    { pointerEvents: 'none' },
-                                  ]}
-                                >
-                                  <Each
-                                    of={subtitleTokens().map((token, idx) => ({ token, idx }))}
-                                    key={(item) => `${item.idx}:${item.token.kind}`}
-                                  >
-                                    {(item) => {
-                                      const tok = () => item().token;
-                                      const computerTok = () => {
-                                        const t = tok();
-                                        return t.kind === 'computer' ? t : null;
-                                      };
-                                      const labelText = () => {
-                                        const t = tok();
-                                        return t.kind === 'computer' ? t.name : t.text;
-                                      };
-                                      return (
-                                        <View
-                                          style={{
-                                            flexDirection: 'row',
-                                            alignItems: 'center',
-                                            gap: 4,
-                                            flexShrink: tok().kind === 'text' ? 1 : 0,
-                                            minWidth: 0,
-                                          }}
-                                        >
-                                          <If when={item().idx > 0}>
-                                            <Text
-                                              style={{
-                                                ...menuDetailTextStyle,
-                                                color: C.muted,
-                                                flexShrink: 0,
-                                              }}
-                                            >
-                                              ·
-                                            </Text>
-                                          </If>
-                                          <If when={computerTok() !== null}>
-                                            <Icon
-                                              name={
-                                                computerTok()!.rootKind === 'wsl'
-                                                  ? 'terminal'
-                                                  : 'globe'
-                                              }
-                                              size={11}
-                                              color={computerTok()!.offline ? C.warning : C.muted}
-                                            />
-                                          </If>
-                                          <Text
-                                            style={[
-                                              {
-                                                ...menuDetailTextStyle,
-                                                color:
-                                                  tok().kind === 'waiting'
-                                                    ? C.accentText
-                                                    : computerTok()?.offline
-                                                      ? C.warning
-                                                      : C.muted,
-                                                fontWeight:
-                                                  tok().kind === 'waiting'
-                                                    ? fontWeights.medium
-                                                    : undefined,
-                                                flexShrink: tok().kind === 'text' ? 1 : 0,
-                                                minWidth: 0,
-                                              },
-                                              { numberOfLines: 1 },
-                                            ]}
-                                          >
-                                            {labelText()}
-                                          </Text>
-                                        </View>
-                                      );
-                                    }}
-                                  </Each>
-                                </View>
-                              </If>
-                              <If when={platform.idiom === 'terminal'}>
-                                <Text
-                                  style={[
-                                    { color: C.muted, ...menuDetailTextStyle },
-                                    { numberOfLines: 1 },
-                                  ]}
-                                >
-                                  {props.connectionLost() || browser.error()
-                                    ? ''
-                                    : session()?.activity === 'waiting'
-                                      ? `${sessionStatusCaption.waiting} · `
-                                      : session()?.activity === 'working' ||
-                                          session()?.hasActiveChildren
-                                        ? `${sessionStatusCaption.working} · `
-                                        : ''}
-                                  {session() && branchCaption(session()!)
-                                    ? `${branchCaption(session()!)} · `
-                                    : ''}
-                                  {session()?.workspace.path.split('/').filter(Boolean).at(-1) ||
-                                    session()?.workspace.path}
-                                </Text>
-                              </If>
-                            </Button>
-                          </View>
-                          <If
-                            when={
-                              platform.idiom !== 'terminal' && lane() !== null && !actionsShown()
-                            }
-                          >
-                            <If
-                              when={lane() === 'time'}
-                              else={
-                                <View
-                                  style={[
-                                    {
-                                      position: 'absolute',
-                                      right: 8,
-                                      top: 0,
-                                      ...(isTwoLine() ? { height: 28 } : { bottom: 0 }),
-                                      width: 16,
-                                      alignItems: 'center',
-                                      justifyContent: 'center',
-                                    },
-                                    { pointerEvents: 'none' },
-                                  ]}
-                                >
-                                  <If
-                                    when={lane() === 'working'}
-                                    else={
-                                      <View
-                                        style={{
-                                          width: 6,
-                                          height: 6,
-                                          borderRadius: 3,
-                                          backgroundColor: C.accent,
-                                        }}
-                                      />
-                                    }
-                                  >
-                                    <LoadingIndicator
-                                      size={12}
-                                      label={sessionStatusCaption.working}
-                                    />
-                                  </If>
-                                </View>
-                              }
-                            >
-                              <View
-                                accessibilityElementsHidden
-                                style={[
-                                  {
-                                    position: 'absolute',
-                                    right: 8,
-                                    top: 0,
-                                    ...(isTwoLine() ? { height: 28 } : { bottom: 0 }),
-                                    justifyContent: 'center',
-                                  },
-                                  { pointerEvents: 'none' },
-                                ]}
-                              >
-                                <Text
-                                  style={[
-                                    {
-                                      ...menuDetailTextStyle,
-                                      color: C.muted,
-                                      textAlign: 'right',
-                                      fontVariant: ['tabular-nums'],
-                                    },
-                                    { numberOfLines: 1 },
-                                  ]}
-                                >
-                                  {formatSidebarRelativeTime(
-                                    updatedAt(),
-                                    relativeTimeNow(),
-                                    tr('now'),
-                                  )}
-                                </Text>
-                              </View>
-                            </If>
-                          </If>
-                          <If when={canOpenMenu()}>
-                            <Menu
-                              offset={4}
-                              margin={8}
-                              align="end"
-                              popupStyle={floatingStyle()}
-                              onOpenChange={({ open }) => menuOpen.set(open)}
-                              trigger={
-                                <Button
-                                  accessibilityLabel={tr('Actions for {title}', {
-                                    title: session()?.title || tr('Untitled conversation'),
-                                  })}
-                                  disabled={!session()}
-                                  style={[
-                                    {
-                                      ...(platform.idiom === 'terminal'
-                                        ? {
-                                            width: 32,
-                                            alignSelf: isTwoLine() ? 'flex-start' : 'stretch',
-                                            height: isTwoLine() ? 28 : undefined,
-                                          }
-                                        : {
-                                            position: 'absolute',
-                                            right: 0,
-                                            top: 0,
-                                            width: 32,
-                                            ...(isTwoLine() ? { height: 28 } : { bottom: 0 }),
-                                          }),
-                                      alignItems: 'center',
-                                      justifyContent: 'center',
-                                      borderRadius: radius(8),
-                                      opacity: actionsShown() ? 1 : 0,
-                                    },
-                                    { pointerEvents: actionsShown() ? 'auto' : 'none' },
-                                  ]}
-                                  surface="subtle"
-                                  // Closing the menu returns focus here, and a click elsewhere
-                                  // keeps it, so the desktop shows focus as the icon alone.
-                                  focusStyle={
-                                    platform.idiom === 'terminal'
-                                      ? controlFocusStyle()
-                                      : { opacity: 1 }
-                                  }
-                                >
-                                  <Icon name="more" color={C.muted} />
-                                </Button>
-                              }
-                            >
-                              {menuItems()}
-                            </Menu>
-                          </If>
-                        </View>
-                      </View>
-                    }
+                    trigger={row}
                   >
                     {menuItems()}
                   </ContextMenu>

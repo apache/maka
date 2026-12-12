@@ -596,65 +596,62 @@ export function NotesDocList(props: NotesDocListProps) {
                 );
                 const nestedFolder = currentDir();
                 const nestedFolderName = nestedFolder.split('/').at(-1) ?? nestedFolder;
+                const rowView = (
+                  <View
+                    ref={
+                      nestedFolder
+                        ? dropSession.registerTarget(
+                            `note-folder:${noteRow().note.id}`,
+                            { kind: 'folder', path: nestedFolder, name: nestedFolderName },
+                            { label: nestedFolderName, priority: 8, clip: 'scroll' },
+                          )
+                        : undefined
+                    }
+                    {...dragHandlers}
+                    style={{
+                      borderRadius: radius(8),
+                      opacity: dragged() ? 0.35 : 1,
+                    }}
+                  >
+                    <Button
+                      accessibilityLabel={noteRow().note.title}
+                      onPress={() => props.onOpenPersonal(noteRow().note.id)}
+                      style={{
+                        minHeight: 28,
+                        paddingLeft: 8 + noteRow().depth * 14,
+                        paddingRight: 8,
+                        borderRadius: radius(8),
+                        backgroundColor: selected() ? stateLayer('selected') : 'transparent',
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 6,
+                        cursor: props.onMoveNote ? (dragged() ? 'grabbing' : 'grab') : 'pointer',
+                      }}
+                    >
+                      <Icon name="note" size={13} color={selected() ? C.accentText : C.muted} />
+                      <Text
+                        style={[
+                          {
+                            ...captionTextStyle,
+                            color: selected() ? C.text : C.secondary,
+                            flex: 1,
+                            minWidth: 0,
+                          },
+                          { numberOfLines: 1 },
+                        ]}
+                      >
+                        {noteRow().note.title}
+                      </Text>
+                    </Button>
+                  </View>
+                );
                 return (
                   <ContextMenu
                     disabled={moveDestinations().length === 0}
                     offset={4}
                     margin={8}
                     popupStyle={{ ...floatingStyle(), minWidth: 180 }}
-                    trigger={
-                      <View
-                        ref={
-                          nestedFolder
-                            ? dropSession.registerTarget(
-                                `note-folder:${noteRow().note.id}`,
-                                { kind: 'folder', path: nestedFolder, name: nestedFolderName },
-                                { label: nestedFolderName, priority: 8, clip: 'scroll' },
-                              )
-                            : undefined
-                        }
-                        {...dragHandlers}
-                        style={{
-                          borderRadius: radius(8),
-                          opacity: dragged() ? 0.35 : 1,
-                        }}
-                      >
-                        <Button
-                          accessibilityLabel={noteRow().note.title}
-                          onPress={() => props.onOpenPersonal(noteRow().note.id)}
-                          style={{
-                            minHeight: 28,
-                            paddingLeft: 8 + noteRow().depth * 14,
-                            paddingRight: 8,
-                            borderRadius: radius(8),
-                            backgroundColor: selected() ? stateLayer('selected') : 'transparent',
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            gap: 6,
-                            cursor: props.onMoveNote
-                              ? dragged()
-                                ? 'grabbing'
-                                : 'grab'
-                              : 'pointer',
-                          }}
-                        >
-                          <Icon name="note" size={13} color={selected() ? C.accentText : C.muted} />
-                          <Text
-                            style={[
-                              {
-                                ...captionTextStyle,
-                                color: selected() ? C.text : C.secondary,
-                                flex: 1,
-                                minWidth: 0,
-                              },
-                              { numberOfLines: 1 },
-                            ]}
-                          >
-                            {noteRow().note.title}
-                          </Text>
-                        </Button>
-                      </View>
-                    }
+                    trigger={rowView}
                   >
                     <Each of={moveDestinations()} key={(d) => d.folder || '__root__'}>
                       {(dest) => (
