@@ -457,6 +457,10 @@
       "plugins/settings/store/migrations/0012_global_memory_extraction.sql": {
         "version": 12,
         "sha384": "d073cd7ee673836b9148d8f073fc4e2808b1d60591c57536f7c56dbf698c5a4b318cdb856c789dd91390f2b3f77329ea"
+      },
+      "plugins/settings/store/migrations/0013_channel_attachments.sql": {
+        "version": 13,
+        "sha384": "248debbde69ae6e54e29644368e3ea5629c6a487dabcfa96273c7c5e17eaebeb0e48dae2c57931271b323b8485685964"
       }
     },
     "deployment": {

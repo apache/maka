@@ -4563,15 +4563,35 @@ export type SettingsWatchAssistantPreferencesOutput_ImageGenerationPolicy =
       connectionId: string;
       modelId: string;
     };
+export type ChannelRuntimeChannelInboundSubmitInput_ChannelAttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'file';
 export type ChannelRuntimeChannelInboundSubmitOutput_ChannelFeedbackStage =
   | 'accepted'
   | 'typing'
   | 'completed'
   | 'failed';
+export type ChannelRuntimeChannelMediaGetOutput_ChannelAttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'file';
+export type ChannelRuntimeChannelMediaPutOutput_ChannelAttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'file';
 export type ChannelRuntimeChannelOutboxAckInput_ChannelOutboxAckOutcome =
   | 'delivered'
   | 'retryable_failure'
   | 'terminal_failure';
+export type ChannelRuntimeChannelOutboxPullOutput_ChannelAttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'file';
 export type ChannelRuntimeChannelOutboxPullOutput_ChannelFeedbackStage =
   | 'accepted'
   | 'typing'
@@ -7931,7 +7951,8 @@ export interface ServiceMethods {
         conversationId: string;
         senderId: string;
         externalMessageId: string;
-        text: string;
+        text?: string;
+        attachments?: ChannelRuntimeChannelInboundSubmitInput_ChannelAttachmentRef[];
         replyTarget: unknown;
       };
       output:
@@ -7963,6 +7984,57 @@ export interface ServiceMethods {
           }
         | {
             outcome: 'stale_generation';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelMediaGet: {
+      mode: 'query';
+      input: {
+        id: string;
+        generation: number;
+        mediaId: string;
+      };
+      output:
+        | {
+            kind: 'ready';
+            attachment: ChannelRuntimeChannelMediaGetOutput_ChannelAttachmentRef;
+            dataBase64: string;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'not_found';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'stale_generation';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'revoked';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelMediaPut: {
+      mode: 'query';
+      input: {
+        id: string;
+        generation: number;
+        name: string;
+        mimeType: string;
+        dataBase64: string;
+      };
+      output:
+        | {
+            kind: 'stored';
+            attachment: ChannelRuntimeChannelMediaPutOutput_ChannelAttachmentRef;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'stale_generation';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'revoked';
             [k: string]: unknown | undefined;
           };
     };
@@ -11827,6 +11899,27 @@ export interface SettingsWatchAssistantPreferencesOutput_StorageLifecyclePolicy 
   archiveExplicitlyArchived: boolean;
   pruneStaleTracesAfterDays: number | null;
 }
+export interface ChannelRuntimeChannelInboundSubmitInput_ChannelAttachmentRef {
+  mediaId: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: ChannelRuntimeChannelInboundSubmitInput_ChannelAttachmentKind;
+}
+export interface ChannelRuntimeChannelMediaGetOutput_ChannelAttachmentRef {
+  mediaId: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: ChannelRuntimeChannelMediaGetOutput_ChannelAttachmentKind;
+}
+export interface ChannelRuntimeChannelMediaPutOutput_ChannelAttachmentRef {
+  mediaId: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: ChannelRuntimeChannelMediaPutOutput_ChannelAttachmentKind;
+}
 export interface ChannelRuntimeChannelOutboxPullOutput_ChannelOutboxItem {
   id: number;
   accountId: string;
@@ -11838,9 +11931,17 @@ export interface ChannelRuntimeChannelOutboxPullOutput_ChannelOutboxItem {
   senderId: string;
   replyTarget: unknown;
   text: string;
+  attachments?: ChannelRuntimeChannelOutboxPullOutput_ChannelAttachmentRef[];
   attempts: number;
   lastError?: string | null;
   updatedAt: number;
+}
+export interface ChannelRuntimeChannelOutboxPullOutput_ChannelAttachmentRef {
+  mediaId: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: ChannelRuntimeChannelOutboxPullOutput_ChannelAttachmentKind;
 }
 export interface ChannelRuntimeChannelOutboxPullOutput_ChannelFeedbackSnapshot {
   sequence: number;

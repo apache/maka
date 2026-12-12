@@ -23,6 +23,7 @@ pub mod access;
 pub mod bootstrap_export;
 mod catalog;
 mod changes;
+pub mod channel_media;
 pub mod channels;
 pub mod connection_summaries;
 pub mod connection_test;

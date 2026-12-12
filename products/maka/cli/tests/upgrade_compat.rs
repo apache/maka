@@ -5472,6 +5472,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                         sender_id: "compat-sender".into(),
                         external_message_id: "compat-msg-1".into(),
                         text: "hello".into(),
+                    attachments: Vec::new(),
                         reply_target: json!({"chat": "compat-conv"}),
                     },
                 )
@@ -5483,7 +5484,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             };
             assert!(
                 compat_settings
-                    .channel_outbox_enqueue(dep, ch_id, 1, seq, 1, "reply".into())
+                    .channel_outbox_enqueue(dep, ch_id, 1, seq, 1, "reply".into(), Vec::new())
                     .await
                     .unwrap()
             );
@@ -5556,7 +5557,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                         "compat-bot-1".into(),
                         2,
                         "proactive compat".into(),
-                    )
+                     Vec::new(),)
                     .await
                     .unwrap()
             );
@@ -5581,10 +5582,68 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 compat_settings
                     .channel_outbox_ack(
                         dep,
-                        provider,
+                        provider.clone(),
                         ch_id,
                         2,
                         proactive_id,
+                        OutboxAckOutcome::Delivered,
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap(),
+                OutboxAckResult::Updated { status, .. } if status == "delivered"
+            ));
+            let maka_config::channel_media::StageOutboundMedia::Staged(staged_media) =
+                compat_settings
+                    .channel_media_stage_outbound(
+                        dep,
+                        ch_id,
+                        2,
+                        "compat.png".into(),
+                        "image/png".into(),
+                        b"compat-png".to_vec(),
+                    )
+                    .await
+                    .unwrap()
+            else {
+                panic!("outbound media should stage after v13 upgrade");
+            };
+            assert!(
+                compat_settings
+                    .channel_proactive_enqueue(
+                        dep,
+                        ch_id,
+                        2,
+                        "compat-bot-1".into(),
+                        3,
+                        String::new(),
+                        vec![staged_media.clone()],
+                    )
+                    .await
+                    .unwrap()
+            );
+            let media_outbox_id = match compat_settings
+                .channel_outbox_pull(dep, provider.clone(), ch_id, 2, 10)
+                .await
+                .unwrap()
+            {
+                OutboxPullResult::Ready { items, .. } => {
+                    assert_eq!(items.len(), 1);
+                    assert!(items[0].text.is_empty());
+                    assert_eq!(items[0].attachments, vec![staged_media.clone()]);
+                    items[0].id
+                }
+                other => panic!("expected attachment-only proactive item, got {other:?}"),
+            };
+            assert!(matches!(
+                compat_settings
+                    .channel_outbox_ack(
+                        dep,
+                        provider,
+                        ch_id,
+                        2,
+                        media_outbox_id,
                         OutboxAckOutcome::Delivered,
                         None,
                         None,

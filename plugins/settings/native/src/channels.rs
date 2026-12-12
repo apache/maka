@@ -116,8 +116,48 @@ pub struct InboundSubmit {
     pub conversation_id: String,
     pub sender_id: String,
     pub external_message_id: String,
+    #[serde(default)]
     pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<maka_config::channels::ChannelAttachmentRef>,
     pub reply_target: Value,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "ChannelMediaPut")]
+pub struct MediaPut {
+    pub id: Uuid,
+    pub generation: u64,
+    pub name: String,
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "ChannelMediaGet")]
+pub struct MediaGet {
+    pub id: Uuid,
+    pub generation: u64,
+    pub media_id: Uuid,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+#[schemars(rename = "ChannelMediaGetResponse")]
+pub enum MediaGetResponse {
+    Ready {
+        attachment: maka_config::channels::ChannelAttachmentRef,
+        data_base64: String,
+    },
+    NotFound,
+    StaleGeneration,
+    Revoked,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -457,6 +497,7 @@ pub(crate) async fn inbound_submit(
         sender_id: input.sender_id,
         external_message_id: input.external_message_id,
         text: input.text,
+        attachments: input.attachments,
         reply_target: input.reply_target,
     };
     super::connections::encode(
@@ -546,4 +587,97 @@ pub(crate) async fn feedback_ack(
             .await
             .map_err(|_| "settings_effect_unknown")?,
     )
+}
+
+const OFFLOAD_BASE64_THRESHOLD: usize = 256 * 1024;
+
+pub(crate) async fn media_put(
+    store: &ConfigurationStore,
+    source: &DeploymentRef,
+    deployment: &DeploymentIndex,
+    input: Value,
+    context: Context,
+) -> Result<Value, String> {
+    use base64::Engine as _;
+    let provider = deployment.requester_package(&context)?;
+    let input: MediaPut = decode(input)?;
+    let max_b64 = (maka_config::channels::MAX_CHANNEL_MEDIA_BYTES / 3 + 2) * 4;
+    if input.data_base64.is_empty() || input.data_base64.len() > max_b64 {
+        return Err("settings_input_invalid".into());
+    }
+    let data_base64 = input.data_base64;
+    let bytes = if data_base64.len() > OFFLOAD_BASE64_THRESHOLD {
+        tokio::task::spawn_blocking(move || {
+            base64::engine::general_purpose::STANDARD
+                .decode(data_base64.as_bytes())
+                .map_err(|_| "settings_input_invalid".to_owned())
+        })
+        .await
+        .map_err(|_| "settings_effect_unknown".to_owned())??
+    } else {
+        base64::engine::general_purpose::STANDARD
+            .decode(data_base64.as_bytes())
+            .map_err(|_| "settings_input_invalid".to_owned())?
+    };
+    let result = store
+        .channel_media_put(
+            source.deployment,
+            provider,
+            input.id,
+            input.generation,
+            input.name,
+            input.mime_type,
+            bytes,
+        )
+        .await
+        .map_err(|err| match err {
+            maka_config::ConfigError::Invalid(_) => "settings_input_invalid",
+            _ => "settings_effect_unknown",
+        })?;
+    super::connections::encode(result)
+}
+
+pub(crate) async fn media_get(
+    store: &ConfigurationStore,
+    source: &DeploymentRef,
+    deployment: &DeploymentIndex,
+    input: Value,
+    context: Context,
+) -> Result<Value, String> {
+    use base64::Engine as _;
+    let provider = deployment.requester_package(&context)?;
+    let input: MediaGet = decode(input)?;
+    let result = store
+        .channel_media_get(
+            source.deployment,
+            provider,
+            input.id,
+            input.generation,
+            input.media_id,
+        )
+        .await
+        .map_err(|_| "settings_store_unavailable")?;
+    let response = match result {
+        maka_config::channels::ChannelMediaGetResult::Ready { attachment, bytes } => {
+            let data_base64 = if bytes.len() > OFFLOAD_BASE64_THRESHOLD {
+                tokio::task::spawn_blocking(move || {
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                })
+                .await
+                .map_err(|_| "settings_store_unavailable".to_owned())?
+            } else {
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            };
+            MediaGetResponse::Ready {
+                attachment,
+                data_base64,
+            }
+        }
+        maka_config::channels::ChannelMediaGetResult::NotFound => MediaGetResponse::NotFound,
+        maka_config::channels::ChannelMediaGetResult::StaleGeneration => {
+            MediaGetResponse::StaleGeneration
+        }
+        maka_config::channels::ChannelMediaGetResult::Revoked => MediaGetResponse::Revoked,
+    };
+    super::connections::encode(response)
 }
