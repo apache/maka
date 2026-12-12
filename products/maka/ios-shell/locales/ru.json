@@ -775,5 +775,14 @@
   "Failed": "Ошибка",
   "All projects": "Все проекты",
   "Clear project filter": "Сбросить фильтр по проекту",
-  "No projects in loaded chats": "В загруженных чатах нет проектов"
+  "No projects in loaded chats": "В загруженных чатах нет проектов",
+  "Prompt templates": "Шаблоны промптов",
+  "No matching prompt templates.": "Подходящих шаблонов промптов не найдено.",
+  "No prompt templates yet.": "Шаблонов промптов пока нет.",
+  "Search prompt templates…": "Поиск шаблонов промптов…",
+  "Insert into input": "Вставить в поле ввода",
+  "Send": "Отправить",
+  "Insert": "Вставить",
+  "Could not load prompt templates.": "Не удалось загрузить шаблоны промптов.",
+  "Send template only": "Отправить только шаблон"
 }

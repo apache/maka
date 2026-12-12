@@ -775,5 +775,14 @@
   "Failed": "실패",
   "All projects": "모든 프로젝트",
   "Clear project filter": "프로젝트 필터 해제",
-  "No projects in loaded chats": "불러온 채팅에 프로젝트가 없습니다"
+  "No projects in loaded chats": "불러온 채팅에 프로젝트가 없습니다",
+  "Prompt templates": "프롬프트 템플릿",
+  "No matching prompt templates.": "일치하는 프롬프트 템플릿이 없습니다.",
+  "No prompt templates yet.": "프롬프트 템플릿이 아직 없습니다.",
+  "Search prompt templates…": "프롬프트 템플릿 검색…",
+  "Insert into input": "입력창에 삽입",
+  "Send": "전송",
+  "Insert": "삽입",
+  "Could not load prompt templates.": "프롬프트 템플릿을 불러올 수 없습니다.",
+  "Send template only": "템플릿만 보내기"
 }

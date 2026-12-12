@@ -775,5 +775,14 @@
   "Failed": "失敗",
   "All projects": "すべてのプロジェクト",
   "Clear project filter": "プロジェクトの絞り込みを解除",
-  "No projects in loaded chats": "読み込んだチャットにプロジェクトはありません"
+  "No projects in loaded chats": "読み込んだチャットにプロジェクトはありません",
+  "Prompt templates": "プロンプトテンプレート",
+  "No matching prompt templates.": "一致するプロンプトテンプレートがありません。",
+  "No prompt templates yet.": "プロンプトテンプレートはまだありません。",
+  "Search prompt templates…": "プロンプトテンプレートを検索…",
+  "Insert into input": "入力欄に挿入",
+  "Send": "送信",
+  "Insert": "挿入",
+  "Could not load prompt templates.": "プロンプトテンプレートを読み込めませんでした。",
+  "Send template only": "テンプレートのみ送信"
 }

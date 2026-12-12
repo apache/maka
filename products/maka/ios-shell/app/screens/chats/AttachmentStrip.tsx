@@ -18,7 +18,7 @@
  */
 
 import { fontScale, Image, Scroll, Text, View, token } from 'nsh';
-import { MenuButton, type MenuButtonItem } from 'nsh/base';
+import type { MenuButtonItem } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
 import type { AgentAttachmentImageSource } from '../../state/attachmentPreview';
 import {
@@ -26,7 +26,6 @@ import {
   type AttachmentComposer,
   type AttachmentInfo,
   type DraftAttachment,
-  type PickerKind,
   type ReadyAttachment,
 } from '../../state/attachments';
 import { spacing, type } from '../../theme/tokens';
@@ -78,27 +77,6 @@ export function attachmentPickerItems(disabled: boolean): MenuButtonItem[] {
     { id: 'photos', label: tr('Photo Library'), icon: 'photo.on.rectangle', disabled },
     { id: 'files', label: tr('Choose Files'), icon: 'doc', disabled },
   ];
-}
-
-export function AttachmentMenu(props: { composer: AttachmentComposer; failed: boolean }) {
-  return (
-    <MenuButton
-      testID="chat-add-attachments"
-      accessibilityLabel={tr('Add attachments')}
-      items={attachmentPickerItems(!props.composer.canPick())}
-      onSelect={({ id }) => void props.composer.pick(id as PickerKind)}
-      activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
-      style={{
-        ...glassSurfaceStyle(22),
-        width: 44,
-        height: 44,
-        alignItems: 'center',
-        justifyContent: 'center',
-      }}
-    >
-      <AttachmentMenuGlyph failed={props.failed} />
-    </MenuButton>
-  );
 }
 
 export function AttachmentMenuGlyph(props: { compact?: boolean; failed?: boolean }) {

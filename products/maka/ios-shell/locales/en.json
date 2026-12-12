@@ -775,5 +775,14 @@
   "Failed": "Failed",
   "All projects": "All projects",
   "Clear project filter": "Clear project filter",
-  "No projects in loaded chats": "No projects in loaded chats"
+  "No projects in loaded chats": "No projects in loaded chats",
+  "Prompt templates": "Prompt templates",
+  "No matching prompt templates.": "No matching prompt templates.",
+  "No prompt templates yet.": "No prompt templates yet.",
+  "Search prompt templates…": "Search prompt templates…",
+  "Insert into input": "Insert into input",
+  "Send": "Send",
+  "Insert": "Insert",
+  "Could not load prompt templates.": "Could not load prompt templates.",
+  "Send template only": "Send template only"
 }

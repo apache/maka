@@ -775,5 +775,14 @@
   "Failed": "失败",
   "All projects": "所有项目",
   "Clear project filter": "清除项目筛选",
-  "No projects in loaded chats": "已加载的聊天中没有项目"
+  "No projects in loaded chats": "已加载的聊天中没有项目",
+  "Prompt templates": "快捷提示词",
+  "No matching prompt templates.": "没有匹配的快捷提示词。",
+  "No prompt templates yet.": "暂无快捷提示词。",
+  "Search prompt templates…": "搜索快捷提示词…",
+  "Insert into input": "填入输入框",
+  "Send": "发送",
+  "Insert": "插入",
+  "Could not load prompt templates.": "无法加载快捷提示词。",
+  "Send template only": "仅发送快捷提示词"
 }

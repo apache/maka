@@ -775,5 +775,14 @@
   "Failed": "Fehlgeschlagen",
   "All projects": "Alle Projekte",
   "Clear project filter": "Projektfilter entfernen",
-  "No projects in loaded chats": "Keine Projekte in den geladenen Chats"
+  "No projects in loaded chats": "Keine Projekte in den geladenen Chats",
+  "Prompt templates": "Prompt-Vorlagen",
+  "No matching prompt templates.": "Keine passenden Prompt-Vorlagen.",
+  "No prompt templates yet.": "Noch keine Prompt-Vorlagen.",
+  "Search prompt templates…": "Prompt-Vorlagen suchen…",
+  "Insert into input": "In Eingabe einfügen",
+  "Send": "Senden",
+  "Insert": "Einfügen",
+  "Could not load prompt templates.": "Prompt-Vorlagen konnten nicht geladen werden.",
+  "Send template only": "Nur Vorlage senden"
 }
