@@ -30,6 +30,7 @@ use maka_plugin_core::operation::RecoveryRef;
 use workflow::{ExtractionAuthority, ExtractionStage};
 
 use maka_event_log::{StoreError, connection::BoxFuture};
+use maka_fs_tools::workspace::project as filesystem;
 use stored::automatic::{CheckpointMemoryAuthority, CheckpointMemoryPolicy};
 
 pub(super) struct CheckpointPolicy(pub(super) Arc<maka_config::ConfigurationStore>);
@@ -64,8 +65,7 @@ struct MemoryProject {
 
 impl MemoryProject {
     fn location(&self) -> Result<String, String> {
-        let resolved = maka_fs_tools::workspace::project::resolve_selected_sync(&self.path)
-            .map_err(|e| e.to_string())?;
+        let resolved = filesystem::resolve_selected_sync(&self.path).map_err(|e| e.to_string())?;
         if resolved.path != self.path
             || !resolved
                 .observation
@@ -342,6 +342,56 @@ impl Owner {
         })
         .await
     }
+    pub(crate) async fn pending_memory_targets(
+        self: &Arc<Self>,
+        input: MemoryRead,
+        call: &Scope,
+    ) -> Result<PendingMemoryTargets, String> {
+        management(call)?;
+        self.resource_work(call, move |owner, call| {
+            Box::pin(async move {
+                let scope = owner.memory_scope(input.scope).await?;
+                owner
+                    .memory_data(&call)?
+                    .query(stored::pending::Targets {
+                        scope,
+                        id: input.id,
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn resolve_pending_memory(
+        self: &Arc<Self>,
+        input: ResolvePendingMemory,
+        operation: &RecoveryRef,
+        call: &Scope,
+    ) -> Result<NativeMutation<MemoryResult>, String> {
+        management(call)?;
+        let operation = operation.operation;
+        self.resource_work(call, move |owner, call| {
+            Box::pin(async move {
+                let resolution = stored::pending::Resolve {
+                    scope: owner.memory_scope(input.scope).await?,
+                    id: input.id,
+                    expected_revision: input.expected_revision,
+                    decision: input.decision,
+                    operation,
+                    at: i64::try_from(now()).map_err(|e| e.to_string())?,
+                };
+                let change = owner
+                    .memory_data(&call)?
+                    .prepare_result(|_| Ok(resolution))
+                    .map_err(|e| e.to_string())?;
+                Ok(NativeMutation::Computed { change })
+            })
+        })
+        .await
+    }
+
     pub(crate) async fn memory_evidence(
         self: &Arc<Self>,
         input: MemoryEvidenceRead,
@@ -418,16 +468,46 @@ impl Owner {
         &self,
         requested: MemoryScope,
     ) -> Result<stored::Scope, String> {
+        Ok(self.observe_memory_scope(requested).await?.0)
+    }
+
+    async fn observe_memory_scope(
+        &self,
+        requested: MemoryScope,
+    ) -> Result<(stored::Scope, Option<filesystem::ResolvedProject>), String> {
         match requested {
-            MemoryScope::Personal => Ok(stored::Scope {
-                namespace: serde_json::to_string(&self.run_owner()).map_err(|e| e.to_string())?,
-                location: "personal".into(),
-                binding: None,
-            }),
+            MemoryScope::Personal => Ok((
+                stored::Scope {
+                    namespace: serde_json::to_string(&self.run_owner())
+                        .map_err(|e| e.to_string())?,
+                    location: "personal".into(),
+                    binding: stored::ScopeBinding::Personal,
+                },
+                None,
+            )),
             MemoryScope::Project { session_id } => {
                 let session = self.session(&session_id).await?;
-                self.project_memory_scope(&session_id, &session.configuration)
-                    .await
+                let scope = self
+                    .project_memory_scope(&session_id, &session.configuration)
+                    .await?;
+                Ok((scope, None))
+            }
+            MemoryScope::RegisteredProject { project_id, path } => {
+                let (record, path, physical) = self
+                    .project_selection(project_id, &path)
+                    .await?
+                    .ok_or("agent_project_unavailable")?;
+                let scope = stored::Scope {
+                    namespace: serde_json::to_string(&self.run_owner())
+                        .map_err(|e| e.to_string())?,
+                    location: physical.identity().map_err(|e| e.to_string())?,
+                    binding: stored::ScopeBinding::RegisteredProject {
+                        id: record.id,
+                        identity: record.identity,
+                        path,
+                    },
+                };
+                Ok((scope, Some(physical)))
             }
         }
     }
@@ -460,7 +540,10 @@ impl Owner {
             stored::Scope {
                 namespace: serde_json::to_string(&self.run_owner()).map_err(|e| e.to_string())?,
                 location,
-                binding: Some((session.into(), configuration.permission_basis())),
+                binding: stored::ScopeBinding::Session {
+                    id: session.into(),
+                    basis: configuration.permission_basis(),
+                },
             },
             project,
         ))
@@ -471,9 +554,10 @@ impl Owner {
         caller_session_id: &str,
         requested: &MemoryScope,
     ) -> Result<(), String> {
-        if matches!(requested, MemoryScope::Project { session_id } if session_id != caller_session_id)
-        {
-            return Err("agent_memory_scope_denied".into());
+        match requested {
+            MemoryScope::Personal => {}
+            MemoryScope::Project { session_id } if session_id == caller_session_id => {}
+            _ => return Err("agent_memory_scope_denied".into()),
         }
         let policy = self
             .configuration
@@ -523,6 +607,44 @@ impl Owner {
         scope: &Scope,
     ) -> Result<MemoryPage, String> {
         self.memory_read_access(scope, &input.scope).await?;
+        self.memory_records_page(input, stored::PageFilter::Active, scope)
+            .await
+    }
+
+    pub(crate) async fn pending_memories(
+        self: &Arc<Self>,
+        input: MemoriesRead,
+        scope: &Scope,
+    ) -> Result<MemoryPage, String> {
+        management(scope)?;
+        self.memory_records_page(input, stored::PageFilter::Pending, scope)
+            .await
+    }
+
+    pub(crate) async fn memory_section(
+        self: &Arc<Self>,
+        input: MemorySectionRead,
+        scope: &Scope,
+    ) -> Result<MemoryPage, String> {
+        management(scope)?;
+        self.memory_records_page(
+            MemoriesRead {
+                scope: input.scope,
+                after: input.after,
+                limit: input.limit,
+            },
+            stored::PageFilter::Section(input.section),
+            scope,
+        )
+        .await
+    }
+
+    async fn memory_records_page(
+        self: &Arc<Self>,
+        input: MemoriesRead,
+        filter: stored::PageFilter,
+        scope: &Scope,
+    ) -> Result<MemoryPage, String> {
         if !(1..=100).contains(&input.limit) {
             return Err("agent_memory_page_limit".into());
         }
@@ -533,7 +655,8 @@ impl Owner {
                 let mut records = owner
                     .memory_data(&call)?
                     .query(stored::Page {
-                        scope: scope.clone(),
+                        scope,
+                        filter,
                         after: input.after,
                         limit: input.limit + 1,
                     })
@@ -550,6 +673,7 @@ impl Owner {
         })
         .await
     }
+
     pub(crate) async fn memory(
         self: &Arc<Self>,
         input: MemoryRead,
@@ -569,38 +693,6 @@ impl Owner {
                     .await
                     .map_err(|e| e.to_string())?;
                 Ok(record)
-            })
-        })
-        .await
-    }
-    pub(crate) async fn pending_memories(
-        self: &Arc<Self>,
-        input: MemoriesRead,
-        call: &Scope,
-    ) -> Result<MemoryPage, String> {
-        management(call)?;
-        if !(1..=100).contains(&input.limit) {
-            return Err("agent_memory_page_limit".into());
-        }
-        self.resource_work(call, move |owner, call| {
-            Box::pin(async move {
-                let scope = owner.memory_scope(input.scope).await?;
-                let mut records = owner
-                    .memory_data(&call)?
-                    .query(stored::PendingPage(stored::Page {
-                        scope,
-                        after: input.after,
-                        limit: input.limit + 1,
-                    }))
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let next = if records.len() > input.limit as usize {
-                    records.pop();
-                    records.last().map(|r| r.id.clone())
-                } else {
-                    None
-                };
-                Ok(MemoryPage { records, next })
             })
         })
         .await
@@ -679,8 +771,8 @@ impl Owner {
         dispatch: maka_event_log::applications::operations::OperationDispatchScope,
     ) -> Result<Result<stored::resolution::Commit, String>, String> {
         stored::resolution::validate(&input.writes).map_err(|e| e.to_string())?;
-        let project = matches!(&input.scope, MemoryScope::Project { .. });
-        let scope = self.memory_scope(input.scope).await?;
+        let project = !matches!(&input.scope, MemoryScope::Personal);
+        let (scope, observed) = self.observe_memory_scope(input.scope).await?;
         let mut source_scopes = Vec::new();
         for write in &input.writes {
             let reference = write.evidence.as_ref().or(match &write.edit {
@@ -789,6 +881,14 @@ impl Owner {
                 return Ok(Err(
                     "memory scope changed during both resolution attempts".into()
                 ));
+            }
+            if let Some(project) = &observed
+                && filesystem::resolve_selected(&project.path)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    != *project
+            {
+                return Err("agent_memory_workspace_changed".into());
             }
             return Ok(Ok(stored::resolution::Commit {
                 scope,

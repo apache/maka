@@ -219,10 +219,11 @@ impl Owner {
         request: ExtractionRequest,
         call: &Scope,
     ) -> Result<ExtractionCommit, String> {
-        if matches!(&input.scope, MemoryScope::Project {session_id} if session_id != &input.session_id)
-        {
-            return Err("agent_memory_evidence_scope".into());
-        }
+        let personal = match &input.scope {
+            MemoryScope::Personal => true,
+            MemoryScope::Project { session_id } if session_id == &input.session_id => false,
+            _ => return Err("agent_memory_evidence_scope".into()),
+        };
         let session = self.scoped_session(call, &input.session_id).await?;
         let config = &session.configuration;
         if session.archived
@@ -285,9 +286,10 @@ impl Owner {
                 (origin, None, Some((work, model)), observed)
             }
         };
-        let destination = match input.scope {
-            MemoryScope::Personal => self.memory_scope(MemoryScope::Personal).await?,
-            MemoryScope::Project { .. } => source.clone(),
+        let destination = if personal {
+            self.memory_scope(MemoryScope::Personal).await?
+        } else {
+            source.clone()
         };
         let history = self
             .durable

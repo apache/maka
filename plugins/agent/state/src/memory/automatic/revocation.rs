@@ -49,7 +49,9 @@ pub(crate) fn disable(c: &Connection, owner: &str, session: &str) -> Result<bool
     }
     let tail = history_tail(c, owner, session)?;
     super::skip_through(c, owner, session, tail, "automatic memory disabled")?;
-    c.prepare_cached("UPDATE agent_memory_automatic_sessions SET enabled=0,epoch=epoch+1 WHERE owner=? AND session=?")?.execute(params![owner,session])?;
+    // Enabling global memory always advances the Settings revision above zero.
+    // Only an explicit opt-out should block inheritance for that revision.
+    c.prepare_cached("UPDATE agent_memory_automatic_sessions SET enabled=0,master_epoch=0,epoch=epoch+1 WHERE owner=? AND session=?")?.execute(params![owner,session])?;
     c.prepare_cached("DELETE FROM agent_memory_automatic_marks WHERE owner=? AND session=?")?
         .execute(params![owner, session])?;
     Ok(true)

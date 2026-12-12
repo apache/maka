@@ -95,7 +95,7 @@ fn admit_message(db: &Connection, initially_enabled: bool) -> (RunId, RunSpec) {
         owner: owner.clone(),
         session: session.into(),
         master_epoch: 0,
-        grant: Some(("project".into(), basis)),
+        selection: Selection::Enable("project".into(), basis),
         authority: std::sync::Arc::new(()),
     };
     let epoch = initially_enabled.then(|| grant.execute(db).unwrap().value.epoch);
@@ -501,6 +501,176 @@ fn check_reopened_coverage(warm: bool) {
 }
 
 #[test]
+fn global_grants_fence_old_history_and_a_concurrent_session_opt_out() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = open_database(&temp.path().join("state.sqlite"));
+    let (_, spec) = admit_message(&db, false);
+    let history =
+        crate::session_history::capture_at(&db, &spec.owner, &spec.session_id, None).unwrap();
+    let change = |master_epoch, selection| Set {
+        owner: spec.owner.clone(),
+        session: spec.session_id.clone(),
+        master_epoch,
+        selection,
+        authority: std::sync::Arc::new(()),
+    };
+    let inherit = || Selection::Inherit("project".into(), spec.permission_basis);
+    let in_flight = change(1, inherit());
+    let disabled = change(
+        1,
+        Selection::Disable(Some(("project".into(), spec.permission_basis))),
+    )
+    .execute(&db)
+    .unwrap()
+    .value;
+    assert!(!disabled.enabled);
+    let stale = in_flight.execute(&db).unwrap();
+    assert!(!stale.changed && !stale.value.enabled);
+    assert_eq!(stale.value.epoch, disabled.epoch);
+
+    let resumed = change(3, inherit()).execute(&db).unwrap().value;
+    assert!(resumed.enabled);
+    assert!(resumed.epoch > disabled.epoch);
+    assert_eq!(resumed.settled_through, history.through_sequence);
+    assert_eq!(resumed.receipts.len(), 1);
+    assert!(matches!(
+        resumed.receipts[0].outcome,
+        AutomaticMemoryOutcome::Skipped { .. }
+    ));
+    assert!(in_flight.execute(&db).is_err());
+    let duplicate = change(3, inherit()).execute(&db).unwrap();
+    assert!(!duplicate.changed);
+    assert_eq!(duplicate.value.epoch, resumed.epoch);
+}
+
+#[test]
+fn inherited_memory_resumes_after_a_temporary_executor_without_replaying_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("state.sqlite");
+    let db = open_database(&path);
+    let (_, spec) = admit_message(&db, false);
+    db.execute(
+        "UPDATE session_control SET configuration=json_remove(configuration,'$.backend') WHERE id=?1",
+        [&spec.session_id],
+    ).unwrap();
+    let change = |selection| Set {
+        owner: spec.owner.clone(),
+        session: spec.session_id.clone(),
+        master_epoch: 1,
+        selection,
+        authority: std::sync::Arc::new(()),
+    };
+    let inherit = || change(Selection::Inherit("project".into(), spec.permission_basis));
+    let initial = inherit().execute(&db).unwrap().value;
+    assert!(initial.enabled);
+
+    let (_, input) = message(
+        "external",
+        "Only for this executor.",
+        MessageDisposition::TurnStarted,
+    );
+    let mut external = spec.clone();
+    external.turn_id = "external".into();
+    external.trigger = Trigger::Message {
+        message_id: "external".into(),
+    };
+    external.input = input.reference().clone();
+    external.memory_admission = maka_agent_facts::memory::MemoryAdmission::Excluded;
+    external.backend = BackendSpec::Executor {
+        selection: maka_agent_facts::executor::Selection {
+            executor: "external".into(),
+            settings: Default::default(),
+        },
+        descriptor: spec.system_prompt.clone(),
+    };
+    crate::sql::admit(&db, Admission::new(external, UnixMillis(2), vec![input])).unwrap();
+    drop(db);
+    let db = open_database(&path);
+    let state = || {
+        SendState {
+            owner: spec.owner.clone(),
+            session: spec.session_id.clone(),
+        }
+        .execute(&db)
+        .unwrap()
+        .1
+        .unwrap()
+    };
+    let revoked = state();
+    assert!(!revoked.enabled && revoked.master_epoch != 1);
+    assert!(revoked.epoch > initial.epoch);
+    let cut = crate::session_history::capture_at(&db, &spec.owner, &spec.session_id, None).unwrap();
+    assert!(cut.through_sequence > initial.settled_through);
+    assert!(
+        change(Selection::Enable("project".into(), spec.permission_basis))
+            .execute(&db)
+            .is_err()
+    );
+    let resumed = inherit().execute(&db).unwrap().value;
+    assert!(resumed.enabled && resumed.epoch > revoked.epoch);
+    assert_eq!(resumed.settled_through, cut.through_sequence);
+    assert_eq!(resumed.receipts[0].through_sequence, cut.through_sequence);
+    assert!(matches!(
+        resumed.receipts[0].outcome,
+        AutomaticMemoryOutcome::Skipped { .. }
+    ));
+
+    let (original, input) = message(
+        "back",
+        "Keep comments brief.",
+        MessageDisposition::TurnStarted,
+    );
+    let mut local = spec.clone();
+    local.turn_id = "back".into();
+    local.trigger = Trigger::Message {
+        message_id: "back".into(),
+    };
+    local.input = input.reference().clone();
+    local.automatic_memory_epoch = Some(resumed.epoch);
+    let request = submit(
+        &db,
+        &local,
+        "back",
+        original,
+        input,
+        queue::Placement::Followup,
+    );
+    let admission = Admission::new(local, UnixMillis(3), vec![]).with_queue(queue::Consume {
+        session: spec.session_id.clone(),
+        requests: vec![request],
+        expected_revision: 3,
+    });
+    let run = admission.run();
+    crate::sql::admit(&db, admission).unwrap();
+    let mark = Mark {
+        run,
+        project: "project".into(),
+        master_epoch: 1,
+        authority: std::sync::Arc::new(()),
+    };
+    assert!(mark.execute(&db).unwrap().value);
+    db.execute(
+        "UPDATE workspace_bindings SET permission_epoch=permission_epoch+1 WHERE id=?1",
+        [spec.permission_basis.binding.id.to_string()],
+    )
+    .unwrap();
+    assert!(inherit().execute(&db).is_err());
+    let basis = current_basis(&db, &spec.session_id).unwrap().unwrap();
+    let rebound = || change(Selection::Inherit("project".into(), basis));
+    let fresh = rebound().execute(&db).unwrap().value;
+    let tail =
+        crate::session_history::capture_at(&db, &spec.owner, &spec.session_id, None).unwrap();
+    assert!(fresh.enabled && fresh.epoch > resumed.epoch);
+    assert_eq!(fresh.settled_through, tail.through_sequence);
+    assert!(!mark.execute(&db).unwrap().value);
+
+    let disabled = change(Selection::Disable(None)).execute(&db).unwrap().value;
+    assert!(!disabled.enabled);
+    assert_eq!(state().master_epoch, 1);
+    assert!(!rebound().execute(&db).unwrap().value.enabled);
+}
+
+#[test]
 fn checkpoint_uses_steering_granted_after_its_host_run_opened() {
     for initially_enabled in [false, true] {
         check_steering_after_grant_change(initially_enabled);
@@ -518,7 +688,7 @@ fn check_steering_after_grant_change(initially_enabled: bool) {
         owner: owner.clone(),
         session: session.clone(),
         master_epoch: 2,
-        grant: Some(("project".into(), host.permission_basis)),
+        selection: Selection::Enable("project".into(), host.permission_basis),
         authority: std::sync::Arc::new(()),
     };
     let epoch = next_policy.execute(&db).unwrap().value.epoch;

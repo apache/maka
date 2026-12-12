@@ -153,6 +153,7 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
                     | "saveRole"
                     | "deleteRole"
                     | "changeMemory"
+                    | "resolvePendingMemory"
                     | "reconcileMemories"
                     | "extractMemories"
                     | "setAutomaticMemory"
