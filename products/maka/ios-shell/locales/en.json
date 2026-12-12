@@ -709,6 +709,7 @@
   "Server invite token": "Server invite token",
   "Certificate SHA-256 (optional)": "Certificate SHA-256 (optional)",
   "Join Maka Server": "Join Maka Server",
+  "Offline mirror": "Offline mirror",
   "Offline mirror · Read only": "Offline mirror · Read only",
   "Search across computers": "Search across computers",
   "No mirrored conversations found.": "No mirrored conversations found.",
@@ -770,5 +771,6 @@
   "Show less": "Show less",
   "Could not load skills.": "Could not load skills.",
   "No skills match this search.": "No skills match this search.",
-  "Selected": "Selected"
+  "Selected": "Selected",
+  "Failed": "Failed"
 }

@@ -166,6 +166,7 @@ export function ScanScreen(props: {
     <NavPage
       style={{ flex: 1 }}
       title={tr('Scan QR Code')}
+      hidesBottomBarWhenPushed
       headerVisible={!showCamera()}
       headerShadowVisible={false}
       statusBar={showCamera() ? { foreground: 'light' } : undefined}

@@ -18,8 +18,18 @@
  */
 
 import { hostQuery, type AgentObservation, type AgentSession } from './bridge';
-import { effect, Overlay, safeAreaInsets, signal, Text, View, token, untracked } from 'nsh';
-import { createNavStack, NavPage, NavStack, Toast, ToastStack } from 'nsh/base';
+import {
+  effect,
+  Overlay,
+  reduceMotion,
+  safeAreaInsets,
+  signal,
+  Text,
+  View,
+  token,
+  untracked,
+} from 'nsh';
+import { createNavStack, Dialog, NavPage, NavStack, Toast, ToastStack } from 'nsh/base';
 import { isAvailable, TabBar, type TabBarItem } from 'nsh/mobile';
 import { formatCount, tr } from './locale';
 import { ChatListScreen } from './screens/chats/ChatListScreen';
@@ -81,6 +91,7 @@ import {
   hasPairedHosts,
   hostBootstrapError,
   isBootstrapped,
+  isPairingBusy,
   isPairingModalOpen,
   startHostPool,
   hostById,
@@ -133,7 +144,7 @@ type SettingsRoute =
       connectionName: string;
     };
 
-function OnboardingFlow(props: { isModal: boolean }) {
+function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean }) {
   const nav = createNavStack<OnboardingRoute>([{ name: 'welcome' }]);
 
   const pushConfirm = () => {
@@ -157,9 +168,15 @@ function OnboardingFlow(props: { isModal: boolean }) {
     if (link?.target === 'server' && !props.isModal) {
       clearDeepLink();
       const confirmation = { name: 'server', invitation: link.invitation } as const;
-      const current = nav.routes().at(-1)?.name;
-      if (current === 'scan' || current === 'server') nav.replace(confirmation);
-      else nav.push(confirmation);
+      const routes = nav.routes();
+      const current = routes.at(-1)?.name;
+      if (current === 'scan' && routes.at(-2)?.name === 'server') {
+        nav.setRoutes([...routes.slice(0, -2), confirmation]);
+      } else if (current === 'scan' || current === 'server') {
+        nav.replace(confirmation);
+      } else {
+        nav.push(confirmation);
+      }
     } else if (link?.target === 'scan') {
       clearDeepLink();
       const routes = nav.routes();
@@ -178,6 +195,8 @@ function OnboardingFlow(props: { isModal: boolean }) {
               <ServerEnrollmentScreen
                 invitation={route.invitation}
                 scan={() => nav.push({ name: 'scan', purpose: 'server' })}
+                backLabel={tr('Back')}
+                onBack={() => nav.pop()}
                 close={() => {
                   nav.popToRoot();
                   if (props.isModal) closeAddComputerFlow();
@@ -224,7 +243,7 @@ function OnboardingFlow(props: { isModal: boolean }) {
           );
         }}
       </NavStack>
-      <AdvancedConnectSheet onTicketReady={pushConfirm} />
+      <AdvancedConnectSheet onTicketReady={pushConfirm} ready={props.sheetReady} />
     </View>
   );
 }
@@ -399,6 +418,7 @@ function MainTabShell() {
               return (
                 <ServerEnrollmentScreen
                   invitation={route.invitation}
+                  backLabel={tr('Chats')}
                   close={() => chatsNav.remove(route)}
                 />
               );
@@ -484,8 +504,10 @@ function MainTabShell() {
                   }
                 >
                   <NavPage
+                    style={{ flex: 1 }}
                     title={route.item.session.title}
                     hidesBottomBarWhenPushed
+                    headerShadowVisible={false}
                     header={
                       <ScreenHeader
                         title={route.item.session.title}
@@ -561,7 +583,7 @@ function MainTabShell() {
               return (
                 <ReviewDetailScreen
                   item={route.item}
-                  onBack={() => inboxNav.pop()}
+                  onBack={() => inboxNav.remove(route)}
                   onOpenConversation={(rootId, sessionId, hostName) =>
                     openConversation(
                       rootId,
@@ -611,7 +633,8 @@ function MainTabShell() {
                 <ServerEnrollmentScreen
                   invitation={route.invitation}
                   scan={() => settingsNav.push({ name: 'scan', purpose: 'server' })}
-                  close={() => settingsNav.pop()}
+                  backLabel={tr('Settings')}
+                  close={() => settingsNav.remove(route)}
                 />
               );
 
@@ -619,7 +642,7 @@ function MainTabShell() {
               return (
                 <ComputerSettingsScreen
                   rootId={route.rootId}
-                  onBack={() => settingsNav.pop()}
+                  onBack={() => settingsNav.remove(route)}
                   onOpen={(domain, rootId) =>
                     settingsNav.push({
                       name: 'hostSetting',
@@ -632,7 +655,12 @@ function MainTabShell() {
               );
             }
             if (route.name === 'device') {
-              return <DeviceDetailScreen rootId={route.rootId} onBack={() => settingsNav.pop()} />;
+              return (
+                <DeviceDetailScreen
+                  rootId={route.rootId}
+                  onBack={() => settingsNav.remove(route)}
+                />
+              );
             }
             const active = () =>
               !isPairingModalOpen() && activeTab() === 2 && settingsNav.routes().at(-1) === route;
@@ -938,29 +966,53 @@ function MirrorPage(props: {
   open(ref: SessionRef): void;
   live(ref: SessionRef): void;
 }) {
+  const transcriptTitle = signal('');
   effect(() => {
     const ref = props.ref;
     if (ref && props.active() && activeHostInfo(ref.rootId)) untracked(() => props.live(ref));
   });
+  const title = () => {
+    if (props.ref) {
+      return (
+        transcriptTitle() ||
+        findScopedSession(props.ref.rootId, props.ref.sessionId)?.session.title ||
+        hostById(props.ref.rootId)?.hostName ||
+        tr('Offline mirror')
+      );
+    }
+    if (props.rootId) return hostById(props.rootId)?.hostName ?? tr('Offline mirror');
+    return tr('Search across computers');
+  };
   return (
     <NavPage
-      title={tr('Maka Server')}
+      style={{ flex: 1 }}
+      title={title()}
       hidesBottomBarWhenPushed
+      headerShadowVisible={false}
       header={
         <ScreenHeader
-          title={tr('Maka Server')}
+          title={title()}
           backLabel={props.ref ? tr('Back') : tr('Chats')}
           onBack={props.back}
         />
       }
     >
-      <ServerMirror rootId={props.rootId} session={() => props.ref ?? null} open={props.open} />
+      <ServerMirror
+        rootId={props.rootId}
+        session={() => props.ref ?? null}
+        open={props.open}
+        onTitle={(next) => transcriptTitle.set(next)}
+      />
     </NavPage>
   );
 }
 
 export function App() {
   const insets = safeAreaInsets();
+  const pairingModalPresented = signal(false);
+  effect(() => {
+    if (!isPairingModalOpen() || !hasPairedHosts()) pairingModalPresented.set(false);
+  });
   startHostPool();
   startSessionsStore();
   startInboxStore();
@@ -977,57 +1029,86 @@ export function App() {
               <BannerNotice tone="destructive" title={hostBootstrapError()!} />
             </View>
           </If>
-          <If when={hasPairedHosts()}>
+          <If
+            when={hasPairedHosts()}
+            else={
+              <View style={{ flex: 1 }}>
+                <OnboardingFlow isModal={false} />
+              </View>
+            }
+          >
             <View style={{ flex: 1 }}>
               <MainTabShell />
             </View>
-          </If>
-          <If when={!hasPairedHosts() || isPairingModalOpen()}>
-            <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }}>
-              <OnboardingFlow isModal={hasPairedHosts()} />
-            </View>
+            <Dialog
+              open={isPairingModalOpen()}
+              presentation="fullScreen"
+              animation={reduceMotion() ? 'none' : 'slide'}
+              accessibilityLabel={tr('Add Computer')}
+              closeOnEscape={!isPairingBusy()}
+              onOpen={() => pairingModalPresented.set(true)}
+              onClose={() => pairingModalPresented.set(false)}
+              onOpenChange={({ open }) => {
+                if (!open) closeAddComputerFlow();
+              }}
+              style={{ flex: 1, backgroundColor: token('canvas') }}
+            >
+              <OnboardingFlow isModal sheetReady={() => !isAvailable || pairingModalPresented()} />
+              <If when={isPairingModalOpen()}>
+                <ToastOverlay />
+              </If>
+            </Dialog>
           </If>
         </View>
       </If>
 
-      <Overlay
-        style={{
-          position: 'absolute',
-          left: 0,
-          right: 0,
-          top: 0,
-          alignItems: 'center',
-          paddingTop: insets().top + 8,
-          pointerEvents: 'box-none',
-        }}
-      >
-        <ToastStack placement="topCenter" style={{ width: 320 }}>
-          <If when={currentToastMessage()}>
-            <Toast
-              onDismissRequest={dismissToast}
-              style={{
-                borderRadius: 14,
-                borderCurve: 'continuous',
-                backgroundColor: token('surface-elevated'),
-                paddingHorizontal: 16,
-                paddingVertical: 12,
-              }}
-            >
-              <View onPress={dismissToast}>
-                <Text
-                  style={{
-                    ...type.subheadlineMedium,
-                    color: token('foreground'),
-                    textAlign: 'center',
-                  }}
-                >
-                  {currentToastMessage()}
-                </Text>
-              </View>
-            </Toast>
-          </If>
-        </ToastStack>
-      </Overlay>
+      <If when={!(hasPairedHosts() && isPairingModalOpen())}>
+        <ToastOverlay />
+      </If>
     </View>
+  );
+}
+
+function ToastOverlay() {
+  const insets = safeAreaInsets();
+  return (
+    <Overlay
+      style={{
+        position: 'absolute',
+        left: 0,
+        right: 0,
+        top: 0,
+        alignItems: 'center',
+        paddingTop: insets().top + 8,
+        pointerEvents: 'box-none',
+      }}
+    >
+      <ToastStack placement="topCenter" style={{ width: 320 }}>
+        <If when={currentToastMessage()}>
+          <Toast
+            onDismissRequest={dismissToast}
+            style={{
+              borderRadius: 14,
+              borderCurve: 'continuous',
+              backgroundColor: token('surface-elevated'),
+              paddingHorizontal: 16,
+              paddingVertical: 12,
+            }}
+          >
+            <View onPress={dismissToast}>
+              <Text
+                style={{
+                  ...type.subheadlineMedium,
+                  color: token('foreground'),
+                  textAlign: 'center',
+                }}
+              >
+                {currentToastMessage()}
+              </Text>
+            </View>
+          </Toast>
+        </If>
+      </ToastStack>
+    </Overlay>
   );
 }

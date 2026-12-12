@@ -709,6 +709,7 @@
   "Server invite token": "伺服器邀請碼",
   "Certificate SHA-256 (optional)": "憑證 SHA-256（選填）",
   "Join Maka Server": "加入 Maka Server",
+  "Offline mirror": "離線鏡像",
   "Offline mirror · Read only": "離線鏡像 · 唯讀",
   "Search across computers": "跨電腦搜尋",
   "No mirrored conversations found.": "找不到鏡像對話。",
@@ -770,5 +771,6 @@
   "Show less": "收合",
   "Could not load skills.": "無法載入技能。",
   "No skills match this search.": "沒有符合搜尋條件的技能。",
-  "Selected": "已選"
+  "Selected": "已選",
+  "Failed": "失敗"
 }

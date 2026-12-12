@@ -709,6 +709,7 @@
   "Server invite token": "Token de invitación del servidor",
   "Certificate SHA-256 (optional)": "SHA-256 del certificado (opcional)",
   "Join Maka Server": "Unirse a Maka Server",
+  "Offline mirror": "Copia sin conexión",
   "Offline mirror · Read only": "Copia sin conexión · Solo lectura",
   "Search across computers": "Buscar en todos los equipos",
   "No mirrored conversations found.": "No se encontraron conversaciones replicadas.",
@@ -770,5 +771,6 @@
   "Show less": "Mostrar menos",
   "Could not load skills.": "No se pudieron cargar las habilidades.",
   "No skills match this search.": "Ninguna habilidad coincide con esta búsqueda.",
-  "Selected": "Seleccionadas"
+  "Selected": "Seleccionadas",
+  "Failed": "Fallido"
 }

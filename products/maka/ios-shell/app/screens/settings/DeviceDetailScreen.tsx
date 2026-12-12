@@ -183,6 +183,8 @@ export function DeviceDetailScreen(props: {
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <Scroll
           style={{ flex: 1 }}
+          keyboardDismissMode="interactive"
+          keyboardShouldPersistTaps="handled"
           contentStyle={{
             paddingTop: 20,
             paddingBottom: Math.max(insets().bottom, 20) + 28,

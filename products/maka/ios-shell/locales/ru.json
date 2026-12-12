@@ -709,6 +709,7 @@
   "Server invite token": "Токен приглашения на сервер",
   "Certificate SHA-256 (optional)": "SHA-256 сертификата (необязательно)",
   "Join Maka Server": "Подключиться к Maka Server",
+  "Offline mirror": "Офлайн-копия",
   "Offline mirror · Read only": "Офлайн-копия · Только чтение",
   "Search across computers": "Искать на всех компьютерах",
   "No mirrored conversations found.": "В копии нет подходящих бесед.",
@@ -770,5 +771,6 @@
   "Show less": "Показать меньше",
   "Could not load skills.": "Не удалось загрузить навыки.",
   "No skills match this search.": "По этому запросу навыки не найдены.",
-  "Selected": "Выбрано"
+  "Selected": "Выбрано",
+  "Failed": "Ошибка"
 }

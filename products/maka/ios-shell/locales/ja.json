@@ -709,6 +709,7 @@
   "Server invite token": "サーバー招待トークン",
   "Certificate SHA-256 (optional)": "証明書の SHA-256（任意）",
   "Join Maka Server": "Maka Server に参加",
+  "Offline mirror": "オフラインミラー",
   "Offline mirror · Read only": "オフラインミラー · 読み取り専用",
   "Search across computers": "すべてのコンピューターを検索",
   "No mirrored conversations found.": "ミラーに会話が見つかりません。",
@@ -770,5 +771,6 @@
   "Show less": "表示を減らす",
   "Could not load skills.": "スキルを読み込めませんでした。",
   "No skills match this search.": "この検索に一致するスキルはありません。",
-  "Selected": "選択済み"
+  "Selected": "選択済み",
+  "Failed": "失敗"
 }
