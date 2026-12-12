@@ -38,32 +38,83 @@ export function resolveExportImageTheme(
   return appIsDark ? 'dark' : 'light';
 }
 
-export function isExportImageDark(preference: ExportImageTheme, appIsDark: boolean): boolean {
-  return resolveExportImageTheme(preference, appIsDark) === 'dark';
+const DARK_EXPORT_PALETTE = {
+  scheme: 'dark' as const,
+  outerBg: '#0d0f13',
+  cardBg: '#161920',
+  cardBorder: '#262b36',
+  cardShadow: '0 8px 28px rgba(0, 0, 0, 0.36)',
+  text: '#eceef2',
+  muted: '#8f96a6',
+  divider: '#232833',
+  userMsgBg: '#1b1f29',
+  userAvatarBg: '#252b38',
+  userAvatarFg: '#d6dce8',
+  aiAvatarBg: '#1c2a42',
+  aiAvatarFg: '#7ab3ff',
+  botAvatarBg: '#132c29',
+  botAvatarFg: '#5eead4',
+  pillBg: '#20242e',
+  pillBorder: '#2e3442',
+  codeBg: '#222733',
+  preBg: '#11141a',
+  preBorder: '#252a36',
+  preHeaderBg: '#181c24',
+  quoteBorder: '#3b4354',
+  quoteBg: '#1a1e27',
+  tableBorder: '#2a303d',
+  tableHeadBg: '#1b2029',
+  link: '#6ea8fe',
+  diagramRaised: '#20242e',
+  diagramDanger: '#f87171',
+};
+
+const LIGHT_EXPORT_PALETTE = {
+  scheme: 'light' as const,
+  outerBg: '#f3f4f6',
+  cardBg: '#ffffff',
+  cardBorder: '#e4e7ec',
+  cardShadow: '0 1px 2px rgba(16, 24, 40, 0.04), 0 8px 24px rgba(16, 24, 40, 0.06)',
+  text: '#18181b',
+  muted: '#6b7280',
+  divider: '#eceef2',
+  userMsgBg: '#f8fafc',
+  userAvatarBg: '#eef0f4',
+  userAvatarFg: '#374151',
+  aiAvatarBg: '#ebf3ff',
+  aiAvatarFg: '#1d4ed8',
+  botAvatarBg: '#e7f7f2',
+  botAvatarFg: '#0f766e',
+  pillBg: '#f4f5f7',
+  pillBorder: '#e5e7eb',
+  codeBg: '#f3f4f6',
+  preBg: '#f8fafc',
+  preBorder: '#e5e7eb',
+  preHeaderBg: '#f1f5f9',
+  quoteBorder: '#cbd5e1',
+  quoteBg: '#f8fafc',
+  tableBorder: '#e2e8f0',
+  tableHeadBg: '#f8fafc',
+  link: '#1d4ed8',
+  diagramRaised: '#ffffff',
+  diagramDanger: '#dc2626',
+};
+
+export function exportImagePalette(theme: ResolvedExportImageTheme) {
+  return theme === 'dark' ? DARK_EXPORT_PALETTE : LIGHT_EXPORT_PALETTE;
 }
 
 export function exportMermaidTheme(theme: ResolvedExportImageTheme) {
-  return theme === 'dark'
-    ? {
-        background: '#161920',
-        text: '#eceef2',
-        muted: '#8f96a6',
-        secondary: '#8f96a6',
-        surface: '#1b2029',
-        raised: '#20242e',
-        line: '#3b4354',
-        accent: '#6ea8fe',
-        danger: '#f87171',
-      }
-    : {
-        background: '#ffffff',
-        text: '#18181b',
-        muted: '#6b7280',
-        secondary: '#6b7280',
-        surface: '#f8fafc',
-        raised: '#ffffff',
-        line: '#cbd5e1',
-        accent: '#1d4ed8',
-        danger: '#dc2626',
-      };
+  const palette = exportImagePalette(theme);
+  return {
+    background: palette.cardBg,
+    text: palette.text,
+    muted: palette.muted,
+    secondary: palette.muted,
+    surface: palette.tableHeadBg,
+    raised: palette.diagramRaised,
+    line: palette.quoteBorder,
+    accent: palette.link,
+    danger: palette.diagramDanger,
+  };
 }

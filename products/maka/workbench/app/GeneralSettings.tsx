@@ -1021,7 +1021,7 @@ function AppearanceRows(props: { openTheme(): void; openAppIcon(): void }) {
             value: theme,
             title: exportImageThemeLabel(theme),
           }))}
-          change={(value) => appearance.setExportImageTheme(value as ExportImageTheme)}
+          change={(value) => appearance.chooseExportImageTheme(value as ExportImageTheme)}
         />
       </SettingsAnchor>
       <SettingsSelect

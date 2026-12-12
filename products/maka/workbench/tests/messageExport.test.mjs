@@ -27,7 +27,6 @@ import {
   DEFAULT_EXPORT_IMAGE_THEME,
   exportImageThemes,
   exportMermaidTheme,
-  isExportImageDark,
   parseExportImageTheme,
   resolveExportImageTheme,
 } from '../app/exportImageTheme.ts';
@@ -653,19 +652,18 @@ test('parseExportImageTheme validates stored values against the strict allowlist
   }
 });
 
-test('resolveExportImageTheme and isExportImageDark cover every preference and app theme combination', () => {
+test('resolveExportImageTheme covers every preference and app theme combination', () => {
   const cases = [
-    { pref: 'follow', appIsDark: false, expected: 'light', expectedDark: false },
-    { pref: 'follow', appIsDark: true, expected: 'dark', expectedDark: true },
-    { pref: 'light', appIsDark: false, expected: 'light', expectedDark: false },
-    { pref: 'light', appIsDark: true, expected: 'light', expectedDark: false },
-    { pref: 'dark', appIsDark: false, expected: 'dark', expectedDark: true },
-    { pref: 'dark', appIsDark: true, expected: 'dark', expectedDark: true },
+    { pref: 'follow', appIsDark: false, expected: 'light' },
+    { pref: 'follow', appIsDark: true, expected: 'dark' },
+    { pref: 'light', appIsDark: false, expected: 'light' },
+    { pref: 'light', appIsDark: true, expected: 'light' },
+    { pref: 'dark', appIsDark: false, expected: 'dark' },
+    { pref: 'dark', appIsDark: true, expected: 'dark' },
   ];
 
-  for (const { pref, appIsDark, expected, expectedDark } of cases) {
+  for (const { pref, appIsDark, expected } of cases) {
     assert.equal(resolveExportImageTheme(pref, appIsDark), expected);
-    assert.equal(isExportImageDark(pref, appIsDark), expectedDark);
   }
 
   // Unknown runtime value falls back to following the app appearance.

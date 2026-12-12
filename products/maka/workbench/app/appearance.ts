@@ -25,11 +25,8 @@ import { parseHex, presetRecipes, type PaletteRecipe } from './colorPalette';
 import {
   DEFAULT_EXPORT_IMAGE_THEME,
   exportImageThemes,
-  isExportImageDark,
   parseExportImageTheme,
-  resolveExportImageTheme,
   type ExportImageTheme,
-  type ResolvedExportImageTheme,
 } from './exportImageTheme';
 import {
   contrast,
@@ -73,15 +70,7 @@ export type TrayIcon = 'line' | 'bold' | 'tile' | 'none';
 export const trayIcons: TrayIcon[] =
   platform.os === 'macos' ? ['line', 'bold', 'tile', 'none'] : ['line', 'bold', 'tile'];
 
-export {
-  DEFAULT_EXPORT_IMAGE_THEME,
-  exportImageThemes,
-  isExportImageDark,
-  parseExportImageTheme,
-  resolveExportImageTheme,
-  type ExportImageTheme,
-  type ResolvedExportImageTheme,
-};
+export { exportImageThemes, type ExportImageTheme };
 
 const THEME = 'appearance-theme';
 export type ChatLineSpacing = 'standard' | 'compact';
@@ -330,7 +319,7 @@ function createAppearanceOwner() {
       persist(CHAT_LINE_SPACING, value);
     },
     exportImageTheme: () => exportImageTheme(),
-    setExportImageTheme(value: ExportImageTheme) {
+    chooseExportImageTheme(value: ExportImageTheme) {
       const normalized = parseExportImageTheme(value);
       selected(EXPORT_IMAGE_THEME);
       exportImageTheme.set(normalized);
