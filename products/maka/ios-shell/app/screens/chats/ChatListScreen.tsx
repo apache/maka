@@ -77,7 +77,7 @@ import {
   scopedCatalogPartial,
   scopedSessionLoad,
   openHostBot,
-  roomMembers,
+  readRoom,
   type ScopedSession,
 } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
@@ -135,15 +135,19 @@ function SessionRow(props: {
     [showComputer() ? props.item.hostName : '', workspaceName()].filter(Boolean).join(' · ');
 
   const memberSummary = signal('');
-  const { rootId, session } = props.item;
+  const roomId = computed(() => (s().kind === 'room' ? s().id : null));
+  const home = computed(() => props.item.rootId);
   effect(() => {
-    if (session.kind !== 'room' || !isHostConnected(rootId)) return;
+    const id = roomId();
+    const rootId = home();
+    memberSummary.set('');
+    if (!id || !isHostConnected(rootId)) return;
     let cancelled = false;
     cleanup(() => {
       cancelled = true;
     });
-    void roomMembers(rootId, session.id)
-      .then((members) => {
+    void readRoom(rootId, id)
+      .then(({ members }) => {
         if (!cancelled) memberSummary.set(members.map((member) => member.title).join(', '));
       })
       .catch((cause) => {

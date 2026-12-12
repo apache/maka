@@ -19,6 +19,7 @@
 
 import {
   cleanup,
+  computed,
   effect,
   platform,
   untracked,
@@ -33,7 +34,6 @@ import { Input, MenuButton, Sheet, type MenuButtonItem } from 'nsh/base';
 import { SegmentedControl } from 'nsh-system-controls';
 import {
   hasAgentEndpoint,
-  hostMutate,
   MutationRejected,
   type AgentModelChoice,
   type AgentWorkspaceSelection,
@@ -50,6 +50,8 @@ import { hapticNotification, hapticSelection } from '../../state/preferences';
 import {
   createHostSession,
   hostSessions,
+  spawnRoomMember,
+  manageRoom,
   listHostDirectoryRoots,
   listHostProjects,
   listHostModels,
@@ -100,7 +102,15 @@ export function NewChatSheet(props: {
   const selectedRoleSlug = signal('');
   const memberIds = signal<string[]>([]);
   const createdRoom = signal<ScopedSession | null>(null);
-  const submission = signal<{ input: CreateInput; operationId: string } | null>(null);
+  type InitialMember =
+    | { sessionId: string }
+    | { role: RoleSummary; operationId: string; sessionId?: string };
+  const submission = signal<{
+    input: CreateInput;
+    operationId: string;
+    members: InitialMember[];
+  } | null>(null);
+  const modelError = signal<string | null>(null);
   const readyGeneration = signal<number | null>(null);
   const ready = () =>
     readyGeneration() !== null && readyGeneration() === activeHostInfo(targetRootId())?.generation;
@@ -183,20 +193,27 @@ export function NewChatSheet(props: {
     const current = () => !cancelled && generation === activeHostInfo(rootId)?.generation;
     const rpc = settingsRpc(rootId);
     const settings = activeHostInfo(rootId)?.endpoints.includes('settings');
-    void Promise.all([
-      listHostProjects(rootId, current),
-      listHostDirectoryRoots(rootId),
-      listHostModels(rootId, current),
-      settings ? loadModelCatalog(rpc) : null,
-    ])
-      .then(async ([projects, roots, choices, catalog]) => {
+    modelError.set(null);
+    void Promise.all([listHostModels(rootId, current), settings ? loadModelCatalog(rpc) : null])
+      .then(async ([choices, catalog]) => {
         if (!current()) return;
-        const model = await resolveDefaultModel(rpc, catalog?.defaultTarget ?? null).catch(
-          (cause) => {
-            console.warn('Default model unavailable', cause);
-            return null;
+        const labels = modelConnectionLabels(catalog);
+        models.set(labelModelChoices(choices, labels));
+        const model = await resolveDefaultModel(rpc, catalog?.defaultTarget ?? null);
+        if (!current()) return;
+
+        defaultModel.set(
+          model && {
+            ...model,
+            label: modelLabel(model.label, model.selection.connectionId, labels),
           },
         );
+      })
+      .catch((cause) => {
+        if (current()) modelError.set(cause instanceof Error ? cause.message : String(cause));
+      });
+    void Promise.all([listHostProjects(rootId, current), listHostDirectoryRoots(rootId)])
+      .then(([projects, roots]) => {
         if (!current()) return;
         const opts: WorkspaceOption[] = projects.map((project) => ({
           id: 'proj:' + project.reference.id,
@@ -216,14 +233,6 @@ export function NewChatSheet(props: {
         }
         workspaces.set(opts);
         selectedWorkspaceId.set(opts[0]?.id ?? '');
-        const labels = modelConnectionLabels(catalog);
-        models.set(labelModelChoices(choices, labels));
-        defaultModel.set(
-          model && {
-            ...model,
-            label: modelLabel(model.label, model.selection.connectionId, labels),
-          },
-        );
         readyGeneration.set(generation);
       })
       .catch((cause) => {
@@ -273,7 +282,7 @@ export function NewChatSheet(props: {
       singleSelection: true,
       disabled: !eligible(host.rootId),
     }));
-  const candidates = () => [
+  const candidates = computed(() => [
     ...roles().map((role) => ({
       id: 'role:' + role.slug,
       title: role.name,
@@ -297,7 +306,7 @@ export function NewChatSheet(props: {
         title: session.title,
         subtitle: session.appliedRole?.name ?? undefined,
       })),
-  ];
+  ]);
   const reset = () => {
     submission.set(null);
     targetRootId.set('');
@@ -378,58 +387,56 @@ export function NewChatSheet(props: {
     if (!canCreate()) return;
     const generation = readyGeneration()!;
     // The journal matches the original input even if the Host's choices reload.
-    const attempt = submission() ?? { input: createInput()!, operationId: crypto.randomUUID() };
+    const attempt = submission() ?? {
+      input: createInput()!,
+      operationId: crypto.randomUUID(),
+      members: (modeIndex() === 1 ? memberIds() : []).map(
+        (id): InitialMember =>
+          id.startsWith('session:')
+            ? { sessionId: id.slice(8) }
+            : {
+                role: roles().find((role) => role.slug === id.slice(5))!,
+                operationId: crypto.randomUUID(),
+              },
+      ),
+    };
     submission.set(attempt);
-    const { rootId, workspace, kind } = attempt.input;
-    const members = memberIds();
-    const availableRoles = roles();
+    const { rootId, kind } = attempt.input;
+
     creating.set(true);
     error.set(null);
     try {
-      const created = await createHostSession({
-        ...attempt.input,
-        generation,
-        operationId: attempt.operationId,
-      });
-      submission.set(null);
-      if (kind === 'room' && members.length) {
+      const created =
+        createdRoom() ??
+        (await createHostSession({
+          ...attempt.input,
+          generation,
+          operationId: attempt.operationId,
+        }));
+      if (kind === 'room' && attempt.members.length) {
         createdRoom.set(created);
         const sessionIds: string[] = [];
-        for (const id of members) {
-          if (id.startsWith('session:')) sessionIds.push(id.slice(8));
-          else {
-            const role = availableRoles.find((row) => row.slug === id.slice(5))!;
-            const memberWorkspace: AgentWorkspaceSelection =
-              role.workspace === 'worktree' &&
-              (workspace.kind === 'directory' || workspace.kind === 'project')
-                ? { kind: 'isolated_git', path: workspace.path }
-                : workspace;
-            const member = await createHostSession({
-              rootId,
-              generation,
-              kind: 'agent',
-              title: role.name,
-              automaticTitle: false,
-              workspace: memberWorkspace,
-              role: role.slug,
-              roleLocation: role.location,
-            });
-            sessionIds.push(member.session.id);
+        for (const member of attempt.members) {
+          if (!('role' in member)) {
+            sessionIds.push(member.sessionId);
+            continue;
           }
+          member.sessionId ??= await spawnRoomMember(
+            created,
+            generation,
+            member.role,
+            member.operationId,
+          );
+          sessionIds.push(member.sessionId);
         }
-        await hostMutate(
-          'agent',
-          'roomManage',
-          {
-            sessionId: created.session.id,
-            action: { kind: 'add_members', memberSessionIds: sessionIds },
-          },
-          { rootId, generation },
-        );
+        await manageRoom(rootId, generation, created.session.id, {
+          kind: 'add_members',
+          memberSessionIds: sessionIds,
+        });
       }
       finish(created);
     } catch (cause) {
-      if (cause instanceof MutationRejected) submission.set(null);
+      if (!createdRoom() && cause instanceof MutationRejected) submission.set(null);
       hapticNotification('error');
       error.set(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -440,7 +447,7 @@ export function NewChatSheet(props: {
   return (
     <Sheet
       open={props.open}
-      accessibilityLabel={tr('New Chat')}
+      accessibilityLabel={modeIndex() === 1 ? tr('New Room') : tr('New Chat')}
       detents={['large']}
       closeOnSwipe={canDismiss()}
       closeOnEscape={canDismiss()}
@@ -475,10 +482,6 @@ export function NewChatSheet(props: {
         contentStyle={{ paddingBottom: layout.bottomPadding() }}
         keyboardShouldPersistTaps="handled"
       >
-        <If when={error()}>
-          <BannerNotice tone="destructive" title={error()!} />
-        </If>
-
         {/* Target Computer */}
         <If when={savedHosts().length > 1}>
           <InsetGroup elevated header={tr('Target computer')}>
@@ -641,14 +644,41 @@ export function NewChatSheet(props: {
           </InsetGroup>
         </If>
 
+        {/* Optional Title */}
+        <InsetGroup elevated header={tr('Title (optional)')}>
+          <View style={{ paddingHorizontal: 16, paddingVertical: 10 }}>
+            <Input
+              accessibilityLabel={tr('Conversation title')}
+              disabled={creating() || !!createdRoom()}
+              value={title()}
+              placeholder={
+                modeIndex() === 1 ? tr('Name this room') : tr('Leave blank for automatic title')
+              }
+              onChange={({ value }) => changeTitle(value)}
+              style={{
+                minHeight: spacing.rowMinHeight,
+                ...type.body,
+                color: token('foreground'),
+                placeholderColor: token('glass-muted'),
+                backgroundColor: 'transparent',
+              }}
+            />
+          </View>
+        </InsetGroup>
+
         <If when={modeIndex() === 1}>
           <InsetGroup elevated header={tr('Room members')}>
             <If when={loadingRoles()}>
               <GroupRow title={tr('Loading…')} />
             </If>
+            <If when={!loadingRoles() && !candidates().length}>
+              <GroupRow title={tr('No agents available')} />
+            </If>
             <Each of={candidates()} key={(item) => item.id}>
               {(item, index) => (
                 <GroupRow
+                  variant="glass"
+                  selected={memberIds().includes(item().id)}
                   title={item().title}
                   subtitle={item().subtitle}
                   divider={index() < candidates().length - 1}
@@ -671,33 +701,23 @@ export function NewChatSheet(props: {
           </InsetGroup>
         </If>
 
-        {/* Optional Title */}
-        <InsetGroup elevated header={tr('Title (optional)')}>
-          <View style={{ paddingHorizontal: 16, paddingVertical: 10 }}>
-            <Input
-              accessibilityLabel={tr('Conversation title')}
-              value={title()}
-              placeholder={
-                modeIndex() === 1 ? tr('Name this room') : tr('Leave blank for automatic title')
-              }
-              onChange={({ value }) => changeTitle(value)}
-              style={{
-                minHeight: spacing.rowMinHeight,
-                ...type.body,
-                color: token('foreground'),
-                placeholderColor: token('muted-foreground'),
-                backgroundColor: 'transparent',
-              }}
-            />
-          </View>
-        </InsetGroup>
-
         <View style={{ paddingHorizontal: spacing.pageX }}>
+          <If when={error() ?? (modeIndex() === 0 ? modelError() : null)}>
+            {(message) => <BannerNotice tone="destructive" title={message()} />}
+          </If>
+          <If when={createdRoom() && !creating()}>
+            <ActionButton
+              variant="glassQuiet"
+              title={tr('Retry')}
+              disabled={!canCreate()}
+              onPress={() => void handleCreate()}
+            />
+          </If>
           <ActionButton
             variant="glassPrimary"
             minHeight={46}
             title={
-              createdRoom()
+              createdRoom() && !creating()
                 ? tr('Open Conversation')
                 : savedHosts().length > 1 && !creating()
                   ? modeIndex() === 1

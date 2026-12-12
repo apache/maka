@@ -337,7 +337,7 @@ export function ReviewDetailScreen(props: {
             ios={{
               scrollEdgeElement: detailsRef()
                 ? { scrollView: detailsRef()!, edge: 'bottom' }
-                : null,
+                : undefined,
             }}
             onLayout={({ bounds }) => actionsHeight.set(Math.ceil(bounds.size.height))}
             style={{
