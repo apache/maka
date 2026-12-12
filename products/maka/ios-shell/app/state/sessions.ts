@@ -22,6 +22,7 @@ import {
   hasAgentEndpoint,
   hostMutate,
   hostQuery,
+  MutationNotSubmitted,
   MutationRejected,
   watchHost,
   type AgentBackendPreference,
@@ -715,34 +716,65 @@ export async function renameSession(item: ScopedSession, nextTitle: string): Pro
   }
 }
 
-export async function deleteSession(item: ScopedSession): Promise<boolean> {
+type SessionChange = ServiceMethods['agent']['changeSession'];
+
+function deleteRejection(reason: Extract<SessionChange['output'], { kind: 'rejected' }>['reason']) {
+  switch (reason) {
+    case 'busy':
+      return tr('This conversation is busy. Check pending requests and queued messages.');
+    case 'closed':
+      return tr('Maka is shutting down. Try again after it restarts.');
+    case 'session_unavailable':
+      return tr('This conversation is no longer available.');
+    default:
+      return tr('The computer rejected deletion: {reason}', { reason });
+  }
+}
+
+export async function deleteSession(
+  item: ScopedSession,
+  confirm: (title: string, computer: string) => Promise<boolean>,
+) {
+  const { rootId, hostName } = item;
+  const generation = activeHostInfo(rootId)?.generation;
+  if (generation == null) {
+    showToast(tr('Computer is offline'));
+    return;
+  }
+  const { id, title, revision } =
+    pendingHeads.get(rootId)?.sessions.find((s) => s.id === item.session.id) ?? item.session;
+  if (!(await confirm(title, hostName))) return;
+
+  let res: SessionChange['output'] | undefined;
   try {
-    const res = await hostMutate<ServiceMethods['agent']['changeSession']['output']>(
+    res = await hostMutate<SessionChange['output']>(
       'agent',
       'changeSession',
       {
-        sessionId: item.session.id,
-        expectedRevision: item.session.revision,
+        sessionId: id,
+        expectedRevision: revision,
         action: 'remove',
-      },
-      { rootId: item.rootId },
+      } satisfies SessionChange['input'],
+      { rootId, generation },
     );
-    if (res.kind === 'revision_conflict') {
-      await refreshHostSessions(item.rootId, item.hostName, 'mutation');
-      throw new Error(tr('Refresh and try again.'));
-    }
-    if (res.kind !== 'removed')
-      throw new Error(tr('Could not update the conversation.'), {
-        cause: res.kind === 'rejected' ? res.reason : res.kind,
-      });
-    hapticNotification('warning');
-    await refreshHostSessions(item.rootId, item.hostName, 'mutation');
-    return true;
   } catch (cause) {
-    hapticNotification('error');
-    showToast(cause instanceof Error ? cause.message : String(cause));
-    return false;
+    if (cause instanceof MutationNotSubmitted) {
+      hapticNotification('error');
+      showToast(cause.message);
+      return;
+    }
+    console.warn('Could not confirm conversation deletion', cause);
   }
+  hapticNotification(res?.kind === 'removed' ? 'warning' : 'error');
+  if (res?.kind === 'rejected') {
+    showToast(deleteRejection(res.reason));
+    if (res.reason !== 'session_unavailable') return;
+  } else if (res?.kind === 'revision_conflict') {
+    showToast(tr('The conversation changed. Review it before deleting.'));
+  } else if (res?.kind !== 'removed') {
+    showToast(tr('Deletion not confirmed. Refresh the conversation list to check.'));
+  }
+  await refreshHostSessions(rootId, hostName, 'mutation');
 }
 
 export async function listHostProjects(rootId: string, current: () => boolean) {
