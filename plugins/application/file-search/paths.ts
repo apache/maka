@@ -21,7 +21,12 @@ export function supportsFileSearch(os: string) {
   return os === 'macos' || os === 'windows';
 }
 
-export type Translate = (key: string, params?: Readonly<Record<string, string | number>>) => string;
+export type FileTrashMessageKey = 'Move to Trash' | 'Move {name} ({path}) to the Trash?';
+
+export type Translate = (
+  key: FileTrashMessageKey,
+  params?: Readonly<Record<string, string | number>>,
+) => string;
 
 export interface FileTrashDescriptor {
   readonly title: string;

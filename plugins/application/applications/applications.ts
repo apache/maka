@@ -23,7 +23,15 @@ export interface InstalledApplicationEntry {
   readonly removable?: boolean | undefined;
 }
 
-export type Translate = (key: string, params?: Readonly<Record<string, string | number>>) => string;
+export type ApplicationTrashMessageKey =
+  | 'Move to Trash'
+  | 'Move {app} to the Trash?'
+  | 'Quit {app} and move it to the Trash?';
+
+export type Translate = (
+  key: ApplicationTrashMessageKey,
+  params?: Readonly<Record<string, string | number>>,
+) => string;
 
 export interface ApplicationTrashDescriptor {
   readonly title: string;
