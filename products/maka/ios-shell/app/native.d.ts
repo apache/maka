@@ -20,7 +20,20 @@
 import 'maka/host';
 
 declare module 'maka/host' {
+  export interface MediaPick {
+    readonly video: boolean;
+    readonly name: string;
+    load(): Promise<{ name: string } | { duration: number; thumbnail: string }>;
+    encode(): Promise<Blob>;
+    dispose(): void;
+  }
   export const iosAttachments: {
+    pickMedia(camera: boolean, limit: number): Promise<MediaPick[]>;
+    playback(
+      blobUrl: string,
+      mimeType: string,
+    ): Promise<{ readonly path: string; dispose(): void }>;
+    share(blobUrl: string, name: string): Promise<void>;
     upload(
       rootId: string,
       generation: number,

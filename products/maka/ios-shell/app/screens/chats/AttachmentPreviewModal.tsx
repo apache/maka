@@ -17,10 +17,24 @@
  * under the License.
  */
 
-import { Image, reduceMotion, Scroll, signal, Text, View, token } from 'nsh';
+import {
+  cleanup,
+  createAnimatedValue,
+  effect,
+  Image,
+  reduceMotion,
+  Scroll,
+  signal,
+  Text,
+  Video,
+  View,
+  token,
+} from 'nsh';
+import { iosAttachments } from 'maka/host';
 import { Dialog } from 'nsh/base';
 import { tr } from '../../locale';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
+import { isPreviewableImage, isVideo } from '../../state/attachments';
 import { spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, Icon } from '../../ui';
 import { sizeLabel } from './AttachmentStrip';
@@ -41,7 +55,7 @@ export function AttachmentPreviewModal(props: {
     <Dialog
       presentation="fullScreen"
       animation={reduceMotion() ? 'none' : 'fade'}
-      accessibilityLabel={tr('Image preview')}
+      accessibilityLabel={tr('Attachment preview')}
       statusBar={{ foreground: 'light' }}
       onOpenChange={({ open }) => {
         if (!open) props.preview.close();
@@ -55,9 +69,29 @@ export function AttachmentPreviewModal(props: {
 
 function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void }) {
   const info = () => props.preview.state()?.request.info;
-  const imageUrl = () => {
+  const image = () => isPreviewableImage(info()?.mimeType ?? '');
+  const video = () => isVideo(info()?.mimeType ?? '');
+  const sharing = signal(false);
+  const shareFailed = signal(false);
+  const drag = createAnimatedValue(0);
+  const url = () => {
     const state = props.preview.state();
     return state?.kind === 'ready' ? state.url : null;
+  };
+  const share = async () => {
+    const source = url();
+    const file = info();
+    if (!source || !file || sharing()) return;
+    sharing.set(true);
+    shareFailed.set(false);
+    try {
+      await iosAttachments.share(source, file.name);
+    } catch (cause) {
+      console.warn('Could not share attachment', cause);
+      shareFailed.set(true);
+    } finally {
+      sharing.set(false);
+    }
   };
   const size = signal({ width: 0, height: 0 });
   return (
@@ -65,6 +99,7 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
       testID="chat-image-preview-body"
       style={{
         flex: 1,
+        translate: [0, drag],
         paddingTop: 'calc(env(safe-area-inset-top) + 8px)',
         paddingBottom: 'env(safe-area-inset-bottom)',
         paddingLeft: 'env(safe-area-inset-left)',
@@ -74,6 +109,14 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, gap: 8 }}>
         <View
+          pan={{ y: drag }}
+          panActivation={{ direction: 'down' }}
+          onPanEnd={(event) => {
+            if (!event.cancelled && (event.value?.y ?? 0) + event.velocity.y * 0.15 > 100)
+              props.preview.close();
+            else if (reduceMotion()) drag.set(0);
+            else drag.spring(0, { velocity: event.velocity.y });
+          }}
           style={{
             ...previewGlass(),
             flex: 1,
@@ -105,15 +148,11 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
             onPress={() => props.onRemove?.()}
           />
         </If>
-        <PreviewButton
-          name="close"
-          label={tr('Close image preview')}
-          onPress={props.preview.close}
-        />
+        <PreviewButton name="close" label={tr('Close')} onPress={props.preview.close} />
       </View>
       <View style={{ flex: 1 }} onLayout={({ bounds }) => size.set(bounds.size)}>
         <If
-          when={size().width > 0 && size().height > 0 ? imageUrl() : null}
+          when={size().width > 0 && size().height > 0 ? url() : null}
           else={
             <View
               style={{
@@ -127,9 +166,9 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
               <If
                 when={props.preview.state()?.kind === 'failed'}
                 else={
-                  <View role="progressbar" accessibilityLabel={tr('Loading image…')}>
+                  <View role="progressbar" accessibilityLabel={tr('Loading…')}>
                     <Text style={{ ...type.footnote, color: token('image-viewer-muted') }}>
-                      {tr('Loading image…')}
+                      {tr('Loading…')}
                     </Text>
                   </View>
                 }
@@ -141,7 +180,7 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
                     textAlign: 'center',
                   }}
                 >
-                  {tr('Could not load image')}
+                  {tr('Could not load attachment')}
                 </Text>
                 <Button
                   accessibilityLabel={tr('Retry')}
@@ -164,32 +203,141 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
             </View>
           }
         >
-          {(url) => (
-            <Each of={[url()]} key={(url) => url}>
-              {(image) => (
-                <Scroll
-                  testID="chat-image-preview-zoom"
-                  minimumZoomScale={1}
-                  maximumZoomScale={4}
-                  centerContent
-                  bounces={false}
-                  scrollbar={false}
-                  style={{ flex: 1 }}
+          {(source) => (
+            <Each of={[source()]} key={(url) => url}>
+              {(file) => (
+                <If
+                  when={image()}
+                  else={
+                    <If
+                      when={video()}
+                      else={
+                        <View
+                          style={{
+                            flex: 1,
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            gap: 12,
+                            paddingHorizontal: 24,
+                          }}
+                        >
+                          <Icon name="file" size={48} color={token('image-viewer-muted')} />
+                          <Text
+                            style={{
+                              ...type.body,
+                              color: token('image-viewer-foreground'),
+                              textAlign: 'center',
+                            }}
+                          >
+                            {info()?.name}
+                          </Text>
+                        </View>
+                      }
+                    >
+                      <Movie url={file()} mime={info()!.mimeType} name={info()!.name} />
+                    </If>
+                  }
                 >
-                  <Image
-                    testID="chat-image-preview"
-                    src={image()}
-                    accessibilityLabel={info()?.name}
-                    style={{ width: size().width, height: size().height, objectFit: 'contain' }}
-                    onError={({ message }) => props.preview.imageFailed(image(), message)}
-                  />
-                </Scroll>
+                  <Scroll
+                    testID="chat-image-preview-zoom"
+                    minimumZoomScale={1}
+                    maximumZoomScale={4}
+                    centerContent
+                    bounces={false}
+                    scrollbar={false}
+                    style={{ flex: 1 }}
+                  >
+                    <Image
+                      testID="chat-image-preview"
+                      src={file()}
+                      accessibilityLabel={info()?.name}
+                      style={{ width: size().width, height: size().height, objectFit: 'contain' }}
+                      onError={({ message }) => props.preview.displayFailed(file(), message)}
+                    />
+                  </Scroll>
+                </If>
               )}
             </Each>
           )}
         </If>
       </View>
+      <If when={url()}>
+        <View style={{ alignItems: 'center', gap: 8, paddingBottom: 8 }}>
+          <If when={shareFailed()}>
+            <Text style={{ ...type.footnote, color: token('image-viewer-destructive') }}>
+              {tr('Could not share attachment')}
+            </Text>
+          </If>
+          <Button
+            disabled={sharing()}
+            accessibilityLabel={tr('Share or save')}
+            onPress={() => void share()}
+            activeStyle={{ backgroundColor: token('image-viewer-pressed') }}
+            style={{
+              ...previewGlass(true),
+              minHeight: spacing.rowMinHeight,
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              paddingHorizontal: 20,
+            }}
+          >
+            <Icon name="share" size={20} color={token('image-viewer-foreground')} />
+            <Text style={{ ...type.subheadlineMedium, color: token('image-viewer-foreground') }}>
+              {tr('Share or save')}
+            </Text>
+          </Button>
+        </View>
+      </If>
     </View>
+  );
+}
+
+function Movie(props: { url: string; mime: string; name: string }) {
+  const path = signal<string | null>(null);
+  const failed = signal(false);
+  effect(() => {
+    let active = true;
+    let file: Awaited<ReturnType<typeof iosAttachments.playback>> | undefined;
+    cleanup(() => {
+      active = false;
+      file?.dispose();
+    });
+    void iosAttachments.playback(props.url, props.mime).then(
+      (staged) => {
+        if (!active) return staged.dispose();
+        file = staged;
+        path.set(staged.path);
+      },
+      (cause) => {
+        if (!active) return;
+        console.warn('Could not stage video', cause);
+        failed.set(true);
+      },
+    );
+  });
+  return (
+    <If
+      when={!failed() && path()}
+      else={
+        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
+          <Text style={{ ...type.body, color: token('image-viewer-foreground') }}>
+            {failed() ? tr('Could not play video') : tr('Loading…')}
+          </Text>
+        </View>
+      }
+    >
+      {(src) => (
+        <Video
+          src={src()}
+          controls
+          audioSession="playback"
+          accessibilityLabel={props.name}
+          style={{ flex: 1, objectFit: 'contain' }}
+          onError={() => failed.set(true)}
+        />
+      )}
+    </If>
   );
 }
 

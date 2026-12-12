@@ -926,8 +926,10 @@ export function ChatScreen(
     composerSheet.set(null);
     void attachmentPreview.open(request);
   };
-  const openRemotePreview: OnAttachmentPreview = (info, source) =>
-    openPreview({ info, location: { kind: 'remote', source } });
+  const openRemotePreview: OnAttachmentPreview = {
+    open: (info, source) => openPreview({ info, location: { kind: 'remote', source } }),
+    duration: attachmentPreview.duration,
+  };
   const openDraftPreview = (item: DraftAttachment) => {
     const location = item.local
       ? { kind: 'local' as const, url: item.local.url }
@@ -952,7 +954,8 @@ export function ChatScreen(
   };
   const attachmentCount = () => attachments?.items().length ?? 0;
   const attachmentFailed = () =>
-    attachments?.items().some((item) => item.kind === 'failed') ?? false;
+    attachments?.items().some((item) => item.kind === 'failed' || item.kind === 'encodeFailed') ??
+    false;
   const attachmentLabel = () =>
     tr(attachmentFailed() ? 'Attachments ({count}) · Upload failed' : 'Attachments ({count})', {
       count: attachmentCount(),
@@ -2472,7 +2475,8 @@ export function ChatScreen(
                   if (id === 'latest') jumpToLatest();
                   else if (id === 'quotes') composerSheet.set('quotes');
                   else if (id === 'attachments') composerSheet.set('attachments');
-                  else if (id === 'photos' || id === 'files') void attachments?.pick(id);
+                  else if (id === 'photos' || id === 'camera' || id === 'files')
+                    void attachments?.pick(id);
                   else if (id === 'pending') openQueue();
                 }}
                 activeStyle={{ backgroundColor: token('glass-pressed-bg') }}

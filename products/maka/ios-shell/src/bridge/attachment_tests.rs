@@ -923,6 +923,27 @@ async fn save_upload_test_host(bridge: &Arc<Bridge>) {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn playback_requires_live_blob_and_dispose_removes_the_staged_movie() {
+    let dir = tempfile::tempdir().unwrap();
+    let channel = HostChannel::new();
+    let attached = HostBridge::attach(channel.clone(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let (_app, mut events) = attachment_driver(&attached, &channel);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        channel.send("test.playback", Value::Null).unwrap();
+        let event = events.recv().await.unwrap();
+        let path = event["path"].as_str().expect("playback file");
+        assert_eq!(std::fs::read(path).unwrap(), [0, 255]);
+        channel.send("test.disposePlayback", Value::Null).unwrap();
+        assert_eq!(events.recv().await.unwrap(), json!({"revoked":true}));
+        assert!(!std::path::Path::new(path).exists());
+    })
+    .await
+    .unwrap();
+}
+
 fn attachment_driver(
     attached: &HostBridge,
     channel: &HostChannel,
@@ -941,6 +962,21 @@ fn attachment_driver(
         import { iosAttachments } from 'maka/host';
         host.on('ios.attachmentProgress', event => {
             if (event.phase === 'confirming') host.post('test.uploadEvent', event);
+        });
+        host.on('test.playback', async () => {
+            const url = URL.createObjectURL(new Blob([new Uint8Array([0, 255])]));
+            const file = await iosAttachments.playback(url, 'video/mp4');
+            URL.revokeObjectURL(url);
+            host.on('test.disposePlayback', async () => {
+                file.dispose();
+                try {
+                    await iosAttachments.playback(url, 'video/mp4');
+                    host.post('test.uploadEvent', {revoked:false});
+                } catch {
+                    host.post('test.uploadEvent', {revoked:true});
+                }
+            });
+            host.post('test.uploadEvent', {path:file.path});
         });
         host.on('test.upload', async ({generation, attempt = 'attempt'}) => {
             const url = URL.createObjectURL(new File([new Uint8Array([0, 255])], 'raw.bin'));

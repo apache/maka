@@ -35,6 +35,8 @@ const ipaName = 'Maka-ios-arm64.ipa';
 const minimumOS = '15.0';
 const localizedUsageDescriptions = {
   NSLocalNetworkUsageDescription: 'Connect to your Maka Host and discover a direct connection.',
+  NSMicrophoneUsageDescription: 'Record sound when you take a video to send in chat.',
+  NSPhotoLibraryAddUsageDescription: 'Save photos and videos you choose to your photo library.',
   NSCameraUsageDescription: 'Scan a QR code to pair with your Maka Host.',
 };
 const targets = {

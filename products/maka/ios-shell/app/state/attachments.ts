@@ -28,7 +28,7 @@ import {
   untracked,
   type Accessor,
 } from 'nsh';
-import { iosAttachments } from 'maka/host';
+import { iosAttachments, type MediaPick } from 'maka/host';
 import type {
   AgentAttachment,
   AgentAttachmentUploadResult,
@@ -50,13 +50,21 @@ const previewImageMimeTypes = new Set([
 
 export const isPreviewableImage = (mimeType: string) => previewImageMimeTypes.has(mimeType);
 
+export const isVideo = (mimeType: string) => mimeType.startsWith('video/');
+
 export type AttachmentInfo = Pick<AgentAttachment, 'name' | 'mimeType' | 'bytes'>;
 export type ReadyAttachment = AttachmentInfo & { id: string };
-export type PickerKind = 'photos' | 'files';
+export type PickerKind = 'photos' | 'camera' | 'files';
 type Local = { url: string; picker: PickerKind };
-type Entry = { key: number; info: AttachmentInfo; local?: Local };
+type Entry = {
+  key: number;
+  info: AttachmentInfo;
+  local?: Local;
+  video?: { duration: number; thumbnail: string };
+};
 export type DraftAttachment = Entry &
   (
+    | { kind: 'preparing' | 'encodeFailed'; media: MediaPick; picker: PickerKind }
     | { kind: 'uploading'; attempt: string; phase: 'waiting' | 'uploading' | 'confirming' }
     | { kind: 'ready'; info: ReadyAttachment }
     | {
@@ -104,6 +112,7 @@ function animateAttachmentChange() {
 }
 
 function release(item: DraftAttachment) {
+  if ('media' in item) item.media.dispose();
   if (item.local) URL.revokeObjectURL(item.local.url);
   if (item.kind === 'uploading') iosAttachments.cancel(item.attempt);
 }
@@ -204,9 +213,10 @@ async function upload(
     if (result.kind === 'uploaded') {
       const { sessionId: target, ...record } = result.attachment;
       if (target === sessionId) {
-        const keep = isPreviewableImage(record.mimeType) ? preview : undefined;
+        const keep =
+          isPreviewableImage(record.mimeType) || isVideo(record.mimeType) ? preview : undefined;
         if (!keep && preview) URL.revokeObjectURL(preview.url);
-        return { key, info: record, local: keep, kind: 'ready' };
+        return { key, info: record, local: keep, video: current.video, kind: 'ready' };
       }
       console.warn('Host returned an attachment for a different session', target);
       result = { kind: 'unconfirmed' };
@@ -237,6 +247,7 @@ async function upload(
       kind: 'failed',
       reason,
       action,
+      video: current.video,
       picker: local.picker,
       local: action === 'retry' ? preview : undefined,
     };
@@ -261,6 +272,17 @@ export function createAttachmentComposer(
       untracked(() =>
         update(owner, (items) =>
           items.map((item) => {
+            if ('media' in item) {
+              item.media.dispose();
+              return {
+                key: item.key,
+                info: item.info,
+                kind: 'failed',
+                reason: 'not_submitted',
+                action: 'pick',
+                picker: item.picker,
+              };
+            }
             if (item.kind === 'uploading') iosAttachments.cancelBeforeConfirm(item.attempt);
             if (item.local) URL.revokeObjectURL(item.local.url);
             if (item.kind === 'failed' && item.action === 'retry') {
@@ -286,6 +308,48 @@ export function createAttachmentComposer(
     });
     void upload(owner, rootId, sessionId, bound, item);
   };
+  const prepare = async (entry: Extract<DraftAttachment, { media: MediaPick }>, bound: number) => {
+    const { key, media, picker } = entry;
+    const current = () =>
+      items().some((item) => item.key === key && 'media' in item && item.media === media);
+    const replace = (next: DraftAttachment) =>
+      update(owner, (items) => items.map((item) => (item.key === key ? next : item)));
+    let video = entry.video;
+    let info = entry.info;
+    try {
+      if (!video) {
+        const metadata = await media.load();
+        if (!current()) return;
+        if ('thumbnail' in metadata) video = metadata;
+        else info = { ...info, name: metadata.name };
+        replace({ ...entry, info, video });
+      }
+      const file = await media.encode();
+      if (!current()) return;
+      begin(
+        {
+          key,
+          video,
+          info: { name: info.name, mimeType: file.type, bytes: file.size },
+          local: { picker, url: URL.createObjectURL(file) },
+        },
+        bound,
+        key,
+      );
+      media.dispose();
+    } catch (cause) {
+      if (!current()) return;
+      if ((cause as { code?: string }).code === 'too_large') {
+        remove(owner, key);
+        showToast(tr('{name} exceeds 16 MiB', { name: info.name }));
+      } else if (video) {
+        replace({ ...entry, video, kind: 'encodeFailed' });
+      } else {
+        media.dispose();
+        replace({ key, info, kind: 'failed', reason: 'invalid_file', action: 'pick', picker });
+      }
+    }
+  };
   const pick = async (picker: PickerKind, replace?: number) => {
     const bound = generation();
     const pickingLease = lease;
@@ -298,13 +362,41 @@ export function createAttachmentComposer(
     if (limit <= 0) return;
     picking.set(true);
     try {
-      const options = { multiple: limit > 1, limit };
-      const selected =
-        picker === 'photos'
-          ? await Picker.pickImages({ ...options, maxDimension: 2048, format: 'compatible' })
-          : await Picker.pickFiles({ ...options, maxSize: maxBytes });
-      if (!active() || lease !== pickingLease || generation() !== bound) return;
-      if (replace !== undefined && !items().some(({ key }) => key === replace)) return;
+      const valid = () =>
+        active() &&
+        lease === pickingLease &&
+        generation() === bound &&
+        (replace === undefined || items().some(({ key }) => key === replace));
+      if (picker !== 'files') {
+        const selected = await iosAttachments.pickMedia(picker === 'camera', limit);
+        if (selected.length && valid()) animateAttachmentChange();
+        for (const media of selected) {
+          if (!valid() || slots() <= 0) {
+            media.dispose();
+            continue;
+          }
+          const item = {
+            kind: 'preparing' as const,
+            media,
+            picker,
+            key: replace ?? ++nextKey,
+            info: {
+              name: media.name,
+              mimeType: media.video ? 'video/mp4' : 'image/jpeg',
+              bytes: 0,
+            },
+          };
+          update(owner, (items) =>
+            replace === undefined
+              ? [...items, item]
+              : items.map((previous) => (previous.key === replace ? item : previous)),
+          );
+          void prepare(item, bound);
+        }
+        return;
+      }
+      const selected = await Picker.pickFiles({ multiple: limit > 1, limit, maxSize: maxBytes });
+      if (!valid()) return;
       const rejected: string[] = [];
       let remaining = replace === undefined ? slots() : 1;
       let animating = false;
@@ -334,7 +426,15 @@ export function createAttachmentComposer(
       if (rejected.length) showToast(rejected.join('\n'));
     } catch (cause) {
       console.warn('Could not select attachments', cause);
-      if (lease === pickingLease) showToast(tr('Could not select attachments.'));
+      if (lease !== pickingLease) return;
+      const code = (cause as { code?: string }).code;
+      showToast(
+        code === 'camera_unavailable'
+          ? tr('Camera unavailable on this device')
+          : code === 'camera_denied'
+            ? tr('Camera access required')
+            : tr('Could not select attachments.'),
+      );
     } finally {
       picking.set(false);
     }
@@ -346,12 +446,21 @@ export function createAttachmentComposer(
     remove: (key: number) => remove(owner, key),
     recover: (key: number) => {
       const item = items().find((item) => item.key === key);
+      if (item?.kind === 'encodeFailed') {
+        const bound = generation();
+        if (bound !== undefined && active()) {
+          const pending = { ...item, kind: 'preparing' as const };
+          update(owner, (items) => items.map((it) => (it.key === key ? pending : it)));
+          void prepare(pending, bound);
+        }
+        return;
+      }
       if (item?.kind !== 'failed') return;
       if (item.action === 'pick') void pick(item.picker, key);
       if (item.action === 'retry') {
         const bound = generation();
         if (bound !== undefined && active() && item.local) {
-          begin({ key, info: item.info, local: item.local }, bound, key);
+          begin({ key, info: item.info, local: item.local, video: item.video }, bound, key);
         }
       }
     },
