@@ -22,6 +22,7 @@ import {
   effect,
   host,
   LayoutAnimation,
+  lifecycle,
   Picker,
   reduceMotion,
   signal,
@@ -54,7 +55,7 @@ export const isVideo = (mimeType: string) => mimeType.startsWith('video/');
 
 export type AttachmentInfo = Pick<AgentAttachment, 'name' | 'mimeType' | 'bytes'>;
 export type ReadyAttachment = AttachmentInfo & { id: string };
-export type PickerKind = 'photos' | 'camera' | 'files';
+export type PickerKind = 'photos' | 'camera' | 'files' | 'scan';
 type Local = { url: string; picker?: PickerKind };
 type ReplyImage = {
   rootId: string;
@@ -292,20 +293,44 @@ async function upload(
   owners.delete(attempt);
 }
 
+async function scanDocument() {
+  const file = await iosAttachments.scanDocument();
+  return file && lifecycle() === 'active' ? [{ file, name: file.name }] : [];
+}
+
 export function createAttachmentComposer(
   rootId: string,
   sessionId: string,
   active: Accessor<boolean>,
   generation: Accessor<number | undefined>,
+  dictating: Accessor<boolean>,
 ) {
   const owner = conversationKey(rootId, sessionId);
-  const picking = signal(false);
+  const picking = signal<PickerKind | null>(null);
+  const scanAvailable = signal(false);
+  effect(() => {
+    if (!active() || lifecycle() !== 'active' || dictating() || picking() === 'scan') {
+      scanAvailable.set(false);
+      return;
+    }
+    let current = true;
+    cleanup(() => {
+      current = false;
+    });
+    void iosAttachments.scanAvailable().then(
+      (available) => {
+        if (current) scanAvailable.set(available);
+      },
+      (cause) => console.warn('Could not check document scanner availability', cause),
+    );
+  });
   let lease: object | undefined;
   effect(() => {
     if (!active() || generation() === undefined) return;
     lease = {};
     cleanup(() => {
       lease = undefined;
+      if (untracked(picking) === 'scan') iosAttachments.cancelScan();
       untracked(() =>
         update(owner, (items) =>
           items.map((item) => {
@@ -409,14 +434,18 @@ export function createAttachmentComposer(
       Number(replace !== undefined && items().some(({ key }) => key === replace));
     const limit = replace === undefined ? slots() : Math.min(1, slots());
     if (limit <= 0) return;
-    picking.set(true);
+    if (picker === 'scan' && (!scanAvailable() || dictating() || lifecycle() !== 'active')) {
+      showToast(tr('Could not select attachments.'));
+      return;
+    }
+    picking.set(picker);
     try {
       const valid = () =>
         active() &&
         lease === pickingLease &&
         generation() === bound &&
         (replace === undefined || items().some(({ key }) => key === replace));
-      if (picker !== 'files') {
+      if (picker === 'photos' || picker === 'camera') {
         const selected = await iosAttachments.pickMedia(picker === 'camera', limit);
         if (selected.length && valid()) animateAttachmentChange();
         for (const media of selected) {
@@ -448,14 +477,17 @@ export function createAttachmentComposer(
         }
         return;
       }
-      const selected = await Picker.pickFiles({ multiple: limit > 1, limit, maxSize: maxBytes });
+      const selected =
+        picker === 'scan'
+          ? await scanDocument()
+          : await Picker.pickFiles({ multiple: limit > 1, limit, maxSize: maxBytes });
       if (!valid()) return;
       const rejected: string[] = [];
       let remaining = replace === undefined ? slots() : 1;
       let animating = false;
       for (const picked of selected) {
         const file = picked.file;
-        const name = file?.name ?? ('name' in picked ? picked.name : '');
+        const name = picked.name;
         if (!file || file.size > maxBytes) {
           rejected.push(tr('{name} exceeds 16 MiB', { name }));
           continue;
@@ -478,9 +510,13 @@ export function createAttachmentComposer(
       }
       if (rejected.length) showToast(rejected.join('\n'));
     } catch (cause) {
-      console.warn('Could not select attachments', cause);
       if (lease !== pickingLease) return;
-      const code = (cause as { code?: string }).code;
+      const code = (cause as { code?: string })?.code;
+      if (code === 'SCAN_TOO_LARGE') {
+        showToast(tr('Scan up to 10 pages and 16 MiB at a time.'));
+        return;
+      }
+      console.warn('Could not select attachments', cause);
       showToast(
         code === 'camera_unavailable'
           ? tr('Camera unavailable on this device')
@@ -489,7 +525,7 @@ export function createAttachmentComposer(
             : tr('Could not select attachments.'),
       );
     } finally {
-      picking.set(false);
+      picking.set(null);
     }
   };
   const replyImageIssue = (image: ReplyImage) => {
@@ -501,7 +537,8 @@ export function createAttachmentComposer(
   };
   return {
     items,
-    picking,
+    scanAvailable,
+    picking: () => picking() !== null,
     replyImageIssue,
     addReplyImage(image: ReplyImage) {
       if (
