@@ -772,6 +772,9 @@ pub struct ReplyGate {
     worker: JoinHandle<()>,
 }
 impl ReplyGate {
+    pub fn list(directory: &Path, target: PathBuf) -> Self {
+        Self::for_method(directory, target, "agent", "list", "finished")
+    }
     pub fn recall(directory: &Path, target: PathBuf) -> Self {
         Self::for_method(directory, target, "agent", "recall", "subscribed")
     }

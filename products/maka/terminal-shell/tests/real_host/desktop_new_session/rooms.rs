@@ -98,7 +98,8 @@ pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
     let room_id = room["session"]["id"].as_str().unwrap();
     client.close().await.unwrap();
 
-    let desktop = Desktop::open(&fixture, &fixture.address).await;
+    let gate = ReplyGate::list(fixture.directory.path(), fixture.address.clone());
+    let desktop = Desktop::open(&fixture, &gate.address).await;
     desktop.press("More features").await;
     desktop.press("Rooms").await;
     desktop.press("Mention focus room").await;
@@ -123,6 +124,11 @@ pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
                     .filter(|target| target.node() == editor_node)
             })
             .await;
+        if expected == 0 {
+            desktop.replace_text("@").await;
+            desktop.control("NSH real Agent").await;
+            gate.arm();
+        }
         desktop.key("a", true);
         desktop.pump();
         assert!(
@@ -137,6 +143,15 @@ pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
                 super::super::support::wait_draft(&desktop.client, room_id, "@Focus"),
             )
             .await;
+        if expected == 0 {
+            desktop.held(&gate).await;
+            desktop
+                .until("the previous query's mention remained selectable", || {
+                    desktop.controls("NSH real Agent").is_empty().then_some(())
+                })
+                .await;
+            gate.release();
+        }
         let mut rows = Vec::new();
         for (title, id) in &candidates {
             rows.push((f32::from(desktop.control(title).await.top()), title, id));
