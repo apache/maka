@@ -48,12 +48,12 @@ export function DropHighlight(props: { top: number; bottom: number }) {
 }
 
 export function DropSheet(props: { review: DropReview; computer: string; title: string }) {
-  // One local image at a time: resolving a blob image hashes the entire file.
   const canPreview = ({ info }: DropReview['entries'][number]) =>
     isPreviewableImage(info.mimeType) ||
     info.mimeType === 'image/heic' ||
     info.mimeType === 'image/heif';
-  const selected = signal(props.review.entries.find(canPreview)?.key);
+  // Even a thumbnail hashes the blob and can stay in the decoded cache.
+  const selected = signal<number | undefined>(undefined);
   return (
     <ChatSheet
       title={tr('Upload attachments?')}
@@ -133,7 +133,13 @@ function LocalImage(props: { url: string; name: string }) {
         src={props.url}
         accessibilityLabel={props.name}
         onError={() => failed.set(true)}
-        style={{ width: '100%', height: 128, objectFit: 'contain' }}
+        style={{
+          alignSelf: 'center',
+          width: 128,
+          maxWidth: '100%',
+          height: 128,
+          objectFit: 'contain',
+        }}
       />
     </If>
   );

@@ -685,6 +685,7 @@
   "Remaining attachment slots: {count}": "Espaços disponíveis para anexos: {count}",
   "Could not read the dropped files.": "Não foi possível ler os arquivos soltos.",
   "Attachment preview expired.": "A prévia dos anexos expirou.",
+  "Release to preview": "Solte para visualizar",
   "Preview {name}": "Visualizar {name}",
   "Adjust sheet height": "Ajustar a altura do painel",
   "Add attachments": "Adicionar anexos",

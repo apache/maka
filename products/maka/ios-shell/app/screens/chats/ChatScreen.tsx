@@ -1386,6 +1386,10 @@ export function ChatScreen(
   effect(() => {
     if (drop?.review()) inputRef?.blur();
   });
+  const dropHint = () =>
+    drop?.listening() && drop.hovering() ? tr('Release to preview') : undefined;
+  // Short pages hide the context pill. Reuse the title there instead of covering messages.
+  const headerTitle = () => (compact() ? dropHint() : undefined) ?? sessionTitle();
   const openDetails = () => {
     if (!props.active() || ctrl.isRoom()) return;
     closeThinking();
@@ -1921,7 +1925,7 @@ export function ChatScreen(
   return (
     <NavPage
       style={{ flex: 1 }}
-      title={sessionTitle()}
+      title={headerTitle()}
       headerBackVisible={!sideDraft?.busy()}
       popOnBack={!sideDraft?.busy()}
       hidesBottomBarWhenPushed
@@ -1932,7 +1936,7 @@ export function ChatScreen(
       header={
         <ScreenHeader
           compact
-          title={sessionTitle()}
+          title={headerTitle()}
           backLabel={sideDraft ? tr('Cancel') : props.backToChat ? tr('Back') : tr('Chats')}
           onBack={sideDraft?.busy() ? undefined : props.onBack}
           trailing={sideDraft ? undefined : headerActions()}
@@ -2522,7 +2526,10 @@ export function ChatScreen(
               }}
             >
               <StatusDot kind={hostStatusKind(rootId)} size={7} />
-              <ChatContextLabel subtitle={subtitleLine()} goal={ctrl.goal.current()} />
+              <ChatContextLabel
+                subtitle={dropHint() ?? subtitleLine()}
+                goal={dropHint() ? null : ctrl.goal.current()}
+              />
             </View>
           </View>
         </If>
@@ -2939,7 +2946,7 @@ export function ChatScreen(
           </InputAccessoryView>
         </If>
 
-        <If when={drop?.listening() && drop.hovering()}>
+        <If when={dropHint()}>
           <DropHighlight top={insets().top} bottom={bottomInset()} />
         </If>
         <Each of={drop?.review() ? [drop.review()!] : []} key={(review) => review.entries[0].key}>

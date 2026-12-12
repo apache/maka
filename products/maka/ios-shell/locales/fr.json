@@ -685,6 +685,7 @@
   "Remaining attachment slots: {count}": "Nombre de pièces jointes encore autorisées : {count}",
   "Could not read the dropped files.": "Impossible de lire les fichiers déposés.",
   "Attachment preview expired.": "L’aperçu des pièces jointes a expiré.",
+  "Release to preview": "Relâchez pour prévisualiser",
   "Preview {name}": "Aperçu de {name}",
   "Adjust sheet height": "Ajuster la hauteur du panneau",
   "Add attachments": "Ajouter des pièces jointes",

@@ -685,6 +685,7 @@
   "Remaining attachment slots: {count}": "Spazi disponibili per gli allegati: {count}",
   "Could not read the dropped files.": "Impossibile leggere i file trascinati.",
   "Attachment preview expired.": "L’anteprima degli allegati è scaduta.",
+  "Release to preview": "Rilascia per l’anteprima",
   "Preview {name}": "Mostra anteprima di {name}",
   "Adjust sheet height": "Regola l’altezza del pannello",
   "Add attachments": "Aggiungi allegati",
