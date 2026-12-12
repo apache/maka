@@ -4519,5 +4519,7 @@
   "This Word document was truncated for preview.": "This Word document was truncated for preview.",
   "This Word document is password-protected or encrypted and cannot be previewed.": "This Word document is password-protected or encrypted and cannot be previewed.",
   "This Word document is too large to preview safely.": "This Word document is too large to preview safely.",
-  "This Word document appears to be corrupted or unreadable.": "This Word document appears to be corrupted or unreadable."
+  "This Word document appears to be corrupted or unreadable.": "This Word document appears to be corrupted or unreadable.",
+  "Message image export theme": "Message image export theme",
+  "Follow app": "Follow app"
 }

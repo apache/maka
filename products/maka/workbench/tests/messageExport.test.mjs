@@ -24,6 +24,12 @@ import {
   sanitizeExportImgSrc,
 } from '../../../../plugins/shared/markdownHtml.ts';
 import {
+  exportImagePalette,
+  exportMermaidTheme,
+  parseExportImageTheme,
+  resolveExportImageTheme,
+} from '../app/exportImageTheme.ts';
+import {
   buildMessageExportHtml,
   buildSuggestedExportTitle,
   exportMessageFromBotMessage,
@@ -616,4 +622,37 @@ test('buildMessageExportHtml renders multi-message header count, role layering, 
   assert.ok(singleHtml.includes('<main class="card">'));
   assert.ok(!singleHtml.includes('class="card card-multi"'));
   assert.ok(!singleHtml.includes('<span class="msg-count-pill">'));
+});
+
+test('exportImageTheme validates stored values, resolves the 3x2 theme matrix, and aligns card and Mermaid tokens', () => {
+  for (const valid of ['follow', 'light', 'dark']) {
+    assert.equal(parseExportImageTheme(valid), valid);
+  }
+  for (const invalid of [null, undefined, '', 'system', 'LIGHT', ' light ', 0, {}]) {
+    assert.equal(parseExportImageTheme(invalid), 'follow');
+  }
+
+  for (const [pref, appIsDark, expected] of [
+    ['follow', false, 'light'],
+    ['follow', true, 'dark'],
+    ['light', false, 'light'],
+    ['light', true, 'light'],
+    ['dark', false, 'dark'],
+    ['dark', true, 'dark'],
+  ]) {
+    assert.equal(resolveExportImageTheme(pref, appIsDark), expected);
+  }
+
+  for (const theme of ['light', 'dark']) {
+    const palette = exportImagePalette(theme);
+    const mermaid = exportMermaidTheme(theme);
+    assert.equal(mermaid.background, palette.cardBg);
+    assert.equal(mermaid.text, palette.text);
+    assert.equal(mermaid.muted, palette.muted);
+    assert.equal(mermaid.secondary, palette.muted);
+    assert.equal(mermaid.surface, palette.tableHeadBg);
+    assert.equal(mermaid.line, palette.quoteBorder);
+    assert.equal(mermaid.accent, palette.link);
+  }
+  assert.notEqual(exportImagePalette('light').cardBg, exportImagePalette('dark').cardBg);
 });
