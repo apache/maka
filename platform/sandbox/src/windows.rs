@@ -188,7 +188,9 @@ mod reparse_tests {
         // Name surrogates (symlinks, junctions, WSL symlinks) must be rejected.
         assert!(!is_transparent_reparse_tag(0xA000_0003)); // IO_REPARSE_TAG_MOUNT_POINT
         assert!(!is_transparent_reparse_tag(0xA000_000C)); // IO_REPARSE_TAG_SYMLINK
+        assert!(!is_transparent_reparse_tag(0xA000_0019)); // IO_REPARSE_TAG_GLOBAL_REPARSE
         assert!(!is_transparent_reparse_tag(0xA000_001D)); // IO_REPARSE_TAG_LX_SYMLINK
+        assert!(!is_transparent_reparse_tag(0xA000_0022)); // IO_REPARSE_TAG_PROJFS_TOMBSTONE
 
         // Non-surrogate redirectors, special files, and unknown/third-party tags must be rejected.
         assert!(!is_transparent_reparse_tag(0x8000_001B)); // IO_REPARSE_TAG_APPEXECLINK

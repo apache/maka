@@ -73,7 +73,8 @@ fn component(name: &OsStr) -> io::Result<Vec<u16>> {
 }
 
 /// The kernel resolves one component relative to the live directory handle.
-/// A reparse point is opened as data and refused before returning the handle.
+/// Disallowed reparse points are refused; transparent storage/sync reparse
+/// files are reopened without `FILE_OPEN_REPARSE_POINT` after identity verification.
 fn open_at(
     parent: &File,
     name: &OsStr,
@@ -128,44 +129,52 @@ fn open_at(
             if file.metadata()?.is_dir() {
                 return Ok(file);
             }
-            // Reopen regular files without FILE_OPEN_REPARSE_POINT so transparent
-            // storage/sync filters (WOF/Cloud/Dedup/ProjFS) attach for data I/O,
-            // while holding `file` open and verifying identical file identity.
-            let mut reopened_handle = ptr::null_mut();
-            let reopen_attributes = OBJECT_ATTRIBUTES {
-                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-                RootDirectory: parent.as_raw_handle(),
-                ObjectName: &name,
-                Attributes: OBJ_CASE_INSENSITIVE,
-                ..Default::default()
-            };
-            // SAFETY: parent, name and out parameters live through synchronous open.
-            status(unsafe {
-                nt::NtCreateFile(
-                    &mut reopened_handle,
-                    access | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                    &reopen_attributes,
-                    &mut IO_STATUS_BLOCK::default(),
-                    ptr::null(),
-                    FILE_ATTRIBUTE_NORMAL,
-                    share,
-                    nt::FILE_OPEN,
-                    (options & !nt::FILE_OPEN_REPARSE_POINT) | nt::FILE_SYNCHRONOUS_IO_NONALERT,
-                    ptr::null(),
-                    0,
-                )
-            })?;
-            // SAFETY: successful NtCreateFile transferred ownership of one file handle.
-            let reopened = unsafe { File::from_raw_handle(reopened_handle) };
-            if identity(&reopened)? != identity(&file)? {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "task resource changed while reopening transparent reparse point",
-                ));
-            }
-            Ok(reopened)
+            reopen_at_without_reparse_flag(parent, &name, access, options, share, &file)
         }
     }
+}
+
+fn reopen_at_without_reparse_flag(
+    parent: &File,
+    name: &UNICODE_STRING,
+    access: u32,
+    options: u32,
+    share: u32,
+    initial: &File,
+) -> io::Result<File> {
+    let mut reopened_handle = ptr::null_mut();
+    let reopen_attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        ..Default::default()
+    };
+    // SAFETY: parent, name and out parameters live through synchronous open.
+    status(unsafe {
+        nt::NtCreateFile(
+            &mut reopened_handle,
+            access | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            &reopen_attributes,
+            &mut IO_STATUS_BLOCK::default(),
+            ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            share,
+            nt::FILE_OPEN,
+            (options & !nt::FILE_OPEN_REPARSE_POINT) | nt::FILE_SYNCHRONOUS_IO_NONALERT,
+            ptr::null(),
+            0,
+        )
+    })?;
+    // SAFETY: successful NtCreateFile transferred ownership of one file handle.
+    let reopened = unsafe { File::from_raw_handle(reopened_handle) };
+    if identity(&reopened)? != identity(initial)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "task resource changed while reopening transparent reparse point",
+        ));
+    }
+    Ok(reopened)
 }
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
@@ -424,4 +433,80 @@ pub(super) fn read_only_backing(file: &File) -> io::Result<bool> {
         file.metadata()?.is_file()
             && access.AccessFlags & (FILE_WRITE_DATA | FILE_APPEND_DATA) == 0,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn reopen_at_without_reparse_flag_reads_content_and_rejects_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+        let payload = "isolated-fs-payload\n".repeat(512);
+        std::fs::write(&first, &payload).unwrap();
+        std::fs::write(&second, "other").unwrap();
+
+        let parent = maka_event_log::root::windows::open_nofollow(dir.path(), false).unwrap();
+        let initial = read(&parent, OsStr::new("first.txt"), false).unwrap();
+
+        let mut wide_first = component(OsStr::new("first.txt")).unwrap();
+        let name_first = UNICODE_STRING {
+            Buffer: wide_first.as_mut_ptr(),
+            Length: size_of_val(&wide_first[..]) as u16,
+            MaximumLength: size_of_val(&wide_first[..]) as u16,
+        };
+        let mut reopened = reopen_at_without_reparse_flag(
+            &parent,
+            &name_first,
+            GENERIC_READ,
+            nt::FILE_NON_DIRECTORY_FILE,
+            SHARE,
+            &initial,
+        )
+        .unwrap();
+        let mut actual = String::new();
+        reopened.read_to_string(&mut actual).unwrap();
+        assert_eq!(actual, payload);
+
+        let mut wide_second = component(OsStr::new("second.txt")).unwrap();
+        let name_second = UNICODE_STRING {
+            Buffer: wide_second.as_mut_ptr(),
+            Length: size_of_val(&wide_second[..]) as u16,
+            MaximumLength: size_of_val(&wide_second[..]) as u16,
+        };
+        let error = reopen_at_without_reparse_flag(
+            &parent,
+            &name_second,
+            GENERIC_READ,
+            nt::FILE_NON_DIRECTORY_FILE,
+            SHARE,
+            &initial,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn open_at_reads_wof_compressed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("wof.txt");
+        let payload = "isolated-wof-payload\n".repeat(512);
+        std::fs::write(&file_path, &payload).unwrap();
+
+        let compact = std::process::Command::new("compact.exe")
+            .args(["/c", "/f", "/exe:xpress4k"])
+            .arg(&file_path)
+            .output()
+            .unwrap();
+        assert!(compact.status.success(), "{compact:?}");
+
+        let parent = maka_event_log::root::windows::open_nofollow(dir.path(), false).unwrap();
+        let mut opened = read(&parent, OsStr::new("wof.txt"), false).unwrap();
+        let mut actual = String::new();
+        opened.read_to_string(&mut actual).unwrap();
+        assert_eq!(actual, payload);
+    }
 }

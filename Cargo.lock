@@ -6790,6 +6790,7 @@ dependencies = [
  "maka-capabilities",
  "maka-host-runtime",
  "maka-plugin-core",
+ "maka-sandbox",
  "maka-settings-native",
  "serde",
  "serde_json",

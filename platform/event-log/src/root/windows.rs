@@ -29,6 +29,7 @@ pub use filesystem::{
     FileIdentity, create_private_directory, create_private_file, file_identity, open_nofollow,
     private_directory,
 };
+pub(super) use filesystem::{reject_reparse, reopen_regular_without_reparse_flag};
 pub use security::{PrivateSecurity, validate_private, validate_protected_private};
 
 use std::{ffi::c_void, io, os::windows::ffi::OsStrExt};
