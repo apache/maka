@@ -1337,10 +1337,11 @@
     "npm:@pierre/theming@1.0.2 https://registry.npmjs.org/@pierre/theming/-/theming-1.0.2.tgz sha512-RmXLLqtx31UGcR8kZyO5hGAQ1EXz6loT1Cu0BFAGsbnBboIxp2BlomkLfWyvdT4WZXnBGyu25onL1gKpFQuSUw==": "34155806d0f1e0b22744b22260a3aa3fe8b18018511e5c85638791770cd959bc",
     "npm:@pierre/trees@1.0.0 https://registry.npmjs.org/@pierre/trees/-/trees-1.0.0.tgz sha512-skHNPs4LK1nScFrSvMwN4LnZyHfFf1M7I9ivWePecFqWSYYJYdgKUFCaxPBL0MPY/Z8c3q0yhl8bkkzdDfotug==": "8a3f8906d69a752b908d30aa52003ac00129848c40692c5fc90539119977f9ae",
     "npm:ajv@8.20.0 https://registry.npmjs.org/ajv/-/ajv-8.20.0.tgz sha512-Thbli+OlOj+iMPYFBVBfJ3OmCAnaSyNn4M1vz9T6Gka5Jt9ba/HIR56joy65tY6kx/FCF5VXNB819Y7/GUrBGA==": "e0b7c0627c7c460c99e8d7b8ac586e4c975ea2a2fae3859fdc94e67ec3aa69cc",
+    "npm:pdfjs-dist@5.4.624 https://registry.npmjs.org/pdfjs-dist/-/pdfjs-dist-5.4.624.tgz sha512-sm6TxKTtWv1Oh6n3C6J6a8odejb5uO4A4zo/2dgkHuC0iu8ZMAXOezEODkVaoVp8nX1Xzr+0WxFJJmUr45hQzg==": "4916a97b6f6c274c65065f47786725b7284e0964f53ab4c874d73573e0527936",
     "npm:pele@1.13.0 https://registry.npmjs.org/pele/-/pele-1.13.0.tgz sha512-Ie8UKY9x00MsuR3jO6AzUwzK2Z6MIV3Tf4EDdITiuk8Uaz8K7g0R082WqsqNaSU8DdgkrRvZThzhit83mi/uiw==": "4fa75f9a04ed6fb14b9abd85c484443e73dfb84762d829f77406ee9a1b31189b",
     "npm:preact-render-to-string@6.6.5 https://registry.npmjs.org/preact-render-to-string/-/preact-render-to-string-6.6.5.tgz sha512-O6MHzYNIKYaiSX3bOw0gGZfEbOmlIDtDfWwN1JJdc/T3ihzRT6tGGSEWE088dWrEDGa1u7101q+6fzQnO9XCPA==": "8c6c1219bb219c0f93615c9b3fd42cdd0948d1cc3c6a4838ff6443a1499c9909",
     "npm:preact@11.0.0-beta.0 https://registry.npmjs.org/preact/-/preact-11.0.0-beta.0.tgz sha512-IcODoASASYwJ9kxz7+MJeiJhvLriwSb4y4mHIyxdgaRZp6kPUud7xytrk/6GZw8U3y6EFJaRb5wi9SrEK+8+lg==": "da4f7ecf86f57891c776c0bef60deac13ff94c989832f12b1b5df88826fdf5eb",
     "npm:zod@4.6.7 https://registry.npmjs.org/zod/-/zod-4.6.7.tgz sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==": "8d405b2be44c8f37150acc9a7b5f1cf6103ddc26b043e56d34625b1c45d3a2ff"
   },
-  "sha256": "b5dbb88e5d9c1b675dd5b621e4324b4b848a8a3066b7dcaf6efd971666c98826"
+  "sha256": "37b290cdcc8b11f93afb263f60bb2f9b7b4b225756e33d9397d9e75b8135374c"
 }

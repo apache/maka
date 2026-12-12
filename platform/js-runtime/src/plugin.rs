@@ -135,6 +135,7 @@ enum Command {
         args: Vec<Value>,
         context: Option<Arc<request::Owner>>,
         timeout: Option<Duration>,
+        cancel: Option<CancellationToken>,
         reply: oneshot::Sender<Result<Value>>,
     },
     Capture {
@@ -337,7 +338,7 @@ impl Module {
 
     /// Function paths are relative to the module namespace, not globalThis.
     pub async fn call(&self, path: Vec<String>, args: Vec<Value>) -> Result<Value> {
-        self.call_inner(path, args, None, false, None).await
+        self.call_inner(path, args, None, false, None, None).await
     }
 
     /// Call a module export with a persistent context handle appended as the
@@ -351,13 +352,37 @@ impl Module {
         if self.0.vm.0.realm != Realm::Scoped {
             return Err(failed("request contexts require a scoped VM"));
         }
-        self.call_inner(path, args, Some(context.0.clone()), false, None)
+        self.call_inner(path, args, Some(context.0.clone()), false, None, None)
             .await
+    }
+
+    /// Call a module export with a worker-enforced cancellation token so an
+    /// unsettled promise releases `module.calls` without terminating sibling
+    /// modules sharing the same VM.
+    pub async fn call_with_context_cancellable(
+        &self,
+        path: Vec<String>,
+        args: Vec<Value>,
+        context: &ContextOwner,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        if self.0.vm.0.realm != Realm::Scoped {
+            return Err(failed("request contexts require a scoped VM"));
+        }
+        self.call_inner(
+            path,
+            args,
+            Some(context.0.clone()),
+            false,
+            None,
+            Some(cancel),
+        )
+        .await
     }
 
     /// Call an optional module export (returns `Value::Null` when absent).
     pub async fn call_optional(&self, path: Vec<String>, args: Vec<Value>) -> Result<Value> {
-        self.call_inner(path, args, None, true, None).await
+        self.call_inner(path, args, None, true, None, None).await
     }
 
     /// Call an optional module export with a worker-enforced timeout so an
@@ -369,7 +394,8 @@ impl Module {
         args: Vec<Value>,
         timeout: Duration,
     ) -> Result<Value> {
-        self.call_inner(path, args, None, true, Some(timeout)).await
+        self.call_inner(path, args, None, true, Some(timeout), None)
+            .await
     }
 
     /// The fault domain is this module's entire VM, including shared peers.
@@ -384,8 +410,17 @@ impl Module {
         context: Option<Arc<request::Owner>>,
         optional: bool,
         timeout: Option<Duration>,
+        cancel: Option<CancellationToken>,
     ) -> Result<Value> {
-        self.ready().await?;
+        if let Some(token) = &cancel {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(failed("plugin call cancelled")),
+                ready = self.ready() => ready?,
+            }
+        } else {
+            self.ready().await?;
+        }
         if path.is_empty() || path.iter().any(|name| name.is_empty()) {
             return Err(failed("invalid export path"));
         }
@@ -400,6 +435,7 @@ impl Module {
                 args,
                 context,
                 timeout,
+                cancel,
                 reply,
             })
             .map_err(|_| self.0.vm.0.health.error())?;

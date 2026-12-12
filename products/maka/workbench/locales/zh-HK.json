@@ -565,6 +565,8 @@
   "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "部分儲存格超出預覽長度上限並已縮短。切換到原始碼可查看完整檔案。",
   "Reset default order": "重設預設次序",
   "No fallback commands.": "暫無可用的回退命令。",
+  "This PDF changed on disk while loading. Reload to view the latest version.": "此 PDF 在載入期間已在磁碟上變更，請重新載入以查看最新版本。",
+  "This PDF changed on disk. Reload to view the latest version.": "此 PDF 已在磁碟上變更，請重新載入以查看最新版本。",
   "Showing the first {rows} rows and {cols} columns ({omittedRows} rows and {omittedCols} columns omitted).": "只顯示前 {rows} 行、{cols} 欄（已略過其餘 {omittedRows} 行及 {omittedCols} 欄）。",
   "Showing the first {rows} rows ({omitted} more omitted).": "只顯示前 {rows} 行（已略過其餘 {omitted} 行）。",
   "Showing the first {cols} columns ({omitted} more omitted).": "只顯示前 {cols} 欄（已略過其餘 {omitted} 欄）。",

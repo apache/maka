@@ -458,13 +458,15 @@ fn open_database(path: &Path) -> Result<Connection> {
     db.pragma_update(None, "secure_delete", true)?;
     db.pragma_update(None, "temp_store", "FILE")?;
     db.pragma_update(None, "cache_size", -16384)?;
+    let mut migrated_from_v1 = false;
     if version == 1 {
         migrate_v1_to_v2(&mut db)?;
         version = VERSION;
+        migrated_from_v1 = true;
     }
     if version != VERSION {
         db.pragma_update(None, "page_size", 16384)?;
-        db.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        db.pragma_update(None, "auto_vacuum", "FULL")?;
         let tx = db.transaction()?;
         tx.execute_batch(include_str!("mirror/schema.sql"))?;
         tx.commit()?;
@@ -481,7 +483,112 @@ fn open_database(path: &Path) -> Result<Connection> {
             PRIMARY KEY (root_id, session_id)
         ) WITHOUT ROWID, STRICT;",
     )?;
+    reclaim_excess_freelist(&mut db, path, migrated_from_v1);
     Ok(db)
+}
+
+/// Minimum un-reclaimed freelist size before open_database compacts mirror.sqlite on startup.
+const MIRROR_VACUUM_MIN_FREELIST_BYTES: u64 = 32 * 1024 * 1024;
+/// Small legacy mirror DBs with auto_vacuum != FULL upgrade immediately while rewrite is cheap.
+const MIRROR_AUTO_UPGRADE_SMALL_DB_BYTES: u64 = 64 * 1024 * 1024;
+const MIRROR_VACUUM_DISK_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
+const MIRROR_TARGET_PAGE_SIZE: u64 = 16384;
+
+fn mirror_has_enough_vacuum_disk_space(db_path: &Path, live_bytes: u64) -> bool {
+    let Some(db_dir) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return false;
+    };
+    maka_event_log::root_store::has_enough_vacuum_disk_space(
+        db_dir,
+        live_bytes,
+        MIRROR_VACUUM_DISK_HEADROOM_BYTES,
+    )
+}
+
+fn reclaim_excess_freelist(db: &mut Connection, path: &Path, migrated_from_v1: bool) {
+    let stats = (|| -> rusqlite::Result<(u64, u64, u64, i64)> {
+        let page_size: i64 = db.pragma_query_value(None, "page_size", |r| r.get(0))?;
+        let page_count: i64 = db.pragma_query_value(None, "page_count", |r| r.get(0))?;
+        let freelist_count: i64 = db.pragma_query_value(None, "freelist_count", |r| r.get(0))?;
+        let auto_vacuum: i64 = db.pragma_query_value(None, "auto_vacuum", |r| r.get(0))?;
+        Ok((
+            page_size.max(0) as u64,
+            page_count.max(0) as u64,
+            freelist_count.max(0) as u64,
+            auto_vacuum,
+        ))
+    })();
+    let Ok((page_size, page_count, freelist_count, auto_vacuum)) = stats else {
+        return;
+    };
+    if !migrated_from_v1 && auto_vacuum == 1 && page_size == MIRROR_TARGET_PAGE_SIZE {
+        return;
+    }
+
+    // INCREMENTAL (2) and FULL (1) share the same on-disk pointer-map layout, so an existing
+    // 16 KiB INCREMENTAL mirror can drain any freelist and switch to FULL without a full VACUUM.
+    if !migrated_from_v1 && auto_vacuum == 2 && page_size == MIRROR_TARGET_PAGE_SIZE {
+        let switched = (|| -> rusqlite::Result<()> {
+            if freelist_count > 0 {
+                let mut stmt = db.prepare("PRAGMA incremental_vacuum")?;
+                let mut rows = stmt.query([])?;
+                while rows.next()?.is_some() {}
+            }
+            db.pragma_update(None, "auto_vacuum", "FULL")?;
+            Ok(())
+        })();
+        if let Err(error) = switched {
+            tracing::warn!(%error, "mirror INCREMENTAL->FULL switch failed on open");
+        }
+        return;
+    }
+
+    let freelist_bytes = freelist_count.saturating_mul(page_size);
+    let live_bytes = page_count
+        .saturating_sub(freelist_count)
+        .saturating_mul(page_size);
+    let has_excess_freelist = freelist_bytes >= MIRROR_VACUUM_MIN_FREELIST_BYTES
+        && page_count > 0
+        && freelist_count.saturating_mul(4) >= page_count;
+    let small_legacy_upgrade = auto_vacuum != 1 && live_bytes <= MIRROR_AUTO_UPGRADE_SMALL_DB_BYTES;
+    if !migrated_from_v1 && !has_excess_freelist && !small_legacy_upgrade {
+        return;
+    }
+
+    if !mirror_has_enough_vacuum_disk_space(path, live_bytes) {
+        tracing::warn!(
+            freelist_bytes,
+            live_bytes,
+            "skipping mirror startup VACUUM due to insufficient free disk space"
+        );
+        return;
+    }
+
+    let before = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let vacuum_result = (|| -> rusqlite::Result<()> {
+        let _ = db.execute(
+            "INSERT INTO mirror_messages_fts(mirror_messages_fts) VALUES('optimize')",
+            [],
+        );
+        db.pragma_update(None, "auto_vacuum", "FULL")?;
+        db.pragma_update(None, "page_size", MIRROR_TARGET_PAGE_SIZE as i64)?;
+        db.execute_batch("VACUUM;")?;
+        Ok(())
+    })();
+    match vacuum_result {
+        Ok(()) => {
+            let after = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            tracing::info!(
+                bytes_before = before,
+                bytes_after = after,
+                migrated_from_v1,
+                "reclaimed mirror.sqlite freelist on open"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(%error, "mirror startup VACUUM failed; continuing with existing file");
+        }
+    }
 }
 
 fn migrate_v1_to_v2(db: &mut Connection) -> Result<()> {
@@ -1345,6 +1452,153 @@ mod tests {
             accented.hits[0].snippet.contains("café"),
             "expected unicode61-matching message snippet, got {:?}",
             accented.hits[0].snippet
+        );
+
+        let av: i64 = db
+            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .unwrap();
+        let ps: i64 = db
+            .pragma_query_value(None, "page_size", |r| r.get(0))
+            .unwrap();
+        let free: i64 = db
+            .pragma_query_value(None, "freelist_count", |r| r.get(0))
+            .unwrap();
+        assert_eq!(av, 1, "v1->v2 upgrade must enable FULL auto_vacuum");
+        assert_eq!(ps, 16384, "v1->v2 upgrade must rewrite to 16 KiB pages");
+        assert_eq!(free, 0, "v1->v2 upgrade must VACUUM freelist pages");
+    }
+
+    #[test]
+    fn open_database_reclaims_excess_freelist_on_existing_v2_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mirror.sqlite");
+
+        // Simulate an already-upgraded v2 mirror.sqlite with auto_vacuum=0 and >32 MiB of freelist.
+        {
+            let db = Connection::open(&path).unwrap();
+            db.pragma_update(None, "journal_mode", "DELETE").unwrap();
+            db.pragma_update(None, "auto_vacuum", "NONE").unwrap();
+            db.pragma_update(None, "page_size", 4096).unwrap();
+            db.execute_batch(include_str!("mirror/schema.sql")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE mirror_bloat (id INTEGER PRIMARY KEY, pad BLOB NOT NULL);",
+            )
+            .unwrap();
+            let blob = vec![0xA5u8; 64 * 1024];
+            {
+                let tx = db.unchecked_transaction().unwrap();
+                for i in 0..640i64 {
+                    tx.execute(
+                        "INSERT INTO mirror_bloat(id, pad) VALUES (?1, ?2)",
+                        params![i, &blob],
+                    )
+                    .unwrap();
+                }
+                tx.commit().unwrap();
+            }
+            db.execute_batch("DROP TABLE mirror_bloat;").unwrap();
+            let free: i64 = db
+                .pragma_query_value(None, "freelist_count", |r| r.get(0))
+                .unwrap();
+            assert!(
+                free * 4096 >= 36 * 1024 * 1024,
+                "precondition: expected >=36 MiB freelist, got {} bytes",
+                free * 4096
+            );
+        }
+        let size_before = std::fs::metadata(&path).unwrap().len();
+        assert!(size_before >= 36 * 1024 * 1024);
+
+        let db = open_database(&path).unwrap();
+        let size_after = std::fs::metadata(&path).unwrap().len();
+        let av: i64 = db
+            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .unwrap();
+        let ps: i64 = db
+            .pragma_query_value(None, "page_size", |r| r.get(0))
+            .unwrap();
+        let free: i64 = db
+            .pragma_query_value(None, "freelist_count", |r| r.get(0))
+            .unwrap();
+
+        assert!(
+            size_after < 2 * 1024 * 1024,
+            "reopening v2 mirror with >32 MiB freelist must shrink file on disk: before={size_before}, after={size_after}"
+        );
+        assert_eq!(av, 1, "must enable FULL auto_vacuum");
+        assert_eq!(ps, 16384, "must migrate page_size to 16 KiB");
+        assert_eq!(free, 0, "freelist must be fully reclaimed");
+
+        // Verify runtime deletions shrink the file automatically under auto_vacuum=FULL without VACUUM.
+        db.execute_batch(
+            "CREATE TABLE mirror_runtime_bloat (id INTEGER PRIMARY KEY, pad BLOB NOT NULL);",
+        )
+        .unwrap();
+        let pad = vec![0x5Au8; 64 * 1024];
+        {
+            let tx = db.unchecked_transaction().unwrap();
+            for i in 0..64i64 {
+                tx.execute(
+                    "INSERT INTO mirror_runtime_bloat(id, pad) VALUES (?1, ?2)",
+                    params![i, &pad],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let grown = std::fs::metadata(&path).unwrap().len();
+        assert!(grown >= 4 * 1024 * 1024);
+        db.execute_batch("DROP TABLE mirror_runtime_bloat;")
+            .unwrap();
+        let shrunk = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            shrunk + 3 * 1024 * 1024 <= grown,
+            "auto_vacuum=FULL must shrink mirror.sqlite automatically on runtime delete: grown={grown}, shrunk={shrunk}"
+        );
+    }
+
+    #[test]
+    fn open_database_upgrades_incremental_16k_mirror_to_full_without_vacuum() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mirror_inc.sqlite");
+
+        {
+            let db = Connection::open(&path).unwrap();
+            db.pragma_update(None, "journal_mode", "DELETE").unwrap();
+            db.pragma_update(None, "page_size", 16384).unwrap();
+            db.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+                .unwrap();
+            db.execute_batch(include_str!("mirror/schema.sql")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE mirror_inc_bloat (id INTEGER PRIMARY KEY, pad BLOB NOT NULL);",
+            )
+            .unwrap();
+            let blob = vec![0x33u8; 64 * 1024];
+            let tx = db.unchecked_transaction().unwrap();
+            for i in 0..32i64 {
+                tx.execute(
+                    "INSERT INTO mirror_inc_bloat(id, pad) VALUES (?1, ?2)",
+                    params![i, &blob],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let db = open_database(&path).unwrap();
+        let av: i64 = db
+            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            av, 1,
+            "existing 16 KiB INCREMENTAL mirror must switch to FULL on open"
+        );
+        let grown = std::fs::metadata(&path).unwrap().len();
+        db.execute_batch("DROP TABLE mirror_inc_bloat;").unwrap();
+        let shrunk = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            shrunk + 1024 * 1024 <= grown,
+            "upgraded mirror must shrink on delete without VACUUM: grown={grown}, shrunk={shrunk}"
         );
     }
 }

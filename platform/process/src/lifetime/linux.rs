@@ -17,7 +17,10 @@
  * under the License.
  */
 
-use super::{Instance, LinuxOrigin, ProcessIdentity, Status, unobservable};
+use super::{
+    Instance, LinuxOrigin, ProcessIdentity, Status, observe_in_origin, unobservable,
+    valid_boot_uuid,
+};
 use std::{
     fs, io,
     os::{
@@ -53,16 +56,19 @@ pub(super) fn observe(identity: &ProcessIdentity) -> io::Result<Status> {
     else {
         return Err(unobservable("process identity belongs to another platform"));
     };
-    if origin()? != *expected_origin {
-        return Err(unobservable(
-            "process identity belongs to another boot or PID namespace",
-        ));
+    if !valid_boot_uuid(&expected_origin.boot_id) {
+        return Err(unobservable("invalid recorded boot ID"));
     }
-    let result = inspect(identity.pid, *start_ticks);
-    if origin()? != *expected_origin {
-        return Err(unobservable("probe origin changed during observation"));
-    }
-    result
+    observe_in_origin(
+        expected_origin,
+        origin,
+        |current, expected| current.boot_id.eq_ignore_ascii_case(&expected.boot_id),
+        |current, expected| {
+            current.pid_namespace_device == expected.pid_namespace_device
+                && current.pid_namespace_inode == expected.pid_namespace_inode
+        },
+        || inspect(identity.pid, *start_ticks),
+    )
 }
 
 fn inspect(pid: u32, expected: u64) -> io::Result<Status> {
@@ -143,15 +149,7 @@ fn origin() -> io::Result<LinuxOrigin> {
     }
     let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
     let boot_id = boot_id.trim();
-    if boot_id.len() != 36
-        || !boot_id.bytes().enumerate().all(|(i, b)| {
-            if [8, 13, 18, 23].contains(&i) {
-                b == b'-'
-            } else {
-                b.is_ascii_hexdigit()
-            }
-        })
-    {
+    if !valid_boot_uuid(boot_id) {
         return Err(unobservable("invalid kernel boot ID"));
     }
     Ok(LinuxOrigin {

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::{Instance, ProcessIdentity, Status, unobservable};
+use super::{Instance, ProcessIdentity, Status, observe_in_origin, unobservable};
 use std::{
     io,
     mem::size_of,
@@ -58,16 +58,16 @@ pub(super) fn observe(identity: &ProcessIdentity) -> io::Result<Status> {
     else {
         return Err(unobservable("process identity belongs to another platform"));
     };
-    if boot_identifier()? != *expected_origin {
-        return Err(unobservable(
-            "process identity belongs to another boot origin",
-        ));
+    if *expected_origin == [0; 16] {
+        return Err(unobservable("invalid recorded boot identifier"));
     }
-    let result = inspect(identity.pid, *expected_start);
-    if boot_identifier()? != *expected_origin {
-        return Err(unobservable("boot origin changed during observation"));
-    }
-    result
+    observe_in_origin(
+        expected_origin,
+        boot_identifier,
+        PartialEq::eq,
+        |_, _| true,
+        || inspect(identity.pid, *expected_start),
+    )
 }
 
 fn inspect(pid: u32, expected: u64) -> io::Result<Status> {
