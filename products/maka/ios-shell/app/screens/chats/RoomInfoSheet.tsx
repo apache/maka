@@ -29,6 +29,7 @@ import {
   spawnRoomMember,
   type ScopedSession,
   type RoomMember,
+  type RoomMemberAttempt,
 } from '../../state/sessions';
 
 import { settingsRpc } from '../../state/settings/rpc';
@@ -121,8 +122,7 @@ export function RoomInfoSheet(props: {
           : { kind: 'remove_members', memberSessionIds: [member.sessionId] },
       );
   };
-  type Attempt = { operationId: string; sessionId?: string };
-  const pending = new Map<string, Attempt>();
+  const pending = new Map<string, RoomMemberAttempt>();
   const add = async (id: string) => {
     const connection = generation();
     if (connection === undefined || disabled()) return;
@@ -131,18 +131,12 @@ export function RoomInfoSheet(props: {
     try {
       let sessionId = id.slice(8);
       if (id.startsWith('role:')) {
-        const role = roles().find((role) => role.slug === id.slice(5))!;
-        const attempt: Attempt = pending.get(id) ?? {
+        const attempt = pending.get(id) ?? {
+          role: roles().find((role) => role.slug === id.slice(5))!,
           operationId: crypto.randomUUID(),
         };
         pending.set(id, attempt);
-        attempt.sessionId ??= await spawnRoomMember(
-          props.item,
-          connection,
-          role,
-          attempt.operationId,
-        );
-        sessionId = attempt.sessionId;
+        sessionId = await spawnRoomMember(props.item, connection, attempt);
       }
       if (
         generation() === connection &&

@@ -45,7 +45,7 @@ const target = {
 const quickReactions = ['👍', '❤️', '🎉', '👀', '🙏'];
 
 export function memberName(member: RoomMember) {
-  return [member.title, member.rootName].filter(Boolean).join(' · ') || member.sessionId;
+  return [member.title, member.rootName].filter(Boolean).join(' · ') || tr('Unknown');
 }
 
 export function RoomAvatar(props: { id: string; name: string }) {
@@ -135,6 +135,9 @@ export function RoomMentions(props: {
       <Each of={props.members} key={roomMemberId}>
         {(member) => (
           <Button
+            accessibilityLabel={[memberName(member()), member().roleName]
+              .filter(Boolean)
+              .join(' · ')}
             onPress={() => props.onPick(member())}
             style={{
               flexDirection: 'row',
@@ -242,7 +245,7 @@ export function RoomTranscriptItem(props: {
 }) {
   const sender = () => roomAuthorSession(props.message);
   const name = () =>
-    props.member ? memberName(props.member) : (sender()?.slice(-10) ?? tr('You'));
+    props.member ? memberName(props.member) : sender() ? tr('Unknown') : tr('You');
   const mine = (emoji: string) =>
     !!props.message.reactions?.some(
       (r) => r.emoji === emoji && r.actors.some((a) => a.kind === 'human'),
@@ -293,7 +296,8 @@ export function RoomTranscriptItem(props: {
           style={{
             flexDirection: sender() ? 'column' : 'row',
             alignItems: sender() ? 'flex-start' : 'center',
-            maxWidth: '100%',
+            width: '100%',
+            justifyContent: sender() ? 'flex-start' : 'flex-end',
             gap: 4,
           }}
         >
@@ -328,7 +332,11 @@ export function RoomTranscriptItem(props: {
             <If when={props.pinned}>
               <Icon name="pin" size={16} color={token('glass-accent')} />
             </If>
-            <MenuButton accessibilityLabel={tr('More')} items={menu()} onSelect={select}>
+            <MenuButton
+              accessibilityLabel={tr('More') + ' · ' + name()}
+              items={menu()}
+              onSelect={select}
+            >
               <View style={target}>
                 <Icon name="more" size={18} color={token('glass-muted')} />
               </View>

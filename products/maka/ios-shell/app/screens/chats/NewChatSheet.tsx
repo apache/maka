@@ -28,6 +28,7 @@ import {
   Text,
   View,
   token,
+  type InputRef,
   type Signal,
 } from 'nsh';
 import { Input, MenuButton, Sheet, type MenuButtonItem } from 'nsh/base';
@@ -55,6 +56,7 @@ import {
   listHostDirectoryRoots,
   listHostProjects,
   listHostModels,
+  type RoomMemberAttempt,
   type ScopedSession,
 } from '../../state/sessions';
 import { backendPreferenceMatchesRole, type RoleSummary } from '../../state/settings/roles';
@@ -102,9 +104,8 @@ export function NewChatSheet(props: {
   const selectedRoleSlug = signal('');
   const memberIds = signal<string[]>([]);
   const createdRoom = signal<ScopedSession | null>(null);
-  type InitialMember =
-    | { sessionId: string }
-    | { role: RoleSummary; operationId: string; sessionId?: string };
+  let titleInput: InputRef | undefined;
+  type InitialMember = { sessionId: string } | RoomMemberAttempt;
   const submission = signal<{
     input: CreateInput;
     operationId: string;
@@ -385,6 +386,7 @@ export function NewChatSheet(props: {
 
   const handleCreate = async () => {
     if (!canCreate()) return;
+    titleInput?.blur();
     const generation = readyGeneration()!;
     // The journal matches the original input even if the Host's choices reload.
     const attempt = submission() ?? {
@@ -417,17 +419,11 @@ export function NewChatSheet(props: {
         createdRoom.set(created);
         const sessionIds: string[] = [];
         for (const member of attempt.members) {
-          if (!('role' in member)) {
-            sessionIds.push(member.sessionId);
-            continue;
-          }
-          member.sessionId ??= await spawnRoomMember(
-            created,
-            generation,
-            member.role,
-            member.operationId,
+          sessionIds.push(
+            'role' in member
+              ? await spawnRoomMember(created, generation, member)
+              : member.sessionId,
           );
-          sessionIds.push(member.sessionId);
         }
         await manageRoom(rootId, generation, created.session.id, {
           kind: 'add_members',
@@ -648,6 +644,7 @@ export function NewChatSheet(props: {
         <InsetGroup elevated header={tr('Title (optional)')}>
           <View style={{ paddingHorizontal: 16, paddingVertical: 10 }}>
             <Input
+              ref={(ref) => (titleInput = ref)}
               accessibilityLabel={tr('Conversation title')}
               disabled={creating() || !!createdRoom()}
               value={title()}
@@ -701,7 +698,7 @@ export function NewChatSheet(props: {
           </InsetGroup>
         </If>
 
-        <View style={{ paddingHorizontal: spacing.pageX }}>
+        <View style={{ paddingHorizontal: spacing.pageX, gap: 8 }}>
           <If when={error() ?? (modeIndex() === 0 ? modelError() : null)}>
             {(message) => <BannerNotice tone="destructive" title={message()} />}
           </If>

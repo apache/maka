@@ -878,28 +878,42 @@ export function manageRoom(
   );
 }
 
+export type RoomMemberAttempt = {
+  role: ServiceMethods['agent']['roles']['output']['roles'][number];
+  operationId: string;
+  sessionId?: string;
+};
+
 export async function spawnRoomMember(
   room: ScopedSession,
   generation: number,
-  role: ServiceMethods['agent']['roles']['output']['roles'][number],
-  operationId: string,
+  attempt: RoomMemberAttempt,
 ) {
+  if (attempt.sessionId) return attempt.sessionId;
+  const { role, operationId } = attempt;
   const path = room.session.workspace?.path;
-  const created = await createHostSession({
-    rootId: room.rootId,
-    generation,
-    operationId,
-    kind: 'agent',
-    title: role.name,
-    automaticTitle: false,
-    role: role.slug,
-    roleLocation: role.location,
-    workspace:
-      role.workspace === 'worktree' && path
-        ? { kind: 'isolated_git', path }
-        : { kind: 'session', sessionId: room.session.id },
-  });
-  return created.session.id;
+  try {
+    const created = await createHostSession({
+      rootId: room.rootId,
+      generation,
+      operationId,
+      kind: 'agent',
+      title: role.name,
+      automaticTitle: false,
+      role: role.slug,
+      roleLocation: role.location,
+      workspace:
+        role.workspace === 'worktree' && path
+          ? { kind: 'isolated_git', path }
+          : { kind: 'session', sessionId: room.session.id },
+    });
+    attempt.sessionId = created.session.id;
+    return attempt.sessionId;
+  } catch (cause) {
+    // A rejection is journaled. Only an uncertain outcome must replay the same operation.
+    if (cause instanceof MutationRejected) attempt.operationId = crypto.randomUUID();
+    throw cause;
+  }
 }
 
 export function listHostFiles(
