@@ -257,10 +257,12 @@ impl EventLog {
             tx.execute("INSERT INTO application_deployments VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision", params![&id, revision as i64])?;
             for package in &bytes {
                 let reference = package.application_ref();
-                // Existing immutable content must match as well; never repair corruption by an overwrite.
                 let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM application_packages WHERE id = ? AND revision = ?)", params![&reference.id, &reference.revision], |row| row.get(0))?;
                 if exists {
-                    if read_package(&tx, &reference)?.files() != package.files() {
+                    // Matching paths and bytes already passed Package validation. Diagnose only differences.
+                    let stored = read_package_files(&tx, &reference)?;
+                    if &stored != package.files() {
+                        build_checked_package(stored, &reference)?;
                         return Err(StoreError::EventConflict);
                     }
                 } else {
@@ -658,7 +660,76 @@ fn build_checked_package(
     Ok(package)
 }
 
-fn read_package(connection: &Connection, reference: &PackageRef) -> Result<Package, StoreError> {
-    let files = read_package_files(connection, reference)?;
-    build_checked_package(files, reference)
+#[tokio::test]
+async fn replacing_source_rejects_corrupt_package_without_advancing_head() {
+    use crate::root::{ROOT_DATABASE, RootNamespaces, RootOwner};
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let owner = RootOwner::create(
+        &root,
+        &RootNamespaces {
+            ownership: temp.path().join("owners"),
+            control: temp.path().join("control"),
+        },
+    )
+    .unwrap();
+    let log = EventLog::open_owned(
+        &root.join(ROOT_DATABASE),
+        Some(owner.into()),
+        crate::OpenPurpose::Execution,
+        crate::ROOT_MIGRATIONS,
+    )
+    .await
+    .unwrap();
+    let manifest = json!({
+        "schemaVersion": 1,
+        "id": "test.base",
+        "displayName": "Base",
+        "application": {"composition": {"parameters": {}, "imports": {}, "exports": {}, "children": {}}}
+    });
+    let package = Package::new(BTreeMap::from([
+        (
+            maka_packages::MANIFEST_FILE.into(),
+            serde_json::to_vec(&manifest).unwrap(),
+        ),
+        ("a.txt".into(), b"one".to_vec()),
+        ("b.txt".into(), b"two".to_vec()),
+    ]))
+    .unwrap();
+    let input: Input = serde_json::from_value(json!({
+        "base": {"package": package.application_ref()},
+        "instances": {}
+    }))
+    .unwrap();
+    let deployment = Uuid::new_v4();
+    let commit = |revision| {
+        log.commit_application(
+            deployment,
+            revision,
+            input.clone(),
+            vec![],
+            vec![package.clone()],
+        )
+    };
+    let head = commit(0).await.unwrap();
+    log.connection
+        .run(|db| {
+            db.execute(
+                "UPDATE application_package_files SET content_id =
+                     (SELECT content_id FROM application_package_files WHERE path = 'b.txt')
+                 WHERE path = 'a.txt'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        commit(head.revision).await,
+        Err(StoreError::InvalidTransition(reason)) if reason == "application package digest mismatch"
+    ));
+    assert_eq!(log.application_head(deployment).await.unwrap(), Some(head));
+    log.close().await.unwrap();
 }
