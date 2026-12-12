@@ -4458,5 +4458,12 @@
   "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "將歸檔冷會話並永久裁剪 {count} 個符合條件會話的陳年工具軌跡（預計可釋放約 {size}）。對話內容仍可直接搜尋。",
   "startup.failed": "啟動 Maka 失敗",
   "startup.stepProgress": "第 {current} / {total} 步",
-  "startup.upgradingDatabase": "正在升級資料庫"
+  "startup.upgradingDatabase": "正在升級資料庫",
+  "composer.hint.makabot.channels": "幫我連接手機端通訊管道，方便隨時收發通知",
+  "composer.hint.makabot.schedule": "幫我安排一個每天定時的巡檢任務，彙整待辦與動態",
+  "composer.hint.makabot.quickTools": "幫我自訂常用的快速工具與快捷鍵",
+  "composer.hint.makabot.notes": "幫我檢視並整理一下個人筆記",
+  "composer.hint.workspace.overview": "幫我概覽一下目前工作區的目錄結構",
+  "composer.hint.workspace.changes": "檢查一下目前尚未提交的變更並幫我總結",
+  "composer.hint.workspace.nextSteps": "看看最近的變更，幫我梳理接下來可以做什麼"
 }

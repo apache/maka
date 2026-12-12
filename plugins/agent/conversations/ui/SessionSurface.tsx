@@ -261,6 +261,8 @@ import {
   TerminalInterrupt,
 } from '../../../../products/maka/workbench/app/TerminalInterrupt';
 import { viewRuntimeContext } from '../../../../products/maka/workbench/app/plugins/viewContext';
+import { capabilityHintsFor } from '../../../../products/maka/workbench/app/composerCapabilityHints';
+import { observePredictionPreferences } from '../../../../products/maka/workbench/app/messagePrediction';
 import { projectComposerAttachments } from '../../../../products/maka/workbench/app/composerSession';
 import { watchBotHead } from '../../../../products/maka/workbench/app/botNotificationHead';
 import {
@@ -579,7 +581,10 @@ export function createConversationUi(
       'assistantPreferences',
       {},
     )) as SettingsAssistantPreferences;
-    if (alive) promptTemplates.observe(value, host.rootId);
+    if (alive) {
+      promptTemplates.observe(value, host.rootId);
+      if (value?.predictions) observePredictionPreferences(value, host.rootId);
+    }
     return value;
   };
   const refreshDefaultAccess = () => {
@@ -1741,6 +1746,7 @@ export function createConversationUi(
                 'The conversation draft changed. Open the conversation to review it.',
               );
             if (!currentSubmission(attempt)) return;
+            capabilityHintsFor(host.rootId).recordSent(`pending/${generation}`, text, tr);
             prefills.set(id, { text, send: sendFirst, files, first: true });
             submission.set({ kind: 'handing_off', attempt, sessionId: id, task: 'pending' });
             const switched = await switchSession(id, {

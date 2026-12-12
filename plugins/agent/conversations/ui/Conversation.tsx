@@ -317,8 +317,16 @@ import { createProjectMcp } from '../../../../products/maka/workbench/app/projec
 import { createSessionPermissions } from '../../../../products/maka/workbench/app/sessionPermissions';
 import { createSessionGoal } from '../../../../products/maka/workbench/app/sessionGoal';
 import {
+  capabilityHintsFor,
+  isCapabilityHintSource,
+  type ComposerHintContext,
+} from '../../../../products/maka/workbench/app/composerCapabilityHints';
+import {
   createMessagePrediction,
+  observePredictionPreferences,
+  predictionPreferences,
   predictionTrigger,
+  subscribePredictionPreferences,
 } from '../../../../products/maka/workbench/app/messagePrediction';
 import {
   groupWork,
@@ -4970,6 +4978,7 @@ export function Conversation(props: ConversationProps) {
         edit,
         selection: selected,
       };
+      capabilityHintsFor(host.rootId).recordSent(sessionId, text, tr);
       const nextText = first && draft() !== text ? draft() : '';
       pendingDraft = edit;
       holding = true;
@@ -5518,30 +5527,94 @@ export function Conversation(props: ConversationProps) {
     if (check) void refreshWorkspace().catch(report);
     else workspaceCheck++;
   });
+  const isSessionEmpty = () =>
+    ready() &&
+    runId() === null &&
+    rows().length === 0 &&
+    live().length === 0 &&
+    unresolved().length === 0 &&
+    opening() === null &&
+    activeSends().size === 0 &&
+    freezeState().kind === 'idle' &&
+    pendingMessages().length === 0 &&
+    (queued()?.entries.length ?? 0) === 0 &&
+    toolActivity().length === 0;
   const predictedMessage = signal<ReturnType<ComposerPrediction['current']>>(null);
+  const predictionPending = signal(false);
+  const predictionPrefsVersion = signal(0);
+  const hintStore = capabilityHintsFor(host.rootId);
+  const hintStoreVersion = signal(0);
+  const unsubscribePredictionPrefs = subscribePredictionPreferences(
+    () => predictionPrefsVersion.set(predictionPrefsVersion() + 1),
+    host.rootId,
+  );
+  const unsubscribeHintStore = hintStore.subscribe(() =>
+    hintStoreVersion.set(hintStoreVersion() + 1),
+  );
+  let readingPredictionPrefs = false;
   const messagePrediction = createMessagePrediction({
     rootId: host.rootId,
     sessionId,
     preferences: () => host.query('settings', 'assistantPreferences', {}),
     begin: (input) => host.beginControl('predictNextMessage', input),
     changed: (value) => predictedMessage.set(value),
+    statusChanged: (pending) => predictionPending.set(pending),
     report: (reason) => console.warn('Message prediction failed:', reason),
   });
+  const predictionEligible = () =>
+    ready() &&
+    props.visible() &&
+    connected() &&
+    !archived() &&
+    runId() === null &&
+    !runnableQueued() &&
+    !sending() &&
+    !recovering() &&
+    !confirmingContinuation();
+  const capabilityHintContext = (): ComposerHintContext | null => {
+    if (parentSessionId() !== null) return null;
+    const identity = bot.identity();
+    if (identity === 'bot') return 'makabot';
+    if (identity === 'ordinary' && isSessionEmpty()) return 'workspace';
+    return null;
+  };
+  const predictionRoundKey = () => `${sessionId}:${lastCompletedTurn() ?? 'empty'}`;
   const prediction: ComposerPrediction = {
-    current: predictedMessage,
-    dismiss: messagePrediction.presentation.dismiss,
+    current: () => {
+      predictionPrefsVersion();
+      hintStoreVersion();
+      const real = predictedMessage();
+      const prefs = predictionPreferences(host.rootId);
+      const enabled = prefs?.predictions.enabled === true;
+      const eligible =
+        predictionEligible() &&
+        interactions().entries.length === 0 &&
+        sendBlock() === null &&
+        draftReady() &&
+        !attachments.restoring() &&
+        !hasComposerContent(draft(), attachments.files(), quotes()) &&
+        attachments.blocked() === null;
+      return hintStore.resolve({
+        enabled,
+        eligible,
+        context: capabilityHintContext(),
+        roundKey: predictionRoundKey(),
+        realPrediction: real,
+        realPredictionPending: predictionPending(),
+        translate: tr,
+      });
+    },
+    dismiss: (sourceTurnId) => {
+      const roundKey = predictionRoundKey();
+      hintStore.dismiss(roundKey, sourceTurnId, sessionId);
+      if (!isCapabilityHintSource(sourceTurnId)) {
+        messagePrediction.presentation.dismiss(sourceTurnId);
+      }
+    },
   };
   effect(() => {
-    const eligible =
-      ready() &&
-      props.visible() &&
-      connected() &&
-      !archived() &&
-      runId() === null &&
-      !runnableQueued() &&
-      !sending() &&
-      !recovering() &&
-      !confirmingContinuation();
+    predictionPrefsVersion();
+    const eligible = predictionEligible();
     const composer =
       !draftReady() || attachments.restoring()
         ? 'restoring'
@@ -5549,7 +5622,26 @@ export function Conversation(props: ConversationProps) {
             attachments.blocked() !== null
           ? 'occupied'
           : 'empty';
-    untracked(() => messagePrediction.eligible(eligible, composer));
+    untracked(() => {
+      messagePrediction.eligible(eligible, composer);
+      if (
+        eligible &&
+        composer === 'empty' &&
+        predictionPreferences(host.rootId) === null &&
+        !readingPredictionPrefs
+      ) {
+        readingPredictionPrefs = true;
+        void host
+          .query('settings', 'assistantPreferences', {})
+          .then((value) => {
+            if (alive && value?.predictions) observePredictionPreferences(value, host.rootId);
+          })
+          .catch(() => {})
+          .finally(() => {
+            readingPredictionPrefs = false;
+          });
+      }
+    });
   });
   effect(() => {
     const current = pendingMessages();
@@ -5933,18 +6025,7 @@ export function Conversation(props: ConversationProps) {
     sessionRevision,
     workspaceUnavailable,
     refreshWorkspace,
-    empty: () =>
-      ready() &&
-      runId() === null &&
-      rows().length === 0 &&
-      live().length === 0 &&
-      unresolved().length === 0 &&
-      opening() === null &&
-      activeSends().size === 0 &&
-      freezeState().kind === 'idle' &&
-      pendingMessages().length === 0 &&
-      (queued()?.entries.length ?? 0) === 0 &&
-      toolActivity().length === 0,
+    empty: isSessionEmpty,
     connected,
     error: () => (connected() ? error() : ''),
     dismissError: () => {
@@ -6312,6 +6393,8 @@ export function Conversation(props: ConversationProps) {
   });
   cleanup(() => {
     cancelScrollSave();
+    unsubscribePredictionPrefs();
+    unsubscribeHintStore();
     messagePrediction.dispose();
     alive = false;
     bot.close();

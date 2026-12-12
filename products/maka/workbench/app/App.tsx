@@ -171,6 +171,7 @@ import {
   type ScopedSessionRef,
   type WslEnvironmentInfo,
 } from './scopedRoots';
+import { observePredictionPreferences } from './messagePrediction';
 import { errorText, renderText, UiError } from './text';
 
 type Configuration = {
@@ -616,7 +617,9 @@ function App(
     void appHost
       .query('settings', 'assistantPreferences', {})
       .then((preferences) => {
-        if (alive) promptTemplates.observe(preferences, localRootId);
+        if (!alive) return;
+        promptTemplates.observe(preferences, localRootId);
+        if (preferences?.predictions) observePredictionPreferences(preferences, localRootId);
       })
       .catch(() => {});
   }

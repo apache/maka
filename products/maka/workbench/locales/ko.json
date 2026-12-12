@@ -4458,5 +4458,12 @@
   "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "대상 세션 {count}개의 콜드 아카이브 및 오래된 도구 기록 영구 정리를 실행합니다(약 {size} 확보 예상). 대화 메시지는 계속 검색할 수 있습니다.",
   "startup.failed": "Maka를 시작하지 못했습니다",
   "startup.stepProgress": "{current} / {total}단계",
-  "startup.upgradingDatabase": "데이터베이스 업그레이드 중"
+  "startup.upgradingDatabase": "데이터베이스 업그레이드 중",
+  "composer.hint.makabot.channels": "휴대폰으로 알림을 받을 수 있게 메신저 채널을 연결해 줘",
+  "composer.hint.makabot.schedule": "매일 정해진 시간에 주요 소식을 요약하는 예약 작업을 만들어 줘",
+  "composer.hint.makabot.quickTools": "자주 쓰는 빠른 도구와 단축키를 설정하는 법을 알려 줘",
+  "composer.hint.makabot.notes": "개인 노트를 살펴보고 깔끔하게 정리해 줘",
+  "composer.hint.workspace.overview": "현재 워크스페이스 구조를 간단히 요약해 줘",
+  "composer.hint.workspace.changes": "커밋하지 않은 변경 사항을 확인하고 요약해 줘",
+  "composer.hint.workspace.nextSteps": "최근 변경 사항을 보고 다음에 할 일을 제안해 줘"
 }

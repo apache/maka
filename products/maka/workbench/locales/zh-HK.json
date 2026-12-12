@@ -564,5 +564,10 @@
   "{rows} rows × {cols} columns · {delimiter}": "{rows} 行 × {cols} 欄 · {delimiter}",
   "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "部分儲存格超出預覽長度上限並已縮短。切換到原始碼可查看完整檔案。",
   "Reset default order": "重設預設次序",
-  "No fallback commands.": "暫無可用的回退命令。"
+  "No fallback commands.": "暫無可用的回退命令。",
+  "composer.hint.makabot.channels": "幫我連結手機端通訊渠道，方便隨時收發通知",
+  "composer.hint.makabot.quickTools": "幫我自訂常用的快捷工具與快捷鍵",
+  "composer.hint.makabot.notes": "幫我查看並整理一下個人筆記",
+  "composer.hint.workspace.changes": "檢查一下目前未提交的改動並幫我總結",
+  "composer.hint.workspace.nextSteps": "看看最近的改動，幫我梳理接下來可以做什麼"
 }

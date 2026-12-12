@@ -4458,5 +4458,12 @@
   "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Archivia le sessioni inattive ed elimina definitivamente le tracce obsolete degli strumenti su {count} sessioni idonee (~{size} recuperabili). I messaggi della conversazione restano ricercabili.",
   "startup.failed": "Impossibile avviare Maka",
   "startup.stepProgress": "Passaggio {current} di {total}",
-  "startup.upgradingDatabase": "Aggiornamento del database"
+  "startup.upgradingDatabase": "Aggiornamento del database",
+  "composer.hint.makabot.channels": "Collega un'app di messaggistica per ricevere notifiche sul telefono",
+  "composer.hint.makabot.schedule": "Imposta un controllo giornaliero per riassumere i miei aggiornamenti",
+  "composer.hint.makabot.quickTools": "Aiutami a personalizzare le scorciatoie di Strumenti rapidi",
+  "composer.hint.makabot.notes": "Rivedi e organizza le mie note personali",
+  "composer.hint.workspace.overview": "Dammi una rapida panoramica della struttura di questo spazio di lavoro",
+  "composer.hint.workspace.changes": "Controlla le modifiche non ancora confermate e riassumile",
+  "composer.hint.workspace.nextSteps": "Esamina le modifiche recenti e suggerisci i prossimi passi"
 }

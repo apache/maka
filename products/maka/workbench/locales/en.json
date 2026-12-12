@@ -4458,5 +4458,12 @@
   "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.",
   "startup.failed": "Failed to start Maka",
   "startup.stepProgress": "Step {current} of {total}",
-  "startup.upgradingDatabase": "Upgrading database"
+  "startup.upgradingDatabase": "Upgrading database",
+  "composer.hint.makabot.channels": "Connect a mobile messaging app so I can reach you from my phone",
+  "composer.hint.makabot.schedule": "Set up a daily scheduled check-in to summarize my updates",
+  "composer.hint.makabot.quickTools": "Help me customize my Quick tools shortcuts",
+  "composer.hint.makabot.notes": "Review and organize my personal notes",
+  "composer.hint.workspace.overview": "Give me a quick overview of this workspace structure",
+  "composer.hint.workspace.changes": "Check my uncommitted changes and summarize what changed",
+  "composer.hint.workspace.nextSteps": "Review recent changes here and suggest what to tackle next"
 }

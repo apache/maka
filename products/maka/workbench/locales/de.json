@@ -4458,5 +4458,12 @@
   "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Kalte Sitzungen archivieren und veraltete Tool-Traces in {count} berechtigten Sitzungen dauerhaft entfernen (~{size} freigebbar). Gesprächsnachrichten bleiben durchsuchbar.",
   "startup.failed": "Maka konnte nicht gestartet werden",
   "startup.stepProgress": "Schritt {current} von {total}",
-  "startup.upgradingDatabase": "Datenbank wird aktualisiert"
+  "startup.upgradingDatabase": "Datenbank wird aktualisiert",
+  "composer.hint.makabot.channels": "Verbinde eine Messaging-App, damit ich dich vom Handy erreiche",
+  "composer.hint.makabot.schedule": "Richte eine tägliche Aufgabe ein, die meine Updates zusammenfasst",
+  "composer.hint.makabot.quickTools": "Hilf mir, meine Schnelltools-Tastenkürzel anzupassen",
+  "composer.hint.makabot.notes": "Sieh meine persönlichen Notizen durch und ordne sie",
+  "composer.hint.workspace.overview": "Gib mir einen kurzen Überblick über diesen Arbeitsbereich",
+  "composer.hint.workspace.changes": "Prüfe meine nicht committeten Änderungen und fasse sie zusammen",
+  "composer.hint.workspace.nextSteps": "Sieh dir die letzten Änderungen an und schlage nächste Schritte vor"
 }
