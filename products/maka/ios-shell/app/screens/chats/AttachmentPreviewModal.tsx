@@ -19,9 +19,11 @@
 
 import {
   cleanup,
+  computed,
   createAnimatedValue,
   effect,
   Image,
+  List,
   reduceMotion,
   Scroll,
   signal,
@@ -69,6 +71,8 @@ export function AttachmentPreviewModal(props: {
 
 function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void }) {
   const info = () => props.preview.state()?.request.info;
+  const gallery = () => props.preview.state()?.request.gallery;
+  const zoomed = signal(false);
   const image = () => isPreviewableImage(info()?.mimeType ?? '');
   const video = () => isVideo(info()?.mimeType ?? '');
   const sharing = signal(false);
@@ -88,12 +92,132 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
       await iosAttachments.share(source, file.name);
     } catch (cause) {
       console.warn('Could not share attachment', cause);
-      shareFailed.set(true);
+      if (url() === source) shareFailed.set(true);
     } finally {
       sharing.set(false);
     }
   };
   const size = signal({ width: 0, height: 0 });
+  const pageWidth = computed(() => size().width);
+  effect(() => {
+    pageWidth();
+    url();
+    zoomed.set(false);
+  });
+  effect(() => {
+    props.preview.state()?.request;
+    shareFailed.set(false);
+  });
+  const content = () => (
+    <If
+      when={size().width > 0 && size().height > 0 ? url() : null}
+      else={
+        <View
+          style={{
+            flex: 1,
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 8,
+            padding: 16,
+          }}
+        >
+          <If
+            when={props.preview.state()?.kind === 'failed'}
+            else={
+              <View role="progressbar" accessibilityLabel={tr('Loading…')}>
+                <Text style={{ ...type.footnote, color: token('image-viewer-muted') }}>
+                  {tr('Loading…')}
+                </Text>
+              </View>
+            }
+          >
+            <Text
+              style={{
+                ...type.body,
+                color: token('image-viewer-foreground'),
+                textAlign: 'center',
+              }}
+            >
+              {tr('Could not load attachment')}
+            </Text>
+            <Button
+              accessibilityLabel={tr('Retry')}
+              onPress={props.preview.retry}
+              activeStyle={{ backgroundColor: token('image-viewer-pressed') }}
+              style={{
+                ...previewGlass(true),
+                minHeight: spacing.rowMinHeight,
+                justifyContent: 'center',
+                paddingHorizontal: 16,
+              }}
+            >
+              <Text style={{ ...type.subheadlineMedium, color: token('image-viewer-foreground') }}>
+                {tr('Retry')}
+              </Text>
+            </Button>
+          </If>
+        </View>
+      }
+    >
+      {(source) => (
+        <Each of={[source()]} key={(url) => url}>
+          {(file) => (
+            <If
+              when={image()}
+              else={
+                <If
+                  when={video()}
+                  else={
+                    <View
+                      style={{
+                        flex: 1,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 12,
+                        paddingHorizontal: 24,
+                      }}
+                    >
+                      <Icon name="file" size={48} color={token('image-viewer-muted')} />
+                      <Text
+                        style={{
+                          ...type.body,
+                          color: token('image-viewer-foreground'),
+                          textAlign: 'center',
+                        }}
+                      >
+                        {info()?.name}
+                      </Text>
+                    </View>
+                  }
+                >
+                  <Movie url={file()} mime={info()!.mimeType} name={info()!.name} />
+                </If>
+              }
+            >
+              <Scroll
+                testID="chat-image-preview-zoom"
+                minimumZoomScale={1}
+                maximumZoomScale={4}
+                onScroll={({ zoomScale }) => zoomed.set(zoomScale > 1.01)}
+                centerContent
+                bounces={false}
+                scrollbar={false}
+                style={{ flex: 1 }}
+              >
+                <Image
+                  testID="chat-image-preview"
+                  src={file()}
+                  accessibilityLabel={info()?.name}
+                  style={{ width: size().width, height: size().height, objectFit: 'contain' }}
+                  onError={({ message }) => props.preview.displayFailed(file(), message)}
+                />
+              </Scroll>
+            </If>
+          )}
+        </Each>
+      )}
+    </If>
+  );
   return (
     <View
       testID="chat-image-preview-body"
@@ -138,6 +262,7 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
             {info()?.name}
           </Text>
           <Text style={{ ...type.caption, color: token('image-viewer-muted') }}>
+            {gallery() ? gallery()!.index + 1 + ' / ' + gallery()!.items.length + ' · ' : ''}
             {sizeLabel(info()?.bytes ?? 0)}
           </Text>
         </View>
@@ -151,117 +276,52 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
         <PreviewButton name="close" label={tr('Close')} onPress={props.preview.close} />
       </View>
       <View style={{ flex: 1 }} onLayout={({ bounds }) => size.set(bounds.size)}>
-        <If
-          when={size().width > 0 && size().height > 0 ? url() : null}
-          else={
-            <View
-              style={{
-                flex: 1,
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 8,
-                padding: 16,
-              }}
-            >
-              <If
-                when={props.preview.state()?.kind === 'failed'}
-                else={
-                  <View role="progressbar" accessibilityLabel={tr('Loading…')}>
-                    <Text style={{ ...type.footnote, color: token('image-viewer-muted') }}>
-                      {tr('Loading…')}
-                    </Text>
-                  </View>
-                }
+        <If when={gallery() && pageWidth() > 0} else={content()}>
+          <Each of={[pageWidth()]} key={(width) => width}>
+            {(width) => (
+              <List
+                testID="chat-image-pager"
+                each={gallery()!.items}
+                horizontal
+                pagingEnabled
+                scrollable={!zoomed()}
+                scrollbar={false}
+                estimatedItemSize={width()}
+                initialScrollIndex={gallery()!.index}
+                style={{ flex: 1 }}
+                onScrollEnd={({ offset }) => {
+                  if (!zoomed()) props.preview.goTo(Math.round(offset.x / width()));
+                }}
               >
-                <Text
-                  style={{
-                    ...type.body,
-                    color: token('image-viewer-foreground'),
-                    textAlign: 'center',
-                  }}
-                >
-                  {tr('Could not load attachment')}
-                </Text>
-                <Button
-                  accessibilityLabel={tr('Retry')}
-                  onPress={props.preview.retry}
-                  activeStyle={{ backgroundColor: token('image-viewer-pressed') }}
-                  style={{
-                    ...previewGlass(true),
-                    minHeight: spacing.rowMinHeight,
-                    justifyContent: 'center',
-                    paddingHorizontal: 16,
-                  }}
-                >
-                  <Text
-                    style={{ ...type.subheadlineMedium, color: token('image-viewer-foreground') }}
-                  >
-                    {tr('Retry')}
-                  </Text>
-                </Button>
-              </If>
-            </View>
-          }
-        >
-          {(source) => (
-            <Each of={[source()]} key={(url) => url}>
-              {(file) => (
-                <If
-                  when={image()}
-                  else={
+                {(_, index) => (
+                  <View style={{ width: width(), height: size().height }}>
                     <If
-                      when={video()}
+                      when={gallery()?.index === index()}
                       else={
-                        <View
-                          style={{
-                            flex: 1,
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            gap: 12,
-                            paddingHorizontal: 24,
-                          }}
-                        >
-                          <Icon name="file" size={48} color={token('image-viewer-muted')} />
-                          <Text
-                            style={{
-                              ...type.body,
-                              color: token('image-viewer-foreground'),
-                              textAlign: 'center',
-                            }}
-                          >
-                            {info()?.name}
-                          </Text>
-                        </View>
+                        <If when={props.preview.cachedImage(index())}>
+                          {(src) => (
+                            <Image
+                              src={src()}
+                              style={{
+                                width: width(),
+                                height: size().height,
+                                objectFit: 'contain',
+                              }}
+                            />
+                          )}
+                        </If>
                       }
                     >
-                      <Movie url={file()} mime={info()!.mimeType} name={info()!.name} />
+                      {content()}
                     </If>
-                  }
-                >
-                  <Scroll
-                    testID="chat-image-preview-zoom"
-                    minimumZoomScale={1}
-                    maximumZoomScale={4}
-                    centerContent
-                    bounces={false}
-                    scrollbar={false}
-                    style={{ flex: 1 }}
-                  >
-                    <Image
-                      testID="chat-image-preview"
-                      src={file()}
-                      accessibilityLabel={info()?.name}
-                      style={{ width: size().width, height: size().height, objectFit: 'contain' }}
-                      onError={({ message }) => props.preview.displayFailed(file(), message)}
-                    />
-                  </Scroll>
-                </If>
-              )}
-            </Each>
-          )}
+                  </View>
+                )}
+              </List>
+            )}
+          </Each>
         </If>
       </View>
-      <If when={url()}>
+      <If when={url() || gallery()}>
         <View style={{ alignItems: 'center', gap: 8, paddingBottom: 8 }}>
           <If when={shareFailed()}>
             <Text style={{ ...type.footnote, color: token('image-viewer-destructive') }}>
@@ -269,7 +329,7 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
             </Text>
           </If>
           <Button
-            disabled={sharing()}
+            disabled={sharing() || !url()}
             accessibilityLabel={tr('Share or save')}
             onPress={() => void share()}
             activeStyle={{ backgroundColor: token('image-viewer-pressed') }}
