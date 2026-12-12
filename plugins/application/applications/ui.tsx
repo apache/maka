@@ -19,7 +19,11 @@
 
 import { Clipboard, cleanup, computed, effect, platform, signal, type JSX } from 'nsh';
 import type { ApplicationHost } from 'maka/host';
-import type { UiEmbeddedViewProps, UiModule } from '../../../packages/plugin-sdk/src/workbench.js';
+import type {
+  UiEmbeddedViewProps,
+  UiModule,
+  UiToolkit,
+} from '../../../packages/plugin-sdk/src/workbench.js';
 import {
   quickToolView,
   type QuickAction,
@@ -27,6 +31,7 @@ import {
   type QuickToolInput,
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
 import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
+import { errorMessage } from '../../../products/maka/workbench/app/text';
 import { search } from '../../shared/quick-search';
 import {
   applicationDisplayName,
@@ -152,7 +157,7 @@ function runningActions(
   ];
 }
 
-function macItems(input: QuickToolInput, host: ApplicationHost) {
+function macItems(input: QuickToolInput, host: ApplicationHost, ui?: UiToolkit<JSX.Element>) {
   const list = useApplicationList(
     input,
     () => host.installedApplications(),
@@ -225,7 +230,17 @@ function macItems(input: QuickToolInput, host: ApplicationHost) {
                               list.remove((entry) => entry.path === app.path);
                               list.refresh(true);
                             },
-                            (error) => input.report(error),
+                            (error) => {
+                              if (input.visible() || !ui) {
+                                input.report(error);
+                              } else {
+                                ui.toast({
+                                  tone: 'danger',
+                                  title: tr('Move to Trash'),
+                                  message: errorMessage(error).trim() || title,
+                                });
+                              }
+                            },
                           )
                           .finally(() => setTrashing(app.path, false));
                       },
@@ -287,9 +302,13 @@ function windowsItems(input: QuickToolInput, host: ApplicationHost) {
   );
 }
 
-function Applications(props: { input: QuickToolInput; host: ApplicationHost }) {
-  const { input, host } = props;
-  const items = platform.os === 'windows' ? windowsItems(input, host) : macItems(input, host);
+function Applications(props: {
+  input: QuickToolInput;
+  host: ApplicationHost;
+  ui?: UiToolkit<JSX.Element>;
+}) {
+  const { input, host, ui } = props;
+  const items = platform.os === 'windows' ? windowsItems(input, host) : macItems(input, host, ui);
   input.attach({
     items,
     entries: () => [{ id: 'search', title: tr('Applications'), icon: 'app', keywords: keywords() }],
@@ -305,7 +324,11 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         contract: quickToolView.id,
         render: ({ input }: UiEmbeddedViewProps<QuickToolInput, JSX.Element>) =>
           platform.os === 'macos' || platform.os === 'windows' ? (
-            <Applications input={input} host={context.application as ApplicationHost} />
+            <Applications
+              input={input}
+              host={context.application as ApplicationHost}
+              ui={context.ui}
+            />
           ) : null,
       },
     },

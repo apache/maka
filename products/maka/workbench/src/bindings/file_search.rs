@@ -420,6 +420,7 @@ fn collect(query: String, roots: Vec<String>) -> Result<SearchResult, String> {
     })
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn forget_path(path: &Path) {
     let scopes: Vec<Arc<Scope>> = {
         let active = SCOPES.lock().unwrap();
