@@ -689,6 +689,58 @@ impl SessionHistory {
         ))
         .await
     }
+    pub async fn recent_runs_before(
+        &self,
+        cut: &HistoryCut,
+        before_sequence: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<(u64, RunId, Option<maka_agent_facts::durable::Terminal>)>, StoreError> {
+        self.query_hot(RecentRunsBefore(
+            self.namespace.clone(),
+            cut.clone(),
+            before_sequence,
+            limit,
+        ))
+        .await
+    }
+    pub async fn run_prepared_sequences(
+        &self,
+        cut: &HistoryCut,
+        run: RunId,
+    ) -> Result<Vec<u64>, StoreError> {
+        self.query_hot(RunPreparedSequences(
+            self.namespace.clone(),
+            cut.clone(),
+            run,
+        ))
+        .await
+    }
+    pub async fn run_last_main_model_reply(
+        &self,
+        cut: &HistoryCut,
+        run: RunId,
+    ) -> Result<Option<String>, StoreError> {
+        self.query_hot(RunLastMainModelReply(
+            self.namespace.clone(),
+            cut.clone(),
+            run,
+        ))
+        .await
+    }
+    pub async fn run_last_external_reply(
+        &self,
+        cut: &HistoryCut,
+        run: RunId,
+        max_tail_bytes: usize,
+    ) -> Result<Option<String>, StoreError> {
+        self.query_hot(RunLastExternalReply(
+            self.namespace.clone(),
+            cut.clone(),
+            run,
+            max_tail_bytes,
+        ))
+        .await
+    }
     pub async fn runs_replay_batch(
         &self,
         cut: &HistoryCut,
@@ -1125,6 +1177,38 @@ impl Query for HasRiskAdjudication {
     type Output = bool;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         sql::has_risk_adjudication(c, &self.0.namespace, &self.1, self.2)
+    }
+}
+
+struct RecentRunsBefore(HistoryNamespace, HistoryCut, Option<u64>, u32);
+impl Query for RecentRunsBefore {
+    type Output = Vec<(u64, RunId, Option<maka_agent_facts::durable::Terminal>)>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::recent_runs_before(c, &self.0, &self.1, self.2, self.3)
+    }
+}
+
+struct RunPreparedSequences(HistoryNamespace, HistoryCut, RunId);
+impl Query for RunPreparedSequences {
+    type Output = Vec<u64>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::run_prepared_sequences(c, &self.0, &self.1, self.2)
+    }
+}
+
+struct RunLastMainModelReply(HistoryNamespace, HistoryCut, RunId);
+impl Query for RunLastMainModelReply {
+    type Output = Option<String>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::run_last_main_model_reply(c, &self.0, &self.1, self.2)
+    }
+}
+
+struct RunLastExternalReply(HistoryNamespace, HistoryCut, RunId, usize);
+impl Query for RunLastExternalReply {
+    type Output = Option<String>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::run_last_external_reply(c, &self.0, &self.1, self.2, self.3)
     }
 }
 

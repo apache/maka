@@ -37,8 +37,6 @@ import type {
   SettingsConnectionSummary,
   SettingsDefaultModel,
   SettingsModelChoice,
-  SettingsModelsPage,
-  SettingsModelsRead,
   SettingsProvider,
   SettingsProvidersPage,
   SettingsProviderSummary,
@@ -58,6 +56,7 @@ import {
   parseModelLimitStates,
   type ModelLimitKey,
 } from './modelLimitInput';
+import { readSettingsModels, settingsModelKey } from './settingsModels';
 
 type Detail = Extract<SettingsConnectionDetail, { kind: 'ready' }>;
 export type ConnectionOrigin = 'connections' | 'providers';
@@ -218,29 +217,7 @@ function overlay(text: string): Record<string, unknown> | null {
   return value as Record<string, unknown> | null;
 }
 
-export const settingsModelKey = (selection: Pick<ModelSelection, 'connectionId' | 'modelId'>) =>
-  JSON.stringify([selection.connectionId, selection.modelId]);
-
-export async function readSettingsModels(host: Host, current: () => boolean) {
-  let choices: SettingsModelChoice[] = [];
-  let request: SettingsModelsRead = { kind: 'start' };
-  for (let restarts = 0; ; ) {
-    const result: SettingsModelsPage = await host.query('settings', 'models', request);
-    if (!current()) return;
-    if (result.kind === 'changed') {
-      if (++restarts > 2)
-        throw new UiError('The model catalog keeps changing. Retry to read the current choices.');
-      choices = [];
-      request = { kind: 'start' };
-      continue;
-    }
-    choices = [...choices, ...result.choices];
-    if (!result.next) {
-      return { choices, defaultModel: result.defaultModel };
-    }
-    request = { kind: 'continue', revision: result.revision, cursor: result.next };
-  }
-}
+export { readSettingsModels, settingsModelKey };
 
 export function createModelSettings(
   host: Host,

@@ -10874,6 +10874,19 @@ export interface SettingsAssistantPreferencesOutput_MessagePredictionSettings {
    * None or blank selects the localized built-in instructions.
    */
   prompt: string | null;
+  /**
+   * Optional native model used for predictions in external executor sessions.
+   */
+  fallbackModel?: SettingsAssistantPreferencesOutput_ModelSelection | null;
+}
+/**
+ * Selected model and optional service tier, resolved from the connection at admission.
+ */
+export interface SettingsAssistantPreferencesOutput_ModelSelection {
+  serviceTier?: string | null;
+  connectionId: string;
+  modelId: string;
+  [k: string]: unknown | undefined;
 }
 export interface SettingsAssistantPreferencesOutput_MemoryPolicy {
   enabled: boolean;
@@ -11357,6 +11370,19 @@ export interface SettingsWatchAssistantPreferencesOutput_MessagePredictionSettin
    * None or blank selects the localized built-in instructions.
    */
   prompt: string | null;
+  /**
+   * Optional native model used for predictions in external executor sessions.
+   */
+  fallbackModel?: SettingsWatchAssistantPreferencesOutput_ModelSelection | null;
+}
+/**
+ * Selected model and optional service tier, resolved from the connection at admission.
+ */
+export interface SettingsWatchAssistantPreferencesOutput_ModelSelection {
+  serviceTier?: string | null;
+  connectionId: string;
+  modelId: string;
+  [k: string]: unknown | undefined;
 }
 export interface SettingsWatchAssistantPreferencesOutput_MemoryPolicy {
   enabled: boolean;
