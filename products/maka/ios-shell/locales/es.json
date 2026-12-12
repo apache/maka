@@ -799,5 +799,14 @@
   "Dictation stopped. Try again.": "Se detuvo el dictado. Inténtalo de nuevo.",
   "On-device dictation is unavailable. You can still type.": "El dictado en el dispositivo no está disponible. Puedes seguir escribiendo.",
   "Dictate chat messages and record sound for videos you take in chat.": "Dictar mensajes de chat y grabar el sonido de los vídeos que haces en el chat.",
-  "Turn speech into editable message text on this device.": "Convierte la voz en texto editable en este dispositivo."
+  "Turn speech into editable message text on this device.": "Convierte la voz en texto editable en este dispositivo.",
+  "Prompt templates": "Plantillas de prompts",
+  "No matching prompt templates.": "No hay plantillas de prompts que coincidan.",
+  "No prompt templates yet.": "Aún no hay plantillas de prompts.",
+  "Search prompt templates…": "Buscar plantillas de prompts…",
+  "Insert into input": "Insertar en el campo",
+  "Send": "Enviar",
+  "Insert": "Insertar",
+  "Could not load prompt templates.": "No se pudieron cargar las plantillas de prompts.",
+  "Send template only": "Enviar solo la plantilla"
 }

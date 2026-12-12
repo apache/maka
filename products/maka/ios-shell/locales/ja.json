@@ -799,5 +799,14 @@
   "Dictation stopped. Try again.": "音声入力が停止しました。もう一度お試しください。",
   "On-device dictation is unavailable. You can still type.": "デバイス上の音声入力を利用できません。キーボードで入力できます。",
   "Dictate chat messages and record sound for videos you take in chat.": "チャットメッセージの音声入力と、チャットで撮影するビデオの録音に使用します。",
-  "Turn speech into editable message text on this device.": "このデバイス上で音声を編集可能なメッセージに変換します。"
+  "Turn speech into editable message text on this device.": "このデバイス上で音声を編集可能なメッセージに変換します。",
+  "Prompt templates": "プロンプトテンプレート",
+  "No matching prompt templates.": "一致するプロンプトテンプレートがありません。",
+  "No prompt templates yet.": "プロンプトテンプレートはまだありません。",
+  "Search prompt templates…": "プロンプトテンプレートを検索…",
+  "Insert into input": "入力欄に挿入",
+  "Send": "送信",
+  "Insert": "挿入",
+  "Could not load prompt templates.": "プロンプトテンプレートを読み込めませんでした。",
+  "Send template only": "テンプレートのみ送信"
 }

@@ -799,5 +799,14 @@
   "Dictation stopped. Try again.": "聽寫已中斷，請再試一次。",
   "On-device dictation is unavailable. You can still type.": "裝置端聽寫無法使用，仍可打字。",
   "Dictate chat messages and record sound for videos you take in chat.": "聽寫聊天訊息，並為在對話中拍攝的影片錄音。",
-  "Turn speech into editable message text on this device.": "在此裝置上將語音轉為可編輯的訊息文字。"
+  "Turn speech into editable message text on this device.": "在此裝置上將語音轉為可編輯的訊息文字。",
+  "Prompt templates": "快捷提示詞",
+  "No matching prompt templates.": "沒有相符的快捷提示詞。",
+  "No prompt templates yet.": "尚無快捷提示詞。",
+  "Search prompt templates…": "搜尋快捷提示詞…",
+  "Insert into input": "填入輸入框",
+  "Send": "傳送",
+  "Insert": "插入",
+  "Could not load prompt templates.": "無法載入快捷提示詞。",
+  "Send template only": "只傳送快捷提示詞"
 }

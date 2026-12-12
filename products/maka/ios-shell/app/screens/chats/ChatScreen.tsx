@@ -136,7 +136,6 @@ import {
 } from '../../state/attachments';
 import { AttachmentPreviewModal } from './AttachmentPreviewModal';
 import {
-  AttachmentMenu,
   AttachmentMenuGlyph,
   AttachmentStrip,
   HistoryAttachments,
@@ -157,6 +156,8 @@ import {
   type Selection,
 } from '../../../../../../plugins/agent/composer/ui/composerCompletionSyntax';
 import { matchComposerCommand } from '../../../../workbench/app/composerCommands';
+import { templateInsertion } from '../../state/promptTemplates';
+import { PromptTemplateSheet } from './PromptTemplateSheet';
 import { CommandSheet } from './CommandSheet';
 import { DraftQuoteStrip, HistoryQuotes, MessageBody, ReplyActions } from './ChatQuotes';
 import { ChatSheet } from './ChatSheet';
@@ -824,25 +825,36 @@ export function ChatScreen(
     },
     showToast,
   );
+  const hasChatSettings = () =>
+    !sideDraft && !ctrl.isRoom() && activeHostInfo(rootId)?.endpoints.includes('settings');
+  type PickerKind = 'commands' | 'templates';
+  const pickerBlocked = (kind: PickerKind) =>
+    composing() || (kind === 'templates' && (!hasChatSettings() || dictation.active()));
   const picker = signal<{
+    kind: PickerKind;
     source: string;
     range: Selection;
     query: string;
     generation: number;
   } | null>(null);
   let caret: Selection | undefined;
-  const openCommands = () => {
-    const generation = activeHostInfo(rootId)?.generation;
-    if (generation === undefined || composing()) return;
+  effect(() => {
+    const target = picker();
+    if (target && (!props.active() || target.generation !== generation())) picker.set(null);
+  });
+  const openPicker = (kind: PickerKind) => {
+    const connection = generation();
+    if (!props.active() || connection === undefined || pickerBlocked(kind)) return;
     const source = composerText();
     const end = source.length;
     const range = caret && validSelection(source, caret) ? caret : { start: end, end };
-    const token = completionToken(source, range);
+    const token = kind === 'commands' ? completionToken(source, range) : null;
     picker.set({
+      kind,
       source,
       range,
       query: token && token.kind !== 'file' ? token.query : '',
-      generation,
+      generation: connection,
     });
     inputRef?.blur();
   };
@@ -854,18 +866,38 @@ export function ChatScreen(
       run: () => scrollToBottom(!reduceMotion()),
     },
   ];
-  const chooseSkill = (invocation: string) => {
+  const insertFromPicker = (content: string) => {
+    const target = picker();
+    if (
+      !target ||
+      target.generation !== generation() ||
+      !props.active() ||
+      pickerBlocked(target.kind) ||
+      !inputRef
+    )
+      return;
     const source = composerText();
     const end = source.length;
-    const target = picker();
-    if (!target || target.generation !== generation()) return;
     const range = target.source === source ? target.range : { start: end, end };
-    const token = completionToken(source, range);
-    const edit = referenceEdit(source, range, token?.kind === 'file' ? null : token, invocation);
+    const token = target.kind === 'commands' ? completionToken(source, range) : null;
+    const edit =
+      target.kind === 'templates'
+        ? templateInsertion(source, range, content)
+        : referenceEdit(source, range, token?.kind === 'file' ? null : token, content);
     picker.set(null);
-    inputRef?.focus();
-    inputRef?.setSelection(edit.start, edit.end);
-    inputRef?.insertText(edit.text);
+    inputRef.focus();
+    inputRef.setSelection(edit.start, edit.end);
+    inputRef.insertText(edit.text);
+  };
+  const canSendTemplate = () => !pickerBlocked('templates') && ctrl.canSendTemplate();
+  const sendTemplate = (text: string) => {
+    const target = picker();
+    if (target?.kind !== 'templates' || target.generation !== generation() || !canSendTemplate())
+      return;
+    picker.set(null);
+    void ctrl.sendTemplate(text).then((sent) => {
+      if (sent && props.active()) scrollToBottom(false);
+    });
   };
   const send = (
     delivery: SendDelivery = 'steer',
@@ -1932,25 +1964,36 @@ export function ChatScreen(
     // List keeps a gap even before its empty footer slot. Reuse that space on short pages.
     const tailGap = () =>
       compact() && !hasLivePreview() && !inlineInteractions().length ? 4 - transcriptGap : 8;
-    const compactItems = (): MenuButtonItem[] => [
-      ...(attachments ? attachmentPickerItems(!attachments.canPick()) : []),
-      ...(attachmentCount()
-        ? [
-            {
-              id: 'attachments',
-              label: attachmentLabel(),
-              icon: attachmentFailed() ? 'exclamationmark.triangle' : 'paperclip',
-            },
-          ]
-        : []),
-      ...(hasReferences() ? [{ id: 'quotes', label: tr('Quote'), icon: 'quote.bubble' }] : []),
-      ...(hasPendingDock() && !inlineDock()
-        ? [{ id: 'pending', label: pendingDockLabel(), icon: 'tray' }]
-        : []),
-      ...(showLatest()
-        ? [{ id: 'latest', label: tr('Scroll to latest'), icon: 'arrow.down' }]
-        : []),
-    ];
+    const composerItems = (): MenuButtonItem[] => {
+      const items = attachments ? attachmentPickerItems(!attachments.canPick()) : [];
+      if (hasChatSettings())
+        items.push({
+          id: 'templates',
+          label: tr('Prompt templates'),
+          icon: 'text.badge.plus',
+          disabled: pickerBlocked('templates'),
+        });
+      if (!compact()) return items;
+      return [
+        ...items,
+        ...(attachmentCount()
+          ? [
+              {
+                id: 'attachments',
+                label: attachmentLabel(),
+                icon: attachmentFailed() ? 'exclamationmark.triangle' : 'paperclip',
+              },
+            ]
+          : []),
+        ...(hasReferences() ? [{ id: 'quotes', label: tr('Quote'), icon: 'quote.bubble' }] : []),
+        ...(hasPendingDock() && !inlineDock()
+          ? [{ id: 'pending', label: pendingDockLabel(), icon: 'tray' }]
+          : []),
+        ...(showLatest()
+          ? [{ id: 'latest', label: tr('Scroll to latest'), icon: 'arrow.down' }]
+          : []),
+      ];
+    };
     const quoteStrip = () => (
       <DraftQuoteStrip
         quotes={quotes()}
@@ -2482,11 +2525,7 @@ export function ChatScreen(
             pointerEvents: 'box-none',
           }}
         >
-          <If
-            when={
-              !sideDraft && !ctrl.isRoom() && activeHostInfo(rootId)?.endpoints.includes('settings')
-            }
-          >
+          <If when={hasChatSettings()}>
             <PredictionRow
               rootId={rootId}
               sessionId={sessionId}
@@ -2531,16 +2570,17 @@ export function ChatScreen(
               pointerEvents: 'box-none',
             }}
           >
-            <If when={attachments && !compact()}>
-              <AttachmentMenu composer={attachments!} failed={attachmentFailed()} />
-            </If>
-            <If when={compact() && compactItems().length}>
+            <If when={composerItems().length}>
               <MenuButton
-                testID="chat-composer-actions"
-                accessibilityLabel={tr('Composer actions')}
-                items={compactItems()}
+                testID={compact() ? 'chat-composer-actions' : 'chat-add-attachments'}
+                accessibilityLabel={tr(
+                  compact() || hasChatSettings() ? 'Composer actions' : 'Add attachments',
+                )}
+                items={composerItems()}
                 onSelect={({ id }) => {
-                  if (id === 'latest') jumpToLatest();
+                  if (!props.active()) return;
+                  if (id === 'templates') openPicker('templates');
+                  else if (id === 'latest') jumpToLatest();
                   else if (id === 'quotes') composerSheet.set('quotes');
                   else if (id === 'attachments') composerSheet.set('attachments');
                   else if (id === 'photos' || id === 'camera' || id === 'files')
@@ -2549,14 +2589,14 @@ export function ChatScreen(
                 }}
                 activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
                 style={{
-                  ...glassSurfaceStyle(22),
+                  ...glassSurfaceStyle(22, { interactive: !compact() }),
                   width: 44,
                   height: 44,
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
               >
-                <AttachmentMenuGlyph compact failed={attachmentFailed()} />
+                <AttachmentMenuGlyph compact={compact()} failed={attachmentFailed()} />
               </MenuButton>
             </If>
             <If
@@ -2634,7 +2674,7 @@ export function ChatScreen(
                     compact
                     minHeight={44}
                     variant="glassSecondary"
-                    onPress={openCommands}
+                    onPress={() => openPicker('commands')}
                     disabled={composing()}
                   />
                 </If>
@@ -2962,7 +3002,18 @@ export function ChatScreen(
           </ComposerSheet>
         </If>
 
-        <If when={props.active() && picker() !== null && picker()!.generation === generation()}>
+        <If when={picker()?.kind === 'templates'}>
+          <PromptTemplateSheet
+            rootId={rootId}
+            generation={picker()!.generation}
+            canSend={canSendTemplate()}
+            onInsert={insertFromPicker}
+            onSend={sendTemplate}
+            onClose={() => picker.set(null)}
+          />
+        </If>
+
+        <If when={picker()?.kind === 'commands'}>
           <CommandSheet
             rootId={rootId}
             sessionId={sessionId}
@@ -2970,7 +3021,7 @@ export function ChatScreen(
             backend={ctrl.selectedBackend()}
             commands={composerCommands()}
             close={() => picker.set(null)}
-            chooseSkill={chooseSkill}
+            chooseSkill={insertFromPicker}
           />
         </If>
 
