@@ -1369,6 +1369,16 @@ impl Handler for Agent {
                     .map_err(|_| "agent_files_output_unavailable")?;
                 Ok(result)
             }),
+            "previewSpreadsheet" => json_rpc(&mut args, |owner, input, context| async move {
+                let result = encode(
+                    owner
+                        .preview_spreadsheet(decode(input)?, context.scope())
+                        .await?,
+                )?;
+                maka_plugin_core::json::exact_numbers(&result)
+                    .map_err(|_| "agent_files_output_unavailable")?;
+                Ok(result)
+            }),
             "codeDefinition" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(
                     owner

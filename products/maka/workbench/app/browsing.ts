@@ -19,7 +19,7 @@
 
 import { createText, errorText, errorMessage, isObservationCancelled, UiError } from './text';
 import { batch, cleanup, computed, platform, signal } from 'nsh';
-import { updateMountedCatalogStatus } from './catalogStatus';
+import { mergeMountedCatalogHead, updateMountedCatalogStatus } from './catalogStatus';
 import type { Host } from './host';
 import type { SessionGroup, SessionGroupsView } from './sessionGroups';
 import type {
@@ -87,13 +87,23 @@ type CatalogRead = {
 
 function mountedCatalog() {
   const mounted = signal(new Map<string, BrowserSession>(), { equals: false });
+  let headCount = 0;
   return {
     sessions: computed(() => [...mounted().values()]),
-    replace: mounted.set,
+    replace(rows: Map<string, BrowserSession>, nextHeadCount = rows.size) {
+      headCount = nextHeadCount;
+      mounted.set(rows);
+    },
     append(incoming: readonly BrowserSession[]) {
       const rows = mounted();
       for (const row of incoming) rows.set(row.id, row);
       mounted.set(rows);
+    },
+    publishHead(page: SessionPage) {
+      const rows = mounted();
+      const updated = mergeMountedCatalogHead(rows, page.sessions, headCount);
+      headCount = page.sessions.length;
+      if (updated) mounted.set(rows);
     },
     publishStatus(page: SessionPage) {
       const rows = mounted();
@@ -262,7 +272,8 @@ export function createBrowsing(
             if (tail.after && groupedSessions().length === 0) groupedCatalog.replace(new Map(rows));
             try {
               while (tail.after) {
-                groupedCatalog.publishStatus(tail);
+                if (tail === next) groupedCatalog.publishHead(tail);
+                else groupedCatalog.publishStatus(tail);
                 const pageNext: SessionPage = await host.query('agent', 'list', {
                   kind: 'agent',
                   filter: 'all',
@@ -285,7 +296,7 @@ export function createBrowsing(
             }
             lastRevision = next.revision;
             batch(() => {
-              groupedCatalog.replace(rows);
+              groupedCatalog.replace(rows, next.sessions.length);
               groupedSessionsError.set('');
             });
           }
@@ -443,8 +454,14 @@ export function createBrowsing(
             const through = read.extent;
             let boundary = through;
             try {
+              let publishedHead = false;
+              const publishHead = () => {
+                catalog.publishHead(next);
+                needsYouCount.set(next.needsYouCount);
+                publishedHead = true;
+              };
               if (boundary && !rows.has(boundary) && tail.after) {
-                catalog.publishStatus(tail);
+                publishHead();
                 const located = await list(read, { kind: 'at', cursor: boundary });
                 if (!owns(read)) return;
                 sameRevision(located, next.revision);
@@ -462,7 +479,11 @@ export function createBrowsing(
                     : boundary !== through ||
                       (rows.has(through) && tail.sessions.at(-1)?.id !== through);
                 if ((reached && (!read.extend || extended)) || !tail.after) break;
-                catalog.publishStatus(tail);
+                if (!publishedHead && tail === next) {
+                  publishHead();
+                } else if (tail !== next) {
+                  catalog.publishStatus(tail);
+                }
                 tail = await after(read, tail);
                 if (!owns(read)) return;
                 for (const session of tail.sessions) rows.set(session.id, session);
@@ -478,7 +499,7 @@ export function createBrowsing(
             continuation = null;
             read.extend = false;
             const snapshot = batch(() => {
-              catalog.replace(rows);
+              catalog.replace(rows, next.sessions.length);
               const snapshot = sessions();
               read.extent = tail !== next ? (snapshot.at(-1)?.id ?? null) : null;
               hasMore.set(tail.after !== null);

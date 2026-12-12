@@ -26,6 +26,7 @@ import {
   dismissDisconnectNotice,
   hostConnectionProgress,
   hostConnectionState,
+  hostConnectionErrorDetail,
   hostDisconnectNotice,
 } from '../state/hostPool';
 import { spacing, type } from '../theme/tokens';
@@ -55,7 +56,7 @@ export function HostListNotices(props: {
         const error = () => {
           const connection = state();
           return connection.status === 'error' && connection.error !== disconnect()
-            ? connection.error
+            ? hostConnectionErrorDetail(connection.error, connection.serverConnectFailure)
             : undefined;
         };
         const showOfflineNotice = () => {

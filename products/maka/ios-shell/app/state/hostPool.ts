@@ -177,6 +177,27 @@ export function hostStatusKind(rootId: string): StatusKind {
   }
 }
 
+export function hostConnectionErrorDetail(error: string, failure?: string | null): string {
+  switch (failure) {
+    case 'localAccessBlocked':
+      return tr('This computer has blocked this device.');
+    case 'accessDenied':
+      return tr('Access denied.');
+    case 'serverRevoked':
+      return tr('Server revoked access.');
+    case 'serverNotAuthorized':
+      return tr('This device is not authorized by Server.');
+    case 'timedOut':
+      return tr('Connection timed out.');
+    case 'handshakeFailed':
+      return tr('Host session handshake failed.');
+    case 'unknown':
+      return tr('Could not connect.');
+    default:
+      return error;
+  }
+}
+
 export function hostStatusText(rootId: string): string {
   if (hostReconnectNotice(rootId)) return tr('Reconnecting…');
   const state = hostConnectionState(rootId);

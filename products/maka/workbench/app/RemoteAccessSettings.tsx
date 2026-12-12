@@ -254,6 +254,53 @@ function RemoteAccessForm({ owner }: Props) {
           </If>
         </If>
 
+        <If when={live().serverDevices}>
+          {(roster) => (
+            <SettingsSection
+              title={tr('Server devices')}
+              note={tr('Changes apply only to this computer.')}
+            >
+              <If when={roster().error}>
+                <SettingsRow
+                  label={tr('Error')}
+                  description={roster().error ?? undefined}
+                  tone="danger"
+                />
+              </If>
+              <If when={roster().devices.length === 0}>
+                <SettingsRow label={tr('No devices enrolled.')} tone="muted" />
+              </If>
+              <Each of={roster().devices} key={(device) => device.peerId}>
+                {(device) => (
+                  <SettingsSwitch
+                    label={device().name}
+                    status={
+                      device().allowedOnHost && !device().grantApplied
+                        ? tr('Waiting for Server sync…')
+                        : undefined
+                    }
+                    accessibilityLabel={tr('Allow access to this computer for {device}', {
+                      device: device().name,
+                    })}
+                    checked={device().allowedOnHost}
+                    disabled={owner.anyBusy() || !!owner.loadError()}
+                    onPress={() =>
+                      void owner.setServerDeviceAccess(
+                        roster().rosterId,
+                        device().peerId,
+                        !device().allowedOnHost,
+                      )
+                    }
+                  />
+                )}
+              </Each>
+            </SettingsSection>
+          )}
+        </If>
+        <If when={owner.actionError() && !owner.confirming()}>
+          <SettingsProblem message={owner.actionError()} />
+        </If>
+
         <SettingsSection title={tr('Direct P2P & manual connection')}>
           <SettingsRow
             label={tr('Advanced direct connection options')}
@@ -398,10 +445,6 @@ function RemoteAccessForm({ owner }: Props) {
                 )}
               </Each>
             </If>
-            <If when={owner.actionError() && !owner.confirming()}>
-              <SettingsRow label={tr('Error')} description={owner.actionError()} tone="danger" />
-            </If>
-
             <If when={mode() === 'off'}>
               <Pairing owner={owner} />
             </If>

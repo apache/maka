@@ -151,6 +151,7 @@ function createHarness(options = {}) {
   const outboxQueue = options.outboxQueue ?? [];
   const feedbackQueue = options.feedbackQueue ?? [];
   const httpCalls = [];
+  let outboxPulls = 0;
 
   const runtime = {
     listWorkerAccounts: async () => accounts,
@@ -170,6 +171,7 @@ function createHarness(options = {}) {
         : { outcome: 'accepted', sequence: inbounds.length, feedbackStage: 'accepted' };
     },
     pullOutbox: async () => {
+      outboxPulls += 1;
       const items = outboxQueue.splice(0, 20);
       const feedback = feedbackQueue.splice(0, 20);
       return { kind: 'ready', items, feedback };
@@ -241,6 +243,9 @@ function createHarness(options = {}) {
     outboxQueue,
     feedbackQueue,
     secrets,
+    get outboxPulls() {
+      return outboxPulls;
+    },
   };
 }
 
@@ -848,6 +853,197 @@ test('Transient submitInbound error does not close Gateway WS and pairing guide 
     releaseGuide();
   } finally {
     releaseGuide();
+    await h.coordinator.cleanup();
+  }
+});
+
+test('Inbound dedup skips replayed message IDs without caching backpressure, and cleanup settles immediately on hanging remote fetch', async () => {
+  let backpressuredOnce = false;
+  const h = createHarness({
+    onInbound: (input) => {
+      if (input.externalMessageId === 'm-bp' && !backpressuredOnce) {
+        backpressuredOnce = true;
+        return { outcome: 'backpressure' };
+      }
+      return { outcome: 'accepted', sequence: 1, feedbackStage: 'accepted' };
+    },
+  });
+
+  h.coordinator.start();
+  try {
+    await waitFor(() => h.wsServer.connections.length === 1);
+    const sock = h.wsServer.connections[0];
+    h.wsServer.pushJson(sock.socketId, {
+      op: 10,
+      d: { heartbeat_interval: 60_000 },
+      s: null,
+      t: null,
+    });
+    await waitFor(() => sock.sent.some((p) => p.op === 2));
+    h.wsServer.pushJson(sock.socketId, {
+      op: 0,
+      s: 1,
+      t: 'READY',
+      d: { user: { id: 'bot-999', username: 'MakaBot' }, session_id: 'sess-dedup' },
+    });
+    await waitFor(() => h.statuses.some((s) => s.status === 'connected'));
+
+    const dupPayload = {
+      op: 0,
+      s: 2,
+      t: 'MESSAGE_CREATE',
+      d: { id: 'm-dup', channel_id: 'dm-1', content: 'once', author: { id: 'u-1' } },
+    };
+    h.wsServer.pushJson(sock.socketId, dupPayload);
+    h.wsServer.pushJson(sock.socketId, { ...dupPayload, s: 3 });
+
+    const bpPayload = {
+      op: 0,
+      s: 4,
+      t: 'MESSAGE_CREATE',
+      d: { id: 'm-bp', channel_id: 'dm-1', content: 'retry me', author: { id: 'u-1' } },
+    };
+    h.wsServer.pushJson(sock.socketId, bpPayload);
+    h.wsServer.pushJson(sock.socketId, { ...bpPayload, s: 5 });
+
+    await waitFor(() => h.inbounds.filter((m) => m.externalMessageId === 'm-bp').length === 2);
+    assert.equal(h.inbounds.filter((m) => m.externalMessageId === 'm-dup').length, 1);
+  } finally {
+    await h.coordinator.cleanup();
+  }
+
+  let releaseFetch = () => {};
+  const hanging = createHarness({
+    onHttp: () =>
+      new Promise((resolve) => {
+        releaseFetch = () =>
+          resolve({ status: 500, ok: false, headers: {}, body: '{"message":"aborted"}' });
+      }),
+  });
+  hanging.coordinator.start();
+  let guardTimer = null;
+  try {
+    await waitFor(() => hanging.httpCalls.length === 1);
+    let settled = false;
+    await Promise.race([
+      hanging.coordinator.cleanup().then(() => {
+        settled = true;
+      }),
+      new Promise((_, reject) => {
+        guardTimer = setTimeout(
+          () => reject(new Error('cleanup blocked on hanging remote fetch')),
+          250,
+        );
+      }),
+    ]);
+    assert.equal(settled, true);
+  } finally {
+    if (guardTimer !== null) clearTimeout(guardTimer);
+    releaseFetch();
+    await hanging.coordinator.cleanup();
+  }
+});
+
+test('Accepted inbound wakes idle outbox poll immediately without truncating active 429 Retry-After backoff', async () => {
+  const postTimes = [];
+  const h = createHarness({
+    coordinatorOptions: {
+      outboxIdlePollMs: 5_000,
+      minRetryAfterMs: 100,
+    },
+    onHttp: async (req) => {
+      if (req.url.endsWith('/gateway/bot')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ url: 'wss://gateway.discord.gg' }),
+        };
+      }
+      if (req.url.endsWith('/messages')) {
+        postTimes.push(Date.now());
+        if (postTimes.length === 1) {
+          return {
+            status: 429,
+            ok: false,
+            headers: {},
+            body: JSON.stringify({ retry_after: 0.12 }),
+          };
+        }
+        return { status: 200, ok: true, headers: {}, body: JSON.stringify({ id: 'sent-429-ok' }) };
+      }
+      return { status: 200, ok: true, headers: {}, body: '{}' };
+    },
+  });
+
+  h.coordinator.start();
+  try {
+    await waitFor(() => h.wsServer.connections.length === 1);
+    const sock = h.wsServer.connections[0];
+    h.wsServer.pushJson(sock.socketId, {
+      op: 10,
+      d: { heartbeat_interval: 60_000 },
+      s: null,
+      t: null,
+    });
+    await waitFor(() => sock.sent.some((p) => p.op === 2));
+    h.wsServer.pushJson(sock.socketId, {
+      op: 0,
+      s: 1,
+      t: 'READY',
+      d: { user: { id: 'bot-999', username: 'MakaBot' }, session_id: 'sess-wake' },
+    });
+    await waitFor(() => h.statuses.some((s) => s.status === 'connected'));
+
+    await waitFor(() => h.outboxPulls >= 1);
+    await Promise.resolve();
+
+    h.outboxQueue.push({
+      id: 91,
+      accountId: ACCOUNT_ID,
+      generation: 1,
+      inboxSequence: 1,
+      botOutboxSequence: 1,
+      chunkIndex: 0,
+      conversationId: 'dm-1',
+      senderId: 'u-1',
+      replyTarget: { channelId: 'dm-1', guildId: null, messageId: 'm-1' },
+      text: 'rate limited reply',
+      attempts: 0,
+      updatedAt: 1000,
+    });
+
+    const wakeStartedAt = Date.now();
+    h.wsServer.pushJson(sock.socketId, {
+      op: 0,
+      s: 2,
+      t: 'MESSAGE_CREATE',
+      d: { id: 'm-wake-1', channel_id: 'dm-1', content: 'wake idle poll', author: { id: 'u-1' } },
+    });
+
+    await waitFor(() => postTimes.length === 1);
+    assert.ok(
+      postTimes[0] - wakeStartedAt < 1_000,
+      `expected immediate outbox poll wakeup, got ${postTimes[0] - wakeStartedAt}ms`,
+    );
+
+    // Send another accepted inbound while parked in 429 retry_after (120ms); backoff must not be truncated.
+    h.wsServer.pushJson(sock.socketId, {
+      op: 0,
+      s: 3,
+      t: 'MESSAGE_CREATE',
+      d: { id: 'm-wake-2', channel_id: 'dm-1', content: 'do not break 429', author: { id: 'u-1' } },
+    });
+    await waitFor(() => h.inbounds.length === 2);
+    await waitFor(() => h.outboxAcks.length === 1);
+
+    assert.equal(postTimes.length, 2);
+    assert.equal(h.outboxAcks[0].outcome, 'delivered');
+    assert.ok(
+      postTimes[1] - postTimes[0] >= 90,
+      `expected 429 retry_after backoff >= 90ms, got ${postTimes[1] - postTimes[0]}ms`,
+    );
+  } finally {
     await h.coordinator.cleanup();
   }
 });

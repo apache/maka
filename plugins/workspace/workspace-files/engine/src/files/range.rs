@@ -18,11 +18,8 @@
  */
 
 //! Bounded byte-range reads for binary previews (e.g. PDF pagination) without buffering full files.
-use super::preview::{same_file, same_version, time};
+use super::capture::{CapturedFile, capture_external_file, read_exact_bounded};
 use super::*;
-use cap_fs_ext::MetadataExt;
-use cap_std::fs::Metadata;
-use maka_agent_facts::artifact::content_digest;
 use std::io::{Read, Seek, SeekFrom};
 
 /// Hard ceiling for a single range read request (256 KiB raw; ~341 KiB Base64),
@@ -32,6 +29,7 @@ pub const MAX_RANGE_BYTES: usize = 256 * 1024;
 pub const MAX_RANGE_BASE64_BYTES: usize = MAX_RANGE_BYTES.div_ceil(3) * 4;
 const MIME_SNIFF_BYTES: usize = 1024;
 const DEFAULT_BINARY_MIME: &str = "application/octet-stream";
+const RANGE_VERSION_TAG: &str = "range-v1";
 
 /// One bounded byte slice captured from a regular file without reading the full file.
 #[derive(Debug, PartialEq, Eq)]
@@ -45,22 +43,6 @@ pub struct FileRangeSlice {
     pub mime_type: String,
 }
 
-/// Value extracted from a regular file under permission and TOCTOU consistency guards.
-#[derive(Debug, PartialEq, Eq)]
-pub struct RegularFileSnapshot<T> {
-    pub version: String,
-    pub bytes: u64,
-    pub value: T,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum RegularFileCapture<T> {
-    Ready(RegularFileSnapshot<T>),
-    Absent,
-    Changed,
-    Unsupported { file_kind: FileKind },
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum FileRangeCapture {
     Ready(FileRangeSlice),
@@ -72,48 +54,6 @@ pub enum FileRangeCapture {
     Unsupported {
         file_kind: FileKind,
     },
-}
-
-enum ExternalTarget {
-    Absent,
-    Unsupported { file_kind: FileKind },
-    Regular { canonical_path: PathBuf },
-}
-
-struct OpenedWorkspaceRegular {
-    directory: Directory,
-    name: std::ffi::OsString,
-    file: cap_std::fs::File,
-    before: Metadata,
-    total_bytes: u64,
-    version: String,
-}
-
-enum WorkspaceOpenOutcome {
-    Opened(Box<OpenedWorkspaceRegular>),
-    Absent,
-    Changed {
-        directory: Directory,
-        name: std::ffi::OsString,
-    },
-    Unsupported {
-        file_kind: FileKind,
-    },
-}
-
-struct OpenedExternalRegular {
-    target_path: PathBuf,
-    file: std::fs::File,
-    before: std::fs::Metadata,
-    total_bytes: u64,
-    version: String,
-}
-
-enum ExternalOpenOutcome {
-    Opened(Box<OpenedExternalRegular>),
-    Absent,
-    Changed,
-    Unsupported { file_kind: FileKind },
 }
 
 impl Directory {
@@ -150,147 +90,6 @@ impl Directory {
         ))
     }
 
-    /// Open a permitted workspace regular file, run `read`, and verify TOCTOU version consistency.
-    pub fn read_permitted_regular_file<T, F>(
-        &self,
-        path: &WorkspacePath,
-        policy: Option<&maka_sandbox::filesystem::Compiled>,
-        cancel: &AtomicBool,
-        read: F,
-    ) -> io::Result<RegularFileCapture<T>>
-    where
-        F: FnOnce(&mut cap_std::fs::File, u64) -> io::Result<T>,
-    {
-        self.check_read_policy(path, policy)?;
-        expose(self.capture_workspace_regular(path, cancel, read))
-    }
-
-    /// Open a Host-local regular file outside the workspace with `O_NONBLOCK | O_NOFOLLOW`,
-    /// run `read`, and verify TOCTOU version consistency.
-    pub fn read_external_regular_file<T, F>(
-        path: &Path,
-        cancel: &AtomicBool,
-        read: F,
-    ) -> io::Result<RegularFileCapture<T>>
-    where
-        F: FnOnce(&mut std::fs::File, u64) -> io::Result<T>,
-    {
-        expose(capture_external_regular(path, cancel, read))
-    }
-
-    fn open_workspace_regular(
-        &self,
-        path: &WorkspacePath,
-        cancel: &AtomicBool,
-    ) -> io::Result<WorkspaceOpenOutcome> {
-        interrupted(cancel)?;
-        let (directory, name) = match self.file_parent(path, cancel) {
-            Ok(parent) => parent,
-            Err(reason) if reason.kind() == io::ErrorKind::NotFound => {
-                return Ok(WorkspaceOpenOutcome::Absent);
-            }
-            Err(reason) => return Err(reason),
-        };
-        directory.validate_inner()?;
-        let target = directory.anchors.last().expect("file parent anchor");
-
-        let visible = match target.directory.symlink_metadata(&name) {
-            Ok(value) => value,
-            Err(reason) if reason.kind() == io::ErrorKind::NotFound => {
-                directory.validate_inner()?;
-                return Ok(WorkspaceOpenOutcome::Absent);
-            }
-            Err(reason) => return Err(reason),
-        };
-        let kind = cap_file_kind(&visible);
-        if kind != FileKind::File {
-            return Ok(WorkspaceOpenOutcome::Unsupported { file_kind: kind });
-        }
-
-        let file = match target
-            .directory
-            .open_with(&name, crate::workspace::options().read(true))
-        {
-            Ok(file) => file,
-            Err(reason) if reason.kind() == io::ErrorKind::NotFound => {
-                directory.validate_inner()?;
-                return Ok(WorkspaceOpenOutcome::Absent);
-            }
-            Err(reason) => return Err(reason),
-        };
-        let before = file.metadata()?;
-        let open_kind = cap_file_kind(&before);
-        if open_kind != FileKind::File {
-            return Ok(WorkspaceOpenOutcome::Unsupported {
-                file_kind: open_kind,
-            });
-        }
-        if !same_file(&before, &visible) {
-            return Ok(WorkspaceOpenOutcome::Changed { directory, name });
-        }
-
-        let total_bytes = before.len();
-        let version = self.file_range_version(&directory, path, &before)?;
-        Ok(WorkspaceOpenOutcome::Opened(Box::new(
-            OpenedWorkspaceRegular {
-                directory,
-                name,
-                file,
-                before,
-                total_bytes,
-                version,
-            },
-        )))
-    }
-
-    fn verify_workspace_regular_unchanged(
-        &self,
-        opened: &OpenedWorkspaceRegular,
-    ) -> io::Result<bool> {
-        let target = opened.directory.anchors.last().expect("file parent anchor");
-        let after = opened.file.metadata()?;
-        let visible_after = match target.directory.symlink_metadata(&opened.name) {
-            Ok(value) => Some(value),
-            Err(reason) if reason.kind() == io::ErrorKind::NotFound => None,
-            Err(reason) => return Err(reason),
-        };
-        opened.directory.validate_inner()?;
-        self.validate_inner()?;
-        Ok(visible_after.as_ref().is_some_and(|current| {
-            same_version(&opened.before, &after).unwrap_or(false)
-                && same_version(&opened.before, current).unwrap_or(false)
-        }))
-    }
-
-    fn capture_workspace_regular<T, F>(
-        &self,
-        path: &WorkspacePath,
-        cancel: &AtomicBool,
-        read: F,
-    ) -> io::Result<RegularFileCapture<T>>
-    where
-        F: FnOnce(&mut cap_std::fs::File, u64) -> io::Result<T>,
-    {
-        let mut opened = match self.open_workspace_regular(path, cancel)? {
-            WorkspaceOpenOutcome::Opened(opened) => opened,
-            WorkspaceOpenOutcome::Absent => return Ok(RegularFileCapture::Absent),
-            WorkspaceOpenOutcome::Changed { .. } => return Ok(RegularFileCapture::Changed),
-            WorkspaceOpenOutcome::Unsupported { file_kind } => {
-                return Ok(RegularFileCapture::Unsupported { file_kind });
-            }
-        };
-        let value = read(&mut opened.file, opened.total_bytes)?;
-        interrupted(cancel)?;
-        if !self.verify_workspace_regular_unchanged(&opened)? {
-            return Ok(RegularFileCapture::Changed);
-        }
-        Ok(RegularFileCapture::Ready(RegularFileSnapshot {
-            version: opened.version,
-            bytes: opened.total_bytes,
-            value,
-        }))
-    }
-
     fn capture_file_range<F: FnOnce()>(
         &self,
         path: &WorkspacePath,
@@ -301,212 +100,17 @@ impl Directory {
         before_post_check: F,
     ) -> io::Result<FileRangeCapture> {
         validate_limit(limit)?;
-        let mut opened = match self.open_workspace_regular(path, cancel)? {
-            WorkspaceOpenOutcome::Opened(opened) => opened,
-            WorkspaceOpenOutcome::Absent => return Ok(FileRangeCapture::Absent),
-            WorkspaceOpenOutcome::Changed { directory, name } => {
-                let target = directory.anchors.last().expect("file parent anchor");
-                return self.workspace_changed_outcome(&directory, path, target, &name, None);
-            }
-            WorkspaceOpenOutcome::Unsupported { file_kind } => {
-                return Ok(FileRangeCapture::Unsupported { file_kind });
-            }
-        };
-
-        if expected_version.is_some_and(|expected| expected != opened.version) {
-            return Ok(FileRangeCapture::VersionMismatch {
-                current_version: opened.version,
-                total_bytes: opened.total_bytes,
-            });
-        }
-
-        let slice =
-            read_range_and_mime(&mut opened.file, opened.total_bytes, offset, limit, cancel)?;
-        before_post_check();
-        interrupted(cancel)?;
-
-        let unchanged = self.verify_workspace_regular_unchanged(&opened)?;
-        let Some((data, mime_type)) = slice.filter(|_| unchanged) else {
-            let target = opened.directory.anchors.last().expect("file parent anchor");
-            return self.workspace_changed_outcome(
-                &opened.directory,
-                path,
-                target,
-                &opened.name,
-                Some(&opened.version),
-            );
-        };
-
-        let bytes_read = data.len() as u64;
-        let eof = offset.saturating_add(bytes_read) >= opened.total_bytes;
-        Ok(FileRangeCapture::Ready(FileRangeSlice {
-            data,
-            offset,
-            bytes_read,
-            total_bytes: opened.total_bytes,
-            eof,
-            version: opened.version,
-            mime_type,
-        }))
+        let captured = self.capture_workspace_file(
+            path,
+            RANGE_VERSION_TAG,
+            expected_version,
+            None,
+            cancel,
+            |file, total_bytes| read_range_and_mime(file, total_bytes, offset, limit, cancel),
+            before_post_check,
+        )?;
+        Ok(map_range_capture(captured, offset))
     }
-
-    fn workspace_changed_outcome(
-        &self,
-        directory: &Self,
-        path: &WorkspacePath,
-        target: &Anchor,
-        name: &std::ffi::OsStr,
-        previous_version: Option<&str>,
-    ) -> io::Result<FileRangeCapture> {
-        let current = match target.directory.symlink_metadata(name) {
-            Ok(value) => value,
-            Err(reason) if reason.kind() == io::ErrorKind::NotFound => {
-                directory.validate_inner()?;
-                return Ok(FileRangeCapture::Absent);
-            }
-            Err(reason) => return Err(reason),
-        };
-        directory.validate_inner()?;
-        self.validate_inner()?;
-        let kind = cap_file_kind(&current);
-        if kind != FileKind::File {
-            return Ok(FileRangeCapture::Unsupported { file_kind: kind });
-        }
-        let total_bytes = current.len();
-        let current_version = self.file_range_version(directory, path, &current)?;
-        if previous_version.is_some_and(|prev| prev == current_version) {
-            return Err(error("files_changed"));
-        }
-        Ok(FileRangeCapture::VersionMismatch {
-            current_version,
-            total_bytes,
-        })
-    }
-
-    fn file_range_version(
-        &self,
-        directory: &Self,
-        path: &WorkspacePath,
-        metadata: &Metadata,
-    ) -> io::Result<String> {
-        Ok(content_digest(
-            &serde_json::to_vec(&(
-                "range-v1",
-                self.directory_identity(),
-                directory.directory_identity(),
-                path,
-                metadata.dev(),
-                metadata.ino(),
-                metadata.len(),
-                time(metadata.created().ok()),
-                time(metadata.modified().ok()),
-            ))
-            .map_err(io::Error::other)?,
-        ))
-    }
-}
-
-fn open_external_regular(path: &Path, cancel: &AtomicBool) -> io::Result<ExternalOpenOutcome> {
-    interrupted(cancel)?;
-    if !path.is_absolute() {
-        return Err(error("files_invalid_path"));
-    }
-
-    let target_path = match inspect_external_target(path)? {
-        ExternalTarget::Absent => return Ok(ExternalOpenOutcome::Absent),
-        ExternalTarget::Unsupported { file_kind } => {
-            return Ok(ExternalOpenOutcome::Unsupported { file_kind });
-        }
-        ExternalTarget::Regular { canonical_path } => canonical_path,
-    };
-
-    let mut open_options = std::fs::OpenOptions::new();
-    open_options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        open_options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    }
-    let file = match open_options.open(&target_path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(ExternalOpenOutcome::Absent);
-        }
-        #[cfg(unix)]
-        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
-            return Ok(ExternalOpenOutcome::Changed);
-        }
-        Err(err) => return Err(err),
-    };
-    let before = file.metadata()?;
-    if !before.is_file() {
-        return Ok(ExternalOpenOutcome::Unsupported {
-            file_kind: if before.is_dir() {
-                FileKind::Directory
-            } else {
-                FileKind::Other
-            },
-        });
-    }
-
-    let total_bytes = before.len();
-    let version = external_file_range_version(&target_path, &before)?;
-    Ok(ExternalOpenOutcome::Opened(Box::new(
-        OpenedExternalRegular {
-            target_path,
-            file,
-            before,
-            total_bytes,
-            version,
-        },
-    )))
-}
-
-fn verify_external_regular_unchanged(
-    path: &Path,
-    opened: &OpenedExternalRegular,
-) -> io::Result<bool> {
-    let after = opened.file.metadata()?;
-    let current_target = inspect_external_target(path)?;
-    match &current_target {
-        ExternalTarget::Regular { canonical_path } if canonical_path == &opened.target_path => {
-            match std::fs::symlink_metadata(canonical_path) {
-                Ok(current_meta) => Ok(same_std_version(&opened.before, &after)
-                    && same_std_version(&opened.before, &current_meta)),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-                Err(err) => Err(err),
-            }
-        }
-        _ => Ok(false),
-    }
-}
-
-fn capture_external_regular<T, F>(
-    path: &Path,
-    cancel: &AtomicBool,
-    read: F,
-) -> io::Result<RegularFileCapture<T>>
-where
-    F: FnOnce(&mut std::fs::File, u64) -> io::Result<T>,
-{
-    let mut opened = match open_external_regular(path, cancel)? {
-        ExternalOpenOutcome::Opened(opened) => opened,
-        ExternalOpenOutcome::Absent => return Ok(RegularFileCapture::Absent),
-        ExternalOpenOutcome::Changed => return Ok(RegularFileCapture::Changed),
-        ExternalOpenOutcome::Unsupported { file_kind } => {
-            return Ok(RegularFileCapture::Unsupported { file_kind });
-        }
-    };
-    let value = read(&mut opened.file, opened.total_bytes)?;
-    interrupted(cancel)?;
-    if !verify_external_regular_unchanged(path, &opened)? {
-        return Ok(RegularFileCapture::Changed);
-    }
-    Ok(RegularFileCapture::Ready(RegularFileSnapshot {
-        version: opened.version,
-        bytes: opened.total_bytes,
-        value,
-    }))
 }
 
 fn capture_external_file_range<F: FnOnce()>(
@@ -518,126 +122,50 @@ fn capture_external_file_range<F: FnOnce()>(
     before_post_check: F,
 ) -> io::Result<FileRangeCapture> {
     validate_limit(limit)?;
-    let mut opened = match open_external_regular(path, cancel)? {
-        ExternalOpenOutcome::Opened(opened) => opened,
-        ExternalOpenOutcome::Absent => return Ok(FileRangeCapture::Absent),
-        ExternalOpenOutcome::Changed => return external_changed_outcome(path, None),
-        ExternalOpenOutcome::Unsupported { file_kind } => {
-            return Ok(FileRangeCapture::Unsupported { file_kind });
-        }
-    };
-
-    if expected_version.is_some_and(|expected| expected != opened.version) {
-        return Ok(FileRangeCapture::VersionMismatch {
-            current_version: opened.version,
-            total_bytes: opened.total_bytes,
-        });
-    }
-
-    let slice = read_range_and_mime(&mut opened.file, opened.total_bytes, offset, limit, cancel)?;
-    before_post_check();
-    interrupted(cancel)?;
-
-    let path_unchanged = verify_external_regular_unchanged(path, &opened)?;
-    let Some((data, mime_type)) = slice.filter(|_| path_unchanged) else {
-        return external_changed_outcome(path, Some(&opened.version));
-    };
-
-    let bytes_read = data.len() as u64;
-    let eof = offset.saturating_add(bytes_read) >= opened.total_bytes;
-    Ok(FileRangeCapture::Ready(FileRangeSlice {
-        data,
-        offset,
-        bytes_read,
-        total_bytes: opened.total_bytes,
-        eof,
-        version: opened.version,
-        mime_type,
-    }))
+    let captured = capture_external_file(
+        path,
+        RANGE_VERSION_TAG,
+        expected_version,
+        None,
+        cancel,
+        |file, total_bytes, _| read_range_and_mime(file, total_bytes, offset, limit, cancel),
+        before_post_check,
+    )?;
+    Ok(map_range_capture(captured, offset))
 }
 
-fn inspect_external_target(path: &Path) -> io::Result<ExternalTarget> {
-    let link_meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(ExternalTarget::Absent),
-        Err(err) => return Err(err),
-    };
-    if link_meta.file_type().is_symlink() {
-        match std::fs::metadata(path) {
-            Ok(meta) if meta.is_dir() => Ok(ExternalTarget::Unsupported {
-                file_kind: FileKind::Directory,
-            }),
-            Ok(meta) if meta.is_file() => match dunce::canonicalize(path) {
-                Ok(canonical_path) => Ok(ExternalTarget::Regular { canonical_path }),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    Ok(ExternalTarget::Unsupported {
-                        file_kind: FileKind::Symlink,
-                    })
-                }
-                Err(err) => Err(err),
-            },
-            Ok(_) => Ok(ExternalTarget::Unsupported {
-                file_kind: FileKind::Other,
-            }),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(ExternalTarget::Unsupported {
-                file_kind: FileKind::Symlink,
-            }),
-            Err(err) => Err(err),
+fn map_range_capture(captured: CapturedFile<(Vec<u8>, String)>, offset: u64) -> FileRangeCapture {
+    match captured {
+        CapturedFile::Ready {
+            value: (data, mime_type),
+            version,
+            total_bytes,
+        } => {
+            let bytes_read = data.len() as u64;
+            let eof = offset.saturating_add(bytes_read) >= total_bytes;
+            FileRangeCapture::Ready(FileRangeSlice {
+                data,
+                offset,
+                bytes_read,
+                total_bytes,
+                eof,
+                version,
+                mime_type,
+            })
         }
-    } else if link_meta.is_dir() {
-        Ok(ExternalTarget::Unsupported {
-            file_kind: FileKind::Directory,
-        })
-    } else if link_meta.is_file() {
-        Ok(ExternalTarget::Regular {
-            canonical_path: dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
-        })
-    } else {
-        Ok(ExternalTarget::Unsupported {
-            file_kind: FileKind::Other,
-        })
-    }
-}
-
-fn external_changed_outcome(
-    path: &Path,
-    previous_version: Option<&str>,
-) -> io::Result<FileRangeCapture> {
-    let canonical_path = match inspect_external_target(path)? {
-        ExternalTarget::Absent => return Ok(FileRangeCapture::Absent),
-        ExternalTarget::Unsupported { file_kind } => {
-            return Ok(FileRangeCapture::Unsupported { file_kind });
+        CapturedFile::VersionMismatch {
+            current_version,
+            total_bytes,
+        } => FileRangeCapture::VersionMismatch {
+            current_version,
+            total_bytes,
+        },
+        CapturedFile::TooLarge { .. } => {
+            unreachable!("range capture does not set a max_bytes limit")
         }
-        ExternalTarget::Regular { canonical_path } => canonical_path,
-    };
-    let meta = match std::fs::symlink_metadata(&canonical_path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(FileRangeCapture::Absent),
-        Err(err) => return Err(err),
-    };
-    if meta.file_type().is_symlink() {
-        return Ok(FileRangeCapture::Unsupported {
-            file_kind: FileKind::Symlink,
-        });
+        CapturedFile::Absent => FileRangeCapture::Absent,
+        CapturedFile::Unsupported { file_kind } => FileRangeCapture::Unsupported { file_kind },
     }
-    if !meta.is_file() {
-        return Ok(FileRangeCapture::Unsupported {
-            file_kind: if meta.is_dir() {
-                FileKind::Directory
-            } else {
-                FileKind::Other
-            },
-        });
-    }
-    let total_bytes = meta.len();
-    let current_version = external_file_range_version(&canonical_path, &meta)?;
-    if previous_version.is_some_and(|prev| prev == current_version) {
-        return Err(error("files_changed"));
-    }
-    Ok(FileRangeCapture::VersionMismatch {
-        current_version,
-        total_bytes,
-    })
 }
 
 fn validate_limit(limit: usize) -> io::Result<()> {
@@ -645,41 +173,6 @@ fn validate_limit(limit: usize) -> io::Result<()> {
         return Err(error("files_invalid_range"));
     }
     Ok(())
-}
-
-fn cap_file_kind(meta: &Metadata) -> FileKind {
-    if meta.file_type().is_symlink() {
-        FileKind::Symlink
-    } else if meta.is_dir() {
-        FileKind::Directory
-    } else if meta.is_file() {
-        FileKind::File
-    } else {
-        FileKind::Other
-    }
-}
-
-fn read_exact_bounded<R: Read>(
-    reader: &mut R,
-    len: usize,
-    cancel: &AtomicBool,
-) -> io::Result<Option<Vec<u8>>> {
-    let mut bytes = Vec::with_capacity(len);
-    let mut buffer = [0_u8; 8192];
-    let mut limited = reader.take(len as u64);
-    while limited.limit() != 0 {
-        interrupted(cancel)?;
-        let count = match limited.read(&mut buffer) {
-            Ok(n) => n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        };
-        if count == 0 {
-            return Ok(None);
-        }
-        bytes.extend_from_slice(&buffer[..count]);
-    }
-    Ok(Some(bytes))
 }
 
 fn read_range_and_mime<F: Read + Seek>(
@@ -727,66 +220,6 @@ fn read_range_and_mime<F: Read + Seek>(
 fn sniff_range_mime(header: &[u8]) -> &'static str {
     maka_agent_facts::attachment::sniff_mime(header).unwrap_or(DEFAULT_BINARY_MIME)
 }
-
-fn external_file_range_version(
-    canonical_path: &Path,
-    meta: &std::fs::Metadata,
-) -> io::Result<String> {
-    #[cfg(unix)]
-    let file_id = Some((
-        std::os::unix::fs::MetadataExt::dev(meta),
-        std::os::unix::fs::MetadataExt::ino(meta),
-    ));
-    #[cfg(not(unix))]
-    let file_id: Option<(u64, u64)> = None;
-
-    Ok(content_digest(
-        &serde_json::to_vec(&(
-            "range-v1",
-            canonical_path.to_string_lossy(),
-            file_id,
-            meta.len(),
-            std_time(meta.created().ok()),
-            std_time(meta.modified().ok()),
-        ))
-        .map_err(io::Error::other)?,
-    ))
-}
-
-fn same_std_version(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
-    if !left.is_file() || !right.is_file() || left.len() != right.len() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        if std::os::unix::fs::MetadataExt::dev(left) != std::os::unix::fs::MetadataExt::dev(right)
-            || std::os::unix::fs::MetadataExt::ino(left)
-                != std::os::unix::fs::MetadataExt::ino(right)
-        {
-            return false;
-        }
-    }
-    same_std_time(left.modified(), right.modified())
-        && same_std_time(left.created(), right.created())
-}
-
-fn same_std_time(
-    left: io::Result<std::time::SystemTime>,
-    right: io::Result<std::time::SystemTime>,
-) -> bool {
-    match (left, right) {
-        (Ok(a), Ok(b)) => a == b,
-        (Err(_), Err(_)) => true,
-        _ => false,
-    }
-}
-
-fn std_time(value: Option<std::time::SystemTime>) -> Option<(u64, u32)> {
-    value
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| (d.as_secs(), d.subsec_nanos()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1270,78 +703,6 @@ mod tests {
             )
             .unwrap(),
             FileRangeCapture::Absent
-        );
-    }
-
-    #[test]
-    fn regular_file_helpers_enforce_policy_and_read_workspace_and_external() {
-        let temp = tempfile::tempdir().unwrap();
-        let (workspace, dir) = open_test_dir(&temp);
-        let cancel = AtomicBool::new(false);
-        fs::create_dir_all(workspace.join("secret")).unwrap();
-        fs::write(workspace.join("public.bin"), b"visible-bytes").unwrap();
-        fs::write(workspace.join("secret/hidden.bin"), b"secret-bytes").unwrap();
-        let external = temp.path().join("external.bin");
-        fs::write(&external, b"external-bytes").unwrap();
-
-        let policy = maka_sandbox::filesystem::Policy {
-            default: maka_sandbox::filesystem::Access::Deny,
-            rules: vec![
-                maka_sandbox::filesystem::Rule::subtree(
-                    &workspace,
-                    maka_sandbox::filesystem::Access::Read,
-                ),
-                maka_sandbox::filesystem::Rule::subtree(
-                    workspace.join("secret"),
-                    maka_sandbox::filesystem::Access::Deny,
-                ),
-            ],
-            deny_globs: Vec::new(),
-        }
-        .compile()
-        .unwrap();
-
-        let allowed = WorkspacePath::from_bytes(b"public.bin").unwrap();
-        let ws = dir
-            .read_permitted_regular_file(&allowed, Some(&policy), &cancel, |file, len| {
-                let mut buf = Vec::new();
-                file.read_to_end(&mut buf)?;
-                Ok((buf, len))
-            })
-            .unwrap();
-        match ws {
-            RegularFileCapture::Ready(snap) => {
-                assert_eq!(snap.bytes, 13);
-                assert_eq!(snap.value.0, b"visible-bytes");
-            }
-            other => panic!("expected Ready, got {other:?}"),
-        }
-
-        let denied = WorkspacePath::from_bytes(b"secret/hidden.bin").unwrap();
-        let err = dir
-            .read_permitted_regular_file(&denied, Some(&policy), &cancel, |_, _| Ok(()))
-            .unwrap_err();
-        assert_eq!(err.to_string(), "files_private");
-
-        let ext = Directory::read_external_regular_file(&external, &cancel, |file, _| {
-            let mut buf = Vec::new();
-            file.read_to_end(&mut buf)?;
-            Ok(buf)
-        })
-        .unwrap();
-        match ext {
-            RegularFileCapture::Ready(snap) => assert_eq!(snap.value, b"external-bytes"),
-            other => panic!("expected Ready, got {other:?}"),
-        }
-
-        assert_eq!(
-            Directory::read_external_regular_file(
-                &temp.path().join("missing.bin"),
-                &cancel,
-                |_, _| Ok(())
-            )
-            .unwrap(),
-            RegularFileCapture::Absent
         );
     }
 

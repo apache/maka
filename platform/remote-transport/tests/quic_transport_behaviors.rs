@@ -877,7 +877,7 @@ async fn ipv6_http_relay_registers_but_https_literal_is_rejected_at_configuratio
 
 #[tokio::test]
 async fn shared_endpoint_distinguishes_visible_relay_rejection_and_keeps_other_candidates() {
-    use maka_remote_transport::RelayAuthRejected;
+    use maka_remote_transport::{RelayAuthRejected, TlsTrust, maka_server::MakaServerClient};
     use tokio::{
         io::{AsyncBufReadExt, BufReader},
         net::{TcpListener, TcpSocket},
@@ -971,8 +971,10 @@ async fn shared_endpoint_distinguishes_visible_relay_rejection_and_keeps_other_c
                 .await.expect("first candidate was not dialed").unwrap();
             drop(socket);
             let relay = RelayServer::bind(Some(good_addr), None, None, None, Some(TOKEN)).await.unwrap();
+            let api_client = MakaServerClient::new(&good_route.url, TlsTrust::System).unwrap();
             let transport = HostPeerTransport::bind(&host, &[good_relay()], true)
-                .await.unwrap().require_existing_grant();
+                .await.unwrap()
+                .require_directory_grant(api_client, TOKEN.into()).unwrap();
             transport.wait_for_relay().await.unwrap();
             let (sender, ingress) = HostPeerTransport::ingress();
             let transport_task = tokio::spawn(transport.serve(sender, cancel.clone(), |_, _| {}));

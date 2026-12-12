@@ -3731,6 +3731,18 @@ async fn unified_companion_enrollment_cascade_revoke_builtin_invite_and_leave() 
                 .map(|s| s.server_url.as_str()),
             Some(ready.server_url.as_str())
         );
+        let live_peer = live_dev.public_key().to_string();
+        let standalone_peer = standalone_id.public_key().to_string();
+        loop {
+            let status = Client::remote_access_status(socket, epoch, None).await.unwrap();
+            if let Some(roster) = status.server_devices
+                && roster.devices.iter().any(|device| device.peer_id == standalone_peer)
+            {
+                assert!(roster.devices.iter().all(|device| device.peer_id != live_peer));
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
         let blocked = Client::builtin_server_status(socket, epoch).await.unwrap();
         assert_eq!(
             blocked.blocked_reason,

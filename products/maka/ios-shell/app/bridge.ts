@@ -69,7 +69,12 @@ export type HostConnectionState =
   | { status: 'offline'; autoReconnect?: boolean }
   | { status: 'connecting' }
   | { status: 'connected'; connection: ActiveHostInfo }
-  | { status: 'error'; error: string; autoReconnect?: boolean };
+  | {
+      status: 'error';
+      error: string;
+      autoReconnect?: boolean;
+      serverConnectFailure?: string | null;
+    };
 
 export interface HostStateSnapshot {
   revision: number;

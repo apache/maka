@@ -347,12 +347,15 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
         };
 
         let peer_id = identity.public_key().to_string();
-        let local_peer = PeerId::new(peer_id.clone()).unwrap();
-        assert!(
-            Client::revoke_peer_access(&socket_a, local_a.epoch(), &local_peer)
-                .await
-                .unwrap()
-        );
+        use maka_host_runtime::application::host::protocol::{Request, Response};
+        let roster = Client::remote_access_status(&socket_a, local_a.epoch(), None)
+            .await.unwrap().server_devices.unwrap();
+        let device = roster.devices.iter().find(|device| device.peer_id == peer_id).unwrap();
+        assert_eq!(device.name, "Traveler");
+        assert!(device.policy.allowed_on_host && device.policy.grant_applied);
+        assert!(matches!(local_a.local_owner_control(Request::SetServerDeviceAccess {
+            roster_id: roster.roster_id, peer_id: peer_id.clone(), allowed: false,
+        }).await.unwrap(), Response::ServerDeviceAccessSet(Ok(()))));
         timeout(Duration::from_secs(20), connection_a.closed())
             .await
             .unwrap();
@@ -380,7 +383,16 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
         let listed = wait_for_grant(&socket_a, local_a.epoch(), &witness_peer).await;
         assert!(listed.iter().all(|peer| peer.peer_id != peer_id));
         wait_for_grant(&socket_b, local_b.epoch(), &witness_peer).await;
-        assert_revoked(&peers, peer_a).await;
+        let server_connection = maka_remote_client::ServerConnection::save_membership(
+            &server_sandbox.directory.path().join("device-membership.json"),
+            origin, Vec::new(), Some(pin.to_owned()), rejoined.device_token.clone(), false, None,
+        ).await.unwrap();
+        let member_directory = server_connection.directory().await.unwrap();
+        let alpha_entry = member_directory.hosts.iter().find(|host| host.peer_id.as_str() == peer_a).unwrap();
+        let beta_entry = member_directory.hosts.iter().find(|host| host.peer_id.as_str() == peer_b).unwrap();
+        assert!(matches!(member_directory.connect(&identity, alpha_entry).await,
+            Err(maka_remote_client::RemoteClientError::LocalAccessBlocked)));
+        drop(member_directory.connect(&identity, beta_entry).await.unwrap());
         let mut still_connected = connection_b.connect_client().await.unwrap();
         read_logs(&mut still_connected).await;
         let device_history = agent_call(&still_connected, "history", history.clone()).await.unwrap();
@@ -440,7 +452,18 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
         let socket = Path::new(registration["endpoint"].as_str().unwrap());
         let mut local_a = Client::connect(socket, Some(epoch)).await.unwrap();
         read_logs(&mut local_a).await;
-        assert_revoked(&peers, peer_a).await;
+        assert!(matches!(member_directory.connect(&identity, alpha_entry).await,
+            Err(maka_remote_client::RemoteClientError::LocalAccessBlocked)));
+        let blocked = Client::remote_access_status(socket, epoch, None).await.unwrap().server_devices.unwrap();
+        let device = blocked.devices.iter().find(|device| device.peer_id == peer_id).unwrap();
+        assert!(!device.policy.allowed_on_host && !device.policy.grant_applied);
+        let cleared = local_a.local_owner_control(Request::SetServerDeviceAccess {
+            roster_id: blocked.roster_id, peer_id: peer_id.clone(), allowed: true,
+        }).await.unwrap();
+        assert!(matches!(cleared, Response::ServerDeviceAccessSet(Ok(()))));
+        wait_for_grant(socket, epoch, &peer_id).await;
+        drop(member_directory.connect(&identity, alpha_entry).await.unwrap());
+        let restored = connect(&peers, peer_a).await;
 
         let database = server_sandbox.directory.path().join("server/server.sqlite");
         let (release, writer) = hold_directory_writer(database.clone()).await;
@@ -495,7 +518,11 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
             .await
             .unwrap();
         assert!(connection_b.access_revoked());
+        timeout(Duration::from_secs(20), restored.closed()).await.unwrap();
+        assert!(restored.access_revoked());
         assert_revoked(&peers, peer_b).await;
+        assert!(matches!(member_directory.connect(&identity, alpha_entry).await,
+            Err(maka_remote_client::RemoteClientError::PeerAccessRevoked)));
         assert!(rejection(client.directory(&rejoined.device_token).await).contains("401"));
         peers.close().await;
 

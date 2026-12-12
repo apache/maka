@@ -135,6 +135,39 @@ impl NativePersistence {
     }
 }
 
+/// Atomic snapshot of active dynamic import bindings together with the set of
+/// declared dynamic imports that still have a non-disabled local target starting.
+#[derive(Default)]
+pub struct DynamicImportsSnapshot {
+    bindings: BTreeMap<String, Vec<Binding>>,
+    settling: std::collections::BTreeSet<String>,
+}
+
+impl DynamicImportsSnapshot {
+    pub(super) fn new(
+        bindings: BTreeMap<String, Vec<Binding>>,
+        settling: std::collections::BTreeSet<String>,
+    ) -> Self {
+        Self { bindings, settling }
+    }
+
+    pub fn bindings(&self, import: &str) -> &[Binding] {
+        self.bindings.get(import).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn is_settling(&self, import: &str) -> bool {
+        self.settling.contains(import)
+    }
+
+    pub(super) fn bindings_map(&self) -> &BTreeMap<String, Vec<Binding>> {
+        &self.bindings
+    }
+
+    pub(super) fn settling_set(&self) -> &std::collections::BTreeSet<String> {
+        &self.settling
+    }
+}
+
 /// Frozen imports, own exports and dispatch for the original native activation.
 /// Unlike a request Context, this handle does not inherit a peer's cancellation
 /// or permission evidence. It cannot redirect retired bindings to a replacement.
@@ -142,7 +175,7 @@ impl NativePersistence {
 pub struct NativeServices {
     pub(super) activation: Activation,
     pub(super) imports: Arc<BTreeMap<String, Vec<Binding>>>,
-    pub(super) dynamic_imports: tokio::sync::watch::Receiver<Arc<BTreeMap<String, Vec<Binding>>>>,
+    pub(super) dynamic_imports: tokio::sync::watch::Receiver<Arc<DynamicImportsSnapshot>>,
     pub(super) exports: Arc<BTreeMap<String, Binding>>,
     pub(super) dispatch: Weak<Dispatch>,
     pub(super) issuer: Issuer,
@@ -204,16 +237,12 @@ impl NativeServices {
     }
     /// Snapshot of currently active bindings for one declared dynamic import.
     pub fn dynamic_bindings(&self, import: &str) -> Vec<Binding> {
-        self.dynamic_imports
-            .borrow()
-            .get(import)
-            .cloned()
-            .unwrap_or_default()
+        self.dynamic_imports.borrow().bindings(import).to_vec()
     }
-    /// Observe dynamic import rebinds without retiring this native activation.
+    /// Observe atomic dynamic import bindings and settling state without retiring this activation.
     pub fn watch_dynamic_imports(
         &self,
-    ) -> tokio::sync::watch::Receiver<Arc<BTreeMap<String, Vec<Binding>>>> {
+    ) -> tokio::sync::watch::Receiver<Arc<DynamicImportsSnapshot>> {
         self.dynamic_imports.clone()
     }
     /// Select one captured service, including an export published by this owner.

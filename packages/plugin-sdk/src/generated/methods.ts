@@ -1512,6 +1512,24 @@ export type AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceConsistency =
   | 'unverified';
 export type AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceWarning =
   'external_writers_not_fenced';
+/**
+ * A file selected for reading. Only workspace paths are accepted by editing APIs.
+ */
+export type AgentPreviewSpreadsheetInput_FileReadPath =
+  | AgentPreviewSpreadsheetInput_WorkspacePath
+  | {
+      absolute: string;
+    };
+export type AgentPreviewSpreadsheetOutput_AgentSpreadsheetInvalidReason =
+  | 'corrupted'
+  | 'password_protected'
+  | 'unsafe_archive'
+  | 'unsupported_format';
+export type AgentPreviewSpreadsheetOutput_AgentFileKind =
+  | 'file'
+  | 'directory'
+  | 'symlink'
+  | 'other';
 export type AgentPublishCheckpointInput_AgentCheckpointWorkspaceConsistency =
   | 'caller_confirmed_quiescent'
   | 'unverified';
@@ -5620,6 +5638,67 @@ export interface ServiceMethods {
         sessions: AgentPreviewHistoryCheckpointOutput_AgentHistoryCheckpointSession[];
       };
     };
+    previewSpreadsheet: {
+      mode: 'query';
+      /**
+       * One bounded spreadsheet preview page (.xlsx / .xlsm / .xls / .xlsb / .ods).
+       * A version is a consistency precondition, never read authority.
+       */
+      input: {
+        sessionId: string;
+        path: AgentPreviewSpreadsheetInput_FileReadPath;
+        sheet?: string | null;
+        rowOffset?: number;
+        rowLimit?: number;
+        expectedVersion?: string | null;
+      };
+      /**
+       * Result of a bounded spreadsheet preview query.
+       */
+      output:
+        | {
+            kind: 'ready';
+            version: string;
+            fileBytes: number;
+            sheets: string[];
+            totalSheets: number;
+            sheetsTruncated: boolean;
+            activeSheet: string;
+            activeSheetIndex: number;
+            headers: string[];
+            rows: string[][];
+            rowOffset: number;
+            totalRows: number;
+            totalCols: number;
+            rowsTruncated: boolean;
+            colsTruncated: boolean;
+            omittedRows: number;
+            omittedCols: number;
+            cellsTruncated: boolean;
+          }
+        | {
+            kind: 'version_mismatch';
+            currentVersion: string;
+            totalBytes: number;
+          }
+        | {
+            kind: 'too_large';
+            bytes: number;
+            maxBytes: number;
+          }
+        | {
+            kind: 'invalid';
+            reason: AgentPreviewSpreadsheetOutput_AgentSpreadsheetInvalidReason;
+            bytes: number;
+          }
+        | {
+            kind: 'absent';
+          }
+        | {
+            kind: 'unsupported';
+            fileKind: AgentPreviewSpreadsheetOutput_AgentFileKind;
+          };
+    };
     project: {
       mode: 'mutation';
       input: Runtime.AgentProjectChange;
@@ -9616,6 +9695,9 @@ export interface AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceSnapshot {
 export interface AgentPreviewHistoryCheckpointOutput_AgentHistoryCheckpointSession {
   id: string;
   revision: number;
+}
+export interface AgentPreviewSpreadsheetInput_WorkspacePath {
+  bytesBase64: string;
 }
 /**
  * Displayed only to the user. Credentials are omitted, but their values remain

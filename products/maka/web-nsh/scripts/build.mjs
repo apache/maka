@@ -30,6 +30,7 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildPdfViewerAssets } from '../../workbench/scripts/build-pdf-viewer.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const appDir = resolve(scriptDir, '..');
@@ -168,6 +169,14 @@ const pkg = spawnSync(
 );
 if (pkg.status !== 0) process.exit(pkg.status ?? 1);
 
+const bundleDir = join(outDir, 'Maka');
+const assetRoot = existsSync(bundleDir) ? bundleDir : outDir;
+const { inputs: pdfInputs } = await buildPdfViewerAssets({
+  outDir: join(assetRoot, 'pdf-viewer'),
+  includeClassicWorker: true,
+  gzip: true,
+});
+
 let bundledInputs = [];
 if (existsSync(rawInputsPath)) {
   const parsed = JSON.parse(readFileSync(rawInputsPath, 'utf8'));
@@ -175,6 +184,11 @@ if (existsSync(rawInputsPath)) {
     throw new Error(`Expected array of bundled input paths in ${rawInputsPath}`);
   }
   bundledInputs = parsed;
+}
+bundledInputs = [...new Set([...bundledInputs, ...pdfInputs])].sort();
+if (inputsOut) {
+  mkdirSync(dirname(inputsOut), { recursive: true });
+  writeFileSync(inputsOut, `${JSON.stringify(bundledInputs, null, 2)}\n`, 'utf8');
 }
 if (watchOut) {
   mkdirSync(dirname(watchOut), { recursive: true });

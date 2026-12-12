@@ -77,11 +77,20 @@ pub(crate) async fn select_committed_host(
     Ok(())
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OpenHostTimings {
+    pub open_store: std::time::Duration,
+    pub catalog: std::time::Duration,
+    pub prepare: std::time::Duration,
+    pub host_open: std::time::Duration,
+}
+
 /// Product resources retain their Root until public I/O has been cancelled
 /// and joined, even when generic Host shutdown has already drained its store.
 pub(crate) struct ProductHost {
     pub host: Arc<Host>,
     pub store: Arc<RootStore>,
+    pub startup_timings: OpenHostTimings,
     catalog: maka_product_native::catalog::RuntimeCatalog,
     _configuration_owner: Option<Arc<RootOwner>>,
 }
@@ -95,9 +104,28 @@ impl ProductHost {
         Self {
             host,
             store,
+            startup_timings: OpenHostTimings::default(),
             catalog,
             _configuration_owner: None,
         }
+    }
+    pub(crate) fn log_startup(
+        &self,
+        mode: &'static str,
+        root_open: std::time::Duration,
+        publish_registration: std::time::Duration,
+        total: std::time::Duration,
+    ) {
+        self.host.log_startup(
+            mode,
+            root_open,
+            self.startup_timings.open_store,
+            self.startup_timings.catalog,
+            self.startup_timings.prepare,
+            self.startup_timings.host_open,
+            publish_registration,
+            total,
+        );
     }
     pub(crate) async fn stop_execution(&mut self) -> Result<(), HostError> {
         if let Err(error) = self.catalog.shutdown().await {
@@ -182,58 +210,85 @@ pub(crate) async fn open_host(
 ) -> Result<ProductHost, HostError> {
     #[cfg(unix)]
     raise_open_file_limit();
+    let open_store_started = tokio::time::Instant::now();
     let store = Arc::new(
         maka_transport::open_store(Arc::new(owner), &maka_product_native::root_migrations())
             .await?,
     );
-    let catalog = async {
-        let configuration = maka_config::ConfigurationStore::for_root(store.owned_root()?).await?;
-        let catalog = match catalog_transport {
-            Some(transport) => {
-                maka_product_native::catalog::RuntimeCatalog::with_transport(
-                    configuration,
-                    transport,
-                )
-                .await?
-            }
-            None => maka_product_native::catalog::RuntimeCatalog::open(configuration).await?,
-        };
-        Ok::<_, HostError>(catalog)
-    }
-    .await;
-    let mut catalog = match catalog {
+    let open_store_elapsed = open_store_started.elapsed();
+    let catalog_fut = async {
+        let started = tokio::time::Instant::now();
+        let opened = async {
+            let configuration =
+                maka_config::ConfigurationStore::for_root(store.owned_root()?).await?;
+            let catalog = match catalog_transport {
+                Some(transport) => {
+                    maka_product_native::catalog::RuntimeCatalog::with_transport(
+                        configuration,
+                        transport,
+                    )
+                    .await?
+                }
+                None => maka_product_native::catalog::RuntimeCatalog::open(configuration).await?,
+            };
+            Ok::<_, HostError>(catalog)
+        }
+        .await;
+        (opened, started.elapsed())
+    };
+    let prepare_fut = async {
+        let started = tokio::time::Instant::now();
+        let prepared = prepare(&store).await;
+        (prepared, started.elapsed())
+    };
+    let ((catalog_res, catalog_elapsed), (prepare_res, prepare_elapsed)) =
+        tokio::join!(catalog_fut, prepare_fut);
+    let mut catalog = match catalog_res {
         Ok(catalog) => catalog,
         Err(error) => {
             store.drain().await;
             return Err(error);
         }
     };
+    let host_open_started = tokio::time::Instant::now();
     let result = async {
-        let (loaded, selection) = prepare(&store).await?;
+        let (loaded, selection) = prepare_res?;
         let data = store.data_writer()?;
         let state =
             maka_agent_state::Store::new(data.clone(), maka_agent_state::DriverDomain::new(data)?)?;
-        Ok(Host::open_loaded_with_options(
-            store.clone(),
-            loaded,
-            crate::application::serve::native(
-                catalog.catalog(),
-                state,
-                std::env::current_exe()?,
-                router,
-            )?,
-            Some(maka_host_js::factory(Default::default())),
-            selection,
-            Options {
-                request_permission: Some(maka_computer_use::system_permission::request),
-                ..options
-            },
+        Ok::<_, HostError>(
+            Host::open_loaded_with_options(
+                store.clone(),
+                loaded,
+                crate::application::serve::native(
+                    catalog.catalog(),
+                    state,
+                    std::env::current_exe()?,
+                    router,
+                )?,
+                Some(maka_host_js::factory(Default::default())),
+                selection,
+                Options {
+                    request_permission: Some(maka_computer_use::system_permission::request),
+                    ..options
+                },
+            )
+            .await?,
         )
-        .await?)
     }
     .await;
+    let host_open_elapsed = host_open_started.elapsed();
     match result {
-        Ok(host) => Ok(ProductHost::admitted(host, store, catalog)),
+        Ok(host) => {
+            let mut product = ProductHost::admitted(host, store, catalog);
+            product.startup_timings = OpenHostTimings {
+                open_store: open_store_elapsed,
+                catalog: catalog_elapsed,
+                prepare: prepare_elapsed,
+                host_open: host_open_elapsed,
+            };
+            Ok(product)
+        }
         Err(error) => {
             let cleanup = catalog.shutdown().await;
             store.drain().await;

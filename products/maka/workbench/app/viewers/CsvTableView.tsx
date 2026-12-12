@@ -126,7 +126,7 @@ function truncationMessage(parsed: ParsedCsv, info: CsvTruncationInfo): string {
   }
 }
 
-function tableStyles(): DataTableStyles {
+export function dataTableStyles(): DataTableStyles {
   if (platform.idiom === 'terminal') {
     return {
       root: {
@@ -400,7 +400,7 @@ export function CsvTableView(props: {
           movableColumns
           loopSelection={false}
           accessibilityLabel={tr('CSV table')}
-          styles={tableStyles()}
+          styles={dataTableStyles()}
           style={{ flex: 1, minHeight: 0 }}
           empty={
             <View style={{ padding: 16, alignItems: 'center', justifyContent: 'center' }}>
