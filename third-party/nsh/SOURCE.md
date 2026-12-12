@@ -85,6 +85,8 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   Its iOS backend rejects recognizers without on-device support, requires
   on-device recognition, reports stop failures/timeouts instead of promoting partial
   text, and restores the prior audio session configuration after recording.
+  Session-scoped AVFAudio observers end capture on interruptions, hardware route
+  changes or engine reconfiguration; teardown runs off the notification queue.
 - **iOS accessibility:** Input labels and identifiers belong to the UIKit editor, not its decoration container, and survive an editor swap. A Sheet grabber can style its visible decoration independently of its touch and accessibility frame.
 
 - **Picker uploads:** `JsHost::blob_bytes` shares bytes from a live object URL

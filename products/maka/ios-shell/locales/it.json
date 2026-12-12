@@ -784,6 +784,7 @@
   "Finishing dictation…": "Completamento dettatura…",
   "No speech detected.": "Nessuna voce rilevata.",
   "Allow microphone and speech recognition access in iOS Settings to dictate.": "Per dettare, consenti l’accesso al microfono e al riconoscimento vocale nelle impostazioni di iOS.",
+  "Dictation stopped. Try again.": "Dettatura interrotta. Riprova.",
   "On-device dictation is unavailable. You can still type.": "La dettatura sul dispositivo non è disponibile. Puoi continuare a scrivere.",
   "Use the microphone to dictate a chat message.": "Usa il microfono per dettare un messaggio in chat.",
   "Turn speech into editable message text on this device.": "Converti la voce in testo modificabile su questo dispositivo."

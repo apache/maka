@@ -784,6 +784,7 @@
   "Finishing dictation…": "Завершение диктовки…",
   "No speech detected.": "Речь не обнаружена.",
   "Allow microphone and speech recognition access in iOS Settings to dictate.": "Для диктовки разрешите доступ к микрофону и распознаванию речи в настройках iOS.",
+  "Dictation stopped. Try again.": "Диктовка прервана. Попробуйте ещё раз.",
   "On-device dictation is unavailable. You can still type.": "Диктовка на устройстве недоступна. Можно продолжать печатать.",
   "Use the microphone to dictate a chat message.": "Использовать микрофон для диктовки сообщения в чате.",
   "Turn speech into editable message text on this device.": "Преобразовывать речь в редактируемый текст сообщения на этом устройстве."

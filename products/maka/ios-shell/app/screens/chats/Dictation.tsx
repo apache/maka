@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { computed, effect, lifecycle, signal, Text, token, View } from 'nsh';
+import { computed, effect, lifecycle, signal, Text, token, untracked, View } from 'nsh';
 import { Speech, type SpeechSession } from 'nsh-extra';
 import { tr } from '../../locale';
 import { type } from '../../theme/tokens';
@@ -40,11 +40,18 @@ export function createDictation(
     recording.set(null);
     current?.session.abort();
   }
-  // iOS permission sheets temporarily make the app inactive.
   const owner = computed(() => (lifecycle() === 'background' ? undefined : generation()));
   effect(() => {
     owner();
     return cancel;
+  });
+
+  // Only react to the transition: permission sheets may still be dismissing
+  // when Speech reports its first start.
+  effect(() => {
+    if (lifecycle() === 'inactive' && untracked(recording)?.phase === 'listening') {
+      untracked(cancel);
+    }
   });
 
   function start() {
@@ -66,6 +73,8 @@ export function createDictation(
         report(tr('Allow microphone and speech recognition access in iOS Settings to dictate.'));
       } else if (error === 'no-speech' || (!error && !text.trim())) {
         report(tr('No speech detected.'));
+      } else if (error === 'audio-capture' || error === 'failed') {
+        report(tr('Dictation stopped. Try again.'));
       } else if (error) {
         report(tr('On-device dictation is unavailable. You can still type.'));
       } else {

@@ -817,8 +817,7 @@ export function ChatScreen(
         : undefined,
     (text) => {
       const draft = composerText();
-      inputRef!.setSelection(draft.length, draft.length);
-      inputRef!.insertText(draft && !/\s$/.test(draft) ? '\n' + text : text);
+      editComposer(draft + (draft && !/\s$/.test(draft) ? '\n' : '') + text);
     },
     showToast,
   );
