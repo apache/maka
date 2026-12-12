@@ -22,9 +22,12 @@ use maka_event_log::root::windows::PrivateSecurity;
 use std::{
     io,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
-use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
+use tokio::{
+    net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions},
+    time::Instant,
+};
 
 const ERROR_PIPE_BUSY: i32 = 231;
 const PIPE_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -109,13 +112,7 @@ async fn connect_with_timeout(path: &Path, busy_timeout: Duration) -> Result<Loc
                 return Ok(LocalStream::client(client));
             }
             Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::ConnectionRefused,
-                        "local pipe is busy and no listener became available",
-                    )
-                    .into());
-                };
+                let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionRefused,
@@ -148,11 +145,11 @@ mod tests {
         let mut listener = LocalListener::bind(&pipe).unwrap();
 
         let pipe_for_client = pipe.clone();
-        let (server_stream, client_stream) =
-            tokio::try_join!(async { listener.accept().await.map_err(Error::from) }, async {
-                connect(&pipe_for_client).await
-            })
-            .unwrap();
+        let (server_stream, client_stream) = tokio::try_join!(
+            async { listener.accept().await.map_err(Error::from) },
+            async { connect(&pipe_for_client).await }
+        )
+        .unwrap();
 
         // Simulate Host shutdown: drop the listening instance while an active
         // connected server handle continues draining.
@@ -204,5 +201,24 @@ mod tests {
         let accepted = accept_task.await.unwrap();
         assert_eq!(accepted.len(), count);
         assert_eq!(connected.len(), count);
+    }
+
+    #[tokio::test]
+    async fn connect_fails_fast_with_not_found_for_missing_pipe() {
+        let pipe = test_pipe_path("missing");
+        let started = Instant::now();
+        let err = connect(&pipe)
+            .await
+            .err()
+            .expect("connecting to a nonexistent pipe must fail");
+        let io_err = err
+            .downcast_ref::<io::Error>()
+            .expect("missing pipe should return an io::Error");
+        assert_eq!(io_err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "expected immediate failure without busy retries, elapsed {:?}",
+            started.elapsed()
+        );
     }
 }
