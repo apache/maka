@@ -34,9 +34,40 @@ type Request = Pick<Account, 'id' | 'revision' | 'generation' | 'providerPackage
     bot: string;
   };
 
+export type BotChat = {
+  id: string;
+  domain: 'feishu' | 'lark';
+  appId: string;
+};
+
+function botChat(account: Account): BotChat | undefined {
+  const { config } = account;
+  if (
+    account.providerPackage !== 'maka.channel.feishu' ||
+    account.channelKind !== 'feishu' ||
+    !account.enabled ||
+    !account.credentialConfigured ||
+    account.status !== 'connected' ||
+    !config ||
+    typeof config !== 'object' ||
+    'baseUrl' in config ||
+    !('domain' in config) ||
+    !('appId' in config)
+  )
+    return;
+  const { domain, appId } = config;
+  if (domain !== 'feishu' && domain !== 'lark') return;
+  if (typeof appId !== 'string' || !/^cli_[0-9a-f]{16}$/.test(appId)) return;
+  return { id: account.id, domain, appId };
+}
+
 export type ChannelRow = { key: string; title: UiText } & (
   | { request: Request }
-  | { request?: never; status: MessageKey; account?: { id: string; bot?: string; pending: number } }
+  | {
+      request?: never;
+      status: MessageKey;
+      account?: { id: string; bot?: string; pending: number; chat?: BotChat };
+    }
 );
 
 function accountStatus(account: Account): MessageKey {
@@ -106,7 +137,12 @@ function channelRows(instances: ManagedInstance[], data: Channels) {
         key: id,
         title,
         status: active && bot ? accountStatus(channel) : 'Unavailable',
-        account: { id, bot, pending: pending.length },
+        account: {
+          id,
+          bot,
+          pending: pending.length,
+          chat: active && bot ? botChat(channel) : undefined,
+        },
       });
       if (!active || !channel.enabled || !bot) continue;
       for (const { senderId, conversationId, updatedAt } of pending) {
@@ -138,6 +174,31 @@ export async function readChannels(rpc: SettingsRpc) {
   return { source: inventory.source, rows: channelRows(inventory.rows, data) };
 }
 
+async function currentAccount(rpc: SettingsRpc, expected: DeploymentRef, id: string) {
+  const [{ source }, data] = await Promise.all([
+    rpc.query('deploymentManager', 'instances', { kind: 'start' }),
+    rpc.query('settings', 'channelQuery', {}),
+  ]);
+  const account = data.channels.find((channel) => channel.id === id);
+  if (
+    source.stateDomain !== expected.stateDomain ||
+    source.deployment !== expected.deployment ||
+    source.revision !== expected.revision ||
+    !account?.enabled
+  )
+    throw new LocalizedSettingsError('Request is unavailable');
+  return { account, bot: botName(data, account) };
+}
+
+export async function botChatUrl(rpc: SettingsRpc, expected: DeploymentRef, chat: BotChat) {
+  const { account, bot } = await currentAccount(rpc, expected, chat.id);
+  const target = botChat(account);
+  if (!bot || !target || target.domain !== chat.domain || target.appId !== chat.appId)
+    throw new LocalizedSettingsError('Refresh and try again.');
+  const host = target.domain === 'feishu' ? 'applink.feishu.cn' : 'applink.larksuite.com';
+  return `https://${host}/client/bot/open?appId=${target.appId}`;
+}
+
 // channelPair is an upsert. Only submit the exact pending request the user reviewed,
 // with its original account revision guarding changes after the re-read.
 export async function decidePairing(
@@ -147,22 +208,14 @@ export async function decidePairing(
   decision: 'approved' | 'denied',
   current: () => boolean,
 ) {
-  const [{ source }, data] = await Promise.all([
-    rpc.query('deploymentManager', 'instances', { kind: 'start' }),
-    rpc.query('settings', 'channelQuery', {}),
-  ]);
+  const { account, bot } = await currentAccount(rpc, expected, request.id);
   if (!current()) return;
-  const account = data.channels.find(({ id }) => id === request.id);
   const { senderId, conversationId, generation, revision } = request;
   if (
-    source.stateDomain !== expected.stateDomain ||
-    source.deployment !== expected.deployment ||
-    source.revision !== expected.revision ||
-    !account?.enabled ||
     account.revision !== revision ||
     account.generation !== generation ||
     account.providerPackage !== request.providerPackage ||
-    botName(data, account) !== request.bot ||
+    bot !== request.bot ||
     !account.pairings.some(
       (p) =>
         p.decision === 'pending' &&

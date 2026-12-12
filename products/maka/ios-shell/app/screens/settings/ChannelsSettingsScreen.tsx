@@ -17,12 +17,30 @@
  * under the License.
  */
 
-import { computed, effect, untracked, List, safeAreaInsets, signal, Text, token, View } from 'nsh';
+import {
+  computed,
+  effect,
+  untracked,
+  lifecycle,
+  openUrl,
+  List,
+  safeAreaInsets,
+  signal,
+  Text,
+  token,
+  View,
+} from 'nsh';
 import { AlertDialog, NavPage } from 'nsh/base';
 import { resolveDisplayText } from '../../../../../../packages/plugin-sdk/src/index.js';
 import { currentLocale, formatCount, tr } from '../../locale';
 import { activeHostInfo, hostById } from '../../state/hostPool';
-import { type ChannelRow, decidePairing, readChannels } from '../../state/settings/channels';
+import {
+  type BotChat,
+  botChatUrl,
+  type ChannelRow,
+  decidePairing,
+  readChannels,
+} from '../../state/settings/channels';
 import { LocalizedSettingsError, settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { spacing, type } from '../../theme/tokens';
 import { BannerNotice, GroupRow, ScreenHeader } from '../../ui';
@@ -59,6 +77,31 @@ export function ChannelsSettingsScreen(props: SettingsPageProps) {
   effect(() => {
     if (props.active?.() ?? true) untracked(reload);
   });
+
+  // UIKit can report the handoff before or after the lifecycle transition.
+  let handoff: 'opening' | 'away' | undefined;
+  effect(() => {
+    const foreground = lifecycle() === 'active';
+    const busy = work.busy();
+    if (props.active?.() === false || work.error()) handoff = undefined;
+    else if (!foreground && handoff) handoff = 'away';
+    else if (foreground && handoff === 'away' && !busy) {
+      handoff = undefined;
+      untracked(reload);
+    }
+  });
+
+  const openChat = (chat: BotChat) => {
+    const data = visible();
+    if (!data || work.error() || lifecycle() !== 'active') return;
+    void work.run(async () => {
+      const url = await botChatUrl(rpc, data.source, chat);
+      if (!data.current() || lifecycle() !== 'active') return;
+      handoff = 'opening';
+      const { opened } = await openUrl(url);
+      if (!opened) throw new LocalizedSettingsError('Could not open the conversation.');
+    }, tr('Could not open the conversation.'));
+  };
 
   const review = (row: ChannelRow) => {
     const data = visible();
@@ -181,6 +224,23 @@ export function ChannelsSettingsScreen(props: SettingsPageProps) {
                         )}
                       </If>
                     </View>
+                  )}
+                </If>
+                <If when={summary()?.account?.chat}>
+                  {(chat) => (
+                    <GroupRow
+                      title={
+                        chat().domain === 'feishu'
+                          ? tr('Open Feishu bot chat')
+                          : tr('Open Lark bot chat')
+                      }
+                      subtitle={tr(
+                        'Send a message, then return here to check for a pairing request.',
+                      )}
+                      tone="primary"
+                      disabled={work.busy() || !!work.error()}
+                      onPress={() => openChat(chat())}
+                    />
                   )}
                 </If>
                 <If when={row().request}>
