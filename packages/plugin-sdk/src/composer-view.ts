@@ -301,6 +301,12 @@ export interface ComposerSession<Element = unknown> {
   readonly completion: ComposerCompletionSource;
   draft(): string;
   previewImage(image: ComposerImagePreview): void;
+  openAttachment?(attachment: {
+    readonly sessionId: string;
+    readonly source: AgentAttachmentImageRead['source'];
+    readonly name: string;
+    restoreFocus?(): boolean;
+  }): void;
   editable(): boolean;
   loading(): boolean;
   sendBlock(): ComposerSendBlock | null;

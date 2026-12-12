@@ -78,6 +78,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
     selectWorktree: resources.selectWorktree,
     sources: resources.sources,
     openImage: resources.openImage,
+    openAttachment: resources.openAttachment,
     openAgentTerminal: resources.openAgentTerminal,
     openLink: resources.openLink,
     attachOpener: resources.attachOpener,

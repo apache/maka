@@ -113,7 +113,7 @@ function createImageCanvas(
   image: () => GalleryImage,
   options: {
     inline?: boolean;
-    loaded?(size: ImageSize): void;
+    loaded?(size: ImageSize, resolvedUri?: string): void;
     failed(message: string): void;
   },
 ) {
@@ -273,7 +273,8 @@ function createImageCanvas(
               const originalUri = item().uri;
               const isHostAsset =
                 originalUri.startsWith('asset:/tool-image/') ||
-                originalUri.startsWith('asset:/attachment-image/');
+                originalUri.startsWith('asset:/attachment-image/') ||
+                originalUri.startsWith('asset:/remote-image/');
               const host = isHostAsset ? useHost() : null;
               const needsResolve = host !== null && typeof host.resolveImageUri === 'function';
               const resolved = signal<string | null>(needsResolve ? null : originalUri);
@@ -305,7 +306,7 @@ function createImageCanvas(
                       const unknown = !size();
                       measured.set({ uri: originalUri, ...dimensions });
                       if (unknown) reset(initialScale());
-                      options.loaded?.(dimensions);
+                      options.loaded?.(dimensions, resolved() ?? originalUri);
                     }}
                     onError={(reason) => {
                       if (alive && image().uri === originalUri) options.failed(reason.message);
@@ -336,7 +337,7 @@ function createImageCanvas(
 export function PreviewImageCanvas(props: {
   uri: string;
   title: string;
-  onLoad(size: ImageSize): void;
+  onLoad(size: ImageSize, resolvedUri?: string): void;
   onError(message: string): void;
 }) {
   const { Canvas } = createImageCanvas(() => ({ uri: props.uri, title: props.title }), {

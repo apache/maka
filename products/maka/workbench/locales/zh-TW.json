@@ -4533,5 +4533,10 @@
   "Audio": "音訊",
   "{count} frames": "{count, plural, other {# 影格}}",
   "Video inspection failed": "影片檢視失敗",
-  "Local decoder": "本機解碼"
+  "Local decoder": "本機解碼",
+  "Ask": "追問",
+  "Ask about selection": "就選取內容提問",
+  "Ask about this file": "就這個檔案提問",
+  "Attachment": "附件",
+  "Could not open link in browser.": "無法在瀏覽器中開啟連結。"
 }

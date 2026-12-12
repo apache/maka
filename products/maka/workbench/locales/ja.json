@@ -4533,5 +4533,10 @@
   "Audio": "音声",
   "{count} frames": "{count, plural, other {# フレーム}}",
   "Video inspection failed": "動画の確認に失敗しました",
-  "Local decoder": "ローカルデコード"
+  "Local decoder": "ローカルデコード",
+  "Ask": "質問",
+  "Ask about selection": "選択範囲について質問",
+  "Ask about this file": "このファイルについて質問",
+  "Attachment": "添付ファイル",
+  "Could not open link in browser.": "ブラウザでリンクを開けませんでした。"
 }

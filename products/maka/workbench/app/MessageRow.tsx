@@ -72,7 +72,7 @@ import {
   fontSizes,
   menuDetailTextStyle,
 } from './ui';
-import { HistoryAttachments } from './Attachments';
+import { HistoryAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ToolActivity } from './toolActivity';
 import { ToolCard } from './ToolCard';
 import { MessageQuotes } from './MessageQuotes';
@@ -220,6 +220,7 @@ export function MessageRow({
   through,
   viewState,
   previewImage,
+  openAttachment,
   previewTerminal,
   openLink,
   openSession,
@@ -262,6 +263,7 @@ export function MessageRow({
   through: () => number;
   viewState?: MessageViewState;
   previewImage(image: ImagePreview): void;
+  openAttachment?(attachment: AttachmentFilePreview): void;
   previewTerminal?(ref: string, restoreFocus: () => boolean): void;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   openSession?(sessionId: string): void;
@@ -561,6 +563,7 @@ export function MessageRow({
                       position={row().position}
                       attachments={row().attachments!}
                       preview={previewImage}
+                      openAttachment={openAttachment}
                     />
                   </If>
                 </View>
@@ -1102,6 +1105,7 @@ export function MessageRow({
                           position={row().position}
                           attachments={row().attachments!}
                           preview={previewImage}
+                          openAttachment={openAttachment}
                         />
                       </If>
                     </View>

@@ -4533,5 +4533,10 @@
   "Audio": "Аудио",
   "{count} frames": "{count, plural, one {# кадр} few {# кадра} many {# кадров} other {# кадров}}",
   "Video inspection failed": "Не удалось просмотреть видео",
-  "Local decoder": "Локальный декодер"
+  "Local decoder": "Локальный декодер",
+  "Ask": "Спросить",
+  "Ask about selection": "Спросить о выделении",
+  "Ask about this file": "Спросить об этом файле",
+  "Attachment": "Вложение",
+  "Could not open link in browser.": "Не удалось открыть ссылку в браузере."
 }

@@ -105,6 +105,7 @@ import { delayed } from './delayed';
 import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
 import { sessionIdFromLink } from './skillTokenText';
 import { ImageViewer } from './ImageViewer';
+import type { AttachmentFilePreview } from './Attachments';
 import type { ImagePreview } from './ImageThumbnail';
 import {
   RoomComposer,
@@ -317,6 +318,7 @@ export function createRoomWorkspace(options: {
   openAgent(id: string): void;
   openSettings(): void;
   openLink(sessionId: string, target: string, restoreFocus: () => boolean): Promise<void>;
+  openAttachment?(attachment: AttachmentFilePreview): void;
 }) {
   const host = options.host;
   const browser = createBrowsing(host, 'room');
@@ -938,6 +940,7 @@ export function createRoomWorkspace(options: {
               searchSessions={searchSessions}
               openAgent={options.openAgent}
               openLink={(target, restoreFocus) => options.openLink(id(), target, restoreFocus)}
+              openAttachment={options.openAttachment}
               attach={(handle) => {
                 composer = handle;
               }}
@@ -1220,6 +1223,7 @@ export function RoomTimeline(props: {
   searchSessions(query: string): Promise<AgentSession[]>;
   openAgent(id: string): void;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
+  openAttachment?(attachment: AttachmentFilePreview): void;
   attach(handle: RoomComposerHandle | null): void;
 }) {
   const openAgent = (id: string) => {
@@ -2292,6 +2296,7 @@ export function RoomTimeline(props: {
                     onOpenAgent={openAgent}
                     onOpenLink={openLink}
                     onPreviewImage={(image) => viewer.set(image)}
+                    onOpenAttachment={props.openAttachment}
                     onUserScroll={() => {}}
                   />
                 );
@@ -2340,6 +2345,7 @@ export function RoomTimeline(props: {
                     onOpenAgent={openAgent}
                     onOpenLink={openLink}
                     onPreviewImage={(image) => viewer.set(image)}
+                    onOpenAttachment={props.openAttachment}
                     onUserScroll={() => {}}
                   />
                 );
@@ -2447,6 +2453,7 @@ export function RoomTimeline(props: {
           }
         }}
         preview={(image) => viewer.set(image)}
+        openAttachment={props.openAttachment}
         attach={(handle) => {
           composer = handle;
           props.attach(

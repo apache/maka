@@ -4533,5 +4533,10 @@
   "Audio": "Audio",
   "{count} frames": "{count, plural, one {# frame} other {# frames}}",
   "Video inspection failed": "Video inspection failed",
-  "Local decoder": "Local decoder"
+  "Local decoder": "Local decoder",
+  "Ask": "Ask",
+  "Ask about selection": "Ask about selection",
+  "Ask about this file": "Ask about this file",
+  "Attachment": "Attachment",
+  "Could not open link in browser.": "Could not open link in browser."
 }

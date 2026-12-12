@@ -4533,5 +4533,10 @@
   "Audio": "音频",
   "{count} frames": "{count, plural, other {# 帧}}",
   "Video inspection failed": "视频查看失败",
-  "Local decoder": "本地解码"
+  "Local decoder": "本地解码",
+  "Ask": "追问",
+  "Ask about selection": "就选中内容发问",
+  "Ask about this file": "就这个文件发问",
+  "Attachment": "附件",
+  "Could not open link in browser.": "无法在浏览器中打开链接。"
 }

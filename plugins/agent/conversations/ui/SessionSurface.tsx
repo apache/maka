@@ -210,6 +210,7 @@ import {
   InteractionComposer,
   interactionOutcomeSummary,
 } from '../../../../products/maka/workbench/app/InteractionComposer';
+import type { AttachmentFilePreview } from '../../../../products/maka/workbench/app/Attachments';
 import type { ImagePreview } from '../../../../products/maka/workbench/app/ImageThumbnail';
 import {
   createBrowsing,
@@ -2829,6 +2830,15 @@ export function createConversationUi(
       report(reason);
     }
   };
+  const openAttachment = (attachment: AttachmentFilePreview) => {
+    if (!alive || selected() !== attachment.sessionId || overlay()) return;
+    browserFocus.set(false);
+    try {
+      requireWorkspace().openAttachment?.(attachment);
+    } catch (reason) {
+      report(reason);
+    }
+  };
   const closeSidebar = () => {
     if (!alive || !(shell()?.visible() ?? false) || overlay()) return;
     sidebarExpanded.set(false);
@@ -4461,6 +4471,7 @@ export function createConversationUi(
                       previewHandle.shown() ? (workspace()?.activeContext?.(id()) ?? null) : null
                     }
                     previewImage={previewImage}
+                    openAttachment={openAttachment}
                     previewTerminal={(ref, restoreFocus) =>
                       previewTerminal(id(), ref, restoreFocus)
                     }
@@ -5352,6 +5363,7 @@ function projectComposerSession(
     askSideWithQuotes: owner.askSideWithQuotes,
     canAskSideWithQuotes: owner.canAskSideWithQuotes,
     previewImage: owner.previewImage,
+    openAttachment: owner.openAttachment,
     editable: owner.editable,
     loading: owner.loading,
     sendBlock: owner.sendBlock,
