@@ -4521,5 +4521,11 @@
   "This Word document is too large to preview safely.": "Este documento de Word es demasiado grande para previsualizarlo de forma segura.",
   "This Word document appears to be corrupted or unreadable.": "Este documento de Word parece estar dañado o ilegible.",
   "Message image export theme": "Tema al exportar como imagen",
-  "Follow app": "Seguir a la aplicación"
+  "Follow app": "Seguir a la aplicación",
+  "launcher.keywords.calculator": "calculadora,calcular",
+  "Ask Maka Bot": "Preguntar a Maka Bot",
+  "Type an expression, e.g. 24 * 7 or 10 km to mi": "Escribe una expresión, p. ej. 24 * 7 o 10 km to mi",
+  "Type a query to search {name}": "Escribe una consulta para buscar en {name}",
+  "Alias cannot contain spaces": "El alias no puede contener espacios",
+  "The alias is too long": "El alias es demasiado largo"
 }
