@@ -841,5 +841,8 @@
   "Send": "送信",
   "Insert": "挿入",
   "Could not load prompt templates.": "プロンプトテンプレートを読み込めませんでした。",
-  "Send template only": "テンプレートのみ送信"
+  "Send template only": "テンプレートのみ送信",
+  "Select messages": "複数のメッセージを選択",
+  "Select message": "メッセージを選択",
+  "Deselect message": "メッセージの選択を解除"
 }

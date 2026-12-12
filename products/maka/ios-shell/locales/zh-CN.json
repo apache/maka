@@ -841,5 +841,8 @@
   "Send": "发送",
   "Insert": "插入",
   "Could not load prompt templates.": "无法加载快捷提示词。",
-  "Send template only": "仅发送快捷提示词"
+  "Send template only": "仅发送快捷提示词",
+  "Select messages": "选择多条消息",
+  "Select message": "选择消息",
+  "Deselect message": "取消选择消息"
 }

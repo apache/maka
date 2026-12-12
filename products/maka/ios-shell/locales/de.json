@@ -841,5 +841,8 @@
   "Send": "Senden",
   "Insert": "Einfügen",
   "Could not load prompt templates.": "Prompt-Vorlagen konnten nicht geladen werden.",
-  "Send template only": "Nur Vorlage senden"
+  "Send template only": "Nur Vorlage senden",
+  "Select messages": "Nachrichten auswählen",
+  "Select message": "Nachricht auswählen",
+  "Deselect message": "Nachricht abwählen"
 }

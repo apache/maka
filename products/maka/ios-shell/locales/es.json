@@ -841,5 +841,8 @@
   "Send": "Enviar",
   "Insert": "Insertar",
   "Could not load prompt templates.": "No se pudieron cargar las plantillas de prompts.",
-  "Send template only": "Enviar solo la plantilla"
+  "Send template only": "Enviar solo la plantilla",
+  "Select messages": "Seleccionar mensajes",
+  "Select message": "Seleccionar mensaje",
+  "Deselect message": "Deseleccionar mensaje"
 }

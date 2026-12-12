@@ -841,5 +841,8 @@
   "Send": "Send",
   "Insert": "Insert",
   "Could not load prompt templates.": "Could not load prompt templates.",
-  "Send template only": "Send template only"
+  "Send template only": "Send template only",
+  "Select messages": "Select messages",
+  "Select message": "Select message",
+  "Deselect message": "Deselect message"
 }

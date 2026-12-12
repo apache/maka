@@ -841,5 +841,8 @@
   "Send": "Отправить",
   "Insert": "Вставить",
   "Could not load prompt templates.": "Не удалось загрузить шаблоны промптов.",
-  "Send template only": "Отправить только шаблон"
+  "Send template only": "Отправить только шаблон",
+  "Select messages": "Выбрать сообщения",
+  "Select message": "Выбрать сообщение",
+  "Deselect message": "Снять выбор с сообщения"
 }

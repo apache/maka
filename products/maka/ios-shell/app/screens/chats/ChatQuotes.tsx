@@ -67,6 +67,8 @@ export function MessageBody(props: {
   row: HistoryRow;
   onPreviewImage?: (id: string) => void;
   share?: ReplyShare;
+  selecting?: boolean;
+  onSelectMessages?: () => void;
   limitReached: boolean;
   onQuote: (row: HistoryRow, text: string) => boolean;
   onAskSide?: (row: HistoryRow, text?: string) => boolean;
@@ -102,13 +104,13 @@ export function MessageBody(props: {
     <View>
       <View
         ref={(ref) => (area = ref)}
-        selectable
+        selectable={!props.selecting}
         onSelectionChange={({ text }) => {
           const excerpt = trimHostWhitespace(text);
           selection.set(excerpt ? { key: props.row.key, body: props.row.text, text } : null);
         }}
         selectionMenu={
-          isQuotable(props.row)
+          !props.selecting && isQuotable(props.row)
             ? [
                 {
                   label: tr('Add to quotes'),
@@ -116,6 +118,15 @@ export function MessageBody(props: {
                   disabled: props.limitReached,
                   onSelect: quoteSelection,
                 },
+                ...(props.onSelectMessages
+                  ? [
+                      {
+                        label: tr('Select messages'),
+                        symbol: 'checkmark.circle',
+                        onSelect: props.onSelectMessages,
+                      },
+                    ]
+                  : []),
                 ...(props.share && isFinalBody(props.row)
                   ? [
                       {
@@ -170,7 +181,7 @@ export function MessageBody(props: {
           </Text>
         </If>
       </View>
-      <If when={selectedExcerpt()}>
+      <If when={!props.selecting && selectedExcerpt()}>
         <Button
           accessibilityLabel={tr('Add to quotes')}
           disabled={props.limitReached}
@@ -205,6 +216,7 @@ const replyActionStyle = {
 export function ReplyActions(props: {
   bodies: readonly HistoryRow[];
   share: ReplyShare;
+  onSelectMessages?: () => void;
   loadBodies?: () => Promise<HistoryRow[] | undefined>;
   limitReached: boolean;
   onQuote: (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) => boolean;
@@ -316,12 +328,16 @@ export function ReplyActions(props: {
                 },
               ]
             : []),
+          ...(props.onSelectMessages
+            ? [{ id: 'select-messages', label: tr('Select messages'), icon: 'checkmark.circle' }]
+            : []),
           ...(props.onAskSide
             ? [{ id: 'ask-side', label: tr('Ask Side Question'), icon: 'arrow.turn.down.right' }]
             : []),
         ]}
         onSelect={({ id }) => {
           if (id === props.share?.id) void props.share.onSelect();
+          else if (id === 'select-messages') props.onSelectMessages?.();
           else if (id === 'ask-side') props.onAskSide?.();
           else if (id === 'quote') quoteReply();
           else if (id === 'copy') copyReply();

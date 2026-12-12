@@ -226,4 +226,23 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
     for path in paths {
         assert!(!path.parent().unwrap().try_exists().unwrap());
     }
+
+    let batch = "role:button[Batch]";
+    app.on_dialog(|_| DialogAnswer::Dismiss);
+    app.press(batch).unwrap();
+    app.wait_for("text:batch 6: 2").unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Share text".into()));
+    app.press(batch).unwrap();
+    app.wait_for("text:batch 7: 2").unwrap();
+    let shares = app.call_fake(fake, "shares", &[]).unwrap();
+    assert_eq!(shares[4]["text"], format!("a*b\n\n{plain}"));
+
+    app.on_dialog(|_| DialogAnswer::Press("Export Markdown (.md)".into()));
+    app.press(batch).unwrap();
+    app.wait_for("text:batch 8: 2").unwrap();
+    app.call_fake(fake, "answer", &[json!({"action":"shared"})])
+        .unwrap();
+    app.press(batch).unwrap();
+    app.wait_for("text:batch 9: done").unwrap();
+    assert_eq!(app.screen().clipboard(), Some("sentinel"));
 }

@@ -21,6 +21,7 @@ import { Buffer } from 'buffer';
 import { mount, signal, Text, View } from 'nsh';
 import type { AgentHistoryChunk } from '../app/bridge';
 import { ReplyActions } from '../app/screens/chats/ChatQuotes';
+import { createMessageSelection } from '../app/screens/chats/messageSelection';
 import { replyShare, shareSelection } from '../app/screens/chats/replyShare';
 import { currentToastMessage } from '../app/state/hostPool';
 import { Button } from '../app/ui';
@@ -74,12 +75,44 @@ mount(() => {
   ) {
     throw new Error('Unexpected reply scope');
   }
+  const question = { key: 'q', role: 'user', bodies: [row('a*b', { role: 'user' })] } as const;
+  const skipped = {
+    key: 'skip',
+    role: 'user',
+    bodies: [
+      row('not selected', {
+        role: 'user',
+        position: { kind: 'live', sequence: 2, itemIndex: 0, fact: 'skip' },
+      }),
+    ],
+  } as const;
+  const reply = { key: 'a', role: 'assistant', bodies } as const;
+  const batch = createMessageSelection({
+    generation: () => 1,
+    turns: () => [question, skipped, reply],
+    hasMoreBefore: () => false,
+    expanded: () => false,
+    compact: () => true,
+  });
   const status = signal('ready');
   let closed = 0;
   const didClose = () => status.set(currentToastMessage() ?? 'closed ' + ++closed);
   return (
     <View>
       <Text>{status()}</Text>
+      <Button
+        accessibilityLabel="Batch"
+        onPress={async () => {
+          if (!batch.active()) {
+            batch.enter(batch.candidate(reply));
+            batch.toggle(batch.candidate(question)!);
+          }
+          await batch.share();
+          status.set('batch ' + ++closed + ': ' + (batch.active() ? batch.count() : 'done'));
+        }}
+      >
+        <Text>Batch</Text>
+      </Button>
       <ReplyActions
         bodies={bodies}
         limitReached

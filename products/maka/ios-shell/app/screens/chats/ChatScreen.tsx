@@ -158,7 +158,9 @@ import { createDictation, DictationStatus } from './Dictation';
 import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
-import { replyShare, type ReplyShare } from './replyShare';
+import { createMessageSelection } from './messageSelection';
+import { MessageCheckbox, MessageSelectionBar } from './MessageSelectionBar';
+import { isFinalBody, replyShare, type ReplyShare } from './replyShare';
 import { watchRelatedSessions } from '../../state/sessions';
 
 type ActivityEntry =
@@ -834,7 +836,8 @@ export function ChatScreen(
   const attachments = sideDraft
     ? undefined
     : createAttachmentComposer(rootId, sessionId, props.active, generation, dictation.active);
-  const composerAvailable = () => props.active() && picker() === null && !attachments?.picking();
+  const composerAvailable = () =>
+    props.active() && !selection.active() && picker() === null && !attachments?.picking();
   let caret: Selection | undefined;
   effect(() => {
     const target = picker();
@@ -894,7 +897,7 @@ export function ChatScreen(
       return;
     picker.set(null);
     void ctrl.sendTemplate(text).then((sent) => {
-      if (sent && props.active()) scrollToBottom(false);
+      if (sent && props.active() && !selection.active()) scrollToBottom(false);
     });
   };
   const send = (
@@ -923,7 +926,7 @@ export function ChatScreen(
     if (sideDraft) void sideDraft.submit();
     else
       void ctrl.sendMessage(delivery, target).then((sent) => {
-        if (sent && props.active()) scrollToBottom(false);
+        if (sent && props.active() && !selection.active()) scrollToBottom(false);
       });
   };
   let unbindSend: (() => void) | undefined;
@@ -1482,6 +1485,32 @@ export function ChatScreen(
     const fence = ctrl.historyFence();
     if (props.active() && fence?.generation === generation()) return fence;
   };
+  const selectionGeneration = () =>
+    !pending && !ctrl.isRoom() && hostOnline() ? liveFence()?.generation : undefined;
+  const selection = createMessageSelection({
+    generation: selectionGeneration,
+    turns,
+    hasMoreBefore,
+    expanded: (key) => expandedUserMessages().has(key),
+    compact: () => windowSize().width < 600,
+  });
+  const canSelect = () =>
+    selectionGeneration() !== undefined &&
+    composerAvailable() &&
+    !dictation.active() &&
+    !composing() &&
+    !queueEditor() &&
+    !ctrl.sending();
+  const startSelecting = (turn?: DisplayTurn) => {
+    if (!canSelect()) return;
+    const initial = turn && selection.candidate(turn);
+    if (turn && !initial) return;
+    inputRef?.blur();
+    unbindComposerSend();
+    closeThinking();
+    composerSheet.set(null);
+    selection.enter(initial);
+  };
   const readFoldedTurn = (anchor: AgentHistoryChunk, fence: HistoryFence) => {
     const key = anchor.runId ?? historyAddressKey(anchor.position);
     const existing = turnPages.get(key);
@@ -1604,7 +1633,12 @@ export function ChatScreen(
     });
   };
 
-  const AssistantBody = (props: { row: HistoryRow; projected: boolean; share?: ReplyShare }) => (
+  const AssistantBody = (props: {
+    row: HistoryRow;
+    projected: boolean;
+    share?: ReplyShare;
+    onSelectMessages?: () => void;
+  }) => (
     <View style={{ gap: 2 }}>
       <MessageBody
         rootId={rootId}
@@ -1613,6 +1647,8 @@ export function ChatScreen(
           openPreview({ location: { kind: 'remote', source: { kind: 'artifact', id } } })
         }
         share={props.share}
+        onSelectMessages={isFinalBody(props.row) ? props.onSelectMessages : undefined}
+        selecting={selection.active()}
         limitReached={quoteLimitReached()}
         onQuote={quoteMessage}
         onAskSide={props.projected && canBranch() && rowAnchor(props.row) ? askAboutRow : undefined}
@@ -1678,6 +1714,29 @@ export function ChatScreen(
 
   const active = props.active;
   const AgentTranscriptItem = (props: { turn: DisplayTurn }) => {
+    const candidate = computed(() => selection.candidate(props.turn));
+    const select = () => startSelecting(props.turn);
+    return (
+      <View style={{ flexDirection: 'row' }}>
+        <If when={selection.active() && candidate()}>
+          {(message) => (
+            <MessageCheckbox
+              selected={selection.selected(message())}
+              disabled={selection.busy()}
+              onPress={() => selection.toggle(message())}
+            />
+          )}
+        </If>
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <AgentMessage
+            turn={props.turn}
+            onSelectMessages={canSelect() && candidate() ? select : undefined}
+          />
+        </View>
+      </View>
+    );
+  };
+  const AgentMessage = (props: { turn: DisplayTurn; onSelectMessages?: () => void }) => {
     const hasReply = () =>
       props.turn.bodies.length && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key);
     const share = computed(() =>
@@ -1715,10 +1774,18 @@ export function ChatScreen(
               )}
             />
             <Each of={bodies().tail} key={(row) => row.key}>
-              {(row) => <AssistantBody row={row()} projected share={share()} />}
+              {(row) => (
+                <AssistantBody
+                  row={row()}
+                  projected
+                  share={share()}
+                  onSelectMessages={props.onSelectMessages}
+                />
+              )}
             </Each>
-            <If when={hasReply()}>
+            <If when={!selection.active() && hasReply()}>
               <ReplyActions
+                onSelectMessages={props.onSelectMessages}
                 share={share()}
                 bodies={props.turn.bodies}
                 loadBodies={props.turn.folded ? () => fullReply(props.turn.folded!) : undefined}
@@ -1742,10 +1809,16 @@ export function ChatScreen(
               <UserMessageBody
                 text={() => row().text}
                 expanded={expandedUserMessages().has(props.turn.key)}
-                onToggle={() => toggleUserMessage(props.turn.key)}
+                onToggle={() => {
+                  const message = selection.candidate(props.turn);
+                  if (message && selection.selected(message)) selection.toggle(message);
+                  toggleUserMessage(props.turn.key);
+                }}
               >
                 <MessageBody
                   rootId={rootId}
+                  selecting={selection.active()}
+                  onSelectMessages={props.onSelectMessages}
                   row={row()}
                   limitReached={quoteLimitReached()}
                   onQuote={quoteMessage}
@@ -1787,6 +1860,9 @@ export function ChatScreen(
       const actions = runActions();
       return [
         { id: 'files', label: tr('Files & Changes'), icon: 'folder' },
+        ...(canSelect()
+          ? [{ id: 'select-messages', label: tr('Select messages'), icon: 'checkmark.circle' }]
+          : []),
         ...(familyAvailable()
           ? [
               {
@@ -1846,8 +1922,10 @@ export function ChatScreen(
     { equals: (left, right) => JSON.stringify(left) === JSON.stringify(right) },
   );
   const selectNavigationAction = (id: string) => {
-    if (!props.active()) return;
+    if (!props.active() || selection.active()) return;
     switch (id) {
+      case 'select-messages':
+        return startSelecting();
       case 'files':
         return openFiles();
       case 'family':
@@ -1879,33 +1957,34 @@ export function ChatScreen(
   };
   // NavPage reapplies platform props by object identity, even when only the title was read again.
   const nativeHeader = computed(() => ({
-    headerRightItems: sideDraft
-      ? []
-      : [
-          { key: 'files', symbol: 'folder', label: tr('Files & Changes'), onPress: openFiles },
-          ...(canBringBack()
-            ? [
-                {
-                  key: 'bring-main',
-                  symbol: 'link',
-                  label: bringBackLabel(),
-                  onPress: () => void bringBack(),
-                },
-              ]
-            : []),
-          {
-            key: 'more',
-            symbol: 'ellipsis.circle',
-            label: tr('More'),
-            menu: navigationMenu().map(({ id, label, icon, disabled, destructive }) => ({
-              label,
-              symbol: icon ?? undefined,
-              disabled: Boolean(disabled),
-              destructive,
-              onSelect: () => selectNavigationAction(id),
-            })),
-          },
-        ],
+    headerRightItems:
+      sideDraft || selection.active()
+        ? []
+        : [
+            { key: 'files', symbol: 'folder', label: tr('Files & Changes'), onPress: openFiles },
+            ...(canBringBack()
+              ? [
+                  {
+                    key: 'bring-main',
+                    symbol: 'link',
+                    label: bringBackLabel(),
+                    onPress: () => void bringBack(),
+                  },
+                ]
+              : []),
+            {
+              key: 'more',
+              symbol: 'ellipsis.circle',
+              label: tr('More'),
+              menu: navigationMenu().map(({ id, label, icon, disabled, destructive }) => ({
+                label,
+                symbol: icon ?? undefined,
+                disabled: Boolean(disabled),
+                destructive,
+                onSelect: () => selectNavigationAction(id),
+              })),
+            },
+          ],
   }));
   const headerActions = () => (
     <View style={{ flexDirection: 'row', alignItems: 'center' }}>
@@ -1971,7 +2050,7 @@ export function ChatScreen(
           title={sessionTitle()}
           backLabel={sideDraft ? tr('Cancel') : props.backToChat ? tr('Back') : tr('Chats')}
           onBack={sideDraft?.busy() ? undefined : props.onBack}
-          trailing={sideDraft ? undefined : headerActions()}
+          trailing={sideDraft || selection.active() ? undefined : headerActions()}
         />
       }
     >
@@ -2313,6 +2392,37 @@ export function ChatScreen(
       />
     );
 
+    function BottomDock(dock: { children?: JSX.Element }) {
+      return (
+        <View
+          testID={selection.active() ? 'chat-selection-bar' : 'chat-composer'}
+          ios={{
+            scrollEdgeElement: transcriptRef()
+              ? { scrollView: transcriptRef()!, edge: 'bottom' }
+              : null,
+          }}
+          onLayout={({ bounds }) =>
+            composerLayout.set({ compact: compact(), height: Math.ceil(bounds.size.height) })
+          }
+          style={{
+            position: 'absolute',
+            left: 0,
+            right: 0,
+            bottom: 0,
+            marginBottom: keyboardHeight() > 0 ? 'env(keyboard-inset-height)' : insets().bottom,
+            paddingLeft: left(),
+            paddingRight: right(),
+            paddingBottom: bottomGap(),
+            pointerEvents: 'box-none',
+          }}
+        >
+          <If when={!selection.active()} else={<MessageSelectionBar selection={selection} />}>
+            {dock.children}
+          </If>
+        </View>
+      );
+    }
+
     function ComposerSheet(props: {
       title: string;
       scrollId: string;
@@ -2407,7 +2517,9 @@ export function ChatScreen(
           estimatedItemSize={100}
           style={{ flex: 1 }}
           keyboardShouldPersistTaps="handled"
-          maintainVisibleContentPosition={followLatest() ? { autoscrollToBottomThreshold: 64 } : {}}
+          maintainVisibleContentPosition={
+            !selection.active() && followLatest() ? { autoscrollToBottomThreshold: 64 } : {}
+          }
           onLoadMoreAtStart={loadEarlierFromDrag}
           loadMoreAtStartThreshold={0.2}
           onScrollDragStart={({ offset }) => {
@@ -2632,28 +2744,7 @@ export function ChatScreen(
           </View>
         </If>
 
-        <View
-          testID="chat-composer"
-          ios={{
-            scrollEdgeElement: transcriptRef()
-              ? { scrollView: transcriptRef()!, edge: 'bottom' }
-              : null,
-          }}
-          onLayout={({ bounds }) =>
-            composerLayout.set({ compact: compact(), height: Math.ceil(bounds.size.height) })
-          }
-          style={{
-            position: 'absolute',
-            left: 0,
-            right: 0,
-            bottom: 0,
-            marginBottom: keyboardHeight() > 0 ? 'env(keyboard-inset-height)' : insets().bottom,
-            paddingLeft: left(),
-            paddingRight: right(),
-            paddingBottom: bottomGap(),
-            pointerEvents: 'box-none',
-          }}
-        >
+        <BottomDock>
           <If when={hasChatSettings()}>
             <PredictionRow
               rootId={rootId}
@@ -2829,9 +2920,9 @@ export function ChatScreen(
               </View>
             </View>
           </View>
-        </View>
+        </BottomDock>
 
-        <If when={!sideDraft}>
+        <If when={!sideDraft && !selection.active()}>
           <InputAccessoryView nativeID={accessoryId} style={{ backgroundColor: 'transparent' }}>
             <View
               style={{

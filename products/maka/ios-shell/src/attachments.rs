@@ -272,7 +272,7 @@ impl IosAttachments {
         sys: System,
         format: String,
         text: String,
-    ) -> Result<Later<()>, JsError> {
+    ) -> Result<Later<bool>, JsError> {
         if !sys.access.allows_share() {
             return Err(JsError::access_denied(
                 "Sharing is not granted",
@@ -292,7 +292,7 @@ impl IosAttachments {
     }
 }
 
-async fn share_document(name: &'static str, text: String) -> std::io::Result<()> {
+async fn share_document(name: &'static str, text: String) -> std::io::Result<bool> {
     // Only this newly written file can reach the sheet. JS never supplies or receives a path.
     let (dir, path) = blocking(move || {
         let mut builder = tempfile::Builder::new();
@@ -310,7 +310,9 @@ async fn share_document(name: &'static str, text: String) -> std::io::Result<()>
     .await??;
     let result = share::show(ShareRequest::new().file(path)).await;
     blocking(move || dir.close()).await??;
-    result.map(|_| ()).map_err(std::io::Error::other)
+    result
+        .map(|outcome| outcome.action == share::ShareAction::Shared)
+        .map_err(std::io::Error::other)
 }
 
 fn status(kind: &str) -> Value {

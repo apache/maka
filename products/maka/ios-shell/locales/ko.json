@@ -841,5 +841,8 @@
   "Send": "전송",
   "Insert": "삽입",
   "Could not load prompt templates.": "프롬프트 템플릿을 불러올 수 없습니다.",
-  "Send template only": "템플릿만 보내기"
+  "Send template only": "템플릿만 보내기",
+  "Select messages": "메시지 여러 개 선택",
+  "Select message": "메시지 선택",
+  "Deselect message": "메시지 선택 해제"
 }
