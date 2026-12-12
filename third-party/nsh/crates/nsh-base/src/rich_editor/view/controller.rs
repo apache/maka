@@ -1771,7 +1771,10 @@ impl Rv {
     pub(crate) fn composition_changed(&self, composing: bool, text: &str, start: Option<usize>) {
         let (held, changed) = {
             let mut sink = self.sink.borrow_mut();
-            if let Some(start) = start {
+            if composing
+                && !sink.composing
+                && let Some(start) = start
+            {
                 sink.emptied.retain(|old| utf16_len(old) == start);
             }
             let changed = sink.composing != composing;

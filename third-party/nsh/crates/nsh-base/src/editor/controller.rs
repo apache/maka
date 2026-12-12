@@ -1072,11 +1072,11 @@ impl Ed {
     pub(crate) fn composition(&self, composing: bool, text: &str, start: Option<usize>) {
         let (started, held) = {
             let mut sink = self.sink.borrow_mut();
-            if let Some(start) = start {
+            let started = composing && !sink.composing;
+            if started && let Some(start) = start {
                 sink.emptied
                     .take_if(|old| old.encode_utf16().count() != start);
             }
-            let started = composing && !sink.composing;
             sink.composing = composing;
             (started, if composing { None } else { sink.held.take() })
         };

@@ -21,7 +21,7 @@ pub(crate) fn sink_composition(payload: &EventPayload) -> Option<(bool, &str, Op
             _ => {}
         }
     }
-    Some((composing?, text?, start))
+    Some((composing?, text.unwrap_or(""), start))
 }
 
 /// What a change of the sink's text does at the editor's caret.

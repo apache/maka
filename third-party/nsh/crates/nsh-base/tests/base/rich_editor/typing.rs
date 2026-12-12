@@ -730,6 +730,22 @@ fn on_macos_composition_after_a_pending_clear_keeps_the_native_prefix_out_of_the
     see(&mut app, &doc("你"));
 }
 
+#[test]
+fn on_macos_a_partial_commit_does_not_restore_a_deleted_prefix() {
+    let mut app = start_on(paragraphs(&[""]), Os::MacOs, true);
+    focus(&mut app);
+    sink_text(&mut app, "😀");
+    keys(&mut app, &["backspace"]);
+    see(&mut app, &tree("doc(paragraph)"));
+
+    composition_event(&mut app, true, "ni'hao'shi'jie", Some(2));
+    composition_event(&mut app, true, "shi'jie", Some(4));
+    sink_text(&mut app, "😀你好shi'jie");
+    sink_text(&mut app, "😀你好世界");
+    compose(&mut app, false, "");
+    see(&mut app, &doc("你好世界"));
+}
+
 /// On macOS the sink holds the end of the text before the caret, 8 bytes
 /// at most and whole characters: what an input method reads to put a space
 /// between Chinese and Latin text, and no more (the sink is a point wide,

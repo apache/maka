@@ -290,6 +290,22 @@ fn composing_at_the_start_of_a_line_keeps_the_whole_candidate() {
 }
 
 #[test]
+fn a_partial_commit_after_moving_the_caret_does_not_duplicate_the_prefix() {
+    let mut app = start(props(""));
+    typed(&mut app, "");
+    sink_text(&mut app, "阿");
+    app.press_key("left").unwrap();
+    see(&mut app, "Selected 0:0");
+
+    composition_event(&mut app, true, "ni'hao'shi'jie", Some(1));
+    composition_event(&mut app, true, "shi'jie", Some(3));
+    sink_text(&mut app, "阿你好shi'jie");
+    sink_text(&mut app, "阿你好世界");
+    compose(&mut app, false, "");
+    see(&mut app, &value("你好世界阿"));
+}
+
+#[test]
 fn composing_changes_nothing_and_asks_nothing_until_it_commits() {
     let mut app = start(props("x "));
     typed(&mut app, "");
