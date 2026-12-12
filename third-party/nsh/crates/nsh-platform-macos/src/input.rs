@@ -554,7 +554,7 @@ pub(crate) fn props_changed(surface: &Rc<Surface>, view: &NshView, old: &nsh_cor
 }
 
 fn release_invalid_control_focus(surface: &Surface, view: &NshView) {
-    let Some(window) = view.ns().window() else {
+    let Some(window) = view.key_window() else {
         return;
     };
     let focused = crate::popup::focus_window(&window)
