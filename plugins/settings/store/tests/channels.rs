@@ -2641,3 +2641,493 @@ async fn channel_inbox_contains_operation_identifies_admitted_messages() {
             .unwrap()
     );
 }
+
+#[allow(clippy::too_many_arguments)]
+async fn save_summary_account(
+    store: &ConfigurationStore,
+    dep: Uuid,
+    id: Uuid,
+    inst: &InstanceId,
+    provider: &str,
+    kind: &str,
+    enabled: bool,
+    config: serde_json::Value,
+    secret: Option<&str>,
+    expected_revision: u64,
+) -> (u64, u64) {
+    let credential = if secret.is_some() {
+        CredentialAction::Replace
+    } else {
+        CredentialAction::Keep
+    };
+    let Updated::Applied {
+        revision,
+        generation,
+    } = store
+        .save_channel(
+            dep,
+            Save {
+                id,
+                expected_revision,
+                installation_id: inst.clone(),
+                provider_package: provider.into(),
+                channel_kind: kind.into(),
+                enabled,
+                config,
+                credential,
+                reset_generation: false,
+                reset_pairings: false,
+            },
+            secret.map(str::to_owned),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected applied save for {kind}");
+    };
+    (revision, generation)
+}
+
+async fn add_summary_pairing(
+    store: &ConfigurationStore,
+    dep: Uuid,
+    id: Uuid,
+    rev: u64,
+    conv: &str,
+    sender: &str,
+    decision: PairingDecision,
+) -> u64 {
+    let Updated::Applied { revision, .. } = store
+        .pair_channel(
+            dep,
+            Pair {
+                id,
+                expected_revision: rev,
+                conversation_id: conv.into(),
+                sender_id: sender.into(),
+                decision,
+                proactive_enabled: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected applied pairing for {sender}");
+    };
+    revision
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn admit_pending_pairing(
+    store: &ConfigurationStore,
+    dep: Uuid,
+    provider: &str,
+    id: Uuid,
+    generation: u64,
+    conv: &str,
+    sender: &str,
+    ext_id: &str,
+) {
+    assert!(matches!(
+        store
+            .channel_admit(
+                dep,
+                provider.into(),
+                id,
+                generation,
+                Incoming {
+                    conversation_id: conv.into(),
+                    sender_id: sender.into(),
+                    external_message_id: ext_id.into(),
+                    text: "hello".into(),
+                    reply_target: json!({}),
+                },
+            )
+            .await
+            .unwrap(),
+        Admission::PairingRequired
+    ));
+}
+
+#[tokio::test]
+async fn channels_summary_aggregates_counts_and_redacts_secrets_and_pii() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigurationStore::for_root(support::root(dir.path()))
+        .await
+        .unwrap();
+    let dep = Uuid::new_v4();
+    let other_dep = Uuid::new_v4();
+    let inst = InstanceId(vec![Uuid::new_v4()]);
+
+    let empty = store.channels_summary(dep).await.unwrap();
+    assert!(!empty.configured);
+    assert_eq!(empty.total_accounts, 0);
+    assert_eq!(empty.enabled_accounts, 0);
+    assert_eq!(empty.connected_accounts, 0);
+    assert_eq!(empty.pending_pairings, 0);
+    assert_eq!(empty.approved_pairings, 0);
+    assert!(empty.by_kind.is_empty());
+
+    let sensitive_config = json!({
+        "token": "inline-config-token-111",
+        "secret": "inline-config-secret-222",
+        "apiBaseUrl": "https://internal-proxy.corp.local/v1",
+        "webhookUrl": "https://hooks.internal.corp.local/secret-hook",
+        "accountName": "Executive Private Bot",
+        "displayName": "Alice Private Display"
+    });
+
+    let tg_connected = Uuid::new_v4();
+    let (rev, tg_gen) = save_summary_account(
+        &store,
+        dep,
+        tg_connected,
+        &inst,
+        PROVIDER_A,
+        "telegram",
+        true,
+        sensitive_config.clone(),
+        Some("vault-super-secret-token-999"),
+        0,
+    )
+    .await;
+    assert_eq!(
+        store
+            .channel_status_report(
+                dep,
+                PROVIDER_A.into(),
+                tg_connected,
+                tg_gen,
+                "connected".into(),
+                Some("https://status-detail-leak.internal/debug".into()),
+            )
+            .await
+            .unwrap(),
+        FenceResult::Applied
+    );
+    let rev = add_summary_pairing(
+        &store,
+        dep,
+        tg_connected,
+        rev,
+        "conv-secret-room-1",
+        "sender-alice-pii",
+        PairingDecision::Approved,
+    )
+    .await;
+    let rev = add_summary_pairing(
+        &store,
+        dep,
+        tg_connected,
+        rev,
+        "conv-secret-room-2",
+        "sender-bob-pii",
+        PairingDecision::Approved,
+    )
+    .await;
+    add_summary_pairing(
+        &store,
+        dep,
+        tg_connected,
+        rev,
+        "conv-denied-room",
+        "sender-denied-pii",
+        PairingDecision::Denied,
+    )
+    .await;
+    admit_pending_pairing(
+        &store,
+        dep,
+        PROVIDER_A,
+        tg_connected,
+        tg_gen,
+        "conv-pending-tg",
+        "sender-pending-tg-pii",
+        "ext-tg-pending",
+    )
+    .await;
+
+    let tg_second_enabled = Uuid::new_v4();
+    let (rev, tg2_gen) = save_summary_account(
+        &store,
+        dep,
+        tg_second_enabled,
+        &inst,
+        PROVIDER_A,
+        "telegram",
+        true,
+        sensitive_config.clone(),
+        None,
+        0,
+    )
+    .await;
+    let rev = add_summary_pairing(
+        &store,
+        dep,
+        tg_second_enabled,
+        rev,
+        "conv-tg2-approved",
+        "sender-tg2-approved-pii",
+        PairingDecision::Approved,
+    )
+    .await;
+    add_summary_pairing(
+        &store,
+        dep,
+        tg_second_enabled,
+        rev,
+        "conv-tg2-denied",
+        "sender-tg2-denied-pii",
+        PairingDecision::Denied,
+    )
+    .await;
+    admit_pending_pairing(
+        &store,
+        dep,
+        PROVIDER_A,
+        tg_second_enabled,
+        tg2_gen,
+        "conv-tg2-pending",
+        "sender-tg2-pending-pii",
+        "ext-tg2-pending",
+    )
+    .await;
+
+    let tg_disabled = Uuid::new_v4();
+    let (rev, dis_gen) = save_summary_account(
+        &store,
+        dep,
+        tg_disabled,
+        &inst,
+        PROVIDER_A,
+        "telegram",
+        true,
+        sensitive_config.clone(),
+        None,
+        0,
+    )
+    .await;
+    let rev = add_summary_pairing(
+        &store,
+        dep,
+        tg_disabled,
+        rev,
+        "conv-disabled-approved",
+        "sender-disabled-approved-pii",
+        PairingDecision::Approved,
+    )
+    .await;
+    admit_pending_pairing(
+        &store,
+        dep,
+        PROVIDER_A,
+        tg_disabled,
+        dis_gen,
+        "conv-disabled-pending",
+        "sender-disabled-pending-pii",
+        "ext-disabled-pending",
+    )
+    .await;
+    save_summary_account(
+        &store,
+        dep,
+        tg_disabled,
+        &inst,
+        PROVIDER_A,
+        "telegram",
+        false,
+        sensitive_config.clone(),
+        None,
+        rev,
+    )
+    .await;
+
+    let wechat_connecting = Uuid::new_v4();
+    let (_, wc_gen) = save_summary_account(
+        &store,
+        dep,
+        wechat_connecting,
+        &inst,
+        PROVIDER_B,
+        "wechat.ilink",
+        true,
+        sensitive_config,
+        Some("wechat-ilink-secret-888"),
+        0,
+    )
+    .await;
+    assert_eq!(
+        store
+            .channel_status_report(
+                dep,
+                PROVIDER_B.into(),
+                wechat_connecting,
+                wc_gen,
+                "connecting".into(),
+                None,
+            )
+            .await
+            .unwrap(),
+        FenceResult::Applied
+    );
+    admit_pending_pairing(
+        &store,
+        dep,
+        PROVIDER_B,
+        wechat_connecting,
+        wc_gen,
+        "conv-pending-wc",
+        "sender-pending-wc-pii",
+        "ext-wc-pending",
+    )
+    .await;
+
+    let deleted_slack = Uuid::new_v4();
+    let (rev, del_gen) = save_summary_account(
+        &store,
+        dep,
+        deleted_slack,
+        &inst,
+        PROVIDER_A,
+        "slack.socket",
+        true,
+        json!({}),
+        None,
+        0,
+    )
+    .await;
+    let rev = add_summary_pairing(
+        &store,
+        dep,
+        deleted_slack,
+        rev,
+        "conv-deleted-approved",
+        "sender-deleted-approved-pii",
+        PairingDecision::Approved,
+    )
+    .await;
+    admit_pending_pairing(
+        &store,
+        dep,
+        PROVIDER_A,
+        deleted_slack,
+        del_gen,
+        "conv-deleted-pending",
+        "sender-deleted-pending-pii",
+        "ext-del-pending",
+    )
+    .await;
+    assert!(matches!(
+        store
+            .remove_channel(
+                dep,
+                Remove {
+                    id: deleted_slack,
+                    expected_revision: rev,
+                },
+            )
+            .await
+            .unwrap(),
+        Updated::Applied { .. }
+    ));
+
+    let other_dep_feishu = Uuid::new_v4();
+    let (rev, other_gen) = save_summary_account(
+        &store,
+        other_dep,
+        other_dep_feishu,
+        &inst,
+        PROVIDER_A,
+        "feishu",
+        true,
+        json!({}),
+        None,
+        0,
+    )
+    .await;
+    add_summary_pairing(
+        &store,
+        other_dep,
+        other_dep_feishu,
+        rev,
+        "conv-other-approved",
+        "sender-other-approved-pii",
+        PairingDecision::Approved,
+    )
+    .await;
+    admit_pending_pairing(
+        &store,
+        other_dep,
+        PROVIDER_A,
+        other_dep_feishu,
+        other_gen,
+        "conv-other-pending",
+        "sender-other-pending-pii",
+        "ext-other-pending",
+    )
+    .await;
+
+    let summary = store.channels_summary(dep).await.unwrap();
+    assert!(summary.configured);
+    assert_eq!(summary.total_accounts, 4);
+    assert_eq!(summary.enabled_accounts, 3);
+    assert_eq!(summary.connected_accounts, 1);
+    assert_eq!(summary.pending_pairings, 3);
+    assert_eq!(summary.approved_pairings, 3);
+    assert_eq!(summary.by_kind.len(), 2);
+
+    assert_eq!(summary.by_kind[0].channel_kind, "telegram");
+    assert_eq!(summary.by_kind[0].account_count, 3);
+    assert_eq!(summary.by_kind[0].enabled_count, 2);
+    assert_eq!(summary.by_kind[0].connected_count, 1);
+    assert_eq!(summary.by_kind[0].pending_pairings_count, 2);
+    assert_eq!(summary.by_kind[0].approved_pairings_count, 3);
+
+    assert_eq!(summary.by_kind[1].channel_kind, "wechat.ilink");
+    assert_eq!(summary.by_kind[1].account_count, 1);
+    assert_eq!(summary.by_kind[1].enabled_count, 1);
+    assert_eq!(summary.by_kind[1].connected_count, 0);
+    assert_eq!(summary.by_kind[1].pending_pairings_count, 1);
+    assert_eq!(summary.by_kind[1].approved_pairings_count, 0);
+
+    let serialized = serde_json::to_string(&summary).unwrap();
+    for forbidden in [
+        "token",
+        "secret",
+        "webhook",
+        "apiBaseUrl",
+        "senderId",
+        "conversationId",
+        "accountName",
+        "displayName",
+        "statusDetail",
+        "internal-proxy.corp.local",
+        "hooks.internal.corp.local",
+        "status-detail-leak.internal",
+        "Executive Private Bot",
+        "Alice Private Display",
+        "sender-alice-pii",
+        "sender-bob-pii",
+        "sender-pending-tg-pii",
+        "sender-pending-wc-pii",
+        "sender-tg2-",
+        "sender-disabled-",
+        "sender-deleted-",
+        "sender-other-",
+        "conv-secret-room",
+        "conv-pending-",
+        "conv-tg2-",
+        "conv-disabled-",
+        "conv-deleted-",
+        "conv-other-",
+        "vault-super-secret",
+        "wechat-ilink-secret",
+        "slack.socket",
+        "feishu",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "channels summary leaked forbidden token/PII {forbidden:?}: {serialized}"
+        );
+    }
+}
