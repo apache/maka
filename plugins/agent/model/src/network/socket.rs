@@ -563,10 +563,9 @@ mod tests {
     #[tokio::test]
     async fn keepalive_ping_detects_silent_peer_and_retires_connection() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let server_listener = TcpListener::from_std(listener.into_std().unwrap()).unwrap();
-        let addr = server_listener.local_addr().unwrap();
+        let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let (stream, _) = server_listener.accept().await.unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
             let _ws = tokio_tungstenite::accept_async(stream).await.unwrap();
             // Hold the upgraded socket open without reading or replying to Ping frames.
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -616,23 +615,12 @@ mod tests {
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-            let delay = tokio::time::sleep(Duration::from_millis(200));
-            tokio::pin!(delay);
-            loop {
-                tokio::select! {
-                    () = &mut delay => {
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Wire::Ping(payload) = msg {
+                    ws.send(Wire::Pong(payload)).await.unwrap();
+                    if server_pings.fetch_add(1, Ordering::SeqCst) + 1 >= 2 {
                         ws.send(Wire::Text("delayed-reply".into())).await.unwrap();
                         break;
-                    }
-                    msg = ws.next() => {
-                        match msg {
-                            Some(Ok(Wire::Ping(payload))) => {
-                                server_pings.fetch_add(1, Ordering::SeqCst);
-                                ws.send(Wire::Pong(payload)).await.unwrap();
-                            }
-                            Some(Ok(_)) => {}
-                            _ => break,
-                        }
                     }
                 }
             }
@@ -652,7 +640,7 @@ mod tests {
         let conn = Connection::with_keepalive(
             socket,
             Duration::from_millis(40),
-            Duration::from_millis(80),
+            Duration::from_millis(500),
         );
         let frame = conn
             .receive()

@@ -70,14 +70,14 @@ enum Event {
     #[serde(rename = "response.cancelled")]
     Cancelled {
         #[serde(default)]
-        response: Response,
+        response: Option<Response>,
     },
     #[serde(rename = "error")]
     Error {
         #[serde(default)]
         status: Option<Value>,
         #[serde(default)]
-        headers: Option<BTreeMap<String, Value>>,
+        headers: Option<Value>,
         #[serde(default)]
         error: Option<Value>,
         #[serde(flatten)]
@@ -367,14 +367,18 @@ impl ProviderError {
         }
     }
 
-    fn from_frame(error: Option<Value>, flat: BTreeMap<String, Value>) -> Self {
+    fn from_frame(error: Option<Value>, mut flat: BTreeMap<String, Value>) -> Self {
         match error {
             Some(Value::Object(map)) => Self::from_fields(map.into_iter().collect()),
-            Some(Value::String(message)) => Self {
-                code: flat.get("code").filter(|value| !value.is_null()).cloned(),
-                message: Some(message),
-                fields: flat,
-            },
+            Some(Value::String(message)) => {
+                let code = flat.remove("code").filter(|value| !value.is_null());
+                flat.remove("message");
+                Self {
+                    code,
+                    message: Some(message),
+                    fields: flat,
+                }
+            }
             _ => Self::from_fields(flat),
         }
     }
@@ -388,8 +392,8 @@ fn parse_status(value: Option<Value>) -> Option<u16> {
         .filter(|status| (100..600).contains(status))
 }
 
-fn parse_headers(raw: Option<BTreeMap<String, Value>>) -> BTreeMap<String, String> {
-    let Some(raw) = raw else {
+fn parse_headers(raw: Option<Value>) -> BTreeMap<String, String> {
+    let Some(Value::Object(raw)) = raw else {
         return BTreeMap::new();
     };
     let mut headers = BTreeMap::new();
@@ -1219,6 +1223,7 @@ impl Decoder {
                 ));
             }
             Event::Cancelled { response } => {
+                let response = response.unwrap_or_default();
                 if let Some(usage) = response.usage {
                     observe_terminal_usage(&usage.into());
                 }
@@ -2111,7 +2116,7 @@ mod tests {
             .push(json!({"type":"response.output_item.added","item":{"type":"web_search_call","id":"ws_1","status":"in_progress"}}))
             .unwrap();
         let err = decoder
-            .push(json!({"type":"response.cancelled"}))
+            .push(json!({"type":"response.cancelled","response":null}))
             .unwrap_err();
         assert!(matches!(
             err,
@@ -2221,6 +2226,7 @@ mod tests {
             .push(json!({
                 "type": "error",
                 "status": 0,
+                "headers": [["retry-after", "2"]],
                 "error": {"code": "server_error", "message": null}
             }))
             .unwrap_err();
