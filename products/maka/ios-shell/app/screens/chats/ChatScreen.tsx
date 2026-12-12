@@ -128,8 +128,12 @@ import {
   StatusDot,
 } from '../../ui';
 
-import { createAttachmentPreview } from '../../state/attachmentPreview';
-import { createAttachmentComposer, type DraftAttachment } from '../../state/attachments';
+import { conversationImage, createAttachmentPreview } from '../../state/attachmentPreview';
+import {
+  createAttachmentComposer,
+  isPreviewableImage,
+  type DraftAttachment,
+} from '../../state/attachments';
 import { AttachmentPreviewModal } from './AttachmentPreviewModal';
 import {
   AttachmentMenu,
@@ -926,8 +930,47 @@ export function ChatScreen(
     composerSheet.set(null);
     void attachmentPreview.open(request);
   };
+  function* attachmentRows() {
+    const fence = ctrl.historyFence();
+    for (const row of transcript()) {
+      if (row.kind === 'room') {
+        const { message } = row;
+        if (message.deletedAt == null && message.content.attachments.length) {
+          yield {
+            items: message.content.attachments,
+            source: (attachmentIndex: number) => ({
+              kind: 'room' as const,
+              messageId: message.id,
+              attachmentIndex,
+            }),
+          };
+        }
+      } else if (row.attachments && fence) {
+        const { items, position } = row.attachments;
+        yield {
+          items,
+          source: (attachmentIndex: number) => ({
+            kind: 'history' as const,
+            through: fence.through ?? 0,
+            position,
+            attachmentIndex,
+          }),
+        };
+      }
+    }
+  }
   const openRemotePreview: OnAttachmentPreview = {
-    open: (info, source) => openPreview({ info, location: { kind: 'remote', source } }),
+    open(info, source) {
+      if (
+        isPreviewableImage(info.mimeType) &&
+        (source.kind === 'history' || source.kind === 'room')
+      ) {
+        const image = conversationImage(source, attachmentRows());
+        if (image) openPreview(image);
+      } else {
+        openPreview({ info, location: { kind: 'remote', source } });
+      }
+    },
     duration: attachmentPreview.duration,
   };
   const openDraftPreview = (item: DraftAttachment) => {

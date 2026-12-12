@@ -34,7 +34,9 @@ export type { AgentAttachmentImageSource } from '../../../../../packages/plugin-
 type AttachmentLocation =
   | { kind: 'local'; url: string }
   | { kind: 'remote'; source: AgentAttachmentImageSource };
-type Preview = { info: AttachmentInfo; location: AttachmentLocation; draftKey?: number };
+type Attachment = { info: AttachmentInfo; location: AttachmentLocation };
+type Gallery = { items: readonly Attachment[]; index: number };
+type Preview = Attachment & { draftKey?: number; gallery?: Gallery };
 type PreviewState = { request: Preview } & (
   | { kind: 'loading' }
   | { kind: 'ready'; url: string }
@@ -64,6 +66,28 @@ function sourceKey(source: AgentAttachmentImageSource, fenced = true) {
         source.attachmentIndex,
       ];
   }
+}
+
+export function conversationImage(
+  source: AgentAttachmentImageSource,
+  rows: Iterable<{
+    items: readonly AttachmentInfo[];
+    source(index: number): AgentAttachmentImageSource;
+  }>,
+): Preview | undefined {
+  const target = JSON.stringify(sourceKey(source));
+  const items: Attachment[] = [];
+  let index = -1;
+  for (const row of rows) {
+    row.items.forEach((info, attachmentIndex) => {
+      if (!isPreviewableImage(info.mimeType)) return;
+      const address = row.source(attachmentIndex);
+      if (JSON.stringify(sourceKey(address)) === target) index = items.length;
+      items.push({ info, location: { kind: 'remote', source: address } });
+    });
+  }
+  if (index < 0) return;
+  return { ...items[index], gallery: { items, index } };
 }
 
 const pageWindow = 4;
@@ -310,6 +334,16 @@ export function createAttachmentPreview(
     for (const key of cache.keys()) evict(key);
   };
 
+  function verifiedEntry(key: string, expectedSource: string, info: AttachmentInfo) {
+    const entry = cache.get(key);
+    if (
+      entry?.validatedSource === expectedSource &&
+      entry.mimeType === info.mimeType &&
+      entry.bytes === info.bytes
+    )
+      return entry;
+  }
+
   async function open(preview: Preview) {
     if (!active()) return;
     cancelDownload();
@@ -325,17 +359,14 @@ export function createAttachmentPreview(
     }
     const key = keyFor(location.source);
     const expectedSource = JSON.stringify(sourceKey(location.source));
-    const cached = cache.get(key);
-    if (
-      cached?.validatedSource === expectedSource &&
-      cached.mimeType === preview.info.mimeType &&
-      cached.bytes === preview.info.bytes
-    ) {
+    const cached = verifiedEntry(key, expectedSource, preview.info);
+    if (cached) {
       cache.delete(key);
       cache.set(key, cached);
       state.set({ request: preview, kind: 'ready', url: cached.url });
       return;
     }
+    const previous = cache.get(key);
     const download: Download = {};
     downloading = download;
     state.set({ request: preview, kind: 'loading' });
@@ -349,18 +380,18 @@ export function createAttachmentPreview(
       // A newer history fence must authorize this address again. Matching content
       // can then reuse the already verified bytes without downloading them again.
       if (
-        cached &&
-        cached.digest === page.digest &&
-        cached.bytes === page.totalBytes &&
-        cached.mimeType === page.mimeType
+        previous &&
+        previous.digest === page.digest &&
+        previous.bytes === page.totalBytes &&
+        previous.mimeType === page.mimeType
       ) {
-        cached.validatedSource = expectedSource;
+        previous.validatedSource = expectedSource;
         cache.delete(key);
-        cache.set(key, cached);
-        state.set({ request: preview, kind: 'ready', url: cached.url });
+        cache.set(key, previous);
+        state.set({ request: preview, kind: 'ready', url: previous.url });
         return;
       }
-      if (cached) evict(key);
+      if (previous) evict(key);
       while (
         cache.size &&
         (cache.size >= maxCacheEntries || cachedBytes + page.totalBytes > maxCacheBytes)
@@ -429,6 +460,22 @@ export function createAttachmentPreview(
       if (active() && generation() === epoch) return duration;
     },
     open,
+    cachedImage(index: number) {
+      const gallery = state()?.request.gallery;
+      if (!gallery || Math.abs(gallery.index - index) !== 1) return;
+      const { location, info } = gallery.items[index];
+      if (location.kind === 'local') return location.url;
+      return verifiedEntry(
+        keyFor(location.source),
+        JSON.stringify(sourceKey(location.source)),
+        info,
+      )?.url;
+    },
+    goTo(index: number) {
+      const gallery = state()?.request.gallery;
+      if (!gallery || index === gallery.index || !gallery.items[index]) return;
+      void open({ ...gallery.items[index], gallery: { items: gallery.items, index } });
+    },
     close,
     retry() {
       const preview = state();
