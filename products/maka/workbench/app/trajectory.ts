@@ -820,3 +820,14 @@ export function trajectoryTokenBreakdown(usage: ModelUsage | null | undefined): 
   if (total <= 0) return [];
   return parts.map((part) => ({ ...part, share: part.count / total }));
 }
+
+export function trajectoryRequestThroughput(
+  finished: AgentHistoryRequest['finished'],
+): number | null {
+  const outTokens = finished?.usage?.output_tokens;
+  const modelTimeMs = finished?.modelTimeMs;
+  if (outTokens == null || outTokens < 0 || modelTimeMs == null || modelTimeMs <= 0) {
+    return null;
+  }
+  return (outTokens * 1000) / modelTimeMs;
+}

@@ -28,6 +28,7 @@ import {
   trajectoryOverlaps,
   trajectoryRecordKey,
   trajectoryRecordKind,
+  trajectoryRequestThroughput,
   trajectorySelectionFromRange,
   trajectorySelectionRange,
   trajectoryTimeline,
@@ -912,4 +913,53 @@ test('trajectoryRecordKind classifies every row kind', () => {
     }),
     'subtool',
   );
+});
+
+test('trajectoryRequestThroughput matches ContextGauge output_tokens / modelTimeMs', () => {
+  const speed = trajectoryRequestThroughput({
+    at: 6144,
+    outcome: 'success',
+    modelTimeMs: 6144,
+    usage: { output_tokens: 135, reasoning_tokens: 26 },
+  });
+  assert.ok(speed !== null && Math.abs(speed - (135 * 1000) / 6144) < 1e-12);
+
+  assert.equal(
+    trajectoryRequestThroughput({
+      at: 6144,
+      outcome: 'success',
+      modelTimeMs: null,
+      usage: { output_tokens: 135 },
+    }),
+    null,
+  );
+  assert.equal(
+    trajectoryRequestThroughput({
+      at: 6144,
+      outcome: 'success',
+      modelTimeMs: 0,
+      usage: { output_tokens: 135 },
+    }),
+    null,
+  );
+  assert.equal(
+    trajectoryRequestThroughput({
+      at: 6144,
+      outcome: 'success',
+      modelTimeMs: 6144,
+      usage: { output_tokens: 0 },
+    }),
+    0,
+  );
+  assert.equal(
+    trajectoryRequestThroughput({
+      at: 6144,
+      outcome: 'success',
+      modelTimeMs: 6144,
+      usage: { output_tokens: null },
+    }),
+    null,
+  );
+  assert.equal(trajectoryRequestThroughput(null), null);
+  assert.equal(trajectoryRequestThroughput(undefined), null);
 });
