@@ -84,6 +84,7 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   (#7297) unless the list starts with a system font. Upstream keeps only the
   first family. Preserve this distinction in theme import tests, including
   the numeric `font-weight-*` test added in the 0.9 sync.
+- **TimeField:** Segment edits account for native input queued before the formatted time reaches the field.
 - **Diff controls:** DiffView reserves scroll padding for floating iOS chrome and reports hunk bounds and scroll offsets in content coordinates. Changing padding moves hunk bounds but does not itself scroll the view. The iOS quote view opts in to tap selection in the code as well as the gutter; both report the displayed file number separately from the diff's internal text index.
 - **iOS dictation:** The iOS shell registers only `nsh-extra`’s Speech feature.
   Its iOS backend rejects recognizers without on-device support, requires

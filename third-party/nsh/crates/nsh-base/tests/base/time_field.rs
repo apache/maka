@@ -13,7 +13,7 @@ use std::{
 
 use chrono::NaiveTime;
 use nsh_base::{HourCycle, TimeFieldSegmentEntry, TimeOfDay, TimePrecision, time_field};
-use nsh_core::{MountItem, NodeId, Size, platform::Os, prelude::*};
+use nsh_core::{EventKind, EventPayload, MountItem, NodeId, Size, platform::Os, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, Screen};
 
@@ -195,6 +195,38 @@ fn digits_fill_the_selected_segment_and_move_on() {
             see(&mut app, "Value: 14:05:00");
         }
     }
+}
+
+#[test]
+fn native_changes_can_outrun_the_formatted_time() {
+    let mut app = start(props());
+    app.press("text:09").unwrap();
+    let field = app.screen().id("label:Start time").unwrap();
+    // Native has already queued the next edit against the uncorrected buffer
+    // when the component sends its formatted value back.
+    for (count, text) in [(1, "09:301"), (2, "09:3014"), (3, "14:305")] {
+        app.engine().control().dispatch_event(
+            field,
+            EventKind::ChangeText,
+            EventPayload::Text {
+                text: text.into(),
+                count,
+            },
+        );
+        assert!(app.settle());
+    }
+    assert_eq!(log(&app), "01:30:00 14:30:00 14:05:00");
+}
+
+#[test]
+fn identical_native_text_after_correction_still_edits_the_next_segment() {
+    let mut app = start(props());
+    app.press("text:09").unwrap();
+    for _ in 0..3 {
+        app.press_key("0").unwrap();
+        assert!(app.settle());
+    }
+    assert_eq!(log(&app), "00:30:00 00:00:00");
 }
 
 #[test]
