@@ -116,7 +116,7 @@ pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
         (&["down"][..], 1),
         (&["down", "down", "down"][..], 2),
     ] {
-        let editor = desktop
+        let mut editor = desktop
             .until("focus did not return to the room editor", || {
                 desktop
                     .platform
@@ -151,7 +151,23 @@ pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
                 })
                 .await;
             desktop.key("enter", false);
-            desktop.pump();
+            // The history RPC can beat the editor's key handler. Drain Enter
+            // before the held results make the first candidate selectable.
+            let drained = Rc::new(std::cell::Cell::new(None));
+            let done = drained.clone();
+            desktop
+                .platform
+                .pause_input(Box::new(move |result| done.set(Some(result))));
+            desktop
+                .until("the editor did not process Enter during search", || {
+                    drained.take()
+                })
+                .await
+                .unwrap();
+            desktop.platform.resume_input();
+            // Pausing revokes the input admission, not the editor's focus.
+            editor = desktop.platform.text_input_target().unwrap();
+            assert_eq!(editor.node(), editor_node);
             assert!(
                 room_messages(&desktop, room_id, 0).await.is_empty(),
                 "Enter sent the pending mention query"
@@ -181,6 +197,12 @@ pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
     }
     let message = "Send after leaving mention search";
     desktop.type_text(message).await;
+    desktop
+        .wait(
+            "the replacement text did not reach the room draft before search",
+            super::super::support::wait_draft(&desktop.client, room_id, message),
+        )
+        .await;
     let button = desktop.control("Mention a session").await;
     let editor = desktop.platform.text_input_target().unwrap();
     desktop.press_at(button.center());
@@ -200,6 +222,10 @@ pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
             },
         )
         .await;
+    assert!(
+        room_messages(&desktop, room_id, 0).await.is_empty(),
+        "a mention was sent before the explicit submit"
+    );
     desktop.key("enter", false);
     let posts = room_messages(&desktop, room_id, 1).await;
     assert_eq!(
