@@ -55,11 +55,20 @@ export const isVideo = (mimeType: string) => mimeType.startsWith('video/');
 export type AttachmentInfo = Pick<AgentAttachment, 'name' | 'mimeType' | 'bytes'>;
 export type ReadyAttachment = AttachmentInfo & { id: string };
 export type PickerKind = 'photos' | 'camera' | 'files';
-type Local = { url: string; picker: PickerKind };
+type Local = { url: string; picker?: PickerKind };
+type ReplyImage = {
+  rootId: string;
+  sessionId: string;
+  generation: number;
+  artifactId: string;
+  name: string;
+  blob: Blob;
+};
 type Entry = {
   key: number;
   info: AttachmentInfo;
   local?: Local;
+  replyImageId?: string;
   video?: { duration: number; thumbnail: string };
 };
 export type DraftAttachment = Entry &
@@ -68,7 +77,7 @@ export type DraftAttachment = Entry &
     | { kind: 'captureFailed'; media: MediaPick; picker: 'camera'; tooLarge: boolean }
     | { kind: 'uploading'; attempt: string; phase: 'waiting' | 'uploading' | 'confirming' }
     | { kind: 'ready'; info: ReadyAttachment }
-    | {
+    | ({
         kind: 'failed';
         reason:
           | 'too_large'
@@ -77,9 +86,7 @@ export type DraftAttachment = Entry &
           | 'invalid_file'
           | 'closed'
           | 'archived';
-        action: 'retry' | 'pick' | 'remove';
-        picker: PickerKind;
-      }
+      } & ({ action: 'pick'; picker: PickerKind } | { action: 'retry' | 'remove' }))
   );
 
 export type UploadResult =
@@ -192,6 +199,12 @@ host.on('ios.attachmentProgress', (data) => {
   patchAttempt(attemptId, (item) => ({ ...item, phase }));
 });
 
+function replacement(picker?: PickerKind) {
+  return picker && picker !== 'camera'
+    ? { action: 'pick' as const, picker }
+    : { action: 'remove' as const };
+}
+
 async function upload(
   owner: string,
   rootId: string,
@@ -216,14 +229,21 @@ async function upload(
     result = { kind: 'unconfirmed' };
   }
   patchAttempt(attempt, (current) => {
-    const { key, info, local: preview } = current;
+    const { key, info, local: preview, replyImageId } = current;
     if (result.kind === 'uploaded') {
       const { sessionId: target, ...record } = result.attachment;
       if (target === sessionId) {
         const keep =
           isPreviewableImage(record.mimeType) || isVideo(record.mimeType) ? preview : undefined;
         if (!keep && preview) URL.revokeObjectURL(preview.url);
-        return { key, info: record, local: keep, video: current.video, kind: 'ready' };
+        return {
+          key,
+          info: record,
+          local: keep,
+          video: current.video,
+          replyImageId,
+          kind: 'ready',
+        };
       }
       console.warn('Host returned an attachment for a different session', target);
       result = { kind: 'unconfirmed' };
@@ -238,7 +258,6 @@ async function upload(
           kind: 'failed',
           reason: 'too_large',
           action: 'remove',
-          picker: 'camera',
         };
       }
       if (preview) URL.revokeObjectURL(preview.url);
@@ -251,24 +270,22 @@ async function upload(
         : result.kind === 'cancelled'
           ? 'not_submitted'
           : result.kind;
-    const action =
-      reason === 'not_submitted'
-        ? preview
-          ? 'retry'
-          : 'pick'
-        : reason === 'invalid_file'
-          ? 'pick'
-          : 'remove';
-    const keep = action === 'retry' || local.picker === 'camera';
+    const recovery =
+      reason === 'not_submitted' && preview
+        ? { action: 'retry' as const }
+        : replacement(
+            reason === 'invalid_file' || reason === 'not_submitted' ? local.picker : undefined,
+          );
+    const keep = recovery.action === 'retry' || local.picker === 'camera';
     if (!keep && preview) URL.revokeObjectURL(preview.url);
     return {
       key,
       info,
+      replyImageId,
       kind: 'failed',
       reason,
-      action: action === 'pick' && local.picker === 'camera' ? 'remove' : action,
+      ...recovery,
       video: current.video,
-      picker: local.picker,
       local: keep ? preview : undefined,
     };
   });
@@ -310,7 +327,7 @@ export function createAttachmentComposer(
             if (item.kind !== 'ready' && item.local?.picker === 'camera') return item;
             if (item.local) URL.revokeObjectURL(item.local.url);
             if (item.kind === 'failed' && item.action === 'retry') {
-              return { ...item, action: 'pick', local: undefined };
+              return { ...item, ...replacement(item.local?.picker), local: undefined };
             }
             return item.local ? { ...item, local: undefined } : item;
           }),
@@ -361,7 +378,7 @@ export function createAttachmentComposer(
         local: { picker, url: URL.createObjectURL(file) },
       };
       if (lease !== started) {
-        replace({ ...prepared, kind: 'failed', reason: 'not_submitted', action: 'retry', picker });
+        replace({ ...prepared, kind: 'failed', reason: 'not_submitted', action: 'retry' });
       } else {
         begin(prepared, bound, key);
       }
@@ -475,9 +492,40 @@ export function createAttachmentComposer(
       picking.set(false);
     }
   };
+  const replyImageIssue = (image: ReplyImage) => {
+    if (items().some((item) => item.replyImageId === image.artifactId))
+      return tr('Already in draft');
+    if (image.blob.size > maxBytes) return tr('{name} exceeds 16 MiB', { name: image.name });
+    if (items().length >= attachmentLimit)
+      return tr('Attachment limit reached ({count})', { count: attachmentLimit });
+  };
   return {
     items,
     picking,
+    replyImageIssue,
+    addReplyImage(image: ReplyImage) {
+      if (
+        !active() ||
+        !lease ||
+        picking() ||
+        image.rootId !== rootId ||
+        image.sessionId !== sessionId ||
+        image.generation !== generation() ||
+        replyImageIssue(image)
+      )
+        return false;
+      animateAttachmentChange();
+      begin(
+        {
+          key: ++nextKey,
+          replyImageId: image.artifactId,
+          info: { name: image.name, mimeType: image.blob.type, bytes: image.blob.size },
+          local: { url: URL.createObjectURL(image.blob) },
+        },
+        image.generation,
+      );
+      return true;
+    },
     canPick: () => generation() !== undefined && !picking() && items().length < attachmentLimit,
     pick,
     remove: (key: number) => remove(owner, key),
@@ -497,7 +545,17 @@ export function createAttachmentComposer(
       if (item.action === 'retry') {
         const bound = generation();
         if (bound !== undefined && active() && item.local) {
-          begin({ key, info: item.info, local: item.local, video: item.video }, bound, key);
+          begin(
+            {
+              key,
+              info: item.info,
+              local: item.local,
+              video: item.video,
+              replyImageId: item.replyImageId,
+            },
+            bound,
+            key,
+          );
         }
       }
     },

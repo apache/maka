@@ -1034,6 +1034,26 @@ export function ChatScreen(
       attachmentPreview.close();
     }
   });
+  const imageDraftAction = () => {
+    if (
+      !attachments ||
+      !composerAvailable() ||
+      dictation.active() ||
+      session().archived ||
+      ctrl.sending()
+    )
+      return;
+    const image = attachmentPreview.replyImage();
+    if (!image) return;
+    return {
+      issue: attachments.replyImageIssue(image),
+      add() {
+        if (!attachments.addReplyImage(image)) return;
+        attachmentPreview.close();
+        inputRef?.focus();
+      },
+    };
+  };
   const removePreviewedDraft = () => {
     const key = attachmentPreview.state()?.request.draftKey;
     if (key === undefined) return;
@@ -3083,6 +3103,7 @@ export function ChatScreen(
         <If when={attachmentPreview.state() !== null}>
           <AttachmentPreviewModal
             preview={attachmentPreview}
+            draftAction={imageDraftAction()}
             onRemove={
               attachmentPreview.state()?.request.draftKey === undefined
                 ? undefined
