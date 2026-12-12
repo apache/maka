@@ -775,5 +775,14 @@
   "Failed": "Falhou",
   "All projects": "Todos os projetos",
   "Clear project filter": "Limpar filtro de projeto",
-  "No projects in loaded chats": "Nenhum projeto nas conversas carregadas"
+  "No projects in loaded chats": "Nenhum projeto nas conversas carregadas",
+  "Prompt templates": "Modelos de prompt",
+  "No matching prompt templates.": "Nenhum modelo de prompt correspondente.",
+  "No prompt templates yet.": "Nenhum modelo de prompt ainda.",
+  "Search prompt templates…": "Pesquisar modelos de prompt…",
+  "Insert into input": "Inserir no campo",
+  "Send": "Enviar",
+  "Insert": "Inserir",
+  "Could not load prompt templates.": "Não foi possível carregar os modelos de prompt.",
+  "Send template only": "Enviar apenas o modelo"
 }

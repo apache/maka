@@ -775,5 +775,14 @@
   "Failed": "Échec",
   "All projects": "Tous les projets",
   "Clear project filter": "Effacer le filtre de projet",
-  "No projects in loaded chats": "Aucun projet dans les discussions chargées"
+  "No projects in loaded chats": "Aucun projet dans les discussions chargées",
+  "Prompt templates": "Modèles de prompts",
+  "No matching prompt templates.": "Aucun modèle de prompt correspondant.",
+  "No prompt templates yet.": "Aucun modèle de prompt pour le moment.",
+  "Search prompt templates…": "Rechercher des modèles de prompts…",
+  "Insert into input": "Insérer dans la saisie",
+  "Send": "Envoyer",
+  "Insert": "Insérer",
+  "Could not load prompt templates.": "Impossible de charger les modèles de prompts.",
+  "Send template only": "Envoyer uniquement le modèle"
 }

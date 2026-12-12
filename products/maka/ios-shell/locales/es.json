@@ -775,5 +775,14 @@
   "Failed": "Fallido",
   "All projects": "Todos los proyectos",
   "Clear project filter": "Quitar el filtro de proyecto",
-  "No projects in loaded chats": "No hay proyectos en los chats cargados"
+  "No projects in loaded chats": "No hay proyectos en los chats cargados",
+  "Prompt templates": "Plantillas de prompts",
+  "No matching prompt templates.": "No hay plantillas de prompts que coincidan.",
+  "No prompt templates yet.": "Aún no hay plantillas de prompts.",
+  "Search prompt templates…": "Buscar plantillas de prompts…",
+  "Insert into input": "Insertar en el campo",
+  "Send": "Enviar",
+  "Insert": "Insertar",
+  "Could not load prompt templates.": "No se pudieron cargar las plantillas de prompts.",
+  "Send template only": "Enviar solo la plantilla"
 }
