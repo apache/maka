@@ -3787,7 +3787,7 @@
   "User action required": "Action utilisateur requise",
   "User input": "Saisie utilisateur",
   "User message copied": "Message utilisateur copié",
-  "Uses the current conversation’s model and reasoning effort.": "Utilise le modèle et l’effort de raisonnement de la conversation actuelle.",
+  "Uses the conversation’s model when available, or the fallback model below.": "Utilise le modèle de la conversation lorsqu’il est disponible, ou le modèle de secours ci-dessous.",
   "Value": "Valeur",
   "Verification code": "Code de vérification",
   "Version {version} is available for manual download.": "La version {version} est disponible en téléchargement manuel.",
@@ -4506,5 +4506,18 @@
   "This spreadsheet is password-protected and cannot be previewed.": "Cette feuille de calcul est protégée par mot de passe et ne peut pas être prévisualisée.",
   "This spreadsheet archive exceeded safety decompression limits and was not opened.": "L’archive de cette feuille de calcul a dépassé les limites de sécurité de décompression et n’a pas été ouverte.",
   "This spreadsheet format is not supported for preview.": "Ce format de feuille de calcul n’est pas pris en charge pour l’aperçu.",
-  "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "Impossible d’analyser cette feuille de calcul. Elle est peut-être corrompue ou incomplète."
+  "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "Impossible d’analyser cette feuille de calcul. Elle est peut-être corrompue ou incomplète.",
+  "Fallback model": "Modèle de secours",
+  "Used for conversations powered by external agents. Leave off to skip predictions there.": "Utilisé pour les conversations gérées par des agents externes. Laissez désactivé pour y ignorer les prédictions.",
+  "Copy document text": "Copier le texte du document",
+  "Could not open the link.": "Impossible d’ouvrir le lien.",
+  "Word document preview": "Aperçu du document Word",
+  "{words} words": "{words} mots",
+  "{paragraphs} paragraphs": "{paragraphs} paragraphes",
+  "Truncated": "Tronqué",
+  "This Word document has no readable text.": "Ce document Word ne contient aucun texte lisible.",
+  "This Word document was truncated for preview.": "Ce document Word a été tronqué pour l’aperçu.",
+  "This Word document is password-protected or encrypted and cannot be previewed.": "Ce document Word est protégé par mot de passe ou chiffré et ne peut pas être prévisualisé.",
+  "This Word document is too large to preview safely.": "Ce document Word est trop volumineux pour un aperçu sécurisé.",
+  "This Word document appears to be corrupted or unreadable.": "Ce document Word semble corrompu ou illisible."
 }

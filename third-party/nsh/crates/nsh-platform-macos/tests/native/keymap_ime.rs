@@ -165,7 +165,7 @@ fn find(view: &NSView) -> Option<Retained<NSView>> {
     view.subviews().iter().find_map(|child| find(&child))
 }
 
-fn press(app: &NSApplication, window: &NSWindow, code: u16, chars: &str) {
+pub(super) fn press(app: &NSApplication, window: &NSWindow, code: u16, chars: &str) {
     let text = NSString::from_str(chars);
     for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
         let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(

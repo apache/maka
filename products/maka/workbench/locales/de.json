@@ -3787,7 +3787,7 @@
   "User action required": "Benutzeraktion erforderlich",
   "User input": "Benutzereingabe",
   "User message copied": "Benutzernachricht kopiert",
-  "Uses the current conversation’s model and reasoning effort.": "Verwendet Modell und Denkaufwand der aktuellen Unterhaltung.",
+  "Uses the conversation’s model when available, or the fallback model below.": "Verwendet standardmäßig das Modell der Unterhaltung oder sonst das Ausweichmodell unten.",
   "Value": "Wert",
   "Verification code": "Bestätigungscode",
   "Version {version} is available for manual download.": "Version {version} steht zum manuellen Download bereit.",
@@ -4506,5 +4506,18 @@
   "This spreadsheet is password-protected and cannot be previewed.": "Diese Tabelle ist passwortgeschützt und kann nicht in der Vorschau angezeigt werden.",
   "This spreadsheet archive exceeded safety decompression limits and was not opened.": "Dieses Tabellenarchiv hat die Sicherheitsgrenzen für die Dekomprimierung überschritten und wurde nicht geöffnet.",
   "This spreadsheet format is not supported for preview.": "Dieses Tabellenformat wird für die Vorschau nicht unterstützt.",
-  "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "Diese Tabelle konnte nicht gelesen werden. Sie ist möglicherweise beschädigt oder unvollständig."
+  "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "Diese Tabelle konnte nicht gelesen werden. Sie ist möglicherweise beschädigt oder unvollständig.",
+  "Fallback model": "Ausweichmodell",
+  "Used for conversations powered by external agents. Leave off to skip predictions there.": "Wird für Unterhaltungen mit externen Agents verwendet. Ausgeschaltet lassen, um Vorhersagen dort zu überspringen.",
+  "Copy document text": "Dokumenttext kopieren",
+  "Could not open the link.": "Der Link konnte nicht geöffnet werden.",
+  "Word document preview": "Word-Dokumentvorschau",
+  "{words} words": "{words} Wörter",
+  "{paragraphs} paragraphs": "{paragraphs} Absätze",
+  "Truncated": "Gekürzt",
+  "This Word document has no readable text.": "Dieses Word-Dokument enthält keinen lesbaren Text.",
+  "This Word document was truncated for preview.": "Dieses Word-Dokument wurde für die Vorschau gekürzt.",
+  "This Word document is password-protected or encrypted and cannot be previewed.": "Dieses Word-Dokument ist passwortgeschützt oder verschlüsselt und kann nicht in der Vorschau angezeigt werden.",
+  "This Word document is too large to preview safely.": "Dieses Word-Dokument ist zu groß für eine sichere Vorschau.",
+  "This Word document appears to be corrupted or unreadable.": "Dieses Word-Dokument scheint beschädigt oder unlesbar zu sein."
 }

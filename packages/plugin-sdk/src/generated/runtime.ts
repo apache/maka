@@ -7222,6 +7222,10 @@ export interface MessagePredictionSettings {
    * None or blank selects the localized built-in instructions.
    */
   prompt?: string | null;
+  /**
+   * Optional native model used for predictions in external executor sessions.
+   */
+  fallbackModel?: ModelSelection | null;
 }
 export interface MemoryPolicy {
   enabled: boolean;

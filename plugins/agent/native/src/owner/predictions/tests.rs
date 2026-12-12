@@ -1,0 +1,1151 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::*;
+use crate::owner::settings_test_support::*;
+use maka_agent_facts::{
+    configuration::{
+        CatalogMutationResult, ModelSelection,
+        policy::{MemoryPolicy, MessagePredictionSettings, RuntimePolicyMutationResult},
+    },
+    durable::{
+        BackendSpec, Budget, ExternalFinalMessage, ExternalTaskId, Fact, FactId, RunId, RunOrigin,
+        RunOwner, RunSpec, SCHEMA_VERSION, Terminal, Trigger, UnixMillis,
+    },
+    execution::CollaborationMode,
+    executor::{
+        Output as ExecutorOutput, Selection as ExecutorSelection, Settings as ExecutorSettings,
+    },
+    input::{DeliveredMessage, MessageInput, RunInput},
+    language::Language,
+    memory::MemoryAdmission,
+    message::{MessageDisposition, MessageOrigin, Placement, RootSourceMessage},
+};
+use maka_agent_state::{Admission, Change, ContentBlob, DriverDomain, Store as AgentStore};
+use maka_mock_ai::{FinishReason, HttpErrorSpec, NormalizedRequest, TurnPlan, Usage};
+use serde_json::{Value, json};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use tokio::sync::Mutex as AsyncMutex;
+use uuid::Uuid;
+
+fn all_request_text(req: &NormalizedRequest) -> String {
+    let mut out = req.system_text.clone().unwrap_or_default();
+    for msg in &req.messages {
+        out.push('\n');
+        out.push_str(&msg.text);
+    }
+    out
+}
+
+fn is_prediction_request(req: &NormalizedRequest) -> bool {
+    all_request_text(req).contains(r#""properties":{"suggestion""#)
+}
+
+async fn enable_predictions(
+    fx: &Boundary,
+    ordinary_sessions_only: bool,
+    fallback_model: Option<ModelSelection>,
+) {
+    let rev = fx.policy().await.revision;
+    let settings = MessagePredictionSettings {
+        enabled: true,
+        ordinary_sessions_only,
+        live_sample_percent: 100.0,
+        catch_up_sample_percent: 100.0,
+        prompt: None,
+        fallback_model,
+    };
+    assert!(matches!(
+        fx.config
+            .set_message_predictions(rev, settings)
+            .await
+            .expect("set predictions"),
+        RuntimePolicyMutationResult::Committed { .. }
+    ));
+}
+
+async fn set_memory_read(fx: &Boundary, agent_read_enabled: bool) {
+    let rev = fx.policy().await.revision;
+    assert!(matches!(
+        fx.config
+            .set_memory(
+                rev,
+                MemoryPolicy {
+                    enabled: true,
+                    agent_read_enabled
+                }
+            )
+            .await
+            .expect("set memory"),
+        RuntimePolicyMutationResult::Committed { .. }
+    ));
+}
+
+async fn seed_pinned_memory(fx: &Boundary, body: &str) {
+    set_memory_read(fx, true).await;
+    let metadata =
+        serde_json::to_value(maka_agent_facts::memory::MemoryMetadata::default()).unwrap();
+    let created = fx
+        .mutate(
+            "changeMemory",
+            json!({
+                "scope": { "kind": "personal" },
+                "edit": { "kind": "create", "body": body, "metadata": metadata },
+                "resolution": null
+            }),
+        )
+        .await;
+    let id = created["record"]["id"]
+        .as_str()
+        .or_else(|| created["id"].as_str())
+        .expect("memory id");
+    let rev = created["record"]["revision"]
+        .as_u64()
+        .or_else(|| created["revision"].as_u64())
+        .unwrap_or(1);
+    let pinned = fx
+        .mutate(
+            "changeMemory",
+            json!({
+                "scope": { "kind": "personal" },
+                "edit": { "kind": "set_always", "id": id, "expectedRevision": rev, "always": true },
+                "resolution": null
+            }),
+        )
+        .await;
+    assert!(
+        pinned.get("record").is_some() || pinned.get("id").is_some(),
+        "{pinned}"
+    );
+}
+
+async fn create_session(
+    fx: &Boundary,
+    title: &str,
+    backend: Value,
+    tools: Option<Value>,
+) -> String {
+    let mut payload = json!({
+        "title": title,
+        "automaticTitle": false,
+        "labels": [],
+        "workspace": { "kind": "directory", "path": fx.ws_path },
+        "backend": backend
+    });
+    if let Some(tools) = tools {
+        payload["tools"] = tools;
+    }
+    fx.mutate("create", payload).await["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_owned()
+}
+
+async fn open_bot(fx: &Boundary) -> String {
+    fx.mutate(
+        "openBot",
+        json!({ "workspace": { "kind": "directory", "path": fx.ws_path } }),
+    )
+    .await["sessionId"]
+        .as_str()
+        .expect("bot session id")
+        .to_owned()
+}
+
+async fn send_and_wait(fx: &Boundary, session: &str, payload: Value) -> String {
+    let sent = fx.send(session, payload).await;
+    fx.wait_done(session, &sent).await;
+    fx.wait_idle(session).await;
+    last_completed_turn(fx, session).await
+}
+
+async fn predict(fx: &Boundary, session: &str, turn_id: &str) -> Value {
+    fx.mutate(
+        "predictNextMessage",
+        json!({ "sessionId": session, "expectedTurnId": turn_id, "trigger": "live" }),
+    )
+    .await
+}
+
+async fn last_completed_turn(fx: &Boundary, session: &str) -> String {
+    fx.query("observe", json!({ "sessionId": session })).await["lastCompletedTurnId"]
+        .as_str()
+        .expect("lastCompletedTurnId")
+        .to_owned()
+}
+
+fn codex_selection() -> ExecutorSelection {
+    ExecutorSelection {
+        executor: "external".into(),
+        settings: ExecutorSettings {
+            model: None,
+            thinking_level: None,
+            runtime: Some("codex".into()),
+        },
+    }
+}
+
+fn codex_backend() -> Value {
+    json!({ "kind": "executor", "selection": codex_selection() })
+}
+
+struct ExecutorTaskPlan {
+    reasoning_deltas: Vec<String>,
+    intermediate_message: Option<(String, String)>,
+    output_chunks: Vec<String>,
+    message_id: String,
+    outcome: Terminal,
+    include_final_message: bool,
+    include_tool_result: bool,
+}
+
+async fn commit_executor_run(
+    fx: &Boundary,
+    session: &str,
+    user_text: &str,
+    origin: Option<MessageOrigin>,
+    reply: Option<(&str, &str)>,
+) -> String {
+    let task = reply.map(|(reasoning, text)| ExecutorTaskPlan {
+        reasoning_deltas: vec![reasoning.to_owned()],
+        intermediate_message: None,
+        output_chunks: vec![text.to_owned()],
+        message_id: format!("answer-{}", Uuid::new_v4()),
+        outcome: Terminal::Completed,
+        include_final_message: true,
+        include_tool_result: true,
+    });
+    commit_executor_run_with_task(fx, session, user_text, origin, Terminal::Completed, task).await
+}
+
+async fn commit_executor_run_with_task(
+    fx: &Boundary,
+    session: &str,
+    user_text: &str,
+    origin: Option<MessageOrigin>,
+    run_terminal: Terminal,
+    task_plan: Option<ExecutorTaskPlan>,
+) -> String {
+    let data = fx.root_store().data_writer().expect("data writer");
+    let store =
+        AgentStore::new(data.clone(), DriverDomain::new(data).expect("domain")).expect("store");
+    let owner: RunOwner =
+        serde_json::from_value(json!({ "deployment": fx.deployment, "namespace": [AGENT_KEY] }))
+            .expect("run owner");
+    let empty = ContentBlob::json(&json!({})).unwrap();
+    let descriptor = ContentBlob::json(&json!({
+        "selection": codex_selection(),
+        "import": "external",
+        "member": 0,
+        "basis": "test"
+    }))
+    .unwrap();
+    let input_msg = MessageInput::from(user_text.to_owned());
+    let message_id = format!("m-{}", Uuid::new_v4());
+    let source = RootSourceMessage {
+        message: DeliveredMessage {
+            message_id: message_id.clone(),
+            submitted_content_digest: input_msg.content_digest().unwrap(),
+            content: input_msg.clone(),
+            origin,
+        },
+        unprepared_content: input_msg,
+        submitted_placement: Placement::CurrentTurn,
+        disposition: MessageDisposition::Steering,
+        submitted_intent: None,
+        from_channel: false,
+    };
+    let input_blob = ContentBlob::json(&RunInput::Message {
+        content: source.message.content.clone(),
+        request_fingerprint: None,
+        source_messages: vec![source],
+    })
+    .unwrap();
+    let turn_id = format!("t-{}", Uuid::new_v4());
+    let spec = RunSpec {
+        schema_version: SCHEMA_VERSION,
+        session_id: session.to_owned(),
+        owner,
+        turn_id: turn_id.clone(),
+        origin: RunOrigin::Local,
+        trigger: Trigger::Message { message_id },
+        workspace: fx.ws_path.clone(),
+        permission_basis: maka_sandbox::workspace::PermissionBasis {
+            boundary_revision: 1,
+            binding: maka_sandbox::workspace::BindingStamp {
+                id: Uuid::new_v4(),
+                permission_epoch: 1,
+            },
+        },
+        permission_ceiling: maka_sandbox::Permissions {
+            sandbox: maka_sandbox::Sandbox::Disabled,
+            approval: maka_sandbox::Approval::Never,
+        },
+        network_approval_ceiling: None,
+        filesystem_approval_ceiling: None,
+        backend: BackendSpec::Executor {
+            selection: codex_selection(),
+            descriptor: descriptor.reference().clone(),
+        },
+        collaboration: CollaborationMode::Agent,
+        language: Language::EN,
+        tool_discovery: false,
+        allowed_tools: None,
+        mcp_revision: None,
+        compaction_prompt: None,
+        automatic_memory_epoch: None,
+        memory_admission: MemoryAdmission::Excluded,
+        memory_projection: None,
+        system_prompt: empty.reference().clone(),
+        tool_selection: empty.reference().clone(),
+        input: input_blob.reference().clone(),
+        budget: Budget {
+            tokens: None,
+            retries: 0,
+            deadline: None,
+        },
+        budget_basis: None,
+    };
+    let run = RunId::new();
+    let now = UnixMillis(1_700_000_000_000);
+    let mut head = store
+        .admit(Admission::with_identity(
+            run,
+            spec,
+            now,
+            vec![input_blob, empty.clone(), descriptor],
+        ))
+        .await
+        .expect("admit")
+        .head;
+    let claim = store.claim(run).await.expect("claim");
+    if let Some(plan) = task_plan {
+        let task = ExternalTaskId::new();
+        head = store
+            .append(
+                &claim,
+                head,
+                vec![Change::new(
+                    Fact::ExternalTaskPrepared {
+                        task,
+                        descriptor: empty.reference().clone(),
+                        live_workspace: true,
+                    },
+                    now,
+                )],
+                vec![],
+            )
+            .await
+            .expect("prepare")
+            .head;
+        let mut facts = vec![Change::new(Fact::ExternalTaskAdmitted { task }, now)];
+        let mut index = 0u64;
+        for reasoning in plan.reasoning_deltas {
+            facts.push(Change::new(
+                Fact::ExternalTaskObserved {
+                    task,
+                    index,
+                    output: ExecutorOutput::ThinkingDelta {
+                        message_id: format!("reason-{task}"),
+                        text: reasoning,
+                    },
+                    model_time_ms: None,
+                },
+                now,
+            ));
+            index += 1;
+        }
+        if let Some((mid_id, mid_text)) = plan.intermediate_message {
+            facts.push(Change::new(
+                Fact::ExternalTaskObserved {
+                    task,
+                    index,
+                    output: ExecutorOutput::OutputDelta {
+                        message_id: mid_id,
+                        text: mid_text,
+                    },
+                    model_time_ms: None,
+                },
+                now,
+            ));
+            index += 1;
+        }
+        if plan.include_tool_result {
+            facts.push(Change::new(
+                Fact::ExternalTaskObserved {
+                    task,
+                    index,
+                    output: ExecutorOutput::ToolResult {
+                        tool_call_id: "tool-1".into(),
+                        text: "SECRET_EXTERNAL_TOOL_OUTPUT".into(),
+                        is_error: false,
+                        details: None,
+                    },
+                    model_time_ms: None,
+                },
+                now,
+            ));
+            index += 1;
+        }
+        for chunk in plan.output_chunks {
+            facts.push(Change::new(
+                Fact::ExternalTaskObserved {
+                    task,
+                    index,
+                    output: ExecutorOutput::OutputDelta {
+                        message_id: plan.message_id.clone(),
+                        text: chunk,
+                    },
+                    model_time_ms: None,
+                },
+                now,
+            ));
+            index += 1;
+        }
+        let end_fact = FactId::new();
+        facts.push(Change {
+            id: end_fact,
+            at: now,
+            fact: Fact::ExternalTaskObserved {
+                task,
+                index,
+                output: ExecutorOutput::MessageEnd {
+                    message_id: plan.message_id.clone(),
+                },
+                model_time_ms: None,
+            },
+        });
+        facts.push(Change::new(
+            Fact::ExternalTaskClosed {
+                task,
+                outcome: plan.outcome,
+                diagnostic: None,
+                final_message: plan.include_final_message.then_some(ExternalFinalMessage {
+                    message_id: plan.message_id,
+                    end: end_fact,
+                }),
+            },
+            now,
+        ));
+        facts.push(Change::new(
+            Fact::ExternalTaskCleanupObserved {
+                task,
+                cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+            },
+            now,
+        ));
+        for chunk in facts.chunks(512) {
+            head = store
+                .append(&claim, head, chunk.to_vec(), vec![])
+                .await
+                .expect("append task")
+                .head;
+        }
+    }
+    store
+        .append(
+            &claim,
+            head,
+            vec![Change::new(
+                Fact::RunTerminated {
+                    terminal: run_terminal,
+                    diagnostic: None,
+                },
+                now,
+            )],
+            vec![],
+        )
+        .await
+        .expect("terminate");
+    drop(claim);
+    fx.wait_idle(session).await;
+    turn_id
+}
+
+#[test]
+fn truncate_utf8_bytes_head_and_tail_respect_multibyte_boundaries() {
+    let sample = "你好世界🚀🔥abc";
+    for limit in 0..=sample.len() + 4 {
+        let head = truncate_utf8_bytes(sample, limit);
+        assert!(head.len() <= limit, "head limit {limit}: {head:?}");
+        assert!(std::str::from_utf8(head.as_bytes()).is_ok());
+        let tail = truncate_utf8_bytes_tail(sample, limit);
+        assert!(tail.len() <= limit, "tail limit {limit}: {tail:?}");
+        assert!(std::str::from_utf8(tail.as_bytes()).is_ok());
+    }
+    assert_eq!(truncate_utf8_bytes(sample, sample.len()), sample);
+    assert_eq!(truncate_utf8_bytes_tail(sample, sample.len()), sample);
+    let kept_tail = truncate_utf8_bytes_tail(sample, 10);
+    assert!(kept_tail.starts_with('…') && kept_tail.ends_with("🔥abc"));
+}
+
+#[test]
+fn format_visible_dialogue_keeps_recent_turns_and_assistant_tail() {
+    let turns: Vec<VisibleTurn> = (1..=8)
+        .rev()
+        .map(|i| VisibleTurn {
+            user: Some(format!("user-{i}")),
+            assistant: Some(format!("assistant-{i}")),
+        })
+        .collect();
+    let full = format_visible_dialogue(&turns, MAX_FALLBACK_DIALOGUE_BYTES).unwrap();
+    assert!(!full.contains("user-1") && !full.contains("user-2"));
+    assert!(full.contains("user-3") && full.contains("assistant-8"));
+    assert!(full.find("user-3").unwrap() < full.find("user-8").unwrap());
+
+    let tight = format_visible_dialogue(&turns, 40).unwrap();
+    assert!(tight.len() <= 40 && tight.contains("assistant-8"));
+
+    let long_assistant = format!("{}CLOSING_FOLLOWUP_QUESTION?", "A".repeat(3_000));
+    let dialogue = format_visible_dialogue(
+        &[VisibleTurn {
+            user: Some("Short user request".into()),
+            assistant: Some(long_assistant),
+        }],
+        MAX_FALLBACK_DIALOGUE_BYTES,
+    )
+    .unwrap();
+    assert!(dialogue.contains("Assistant: …") && dialogue.contains("CLOSING_FOLLOWUP_QUESTION?"));
+}
+
+#[tokio::test]
+async fn native_without_memory_projection_keeps_original_wire_prefix_fast_path() {
+    let seen_predictions = Arc::new(AsyncMutex::new(Vec::<NormalizedRequest>::new()));
+    let seen = seen_predictions.clone();
+    let mock = mock_ai(Arc::new(Script::default()), move |_, request, _| {
+        let seen = seen.clone();
+        async move {
+            if is_prediction_request(&request) {
+                seen.lock().await.push(request);
+                return reply(r#"{"suggestion":"Run the unit tests next"}"#);
+            }
+            reply("I updated the config parser.")
+        }
+    })
+    .await;
+
+    let fx = Boundary::open(mock, false).await;
+    enable_predictions(&fx, false, None).await;
+
+    let session = fx
+        .create_session_with_tools("fast-path", &["SessionCreate"])
+        .await;
+    let turn_id = send_and_wait(&fx, &session, json!("Update the config parser")).await;
+    assert_eq!(
+        predict(&fx, &session, &turn_id).await["suggestion"],
+        "Run the unit tests next"
+    );
+
+    let captured = seen_predictions.lock().await;
+    assert_eq!(captured.len(), 1);
+    assert!(
+        !captured[0].tools.is_empty(),
+        "fast path must keep original wire-prefix tools"
+    );
+    let body = all_request_text(&captured[0]);
+    assert!(
+        body.contains("Update the config parser") && body.contains("I updated the config parser.")
+    );
+}
+
+#[tokio::test]
+async fn native_with_memory_projection_and_makabot_uses_visible_dialogue_fallback_and_strips_noise()
+{
+    const MEMORY_SENTINEL: &str = "SECRET_MEMORY_PROJECTION_SENTINEL_789";
+    const BOT_THINKING: &str = "SECRET_BOT_THINKING_NOISE";
+    const BOT_INTERNAL_TEXT: &str = "SECRET_BOT_INTERNAL_MONOLOGUE";
+    const ORDINARY_THINKING: &str = "SECRET_ORDINARY_THINKING_NOISE";
+
+    let ordinary_saw_memory = Arc::new(AtomicBool::new(false));
+    let ordinary_tool_step = Arc::new(AtomicBool::new(false));
+    let seen_predictions = Arc::new(AsyncMutex::new(Vec::<NormalizedRequest>::new()));
+    let ord_mem = ordinary_saw_memory.clone();
+    let ord_tool = ordinary_tool_step.clone();
+    let seen = seen_predictions.clone();
+    let mock = mock_ai(Arc::new(Script::default()), move |_, request, _| {
+        let ord_mem = ord_mem.clone();
+        let ord_tool = ord_tool.clone();
+        let seen = seen.clone();
+        async move {
+            let full = all_request_text(&request);
+            if is_prediction_request(&request) {
+                seen.lock().await.push(request);
+                return reply(r#"{"suggestion":"Check production metrics too"}"#);
+            }
+            if request.tools.iter().any(|t| t.name == "SendUser") {
+                if last_tool(&request).is_some() {
+                    return Some(
+                        TurnPlan::new()
+                            .push_reasoning(BOT_THINKING)
+                            .push_text(BOT_INTERNAL_TEXT)
+                            .with_usage(Usage::new(20, 8))
+                            .finish(FinishReason::Stop),
+                    );
+                }
+                return Some(
+                    TurnPlan::new()
+                        .push_reasoning(BOT_THINKING)
+                        .push_text(BOT_INTERNAL_TEXT)
+                        .push_tool_call(
+                            "send-1",
+                            "SendUser",
+                            json!({
+                                "discovery": null,
+                                "messageId": "deploy-msg-1",
+                                "messages": [{ "text": "Staging deploy v2.4 is green." }]
+                            }),
+                        )
+                        .with_usage(Usage::new(30, 12))
+                        .finish(FinishReason::ToolCalls),
+                );
+            }
+            if full.contains(MEMORY_SENTINEL) {
+                ord_mem.store(true, Ordering::SeqCst);
+            }
+            if last_tool(&request).is_none()
+                && let Some(tool) = request
+                    .tools
+                    .iter()
+                    .find(|t| t.name == "SettingsGet" || t.name == "NoteSearch")
+            {
+                ord_tool.store(true, Ordering::SeqCst);
+                let args = if tool.name == "NoteSearch" {
+                    json!({ "query": "test" })
+                } else {
+                    json!({})
+                };
+                return Some(
+                    TurnPlan::new()
+                        .push_reasoning(ORDINARY_THINKING)
+                        .push_text("STALE_INTERMEDIATE_NARRATION")
+                        .push_tool_call("step-1-tool", &tool.name, args)
+                        .with_usage(Usage::new(25, 10))
+                        .finish(FinishReason::ToolCalls),
+                );
+            }
+            Some(
+                TurnPlan::new()
+                    .push_reasoning(ORDINARY_THINKING)
+                    .push_text("Tests are passing locally.")
+                    .with_usage(Usage::new(25, 10))
+                    .finish(FinishReason::Stop),
+            )
+        }
+    })
+    .await;
+
+    let fx = Boundary::open(mock, true).await;
+    seed_pinned_memory(&fx, MEMORY_SENTINEL).await;
+    enable_predictions(&fx, false, None).await;
+
+    let ordinary = create_session(&fx, "ordinary-mem", fx.backend(), None).await;
+    let ord_turn = send_and_wait(&fx, &ordinary, json!("Did the test suite pass?")).await;
+    assert!(ordinary_saw_memory.load(Ordering::SeqCst));
+    assert!(ordinary_tool_step.load(Ordering::SeqCst));
+    assert_eq!(
+        predict(&fx, &ordinary, &ord_turn).await["suggestion"],
+        "Check production metrics too"
+    );
+    {
+        let captured = seen_predictions.lock().await;
+        assert_eq!(captured.len(), 1);
+        assert!(captured[0].tools.is_empty());
+        let text = all_request_text(&captured[0]);
+        assert!(
+            text.contains("Did the test suite pass?")
+                && text.contains("Tests are passing locally.")
+        );
+        assert!(
+            !text.contains("STALE_INTERMEDIATE_NARRATION")
+                && !text.contains(MEMORY_SENTINEL)
+                && !text.contains(ORDINARY_THINKING)
+        );
+    }
+
+    set_memory_read(&fx, false).await;
+    let bot_session = open_bot(&fx).await;
+    let bot_turn = send_and_wait(
+        &fx,
+        &bot_session,
+        json!({ "message": "How did the staging deploy go?", "backend": fx.backend() }),
+    )
+    .await;
+    assert_eq!(
+        predict(&fx, &bot_session, &bot_turn).await["suggestion"],
+        "Check production metrics too"
+    );
+    {
+        let captured = seen_predictions.lock().await;
+        assert_eq!(captured.len(), 2);
+        assert!(captured[1].tools.is_empty());
+        let text = all_request_text(&captured[1]);
+        assert!(
+            text.contains("How did the staging deploy go?")
+                && text.contains("Staging deploy v2.4 is green.")
+        );
+        assert!(
+            !text.contains(BOT_THINKING)
+                && !text.contains(BOT_INTERNAL_TEXT)
+                && !text.contains("deploy-msg-1")
+        );
+    }
+
+    enable_predictions(&fx, true, None).await;
+    assert!(predict(&fx, &bot_session, &bot_turn).await["suggestion"].is_null());
+    assert_eq!(seen_predictions.lock().await.len(), 2);
+}
+
+#[tokio::test]
+async fn compaction_summary_and_context_compact_runs_never_leak_into_predictions() {
+    const MEMORY_SENTINEL: &str = "SECRET_MEMORY_FOR_COMPACT_TEST";
+    const EXPLICIT_COMPACT_SUMMARY: &str = "SECRET_EXPLICIT_COMPACT_SUMMARY_XYZ";
+    const MIDRUN_COMPACT_SUMMARY: &str = "SECRET_MIDRUN_OVERFLOW_SUMMARY_XYZ";
+
+    let summary_calls = Arc::new(AtomicUsize::new(0));
+    let seen_predictions = Arc::new(AsyncMutex::new(Vec::<NormalizedRequest>::new()));
+    let summaries = summary_calls.clone();
+    let seen = seen_predictions.clone();
+    let mock = mock_ai(Arc::new(Script::default()), move |_, request, _| {
+        let summaries = summaries.clone();
+        let seen = seen.clone();
+        async move {
+            let full = all_request_text(&request);
+            if is_prediction_request(&request) {
+                seen.lock().await.push(request);
+                return reply(r#"{"suggestion":"Verify the deployment logs"}"#);
+            }
+            if full.contains("EXPLICIT_COMPACT_PROMPT_MARKER") {
+                summaries.fetch_add(1, Ordering::SeqCst);
+                return reply(EXPLICIT_COMPACT_SUMMARY);
+            }
+            if full.contains("MIDRUN_COMPACT_PROMPT_MARKER") {
+                summaries.fetch_add(1, Ordering::SeqCst);
+                return reply(MIDRUN_COMPACT_SUMMARY);
+            }
+            if full.contains("MIDRUN_OVERFLOW_USER_PROMPT") {
+                return reply("Visible answer after mid-run compaction.");
+            }
+            if full.contains("Third normal turn") {
+                return reply("Third visible reply.");
+            }
+            // High input usage pushes the next turn over the 128k threshold so it runs an in-run Summary step.
+            Some(
+                TurnPlan::new()
+                    .push_text("First visible reply.")
+                    .with_usage(Usage::new(125_000, 1_000))
+                    .finish(FinishReason::Stop),
+            )
+        }
+    })
+    .await;
+
+    let fx = Boundary::open(mock, false).await;
+    seed_pinned_memory(&fx, MEMORY_SENTINEL).await;
+    let rev = fx.policy().await.revision;
+    assert!(matches!(
+        fx.config
+            .set_compaction_prompt(rev, Some("MIDRUN_COMPACT_PROMPT_MARKER".into()))
+            .await
+            .expect("set compaction prompt"),
+        RuntimePolicyMutationResult::Committed { .. }
+    ));
+    enable_predictions(&fx, false, None).await;
+
+    let session = create_session(&fx, "compact-privacy", fx.backend(), None).await;
+    let _ = send_and_wait(&fx, &session, json!("First normal turn")).await;
+
+    let overflow_turn = send_and_wait(&fx, &session, json!("MIDRUN_OVERFLOW_USER_PROMPT")).await;
+    assert_eq!(summary_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        predict(&fx, &session, &overflow_turn).await["suggestion"],
+        "Verify the deployment logs"
+    );
+    {
+        let captured = seen_predictions.lock().await;
+        assert_eq!(captured.len(), 1);
+        let text = all_request_text(&captured[0]);
+        assert!(
+            text.contains("MIDRUN_OVERFLOW_USER_PROMPT")
+                && text.contains("Visible answer after mid-run compaction.")
+        );
+        assert!(!text.contains(MIDRUN_COMPACT_SUMMARY));
+    }
+
+    let compacted = fx
+        .mutate(
+            "compact",
+            json!({
+                "sessionId": session,
+                "model": { "connectionId": fx.connection_id, "modelId": MODEL },
+                "thinkingLevel": null,
+                "prompt": "EXPLICIT_COMPACT_PROMPT_MARKER"
+            }),
+        )
+        .await;
+    assert_eq!(compacted["kind"], "started", "{compacted}");
+    fx.wait_idle(&session).await;
+    assert_eq!(summary_calls.load(Ordering::SeqCst), 2);
+
+    let compact_turn = last_completed_turn(&fx, &session).await;
+    assert!(predict(&fx, &session, &compact_turn).await["suggestion"].is_null());
+    assert_eq!(seen_predictions.lock().await.len(), 1);
+
+    let turn3 = send_and_wait(&fx, &session, json!("Third normal turn")).await;
+    assert_eq!(
+        predict(&fx, &session, &turn3).await["suggestion"],
+        "Verify the deployment logs"
+    );
+    let captured = seen_predictions.lock().await;
+    assert_eq!(captured.len(), 2);
+    let text = all_request_text(&captured[1]);
+    assert!(text.contains("Third normal turn") && text.contains("Third visible reply."));
+    assert!(
+        !text.contains("First normal turn")
+            && !text.contains("MIDRUN_OVERFLOW_USER_PROMPT")
+            && !text.contains(EXPLICIT_COMPACT_SUMMARY)
+            && !text.contains(MIDRUN_COMPACT_SUMMARY)
+            && !text.contains(MEMORY_SENTINEL)
+    );
+}
+
+#[tokio::test]
+async fn external_executor_predictions_respect_fallback_model_and_ordinary_sessions_only() {
+    const EXT_REASONING: &str = "SECRET_EXTERNAL_CODEX_REASONING";
+    const EXT_REPLY: &str = "Refactored the parser and verified all tests.";
+
+    let seen_predictions = Arc::new(AsyncMutex::new(Vec::<NormalizedRequest>::new()));
+    let seen = seen_predictions.clone();
+    let mock = mock_ai(Arc::new(Script::default()), move |_, request, _| {
+        let seen = seen.clone();
+        async move {
+            if is_prediction_request(&request) {
+                seen.lock().await.push(request);
+                return reply(r#"{"suggestion":"Open a PR with the parser refactor"}"#);
+            }
+            reply("unexpected non-prediction native call")
+        }
+    })
+    .await;
+
+    let fx = Boundary::open_bot_with_external(
+        mock,
+        Some(json!({ "runtimes": { "claude": false, "codex": true } })),
+    )
+    .await;
+    let session = create_session(&fx, "codex-session", codex_backend(), Some(json!([]))).await;
+    let turn_id = commit_executor_run(
+        &fx,
+        &session,
+        "Please refactor the parser module",
+        None,
+        Some((EXT_REASONING, EXT_REPLY)),
+    )
+    .await;
+
+    enable_predictions(&fx, false, None).await;
+    assert!(predict(&fx, &session, &turn_id).await["suggestion"].is_null());
+    assert_eq!(seen_predictions.lock().await.len(), 0);
+
+    let fallback = ModelSelection {
+        connection_id: fx.connection_id.clone(),
+        model_id: MODEL.into(),
+        service_tier: None,
+    };
+    enable_predictions(&fx, false, Some(fallback.clone())).await;
+    assert_eq!(
+        predict(&fx, &session, &turn_id).await["suggestion"],
+        "Open a PR with the parser refactor"
+    );
+    {
+        let captured = seen_predictions.lock().await;
+        assert_eq!(captured.len(), 1);
+        assert!(captured[0].tools.is_empty());
+        let text = all_request_text(&captured[0]);
+        assert!(text.contains("Please refactor the parser module") && text.contains(EXT_REPLY));
+        assert!(!text.contains(EXT_REASONING) && !text.contains("SECRET_EXTERNAL_TOOL_OUTPUT"));
+    }
+
+    let bot_session = open_bot(&fx).await;
+    let silent_turn = commit_executor_run(
+        &fx,
+        &bot_session,
+        "Scheduled background check: nothing urgent",
+        Some(MessageOrigin::Automation {
+            automation_id: "auto-patrol-1".into(),
+            title: "Hourly patrol".into(),
+        }),
+        None,
+    )
+    .await;
+    assert!(predict(&fx, &bot_session, &silent_turn).await["suggestion"].is_null());
+    assert_eq!(seen_predictions.lock().await.len(), 1);
+
+    let bot_visible_turn = commit_executor_run(
+        &fx,
+        &bot_session,
+        "Check deployment health",
+        None,
+        Some(("hidden", "All healthy.")),
+    )
+    .await;
+    assert_eq!(
+        predict(&fx, &bot_session, &bot_visible_turn).await["suggestion"],
+        "Open a PR with the parser refactor"
+    );
+    assert_eq!(seen_predictions.lock().await.len(), 2);
+
+    enable_predictions(&fx, true, Some(fallback)).await;
+    assert!(predict(&fx, &bot_session, &bot_visible_turn).await["suggestion"].is_null());
+    assert_eq!(seen_predictions.lock().await.len(), 2);
+}
+
+#[tokio::test]
+async fn external_executor_handles_high_fact_stream_failed_retries_failed_history_and_bot_patrols()
+{
+    let seen_predictions = Arc::new(AsyncMutex::new(Vec::<NormalizedRequest>::new()));
+    let seen = seen_predictions.clone();
+    let mock = mock_ai(Arc::new(Script::default()), move |_, request, _| {
+        let seen = seen.clone();
+        async move {
+            if is_prediction_request(&request) {
+                seen.lock().await.push(request);
+                return reply(r#"{"suggestion":"Ship the release"}"#);
+            }
+            reply("unexpected non-prediction call")
+        }
+    })
+    .await;
+
+    let fx = Boundary::open_bot_with_external(
+        mock,
+        Some(json!({ "runtimes": { "claude": false, "codex": true } })),
+    )
+    .await;
+    enable_predictions(
+        &fx,
+        false,
+        Some(ModelSelection {
+            connection_id: fx.connection_id.clone(),
+            model_id: MODEL.into(),
+            service_tier: None,
+        }),
+    )
+    .await;
+
+    // 1. Failed historical run must be excluded; >4,500 facts + intermediate message must retain only the final closing tail.
+    let session = create_session(&fx, "codex-scale", codex_backend(), Some(json!([]))).await;
+    let shared_msg_id = "shared-retry-msg".to_owned();
+    let _ = commit_executor_run_with_task(
+        &fx,
+        &session,
+        "FAILED_HISTORY_USER",
+        None,
+        Terminal::Failed,
+        Some(ExecutorTaskPlan {
+            reasoning_deltas: vec![],
+            intermediate_message: None,
+            output_chunks: vec!["FAILED_HISTORY_REPLY".into()],
+            message_id: shared_msg_id.clone(),
+            outcome: Terminal::Failed,
+            include_final_message: false,
+            include_tool_result: false,
+        }),
+    )
+    .await;
+
+    let mut output_chunks: Vec<String> = (0..120)
+        .map(|i| format!("chunk-{i:03}: {} ", "x".repeat(20)))
+        .collect();
+    output_chunks.push("FINAL_TAIL_QUESTION: Should we ship?".into());
+    let boundary_turn = commit_executor_run_with_task(
+        &fx,
+        &session,
+        "Run the large refactor",
+        None,
+        Terminal::Completed,
+        Some(ExecutorTaskPlan {
+            reasoning_deltas: (0..4_500).map(|_| "r".to_owned()).collect(),
+            intermediate_message: Some((
+                "mid-step-msg".into(),
+                "STALE_EXTERNAL_INTERMEDIATE_STEP".into(),
+            )),
+            output_chunks,
+            message_id: shared_msg_id,
+            outcome: Terminal::Completed,
+            include_final_message: true,
+            include_tool_result: false,
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        predict(&fx, &session, &boundary_turn).await["suggestion"],
+        "Ship the release"
+    );
+    {
+        let captured = seen_predictions.lock().await;
+        assert_eq!(captured.len(), 1);
+        let text = all_request_text(&captured[0]);
+        assert!(
+            text.contains("Run the large refactor")
+                && text.contains("FINAL_TAIL_QUESTION: Should we ship?")
+        );
+        assert!(
+            !text.contains("FAILED_HISTORY_USER")
+                && !text.contains("FAILED_HISTORY_REPLY")
+                && !text.contains("STALE_EXTERNAL_INTERMEDIATE_STEP")
+        );
+    }
+
+    // 2. MakaBot with 30 silent patrols (> old 24-run cap) still recovers the prior visible user turn.
+    let bot_session = open_bot(&fx).await;
+    let _ = commit_executor_run(&fx, &bot_session, "PRIOR_VISIBLE_BOT_TOPIC", None, None).await;
+    for i in 0..30 {
+        let _ = commit_executor_run(
+            &fx,
+            &bot_session,
+            &format!("SILENT_PATROL_{i}"),
+            Some(MessageOrigin::Automation {
+                automation_id: format!("auto-{i}"),
+                title: "Patrol".into(),
+            }),
+            None,
+        )
+        .await;
+    }
+    let followup_turn =
+        commit_executor_run(&fx, &bot_session, "Any update on that?", None, None).await;
+    assert_eq!(
+        predict(&fx, &bot_session, &followup_turn).await["suggestion"],
+        "Ship the release"
+    );
+    let captured = seen_predictions.lock().await;
+    assert_eq!(captured.len(), 2);
+    let bot_text = all_request_text(&captured[1]);
+    assert!(
+        bot_text.contains("PRIOR_VISIBLE_BOT_TOPIC") && bot_text.contains("Any update on that?")
+    );
+    assert!(!bot_text.contains("SILENT_PATROL_"));
+}
+
+#[tokio::test]
+async fn fallback_model_unavailable_or_unauthorized_silently_returns_none() {
+    let return_401 = Arc::new(AtomicBool::new(false));
+    let flag_401 = return_401.clone();
+    let mock = mock_ai(Arc::new(Script::default()), move |_, request, _| {
+        let flag_401 = flag_401.clone();
+        async move {
+            if is_prediction_request(&request) && flag_401.load(Ordering::SeqCst) {
+                return Some(TurnPlan::http_error(HttpErrorSpec::new(
+                    401,
+                    "authentication_error",
+                    "invalid api key",
+                )));
+            }
+            reply(r#"{"suggestion":"Should not appear"}"#)
+        }
+    })
+    .await;
+
+    let fx = Boundary::open_with_external(
+        mock,
+        Some(json!({ "runtimes": { "claude": false, "codex": true } })),
+    )
+    .await;
+    let session = create_session(&fx, "codex-unavail", codex_backend(), Some(json!([]))).await;
+    let turn_id = commit_executor_run(
+        &fx,
+        &session,
+        "Summarize changes",
+        None,
+        Some(("Hidden", "External reply.")),
+    )
+    .await;
+
+    enable_predictions(
+        &fx,
+        false,
+        Some(ModelSelection {
+            connection_id: "00000000-0000-4000-8000-000000000000".into(),
+            model_id: MODEL.into(),
+            service_tier: None,
+        }),
+    )
+    .await;
+    assert!(predict(&fx, &session, &turn_id).await["suggestion"].is_null());
+
+    let catalog_rev = fx.config.catalog().await.expect("catalog").revision;
+    let CatalogMutationResult::Committed {
+        connection: Some(unauth_conn),
+        ..
+    } = fx
+        .config
+        .create_connection(
+            serde_json::from_value(json!({
+                "expectedCatalogRevision": catalog_rev,
+                "connection": {
+                    "slug": "unauthenticated-fallback",
+                    "name": "Unauthenticated Fallback",
+                    "provider": {
+                        "packageId": "maka.providers",
+                        "entryId": "maka.providers",
+                        "scope": "profile",
+                        "name": "openai-compatible"
+                    },
+                    "configuration": { "baseUrl": "http://127.0.0.1:1" },
+                    "enabled": true,
+                    "enabledModelIds": [MODEL],
+                    "modelOverrides": { MODEL: { "contextWindow": 128000, "codeMode": false } }
+                }
+            }))
+            .expect("unauth conn"),
+        )
+        .await
+        .expect("create unauth conn")
+    else {
+        panic!("expected committed unauthenticated connection");
+    };
+    enable_predictions(
+        &fx,
+        false,
+        Some(ModelSelection {
+            connection_id: unauth_conn.connection_id,
+            model_id: MODEL.into(),
+            service_tier: None,
+        }),
+    )
+    .await;
+    assert!(predict(&fx, &session, &turn_id).await["suggestion"].is_null());
+
+    return_401.store(true, Ordering::SeqCst);
+    enable_predictions(
+        &fx,
+        false,
+        Some(ModelSelection {
+            connection_id: fx.connection_id.clone(),
+            model_id: MODEL.into(),
+            service_tier: None,
+        }),
+    )
+    .await;
+    assert!(predict(&fx, &session, &turn_id).await["suggestion"].is_null());
+}

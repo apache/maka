@@ -3787,7 +3787,7 @@
   "User action required": "Требуется действие пользователя",
   "User input": "Ввод пользователя",
   "User message copied": "Сообщение пользователя скопировано",
-  "Uses the current conversation’s model and reasoning effort.": "Использует модель и уровень размышлений текущего диалога.",
+  "Uses the conversation’s model when available, or the fallback model below.": "Использует модель диалога, когда она доступна, или резервную модель ниже.",
   "Value": "Значение",
   "Verification code": "Код подтверждения",
   "Version {version} is available for manual download.": "Версия {version} доступна для ручной загрузки.",
@@ -4506,5 +4506,18 @@
   "This spreadsheet is password-protected and cannot be previewed.": "Эта таблица защищена паролем и не может быть показана в предпросмотре.",
   "This spreadsheet archive exceeded safety decompression limits and was not opened.": "Архив этой таблицы превысил безопасные ограничения распаковки и не был открыт.",
   "This spreadsheet format is not supported for preview.": "Этот формат таблицы не поддерживается для предпросмотра.",
-  "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "Не удалось разобрать эту таблицу. Файл может быть повреждён или неполным."
+  "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "Не удалось разобрать эту таблицу. Файл может быть повреждён или неполным.",
+  "Fallback model": "Резервная модель",
+  "Used for conversations powered by external agents. Leave off to skip predictions there.": "Используется для диалогов с внешними агентами. Оставьте выключенным, чтобы пропускать подсказки в них.",
+  "Copy document text": "Копировать текст документа",
+  "Could not open the link.": "Не удалось открыть ссылку.",
+  "Word document preview": "Предпросмотр документа Word",
+  "{words} words": "{words} сл.",
+  "{paragraphs} paragraphs": "{paragraphs} абз.",
+  "Truncated": "Обрезано",
+  "This Word document has no readable text.": "В этом документе Word нет читаемого текста.",
+  "This Word document was truncated for preview.": "Этот документ Word был обрезан для предпросмотра.",
+  "This Word document is password-protected or encrypted and cannot be previewed.": "Этот документ Word защищён паролем или зашифрован и не может быть показан в предпросмотре.",
+  "This Word document is too large to preview safely.": "Этот документ Word слишком велик для безопасного предпросмотра.",
+  "This Word document appears to be corrupted or unreadable.": "Этот документ Word повреждён или не читается."
 }

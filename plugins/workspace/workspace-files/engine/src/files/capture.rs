@@ -25,6 +25,24 @@ use cap_std::fs::Metadata;
 use maka_agent_facts::artifact::content_digest;
 use std::io::Read;
 
+const REGULAR_VERSION_TAG: &str = "range-v1";
+
+/// Value extracted from a regular file under permission and TOCTOU consistency guards.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RegularFileSnapshot<T> {
+    pub version: String,
+    pub bytes: u64,
+    pub value: T,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RegularFileCapture<T> {
+    Ready(RegularFileSnapshot<T>),
+    Absent,
+    Changed,
+    Unsupported { file_kind: FileKind },
+}
+
 pub(super) enum CapturedFile<T> {
     Ready {
         value: T,
@@ -52,6 +70,58 @@ enum ExternalTarget {
 }
 
 impl Directory {
+    /// Open a permitted workspace regular file, run `read`, and verify TOCTOU version consistency.
+    pub fn read_permitted_regular_file<T, F>(
+        &self,
+        path: &WorkspacePath,
+        policy: Option<&maka_sandbox::filesystem::Compiled>,
+        cancel: &AtomicBool,
+        read: F,
+    ) -> io::Result<RegularFileCapture<T>>
+    where
+        F: FnOnce(&mut cap_std::fs::File, u64) -> io::Result<T>,
+    {
+        self.check_read_policy(path, policy)?;
+        expose(
+            self.capture_workspace_file(
+                path,
+                REGULAR_VERSION_TAG,
+                None,
+                None,
+                cancel,
+                |file, len| read(file, len).map(Some),
+                || {},
+            )
+            .or_else(map_regular_changed_err)
+            .map(map_regular_capture),
+        )
+    }
+
+    /// Open a Host-local regular file outside the workspace with `O_NONBLOCK | O_NOFOLLOW`,
+    /// run `read`, and verify TOCTOU version consistency.
+    pub fn read_external_regular_file<T, F>(
+        path: &Path,
+        cancel: &AtomicBool,
+        read: F,
+    ) -> io::Result<RegularFileCapture<T>>
+    where
+        F: FnOnce(&mut std::fs::File, u64) -> io::Result<T>,
+    {
+        expose(
+            capture_external_file(
+                path,
+                REGULAR_VERSION_TAG,
+                None,
+                None,
+                cancel,
+                |file, len, _| read(file, len).map(Some),
+                || {},
+            )
+            .or_else(map_regular_changed_err)
+            .map(map_regular_capture),
+        )
+    }
+
     /// Open and read a regular workspace file under `cap-std` anchors with pre/post TOCTOU checks.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn capture_workspace_file<T, R, F>(
@@ -506,4 +576,134 @@ fn std_time(value: Option<std::time::SystemTime>) -> Option<(u64, u32)> {
     value
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| (d.as_secs(), d.subsec_nanos()))
+}
+
+fn map_regular_changed_err<T>(err: io::Error) -> io::Result<CapturedFile<T>> {
+    if err.to_string() == "files_changed" {
+        Ok(CapturedFile::VersionMismatch {
+            current_version: String::new(),
+            total_bytes: 0,
+        })
+    } else {
+        Err(err)
+    }
+}
+
+fn map_regular_capture<T>(captured: CapturedFile<T>) -> RegularFileCapture<T> {
+    match captured {
+        CapturedFile::Ready {
+            value,
+            version,
+            total_bytes,
+        } => RegularFileCapture::Ready(RegularFileSnapshot {
+            version,
+            bytes: total_bytes,
+            value,
+        }),
+        CapturedFile::VersionMismatch { .. } | CapturedFile::TooLarge { .. } => {
+            RegularFileCapture::Changed
+        }
+        CapturedFile::Absent => RegularFileCapture::Absent,
+        CapturedFile::Unsupported { file_kind } => RegularFileCapture::Unsupported { file_kind },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_test_dir(temp: &tempfile::TempDir) -> (PathBuf, Directory) {
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let workspace = root.join("ws");
+        let private = root.join("private");
+        let control = root.join("control");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&private).unwrap();
+        fs::create_dir_all(&control).unwrap();
+        let (workspace_dir, identity) = crate::directory::capture(&workspace).unwrap();
+        let cancel = AtomicBool::new(false);
+        let dir = Directory::open(
+            &workspace_dir,
+            &identity,
+            &private,
+            &control,
+            None,
+            None,
+            &cancel,
+        )
+        .unwrap();
+        (workspace, dir)
+    }
+
+    #[test]
+    fn regular_file_helpers_enforce_policy_and_read_workspace_and_external() {
+        let temp = tempfile::tempdir().unwrap();
+        let (workspace, dir) = open_test_dir(&temp);
+        let cancel = AtomicBool::new(false);
+        fs::create_dir_all(workspace.join("secret")).unwrap();
+        fs::write(workspace.join("public.bin"), b"visible-bytes").unwrap();
+        fs::write(workspace.join("secret/hidden.bin"), b"secret-bytes").unwrap();
+        let external = temp.path().join("external.bin");
+        fs::write(&external, b"external-bytes").unwrap();
+
+        let policy = maka_sandbox::filesystem::Policy {
+            default: maka_sandbox::filesystem::Access::Deny,
+            rules: vec![
+                maka_sandbox::filesystem::Rule::subtree(
+                    &workspace,
+                    maka_sandbox::filesystem::Access::Read,
+                ),
+                maka_sandbox::filesystem::Rule::subtree(
+                    workspace.join("secret"),
+                    maka_sandbox::filesystem::Access::Deny,
+                ),
+            ],
+            deny_globs: Vec::new(),
+        }
+        .compile()
+        .unwrap();
+
+        let allowed = WorkspacePath::from_bytes(b"public.bin").unwrap();
+        let ws = dir
+            .read_permitted_regular_file(&allowed, Some(&policy), &cancel, |file, len| {
+                let mut buf = Vec::new();
+                file.read_to_end(&mut buf)?;
+                Ok((buf, len))
+            })
+            .unwrap();
+        match ws {
+            RegularFileCapture::Ready(snap) => {
+                assert_eq!(snap.bytes, 13);
+                assert_eq!(snap.value.0, b"visible-bytes");
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+
+        let denied = WorkspacePath::from_bytes(b"secret/hidden.bin").unwrap();
+        let err = dir
+            .read_permitted_regular_file(&denied, Some(&policy), &cancel, |_, _| Ok(()))
+            .unwrap_err();
+        assert_eq!(err.to_string(), "files_private");
+
+        let ext = Directory::read_external_regular_file(&external, &cancel, |file, _| {
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)?;
+            Ok(buf)
+        })
+        .unwrap();
+        match ext {
+            RegularFileCapture::Ready(snap) => assert_eq!(snap.value, b"external-bytes"),
+            other => panic!("expected Ready, got {other:?}"),
+        }
+
+        assert_eq!(
+            Directory::read_external_regular_file(
+                &temp.path().join("missing.bin"),
+                &cancel,
+                |_, _| Ok(())
+            )
+            .unwrap(),
+            RegularFileCapture::Absent
+        );
+    }
 }

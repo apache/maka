@@ -59,6 +59,7 @@ maka-files-native.workspace = true
 maka-assistant.workspace = true
 maka-config.workspace = true
 maka-event-log.workspace = true
+maka-docx-preview.workspace = true
 maka-fs-tools.workspace = true
 maka-model.workspace = true
 maka-process.workspace = true

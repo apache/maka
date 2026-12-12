@@ -3787,7 +3787,7 @@
   "User action required": "ユーザーの操作が必要です",
   "User input": "ユーザー入力",
   "User message copied": "ユーザーメッセージをコピーしました",
-  "Uses the current conversation’s model and reasoning effort.": "現在の会話のモデルと推論強度を使用します。",
+  "Uses the conversation’s model when available, or the fallback model below.": "利用可能な場合は会話のモデルを使用し、そうでない場合は下のフォールバックモデルを使用します。",
   "Value": "値",
   "Verification code": "確認コード",
   "Version {version} is available for manual download.": "バージョン {version} を手動ダウンロードできます。",
@@ -4506,5 +4506,18 @@
   "This spreadsheet is password-protected and cannot be previewed.": "このスプレッドシートはパスワードで保護されているためプレビューできません。",
   "This spreadsheet archive exceeded safety decompression limits and was not opened.": "このスプレッドシートのアーカイブは安全な展開上限を超えたため開かれませんでした。",
   "This spreadsheet format is not supported for preview.": "このスプレッドシート形式はプレビューに対応していません。",
-  "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "このスプレッドシートを解析できませんでした。破損または不完全な可能性があります。"
+  "This spreadsheet could not be parsed. It may be corrupted or incomplete.": "このスプレッドシートを解析できませんでした。破損または不完全な可能性があります。",
+  "Fallback model": "フォールバックモデル",
+  "Used for conversations powered by external agents. Leave off to skip predictions there.": "外部エージェントを使う会話で使用されます。オフのままにすると、それらの会話では入力予測をスキップします。",
+  "Copy document text": "ドキュメントのテキストをコピー",
+  "Could not open the link.": "リンクを開けませんでした。",
+  "Word document preview": "Word ドキュメントプレビュー",
+  "{words} words": "{words} 語",
+  "{paragraphs} paragraphs": "{paragraphs} 段落",
+  "Truncated": "省略済み",
+  "This Word document has no readable text.": "この Word ドキュメントには読み取り可能なテキストがありません。",
+  "This Word document was truncated for preview.": "プレビューのため、この Word ドキュメントは途中で省略されました。",
+  "This Word document is password-protected or encrypted and cannot be previewed.": "この Word ドキュメントはパスワード保護または暗号化されているためプレビューできません。",
+  "This Word document is too large to preview safely.": "この Word ドキュメントは大きすぎるため安全にプレビューできません。",
+  "This Word document appears to be corrupted or unreadable.": "この Word ドキュメントは破損しているか読み取れないようです。"
 }

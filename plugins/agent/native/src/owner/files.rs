@@ -23,7 +23,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use maka_capabilities::call::Scope;
 use maka_fs_tools::files::{
     Directory, FileCapture, FileRangeCapture, MAX_RANGE_BYTES, MAX_SPREADSHEET_PAGE_ROWS,
-    MAX_SPREADSHEET_ROWS, SpreadsheetCapture, SpreadsheetReadOptions, Watch,
+    MAX_SPREADSHEET_ROWS, RegularFileCapture, SpreadsheetCapture, SpreadsheetReadOptions, Watch,
 };
 use maka_host_runtime::application::Context;
 use std::{io, path::Path};
@@ -424,6 +424,84 @@ impl Owner {
                     FileRangeCapture::Absent => FileRangeResult::Absent,
                     FileRangeCapture::Unsupported { file_kind } => {
                         FileRangeResult::Unsupported { file_kind }
+                    }
+                })
+            })
+        })
+        .await
+    }
+
+    pub async fn read_docx_preview(
+        self: &Arc<Self>,
+        input: DocxPreviewRead,
+        scope: &Scope,
+    ) -> Result<DocxPreviewResult, String> {
+        require_user_file_client(&scope.identity)?;
+        self.resource_work(scope, move |owner, scope| {
+            Box::pin(async move {
+                let (original, directory) = owner
+                    .file_directory(&input.session_id, None, &scope)
+                    .await?;
+                let sandbox = owner
+                    .capture_sandbox(&original, scope.sandbox_floor())
+                    .await?;
+                let capture = worktrees::blocking(&scope, &owner.stop, move |cancel| {
+                    match &input.path {
+                        FileReadPath::Workspace(path) => {
+                            let policy = read_policy(&sandbox)?;
+                            directory.read_permitted_regular_file(
+                                path,
+                                policy.as_ref(),
+                                &cancel,
+                                |file, _| Ok(maka_docx_preview::parse_docx(file, &cancel)),
+                            )
+                        }
+                        FileReadPath::External { absolute } => {
+                            require_local_preview_workspace(&sandbox)?;
+                            Directory::read_external_regular_file(
+                                Path::new(absolute),
+                                &cancel,
+                                |file, _| Ok(maka_docx_preview::parse_docx(file, &cancel)),
+                            )
+                        }
+                    }
+                    .map_err(file_failure)
+                })
+                .await;
+                owner
+                    .check_file_session(&input.session_id, &original, &scope)
+                    .await?;
+                Ok(match capture? {
+                    RegularFileCapture::Ready(snapshot) => match snapshot.value {
+                        Ok(doc) => DocxPreviewResult::Ready {
+                            version: snapshot.version,
+                            bytes: snapshot.bytes,
+                            markdown: doc.markdown,
+                            title: doc.title,
+                            author: doc.author,
+                            paragraph_count: doc.paragraph_count,
+                            word_count: doc.word_count,
+                            truncated: doc.truncated,
+                        },
+                        Err(maka_docx_preview::DocxParseError::Encrypted) => {
+                            DocxPreviewResult::Encrypted {
+                                bytes: snapshot.bytes,
+                            }
+                        }
+                        Err(maka_docx_preview::DocxParseError::Invalid(reason)) => {
+                            DocxPreviewResult::Invalid {
+                                bytes: snapshot.bytes,
+                                reason: map_docx_invalid_reason(reason),
+                            }
+                        }
+                        Err(maka_docx_preview::DocxParseError::Cancelled) => {
+                            return Err("agent_files_cancelled".into());
+                        }
+                    },
+                    RegularFileCapture::Absent => DocxPreviewResult::Absent,
+                    RegularFileCapture::Changed => DocxPreviewResult::Changed,
+                    RegularFileCapture::Unsupported { file_kind } => {
+                        DocxPreviewResult::Unsupported { file_kind }
                     }
                 })
             })
@@ -1061,6 +1139,15 @@ fn read_policy(
 
 // Only backend-owned static causes cross the service boundary. OS paths and
 // arbitrary error Display strings never become a client error or log payload.
+fn map_docx_invalid_reason(reason: maka_docx_preview::DocxInvalidReason) -> DocxInvalidReason {
+    match reason {
+        maka_docx_preview::DocxInvalidReason::CorruptArchive => DocxInvalidReason::CorruptArchive,
+        maka_docx_preview::DocxInvalidReason::MissingDocument => DocxInvalidReason::MissingDocument,
+        maka_docx_preview::DocxInvalidReason::MalformedXml => DocxInvalidReason::MalformedXml,
+        maka_docx_preview::DocxInvalidReason::XmlTooLarge => DocxInvalidReason::XmlTooLarge,
+    }
+}
+
 fn file_failure(error: io::Error) -> String {
     let cause = match error.to_string().as_str() {
         "files_invalid_path" => "agent_files_invalid_path",
@@ -1300,7 +1387,7 @@ mod tests {
                         "consumer": [gateway_key],
                         "import": "agent",
                         "grant": {
-                            "methods": ["create", "readFileRange", "previewSpreadsheet"],
+                            "methods": ["create", "readFileRange", "readDocxPreview", "previewSpreadsheet"],
                             "recovery": false
                         }
                     }
@@ -1540,6 +1627,188 @@ mod tests {
                     "path": ws_path("../outside/external.pdf"),
                     "offset": 0,
                     "limit": 64,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(traversal, "agent_files_invalid_path");
+    }
+
+    fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFF_u32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let offset = out.len() as u32;
+            let name_bytes = name.as_bytes();
+            let crc = crc32(data);
+            let len = data.len() as u32;
+            out.extend_from_slice(&0x0403_4B50_u32.to_le_bytes());
+            out.extend_from_slice(&20_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(&0x0201_4B50_u32.to_le_bytes());
+            central.extend_from_slice(&20_u16.to_le_bytes());
+            central.extend_from_slice(&20_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_len = central.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4B50_u32.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_len.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out
+    }
+
+    #[tokio::test]
+    async fn read_docx_preview_rpc_enforces_auth_routing_and_error_mapping() {
+        let fx = FileRangeFixture::start().await;
+        let doc_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Design Spec</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Hello Maka Stage</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+        let docx_bytes = build_stored_zip(&[("word/document.xml", doc_xml)]);
+        std::fs::write(fx.ws_dir.join("spec.docx"), &docx_bytes).expect("write workspace docx");
+        let ext_docx = fx.outside_dir.join("external.docx");
+        std::fs::write(&ext_docx, &docx_bytes).expect("write external docx");
+        let corrupt_docx = fx.ws_dir.join("corrupt.docx");
+        std::fs::write(&corrupt_docx, b"not a zip").expect("write corrupt docx");
+
+        let session_id = fx.create_session().await;
+
+        let ws_raw = fx
+            .query(
+                &fx.native_req(),
+                "readDocxPreview",
+                json!({
+                    "sessionId": session_id,
+                    "path": ws_path("spec.docx"),
+                }),
+            )
+            .await
+            .expect("native workspace readDocxPreview");
+        let ws_res: DocxPreviewResult = serde_json::from_value(ws_raw).expect("decode result");
+        match ws_res {
+            DocxPreviewResult::Ready {
+                markdown,
+                paragraph_count,
+                word_count,
+                truncated,
+                ..
+            } => {
+                assert!(markdown.contains("# Design Spec"));
+                assert!(markdown.contains("Hello Maka Stage"));
+                assert_eq!(paragraph_count, 2);
+                assert_eq!(word_count, 5);
+                assert!(!truncated);
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+
+        let ext_raw = fx
+            .query(
+                &fx.remote_req(),
+                "readDocxPreview",
+                json!({
+                    "sessionId": session_id,
+                    "path": { "absolute": ext_docx.to_string_lossy() },
+                }),
+            )
+            .await
+            .expect("remote external readDocxPreview");
+        let ext_res: DocxPreviewResult = serde_json::from_value(ext_raw).expect("decode result");
+        assert!(matches!(ext_res, DocxPreviewResult::Ready { .. }));
+
+        let corrupt_raw = fx
+            .query(
+                &fx.native_req(),
+                "readDocxPreview",
+                json!({
+                    "sessionId": session_id,
+                    "path": ws_path("corrupt.docx"),
+                }),
+            )
+            .await
+            .expect("corrupt readDocxPreview");
+        let corrupt_res: DocxPreviewResult =
+            serde_json::from_value(corrupt_raw).expect("decode result");
+        assert!(matches!(
+            corrupt_res,
+            DocxPreviewResult::Invalid {
+                reason: DocxInvalidReason::CorruptArchive,
+                ..
+            }
+        ));
+
+        let agent_err = fx
+            .query(
+                &fx.agent_req(&session_id),
+                "readDocxPreview",
+                json!({
+                    "sessionId": session_id,
+                    "path": ws_path("spec.docx"),
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            agent_err,
+            "Only a user client may access file previews or reveal targets."
+        );
+
+        let traversal = fx
+            .query(
+                &fx.remote_req(),
+                "readDocxPreview",
+                json!({
+                    "sessionId": session_id,
+                    "path": ws_path("../outside/external.docx"),
                 }),
             )
             .await

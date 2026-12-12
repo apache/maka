@@ -2737,6 +2737,10 @@ pub fn contract() -> Contract {
                     method::<FileRangeRead, FileRangeResult>(MethodMode::Query),
                 ),
                 (
+                    "readDocxPreview".into(),
+                    method::<DocxPreviewRead, DocxPreviewResult>(MethodMode::Query),
+                ),
+                (
                     "previewSpreadsheet".into(),
                     method::<SpreadsheetPreviewRead, SpreadsheetPreviewResult>(MethodMode::Query),
                 ),
