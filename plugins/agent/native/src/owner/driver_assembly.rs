@@ -286,6 +286,8 @@ impl Owner {
         let live_tools =
             super::image_generation::bind_for_run(owner.clone(), access.clone(), live_tools)
                 .map_err(RunError::InvalidInput)?;
+        let live_tools = super::video_view::bind_for_run(owner.clone(), access.clone(), live_tools)
+            .map_err(RunError::InvalidInput)?;
         let live_tools =
             super::mcp::tools::bind_for_run(owner.clone(), access.clone(), &self.tools, live_tools)
                 .map_err(RunError::InvalidInput)?;
@@ -329,11 +331,16 @@ impl Owner {
             )
             .collect();
         let catalog = live_tools.excluding(&excluded);
-        let always_visible: Vec<_> = [bot::SEND_USER, bot::SLEEP, super::image_generation::NAME]
-            .into_iter()
-            .chain(discovery::VISIBLE_TOOLS.iter().copied())
-            .filter(|name| catalog.contains(name))
-            .collect();
+        let always_visible: Vec<_> = [
+            bot::SEND_USER,
+            bot::SLEEP,
+            super::image_generation::NAME,
+            super::video_view::NAME,
+        ]
+        .into_iter()
+        .chain(discovery::VISIBLE_TOOLS.iter().copied())
+        .filter(|name| catalog.contains(name))
+        .collect();
         catalog
             .with_always_visible(&always_visible)
             .map_err(|error| RunError::InvalidInput(error.to_string()))

@@ -390,6 +390,7 @@ async fn render(
                             None,
                             None,
                             None,
+                            modalities.image,
                         ),
                     ));
                     continue;
@@ -412,7 +413,8 @@ async fn render(
                             &video.mime_type,
                             None,
                             None,
-                            None,
+                            video.reference.resource_ref().as_deref(),
+                            modalities.image,
                         ),
                     ));
                     continue;
@@ -534,7 +536,12 @@ fn project_media(
                 file(data, mime_type, None)
             } else {
                 ContentPart::text(crate::history::images::unsupported_media_notice(
-                    language, &mime_type, None, None, None,
+                    language,
+                    &mime_type,
+                    None,
+                    None,
+                    None,
+                    modalities.image,
                 ))
             });
         }
@@ -560,6 +567,7 @@ fn project_media(
                             None,
                             None,
                             Some(&uri),
+                            modalities.image,
                         )),
                     ),
                     Some(mime) => content.push(file(blob, mime, detail)),

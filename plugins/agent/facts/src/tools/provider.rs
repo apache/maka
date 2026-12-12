@@ -59,6 +59,8 @@ pub struct ModelToolContext {
     pub connection_id: Option<String>,
     pub provider_tools: Option<ProviderToolProtocol>,
     pub capabilities: ModelCapabilities,
+    #[serde(default)]
+    pub input_modalities: crate::configuration::InputModalities,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -635,6 +635,7 @@ pub async fn project_input_from(
                         Some(&attachment.name),
                         Some(attachment.bytes),
                         resource_ref.as_deref(),
+                        modalities.image,
                     ),
                 ));
             }
@@ -816,6 +817,7 @@ pub async fn project_durable_projection(
                                     None,
                                     None,
                                     uri.as_deref(),
+                                    modalities.image,
                                 ),
                             ));
                             continue;
@@ -843,6 +845,7 @@ pub async fn project_durable_projection(
                                     None,
                                     None,
                                     uri.as_deref(),
+                                    modalities.image,
                                 ),
                             ));
                             continue;

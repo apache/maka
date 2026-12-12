@@ -29,6 +29,7 @@ pub(crate) fn unsupported_media_notice(
     label: Option<&str>,
     bytes: Option<u64>,
     resource_ref: Option<&str>,
+    video_view_available: bool,
 ) -> String {
     if mime.starts_with("image/") {
         return no_vision(language).to_owned();
@@ -53,6 +54,11 @@ pub(crate) fn unsupported_media_notice(
     }
     if let Some(uri) = resource_ref {
         parts.push(format!("Reference: {uri}."));
+        if video_view_available && mime.starts_with("video/") {
+            parts.push(
+                "Use VideoView with this reference to inspect timestamped frames and audio.".into(),
+            );
+        }
     }
     parts.join(" ")
 }

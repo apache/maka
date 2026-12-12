@@ -110,6 +110,7 @@ impl ProviderConfig {
             model: self.model.clone(),
             connection_id: self.connection_id.clone(),
             capabilities: self.capabilities,
+            input_modalities: self.input_modalities,
             provider_tools: match self.kind {
                 ProviderKind::OpenaiResponses => Some(ProviderToolProtocol::OpenaiResponses),
                 ProviderKind::OpenResponses(_) if is_deepseek_endpoint(&self.base_url) => {
