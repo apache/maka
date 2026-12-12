@@ -58,6 +58,8 @@ pub enum ToolOutput {
     Operation(Box<OperationReply>),
     Mcp(CallResult),
     Image(ImageOutput),
+    Audio(AudioOutput),
+    Video(VideoOutput),
     Text(String),
 }
 
@@ -73,9 +75,18 @@ pub struct ImageOutput {
 }
 
 /// Immutable audio evidence; byte materialization belongs to the model request.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AudioOutput {
+    pub mime_type: String,
+    #[serde(rename = "ref")]
+    pub reference: StorageRef,
+}
+
+/// Immutable video evidence; byte materialization belongs to the model request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VideoOutput {
     pub mime_type: String,
     #[serde(rename = "ref")]
     pub reference: StorageRef,
@@ -94,6 +105,22 @@ impl ImageOutput {
     pub fn to_json(&self) -> Value {
         let mut value = serde_json::to_value(self).expect("image evidence is JSON");
         value["kind"] = Value::String("image".into());
+        value
+    }
+}
+
+impl AudioOutput {
+    pub fn to_json(&self) -> Value {
+        let mut value = serde_json::to_value(self).expect("audio evidence is JSON");
+        value["kind"] = Value::String("audio".into());
+        value
+    }
+}
+
+impl VideoOutput {
+    pub fn to_json(&self) -> Value {
+        let mut value = serde_json::to_value(self).expect("video evidence is JSON");
+        value["kind"] = Value::String("video".into());
         value
     }
 }
@@ -145,6 +172,8 @@ impl ToolOutput {
                 serde_json::to_value(result).expect("MCP evidence contains only JSON values")
             }
             Self::Image(result) => result.to_json(),
+            Self::Audio(result) => result.to_json(),
+            Self::Video(result) => result.to_json(),
             Self::Text(text) => serde_json::json!({"kind":"text","text":text}),
         }
     }
@@ -159,6 +188,8 @@ impl ToolOutput {
                 serde_json::to_value(result).expect("MCP evidence contains only JSON values")
             }
             Self::Image(result) => result.to_json(),
+            Self::Audio(result) => result.to_json(),
+            Self::Video(result) => result.to_json(),
             Self::Text(text) => serde_json::json!({"kind":"text","text":text}),
         }
     }

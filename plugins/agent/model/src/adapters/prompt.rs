@@ -92,15 +92,22 @@ fn part(part: facts::ContentPart) -> Result<wire::UserPart, ModelError> {
             extensions: extensions(provider_options)?,
         },
         facts::ContentPart::File {
-            data: facts::FileData::Data(data),
+            data,
             media_type,
             provider_options,
-        } => wire::UserPart::File(wire::File {
-            media_type,
-            filename: None,
-            source: wire::FileSource::Inline(wire::InlineData::Base64(data)),
-            extensions: extensions(provider_options)?,
-        }),
+        } => {
+            let facts::FileData::Data(data) = data else {
+                return Err(ModelError::Adapter(
+                    "streaming media source requires prepared wire encoding".into(),
+                ));
+            };
+            wire::UserPart::File(wire::File {
+                media_type,
+                filename: None,
+                source: wire::FileSource::Inline(wire::InlineData::Base64(data)),
+                extensions: extensions(provider_options)?,
+            })
+        }
     })
 }
 fn assistant(part: facts::AssistantPart) -> Result<wire::AssistantPart, ModelError> {

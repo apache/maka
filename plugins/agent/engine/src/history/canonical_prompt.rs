@@ -418,6 +418,14 @@ impl Store {
         self.arena_bytes(&self.arena, range)
     }
     fn arena_bytes(&self, arena: &CaptureArena, range: Range<u64>) -> SourceBytes {
+        self.arena_bytes_with_sha256(arena, range, None)
+    }
+    fn arena_bytes_with_sha256(
+        &self,
+        arena: &CaptureArena,
+        range: Range<u64>,
+        sha256: Option<[u8; 32]>,
+    ) -> SourceBytes {
         let source = if self.inspection {
             arena.inspect(range)
         } else {
@@ -426,6 +434,7 @@ impl Store {
         SourceBytes::Source(Arc::new(OwnedSource {
             source,
             owner: self.owner.clone(),
+            sha256,
         }))
     }
     fn lookup_external_media(&self, digest: &str, bytes: u64) -> io::Result<(usize, [u8; 32])> {
@@ -443,7 +452,7 @@ impl Store {
         match &self.media {
             MediaBacking::Capture(capture) => {
                 let (arena, range) = capture.arena_range(slot, expected_bytes, expected_digest)?;
-                Ok(self.arena_bytes(&arena, range))
+                Ok(self.arena_bytes_with_sha256(&arena, range, Some(expected_digest)))
             }
             MediaBacking::Restored(entries) => {
                 let entry = entries.get(slot).ok_or_else(invalid)?;
@@ -452,7 +461,11 @@ impl Store {
                 {
                     return Err(invalid());
                 }
-                Ok(self.bytes(entry.range.clone()))
+                Ok(self.arena_bytes_with_sha256(
+                    &self.arena,
+                    entry.range.clone(),
+                    Some(expected_digest),
+                ))
             }
             MediaBacking::None => Err(invalid()),
         }
@@ -513,6 +526,7 @@ impl Store {
 struct OwnedSource {
     source: SourceBytes,
     owner: Arc<dyn Send + Sync>,
+    sha256: Option<[u8; 32]>,
 }
 impl ByteSource for OwnedSource {
     fn locator(&self) -> Option<SourceLocator> {
@@ -524,6 +538,9 @@ impl ByteSource for OwnedSource {
     fn len(&self) -> Option<u64> {
         self.source.len()
     }
+    fn sha256(&self) -> Option<[u8; 32]> {
+        self.sha256
+    }
     fn open(&self, budget: Arc<dyn SourceBudget>) -> Box<dyn ByteCursor> {
         Box::new(OwnedCursor {
             cursor: self.source.open(budget),
@@ -534,6 +551,7 @@ impl ByteSource for OwnedSource {
         Ok(Arc::new(Self {
             source: self.source.slice(range)?,
             owner: self.owner.clone(),
+            sha256: None,
         }))
     }
 }

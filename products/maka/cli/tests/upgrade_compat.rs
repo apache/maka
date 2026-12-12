@@ -269,6 +269,26 @@ impl ReadResource for FixtureSecret {
     }
 }
 
+const AUDIO_ATTACHMENT_BYTES: &[u8] = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00";
+struct FixtureAudioAttachment;
+impl ReadResource for FixtureAudioAttachment {
+    fn resource_type(&self) -> ResourceType {
+        maka_plugin_core::contract::binary_resource_type()
+    }
+    fn bytes(&self) -> usize {
+        AUDIO_ATTACHMENT_BYTES.len()
+    }
+    fn metadata(&self) -> Value {
+        json!({})
+    }
+    fn read(&self, range: Range<usize>) -> Result<Vec<u8>, String> {
+        AUDIO_ATTACHMENT_BYTES
+            .get(range)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| "invalid fixture audio range".into())
+    }
+}
+
 struct FixtureAttachment;
 impl ReadResource for FixtureAttachment {
     fn resource_type(&self) -> ResourceType {
@@ -2498,6 +2518,27 @@ async fn produce_capsule(
         assert_eq!(uploaded["kind"], "uploaded", "{uploaded}");
         let attachment_id = uploaded["attachment"]["id"].as_str().unwrap().to_owned();
 
+        let audio_payload: Arc<dyn ReadResource> = Arc::new(FixtureAudioAttachment);
+        let audio_uploaded = call(
+            &client,
+            "agent",
+            "uploadAttachment",
+            json!({
+                "sessionId": primary_session_id,
+                "name": "compat.wav",
+                "bytes": AUDIO_ATTACHMENT_BYTES.len(),
+                "digest": maka_agent_facts::artifact::content_digest(AUDIO_ATTACHMENT_BYTES),
+            }),
+            Attachments::from([("file".into(), audio_payload)]),
+        )
+        .await;
+        assert_eq!(audio_uploaded["kind"], "uploaded", "{audio_uploaded}");
+        assert_eq!(audio_uploaded["attachment"]["mimeType"], "audio/wav", "{audio_uploaded}");
+        let audio_attachment_id = audio_uploaded["attachment"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
         let sent = call(
             &client,
             "agent",
@@ -2505,7 +2546,7 @@ async fn produce_capsule(
             json!({
                 "sessionId": primary_session_id,
                 "message": format!("Run pre-upgrade verification {nonce}."),
-                "attachments": [attachment_id],
+                "attachments": [attachment_id, audio_attachment_id],
                 "idempotencyKey": nonce
             }),
             Attachments::new(),

@@ -58,6 +58,44 @@ pub(super) async fn read(
     completion.cleanup.map_err(ToolError::CleanupUnconfirmed)?;
     let value = completion.result.map_err(failed)?;
     match serde_json::from_value::<ReadFrame>(value).map_err(failed)? {
+        ReadFrame::MediaRef(maka_workspace_api::files::MediaRefFrame::MediaRef {
+            mime_type,
+            reference,
+            detail,
+        }) if image.descriptor.is_none() => {
+            let normalized = maka_agent_facts::attachment::normalize_media_mime(&mime_type);
+            if normalized.starts_with("image/") {
+                Ok(ToolSuccess::from(
+                    maka_agent_facts::tool_output::ToolOutput::Image(
+                        maka_agent_facts::tool_output::ImageOutput {
+                            detail,
+                            mime_type: normalized,
+                            reference,
+                        },
+                    ),
+                ))
+            } else if normalized.starts_with("audio/") {
+                Ok(ToolSuccess::from(
+                    maka_agent_facts::tool_output::ToolOutput::Audio(
+                        maka_agent_facts::tool_output::AudioOutput {
+                            mime_type: normalized,
+                            reference,
+                        },
+                    ),
+                ))
+            } else if normalized.starts_with("video/") {
+                Ok(ToolSuccess::from(
+                    maka_agent_facts::tool_output::ToolOutput::Video(
+                        maka_agent_facts::tool_output::VideoOutput {
+                            mime_type: normalized,
+                            reference,
+                        },
+                    ),
+                ))
+            } else {
+                Err(failed(format!("Unsupported Read media MIME: {mime_type}")))
+            }
+        }
         ReadFrame::Image(ImageFrame::Complete { detail }) => image.finish(detail),
         ReadFrame::File(result) if image.descriptor.is_none() => {
             let is_error = result.is_error();

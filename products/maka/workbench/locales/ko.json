@@ -4520,6 +4520,8 @@
   "This Word document is password-protected or encrypted and cannot be previewed.": "이 Word 문서는 암호로 보호되거나 암호화되어 있어 미리 볼 수 없습니다.",
   "This Word document is too large to preview safely.": "이 Word 문서는 너무 커서 안전하게 미리 볼 수 없습니다.",
   "This Word document appears to be corrupted or unreadable.": "이 Word 문서가 손상되었거나 읽을 수 없는 것 같습니다.",
+  "Message image export theme": "메시지 이미지 내보내기 테마",
+  "Follow app": "앱 설정 따르기",
   "launcher.keywords.calculator": "계산기,계산",
   "Ask Maka Bot": "Maka Bot에게 질문",
   "Type an expression, e.g. 24 * 7 or 10 km to mi": "수식을 입력하세요(예: 24 * 7 또는 10 km to mi)",

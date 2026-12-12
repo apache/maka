@@ -60,6 +60,7 @@
   "wire": {
     "tool_notification": "[도구 {id} 알림]",
     "media_kind_audio": "오디오",
+    "media_kind_video": "비디오",
     "media_kind_image": "이미지",
     "media_from_tool": "도구 {name}({id})의 {kind}:",
     "media_supplied_below": "아래에 {kind}가 제공됩니다.",

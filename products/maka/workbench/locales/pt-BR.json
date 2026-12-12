@@ -4520,6 +4520,8 @@
   "This Word document is password-protected or encrypted and cannot be previewed.": "Este documento Word está protegido por senha ou criptografado e não pode ser visualizado.",
   "This Word document is too large to preview safely.": "Este documento Word é grande demais para visualização segura.",
   "This Word document appears to be corrupted or unreadable.": "Este documento Word parece estar corrompido ou ilegível.",
+  "Message image export theme": "Tema ao exportar como imagem",
+  "Follow app": "Seguir aplicativo",
   "launcher.keywords.calculator": "calculadora,calcular",
   "Ask Maka Bot": "Perguntar ao Maka Bot",
   "Type an expression, e.g. 24 * 7 or 10 km to mi": "Digite uma expressão, ex.: 24 * 7 ou 10 km to mi",

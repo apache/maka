@@ -59,6 +59,134 @@ async fn focus_room(desktop: &Desktop) {
         .await;
 }
 
+pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
+    let fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let mut candidates = Vec::new();
+    for title in [
+        "Focus candidate A",
+        "Focus candidate B",
+        "Focus candidate C",
+    ] {
+        let created = mutate(
+            &client,
+            "create",
+            json!({
+                "title": title, "labels": [],
+                "workspace": {"kind": "session", "sessionId": fixture.session},
+                "backend": {
+                    "kind": "model",
+                    "connectionId": fixture.selection["connectionId"],
+                    "modelId": fixture.selection["modelId"],
+                }
+            }),
+        )
+        .await;
+        assert_eq!(created["kind"], "created", "{created}");
+        candidates.push((title, created["session"]["id"].as_str().unwrap().to_owned()));
+    }
+    let room = mutate(
+        &client,
+        "create",
+        json!({
+            "kind": "room", "title": "Mention focus room", "labels": [],
+            "workspace": {"kind": "session", "sessionId": fixture.session},
+        }),
+    )
+    .await;
+    assert_eq!(room["kind"], "created", "{room}");
+    let room_id = room["session"]["id"].as_str().unwrap();
+    client.close().await.unwrap();
+
+    let desktop = Desktop::open(&fixture, &fixture.address).await;
+    desktop.press("More features").await;
+    desktop.press("Rooms").await;
+    desktop.press("Mention focus room").await;
+    focus_room(&desktop).await;
+    let editor = desktop.platform.text_input_target().unwrap();
+    let editor_node = editor.node();
+
+    desktop.press("Mention a session").await;
+    desktop.target_after(Some(editor)).await;
+    desktop.key("escape", false);
+
+    for (keys, expected) in [
+        (&["up"][..], 0),
+        (&["down"][..], 1),
+        (&["down", "down", "down"][..], 2),
+    ] {
+        let editor = desktop
+            .until("focus did not return to the room editor", || {
+                desktop
+                    .platform
+                    .text_input_target()
+                    .filter(|target| target.node() == editor_node)
+            })
+            .await;
+        desktop.key("a", true);
+        desktop.pump();
+        assert!(
+            desktop
+                .platform
+                .apply_composition(&editor, "@Focus", "", None, false)
+                .unwrap()
+        );
+        desktop
+            .wait(
+                "the typed mention query did not reach the room draft",
+                super::super::support::wait_draft(&desktop.client, room_id, "@Focus"),
+            )
+            .await;
+        let mut rows = Vec::new();
+        for (title, id) in &candidates {
+            rows.push((f32::from(desktop.control(title).await.top()), title, id));
+        }
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        for key in keys {
+            desktop.key(key, false);
+            desktop.pump();
+            assert_eq!(desktop.platform.text_input_target().as_ref(), Some(&editor));
+        }
+        desktop.key("enter", false);
+        let (_, title, id) = rows[expected];
+        let mention = format!("[@{title}](maka://session/{id}) ");
+        desktop
+            .wait(
+                "the keyboard-selected mention did not reach the room draft",
+                super::super::support::wait_draft(&desktop.client, room_id, &mention),
+            )
+            .await;
+    }
+    let message = "Send after leaving mention search";
+    desktop.type_text(message).await;
+    let button = desktop.control("Mention a session").await;
+    let editor = desktop.platform.text_input_target().unwrap();
+    desktop.press_at(button.center());
+    desktop.target_after(Some(editor)).await;
+    desktop.replace_text("Focus").await;
+    desktop.control(candidates[0].0).await;
+    desktop.press_at(point(button.center().x, button.top() - px(32.)));
+    desktop
+        .until(
+            "clicking back did not focus the room editor and close mention search",
+            || {
+                desktop
+                    .platform
+                    .text_input_target()
+                    .filter(|target| target.node() == editor_node)
+                    .filter(|_| desktop.controls(candidates[0].0).is_empty())
+            },
+        )
+        .await;
+    desktop.key("enter", false);
+    let post = room_messages(&desktop, room_id, 1).await.remove(0);
+    assert_eq!(post["content"]["text"], message);
+
+    desktop.close().await;
+    fixture.finish().await;
+}
+
 async fn reply_at(desktop: &Desktop, position: nsh_terminal::Point<nsh_terminal::Pixels>) {
     let inline = desktop.controls("Reply to message");
     desktop.click_at(position, MouseButton::Right);

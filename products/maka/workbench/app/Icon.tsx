@@ -48,6 +48,8 @@ const icons = {
   queue: { material: 'playlist_add', glyph: '≡' },
   edit: { material: 'edit', glyph: '✎' },
   image: { material: 'image', glyph: '▧' },
+  audio: { material: 'mic', glyph: '♪' },
+  video: { material: 'play_arrow', glyph: '▶' },
   expand: { material: 'open_in_full', glyph: '⛶' },
   fork: { material: 'fork_right', glyph: '⑂' },
   goal: { material: 'flag', glyph: '◎' },

@@ -191,7 +191,9 @@ impl<S: Statement> Statement for LocalWith<S> {
         // This statement contains exactly the one original result. Other facts
         // cannot cause an old business CAS to run again after an unknown commit.
         let business = if recorded.is_none() {
-            Some(self.business.execute(c)?)
+            let business = self.business.execute(c)?;
+            crate::artifacts::bind_projected_facts(c, self.append.run, &local.value.1.facts)?;
+            Some(business)
         } else {
             None
         };

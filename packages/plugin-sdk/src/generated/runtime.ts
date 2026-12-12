@@ -4933,7 +4933,7 @@ export type HistoryModel =
       kind: 'imported';
       modelId: string;
     };
-export type AttachmentKind = 'image' | 'pdf' | 'doc' | 'code' | 'other';
+export type AttachmentKind = 'image' | 'audio' | 'video' | 'pdf' | 'doc' | 'code' | 'other';
 export type HistoryTurnOutcome = 'completed' | 'failed' | 'aborted';
 export type HistoryWorkKind =
   | {

@@ -158,6 +158,10 @@ pub trait ByteSource: Send + Sync {
     }
     /// Encoded stream length, when already known without scanning the source.
     fn len(&self) -> Option<u64>;
+    /// Raw SHA-256 digest when already known by the backing store without re-reading.
+    fn sha256(&self) -> Option<[u8; 32]> {
+        None
+    }
     fn is_empty(&self) -> bool {
         self.len() == Some(0)
     }
@@ -208,6 +212,12 @@ impl SourceBytes {
     }
     pub fn is_empty(&self) -> bool {
         self.len() == Some(0)
+    }
+    pub fn sha256(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::Inline(_) => None,
+            Self::Source(source) => source.sha256(),
+        }
     }
     pub fn open(&self, budget: Arc<dyn SourceBudget>) -> Box<dyn ByteCursor> {
         match self {

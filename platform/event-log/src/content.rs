@@ -2258,5 +2258,6 @@ pub fn recompress_legacy_batch(
 
 mod stream;
 pub use stream::{
-    PreparedStreamBatch, PreparedStreamContent, prepare_stream, put_prepared_stream, put_stream,
+    PreparedStreamBatch, PreparedStreamContent, prepare_stream, prepare_stream_raw,
+    put_prepared_stream, put_stream,
 };

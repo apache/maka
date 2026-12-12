@@ -60,6 +60,7 @@
   "wire": {
     "tool_notification": "[来自工具 {id} 的通知]",
     "media_kind_audio": "音频",
+    "media_kind_video": "视频",
     "media_kind_image": "图像",
     "media_from_tool": "来自工具 {name}（{id}）的{kind}：",
     "media_supplied_below": "{kind}见下方。",

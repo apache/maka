@@ -139,7 +139,7 @@ pub(super) struct TailReplay<'a, 'source> {
     reader: &'a HistorySource<'source>,
     view: &'a RunView,
     prefix_attempt: Option<ModelAttemptId>,
-    vision: bool,
+    modalities: maka_agent_facts::configuration::InputModalities,
     system: &'a mut Option<SystemPrompt>,
     messages: &'a mut preparation::PromptBuilder,
     recorded: RecordedInputs,
@@ -162,7 +162,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
         reader: &'a HistorySource<'source>,
         view: &'a RunView,
         prefix_attempt: Option<ModelAttemptId>,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         system: &'a mut Option<SystemPrompt>,
         messages: &'a mut preparation::PromptBuilder,
         recorded: RecordedInputs,
@@ -178,7 +178,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
             reader,
             view,
             prefix_attempt,
-            vision,
+            modalities,
             system,
             messages,
             recorded,
@@ -212,7 +212,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
             reader,
             view,
             prefix_attempt,
-            vision,
+            modalities,
             system,
             messages,
             recorded:
@@ -238,7 +238,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
         let reader = *reader;
         let view = *view;
         let prefix_attempt = *prefix_attempt;
-        let vision = *vision;
+        let modalities = *modalities;
         let after = fact.revision;
         let sealed = view.terminal.is_some();
         let preloaded = *preloaded;
@@ -274,7 +274,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                 ),
                                 &source.message.content,
                                 view.spec.language,
-                                vision,
+                                modalities,
                                 true,
                                 source.message.origin.as_ref(),
                                 &driver.resources,
@@ -300,7 +300,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                 content: notice.content,
                             },
                             notice.knowledge.as_ref(),
-                            vision,
+                            modalities,
                             messages,
                         )
                         .await?;
@@ -378,7 +378,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                 original_cells,
                                 *attempt,
                                 tool,
-                                vision,
+                                modalities,
                             )
                             .await?;
                             assistant.tool_outputs.push(tool_message(call, output));
@@ -433,7 +433,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
             Fact::ToolResultAccepted { tool, outcome, .. } => Box::pin(async move {
                 let key = (driver.live_replay(reader, view.run)
                     && matches!(outcome, AcceptedResult::Succeeded | AcceptedResult::Failed))
-                .then_some((fact.id, vision));
+                .then_some((fact.id, modalities));
                 let cached_call = tool_calls.get(tool).cloned();
                 let projected = driver
                     .replay_cache
@@ -453,7 +453,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                 original_cells,
                                 fact,
                                 &call,
-                                vision,
+                                modalities,
                                 preloaded,
                             )
                             .await?;
@@ -547,7 +547,7 @@ async fn unaccepted_tool_output(
     >,
     attempt: ModelAttemptId,
     tool: &maka_agent_state::fold::Tool,
-    vision: bool,
+    modalities: maka_agent_facts::configuration::InputModalities,
 ) -> Result<ToolOutput, RunError> {
     if let Some(local) = tool
         .local_returned
@@ -563,7 +563,7 @@ async fn unaccepted_tool_output(
                 AcceptedToolResult::Local {
                     result: local.result.clone(),
                 },
-                vision,
+                modalities,
                 None,
             )
             .await;
@@ -595,7 +595,7 @@ async fn unaccepted_tool_output(
                         cell: cell_view.id,
                         evidence,
                     },
-                    vision,
+                    modalities,
                     None,
                 )
                 .await;
@@ -611,7 +611,7 @@ async fn unaccepted_tool_output(
                 AcceptedToolResult::Host {
                     result: host.result.clone(),
                 },
-                vision,
+                modalities,
                 None,
             )
             .await;
@@ -638,7 +638,7 @@ async fn unaccepted_tool_output(
                         receipt: receipt.clone(),
                     },
                 },
-                vision,
+                modalities,
                 None,
             )
             .await;

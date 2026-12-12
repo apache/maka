@@ -30,6 +30,7 @@ pub(super) struct Steering {
     cancellation: CancellationToken,
     material_root: PathBuf,
     resources: Arc<CallResources>,
+    structured_files: bool,
 }
 impl Steering {
     #[expect(
@@ -45,6 +46,7 @@ impl Steering {
         task: maka_agent_facts::durable::ExternalTaskId,
         material_root: PathBuf,
         resources: Arc<CallResources>,
+        structured_files: bool,
     ) -> Self {
         Self {
             artifacts,
@@ -55,6 +57,7 @@ impl Steering {
             cancellation,
             material_root,
             resources,
+            structured_files,
         }
     }
     pub async fn ready(&self) -> Result<(), Error> {
@@ -80,7 +83,14 @@ impl Steering {
             &self.material_root,
         )
         .await?;
-        let value = serde_json::json!({"message":materials.message,"images":materials.images});
+        if !self.structured_files {
+            materials.append_files_to_message();
+        }
+        let value = serde_json::json!({
+            "message": materials.message,
+            "images": materials.images,
+            "files": materials.files,
+        });
         if self.cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }

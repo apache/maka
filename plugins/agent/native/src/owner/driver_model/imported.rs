@@ -32,7 +32,7 @@ impl DriverModel {
         target: ReplayTarget<'_>,
         snapshot: &Snapshot,
         path: &[RunId],
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         language: Language,
         messages: &mut preparation::PromptBuilder,
     ) -> Result<(), RunError> {
@@ -79,7 +79,7 @@ impl DriverModel {
                                 part_ordinal as u64,
                                 reference,
                                 language,
-                                vision,
+                                modalities,
                             )
                             .await?
                     {
@@ -113,7 +113,7 @@ impl DriverModel {
                                 },
                                 &content,
                                 language,
-                                vision,
+                                modalities,
                                 false,
                                 None,
                                 &self.resources,
@@ -175,7 +175,7 @@ impl DriverModel {
                                 },
                                 &result.body,
                                 language,
-                                vision,
+                                modalities,
                                 &self.resources,
                                 &self.cancellation,
                             )

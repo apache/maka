@@ -271,7 +271,11 @@ fn parse_usage(stdout: &[u8]) -> Result<Value, Error> {
             }
         }
     }
-    serde_json::to_value(ExternalUsageLimits::Ready { limits }).map_err(|_| invalid())
+    serde_json::to_value(ExternalUsageLimits::Ready {
+        limits,
+        refreshing: false,
+    })
+    .map_err(|_| invalid())
 }
 
 async fn read_command(
