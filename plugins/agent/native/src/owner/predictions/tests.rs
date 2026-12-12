@@ -37,7 +37,7 @@ use maka_agent_facts::{
     memory::MemoryAdmission,
     message::{MessageDisposition, MessageOrigin, Placement, RootSourceMessage},
 };
-use maka_agent_state::{Admission, Change, ContentBlob, DriverDomain, Store as AgentStore};
+use maka_agent_state::{Admission, Change, ContentBlob};
 use maka_mock_ai::{FinishReason, HttpErrorSpec, NormalizedRequest, TurnPlan, Usage};
 use serde_json::{Value, json};
 use std::sync::{
@@ -245,9 +245,8 @@ async fn commit_executor_run_with_task(
     run_terminal: Terminal,
     task_plan: Option<ExecutorTaskPlan>,
 ) -> String {
-    let data = fx.root_store().data_writer().expect("data writer");
-    let store =
-        AgentStore::new(data.clone(), DriverDomain::new(data).expect("domain")).expect("store");
+    // The live queue must see our driver claim while the executor history is incomplete.
+    let store = &fx.state;
     let owner: RunOwner =
         serde_json::from_value(json!({ "deployment": fx.deployment, "namespace": [AGENT_KEY] }))
             .expect("run owner");
