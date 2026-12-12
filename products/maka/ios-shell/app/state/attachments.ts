@@ -477,6 +477,7 @@ export function createAttachmentComposer(
   };
   return {
     items,
+    picking,
     canPick: () => generation() !== undefined && !picking() && items().length < attachmentLimit,
     pick,
     remove: (key: number) => remove(owner, key),

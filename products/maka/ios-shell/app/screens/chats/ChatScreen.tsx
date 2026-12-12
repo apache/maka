@@ -829,6 +829,10 @@ export function ChatScreen(
     query: string;
     generation: number;
   } | null>(null);
+  const attachments = sideDraft
+    ? undefined
+    : createAttachmentComposer(rootId, sessionId, props.active, generation);
+  const composerAvailable = () => props.active() && picker() === null && !attachments?.picking();
   let caret: Selection | undefined;
   effect(() => {
     const target = picker();
@@ -896,7 +900,7 @@ export function ChatScreen(
     target?: NonNullable<ReturnType<typeof ctrl.runTarget>>,
   ) => {
     if (
-      !props.active() ||
+      !composerAvailable() ||
       !hostOnline() ||
       composing() ||
       dictation.active() ||
@@ -962,9 +966,6 @@ export function ChatScreen(
     if (id === actions.queue.id && !actions.queue.disabled) send('queue', actions.target);
   };
 
-  const attachments = sideDraft
-    ? undefined
-    : createAttachmentComposer(rootId, sessionId, props.active, generation);
   const attachmentPreview = createAttachmentPreview(rootId, sessionId, props.active, generation);
   const openPreview = (request: Parameters<typeof attachmentPreview.open>[0]) => {
     inputRef?.blur();
@@ -2081,7 +2082,7 @@ export function ChatScreen(
             : null;
       return JSON.stringify([
         generation(),
-        props.active(),
+        composerAvailable(),
         action.kind,
         identity,
         'enabled' in action && action.enabled,
@@ -2096,7 +2097,8 @@ export function ChatScreen(
     const pressPrimary = () => {
       const pressed = pressedAt;
       pressedAt = undefined;
-      if ((pressed !== undefined && pressed !== revision) || !props.active() || disabled()) return;
+      if ((pressed !== undefined && pressed !== revision) || !composerAvailable() || disabled())
+        return;
       const action = primaryAction();
       switch (action.kind) {
         case 'reconnect':
@@ -2666,7 +2668,7 @@ export function ChatScreen(
                 }
                 items={composerItems()}
                 onSelect={({ id }) => {
-                  if (!props.active()) return;
+                  if (!composerAvailable() || dictation.active()) return;
                   if (id === 'reconnect' && canReconnect()) void connectSavedHost(rootId);
                   else if (id === 'dictate') dictation.start();
                   else if (id === 'commands' || id === 'templates') openPicker(id);
@@ -2765,8 +2767,8 @@ export function ChatScreen(
                     }}
                     items={composerMenu()}
                     onSelect={({ id }) => {
-                      if (id === 'ask-side' && props.active() && canAskInMenu())
-                        askSide(traySource);
+                      if (!composerAvailable() || dictation.active()) return;
+                      if (id === 'ask-side' && canAskInMenu()) askSide(traySource);
                       else selectRunAction(id);
                     }}
                   >
