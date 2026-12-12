@@ -367,6 +367,8 @@ pub(super) async fn run(
         cursor,
         projects,
         sessions,
+        supports_history_digests: false,
+        remote_history_digests: BTreeMap::new(),
         settings: None,
         server_policy: MirrorSyncPolicy::default(),
         project_refresh: Instant::now(),
@@ -609,6 +611,8 @@ struct Publisher<'a> {
     cursor: Option<Uuid>,
     projects: BTreeMap<String, Option<Arc<MirrorProject>>>,
     sessions: BTreeMap<String, Option<Arc<KnownSession>>>,
+    pub(super) supports_history_digests: bool,
+    remote_history_digests: BTreeMap<String, String>,
     settings: Option<Settings>,
     server_policy: MirrorSyncPolicy,
     project_refresh: Instant,
@@ -620,6 +624,7 @@ struct Publisher<'a> {
 impl Publisher<'_> {
     async fn reconcile(&mut self) -> Result<bool, HostError> {
         let status = self.client.mirror_sync(self.token, self.cursor).await?;
+        self.supports_history_digests = status.supports_history_digests;
         let next_policy = status.policy.unwrap_or_default();
         if next_policy != self.server_policy {
             self.server_policy = next_policy;
@@ -637,6 +642,7 @@ impl Publisher<'_> {
                 .into_iter()
                 .map(|id| (id, None))
                 .collect();
+            self.remote_history_digests = inventory.history_digests;
             self.project_refresh = Instant::now();
             self.catalog_dirty = true;
             self.clear_checkpoint().await;
@@ -688,6 +694,7 @@ impl Publisher<'_> {
         self.cursor = None;
         self.projects.clear();
         self.sessions.clear();
+        self.remote_history_digests.clear();
         self.clear_checkpoint().await;
     }
 
@@ -889,6 +896,7 @@ impl Publisher<'_> {
             .await
         {
             Ok(Some((history, approvals_revision))) => {
+                self.remote_history_digests.remove(&id);
                 let history =
                     history.or_else(|| old.and_then(|known| Arc::unwrap_or_clone(known).history));
                 self.sessions.insert(
@@ -902,6 +910,7 @@ impl Publisher<'_> {
                 Ok(())
             }
             Ok(None) => {
+                self.remote_history_digests.remove(&id);
                 self.sessions.remove(&id);
                 self.catalog_dirty = true;
                 Ok(())
@@ -912,6 +921,7 @@ impl Publisher<'_> {
                 } else {
                     // Partial deltas already advanced the server cursor; mark this session
                     // unknown so the next refresh or restart forces full reconciliation.
+                    self.remote_history_digests.remove(&id);
                     self.sessions.insert(id, None);
                     self.catalog_dirty = true;
                 }
@@ -979,8 +989,19 @@ impl Publisher<'_> {
         }
         let history = if needs_history {
             let previous = old.and_then(|known| known.history.as_mut());
+            let remote_digest = if previous.is_none() {
+                self.remote_history_digests.get(id).cloned()
+            } else {
+                None
+            };
             match self
-                .history(source, agent_client, &item.session, previous)
+                .history(
+                    source,
+                    agent_client,
+                    &item.session,
+                    previous,
+                    remote_digest.as_deref(),
+                )
                 .await?
             {
                 HistoryUpdate::Published(state) => Some(state),
@@ -1013,6 +1034,7 @@ impl Publisher<'_> {
             .await?;
             for id in ids {
                 self.sessions.remove(id);
+                self.remote_history_digests.remove(id);
             }
         }
         Ok(())

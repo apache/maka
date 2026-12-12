@@ -52,6 +52,7 @@ CREATE TABLE mirror_sessions (
     pending_approvals_count INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL,
     history_revision TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))),
+    history_source_digest TEXT,
     message_count INTEGER NOT NULL DEFAULT 0 CHECK (message_count >= 0),
     body_bytes INTEGER NOT NULL DEFAULT 0 CHECK (body_bytes >= 0),
     UNIQUE (root_id, session_id)
@@ -103,4 +104,4 @@ END;
 CREATE TRIGGER mirror_title_delete AFTER DELETE ON mirror_sessions BEGIN
     DELETE FROM mirror_messages_fts WHERE rowid=-old.id;
 END;
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;

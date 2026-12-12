@@ -346,6 +346,7 @@ pub(super) async fn publish_history(
                 session_id: session.into(),
                 messages,
                 truncate_after: None,
+                source_digest: None,
             }),
             ..Default::default()
         }),
@@ -1007,6 +1008,108 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
     assert!(linux_fixture.cleanup());
     match outcome {
         Ok(result) => result.expect("mirror integration timed out"),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[tokio::test]
+async fn lost_checkpoint_skips_unchanged_history_via_source_digest_and_syncs_later_edits() {
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut fixture = CandidateFixture::new(sandbox.root.clone());
+    let server_dir = tempfile::tempdir().unwrap();
+    let bin = crate::maka_executable();
+    let mut options = local_options(server_dir.path());
+    options.admin_token = Some(ADMIN.into());
+    let (server, ready) = MakaServer::bind(options).await.unwrap();
+    let client = MakaServerClient::new(&ready.server_url, TlsTrust::System).unwrap();
+    let (_proxy, proxy_addr, mut history_pushes) = observe_history_pushes(&client).await;
+    let proxy_api = MakaServerClient::new(&proxy_addr, TlsTrust::System).unwrap();
+    let root_id = join(&bin, &sandbox, &proxy_api, "Mac", false).await;
+    let invite = client
+        .invite(ADMIN, &invite_request(InviteRole::Device))
+        .await
+        .unwrap();
+    let device_token = client
+        .join_device(
+            &invite.token,
+            &maka_remote_pairing::DeviceIdentity::generate().unwrap(),
+            "Reader".into(),
+        )
+        .await
+        .unwrap()
+        .device_token;
+
+    let mut host = spawn_isolated(&bin, &sandbox);
+    let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(120), async {
+        let (mut rpc, socket) = host.ready().await.unwrap();
+        let proj = project(&rpc, &sandbox.workspace).await;
+        let unchanged_room = room(&rpc, &sandbox.workspace, &proj, "Stable Room", false, &[], "stablealpha").await;
+
+        eventually(|| async {
+            let search = client.mirror_search(&device_token, "stablealpha", None).await.unwrap();
+            (search.hits.len() == 1 && search.hits[0].session_id == unchanged_room).then_some(())
+        })
+        .await;
+
+        let mut saw_digest = false;
+        while let Ok(push) = history_pushes.try_recv() {
+            if push.session_id == unchanged_room && push.truncate_after.is_some() && push.source_digest.is_some() {
+                saw_digest = true;
+            }
+        }
+        assert!(saw_digest, "expected initial completed history push to carry source_digest");
+
+        // Stop the Host and remove its local derived checkpoint to force inventory reconciliation.
+        host.retire(&mut rpc, &socket).await.unwrap();
+        let _ = tokio::fs::remove_file(sandbox.root.join("mirror-sync-checkpoint.json")).await;
+        while history_pushes.try_recv().is_ok() {}
+
+        // Restart Host and create a second room so we know reconciliation and a full sync cycle completed.
+        host = spawn_isolated(&bin, &sandbox);
+        let (mut rpc, socket) = host.ready().await.unwrap();
+        let fresh_room = room(&rpc, &sandbox.workspace, &proj, "Fresh Room", false, &[], "freshbeta").await;
+        eventually(|| async {
+            let search = client.mirror_search(&device_token, "freshbeta", None).await.unwrap();
+            (search.hits.len() == 1 && search.hits[0].session_id == fresh_room).then_some(())
+        })
+        .await;
+
+        let mut restarted_pushes = Vec::new();
+        while let Ok(push) = history_pushes.try_recv() {
+            restarted_pushes.push(push);
+        }
+        assert!(
+            restarted_pushes.iter().all(|p| p.session_id != unchanged_room),
+            "unchanged room history should be skipped via source_digest after checkpoint loss: {restarted_pushes:?}"
+        );
+        assert!(
+            restarted_pushes.iter().any(|p| p.session_id == fresh_room && p.source_digest.is_some()),
+            "expected fresh room history push with source_digest"
+        );
+
+        // Editing the previously skipped room must still publish its updated transcript.
+        post(&rpc, &unchanged_room, "editedgamma").await;
+        eventually(|| async {
+            let search = client.mirror_search(&device_token, "editedgamma", None).await.unwrap();
+            (search.hits.len() == 1 && search.hits[0].session_id == unchanged_room).then_some(())
+        })
+        .await;
+        let transcript = client
+            .mirror_transcript(&device_token, &root_id, &unchanged_room, None, None)
+            .await
+            .unwrap();
+        let bodies: Vec<&str> = transcript.messages.iter().map(|m| m.body_text.as_str()).collect();
+        assert_eq!(bodies, vec!["stablealpha", "editedgamma"]);
+
+        host.retire(&mut rpc, &socket).await.unwrap();
+        server.shutdown().await.unwrap();
+    }))
+    .catch_unwind()
+    .await;
+    host.cleanup().await.unwrap();
+    assert!(fixture.cleanup());
+    match outcome {
+        Ok(result) => result.expect("lost checkpoint mirror test timed out"),
         Err(panic) => std::panic::resume_unwind(panic),
     }
 }

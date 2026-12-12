@@ -44,6 +44,7 @@ const BODY_PART_BYTES: usize = 64 * 1024;
 const PUSH_PARTS: usize = 512;
 const PUSH_BODY_BYTES: usize = 1024 * 1024;
 const PUSH_WIRE_BUDGET_BYTES: usize = 3 * 1024 * 1024;
+const MIRROR_HISTORY_PROJECTION_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -140,7 +141,7 @@ impl<'a, 'b> HistoryBatcher<'a, 'b> {
                 && (self.pending.len() >= PUSH_PARTS
                     || self.pending_body_bytes.saturating_add(sub_body) > PUSH_BODY_BYTES
                     || self.pending_wire_bytes.saturating_add(sub_wire) > PUSH_WIRE_BUDGET_BYTES)
-                && !self.flush(None).await?
+                && !self.flush(None, None).await?
             {
                 return Ok(false);
             }
@@ -153,11 +154,24 @@ impl<'a, 'b> HistoryBatcher<'a, 'b> {
         Ok(true)
     }
 
-    async fn finish(mut self, count: u64) -> Result<bool, HostError> {
-        self.flush(Some(count)).await
+    async fn finish(
+        mut self,
+        count: u64,
+        source_digest: Option<String>,
+    ) -> Result<bool, HostError> {
+        let digest = self
+            .publisher
+            .supports_history_digests
+            .then_some(source_digest)
+            .flatten();
+        self.flush(Some(count), digest).await
     }
 
-    async fn flush(&mut self, truncate_after: Option<u64>) -> Result<bool, HostError> {
+    async fn flush(
+        &mut self,
+        truncate_after: Option<u64>,
+        source_digest: Option<String>,
+    ) -> Result<bool, HostError> {
         if !self.source.permits(self.session_id).await? {
             return Ok(false);
         }
@@ -170,6 +184,7 @@ impl<'a, 'b> HistoryBatcher<'a, 'b> {
                     session_id: self.session_id.to_owned(),
                     messages,
                     truncate_after,
+                    source_digest,
                 }),
                 ..Default::default()
             })
@@ -216,6 +231,7 @@ impl Publisher<'_> {
         agent_client: &mut Option<Client>,
         session: &MirrorSession,
         old: Option<&mut HistoryState>,
+        remote_digest: Option<&str>,
     ) -> Result<HistoryUpdate, HostError> {
         let id = &session.session_id;
         match session.kind {
@@ -224,14 +240,15 @@ impl Publisher<'_> {
                     Some(HistoryState::Agent(old)) => Some(old),
                     _ => None,
                 };
-                self.agent_history(source, agent_client, id, old).await
+                self.agent_history(source, agent_client, id, old, remote_digest)
+                    .await
             }
             MirrorSessionKind::Room => {
                 let old = match old {
                     Some(HistoryState::Room(old)) => Some(old),
                     _ => None,
                 };
-                self.room_history(source, id, old).await
+                self.room_history(source, id, old, remote_digest).await
             }
         }
     }
@@ -241,6 +258,7 @@ impl Publisher<'_> {
         source: &Source<'_>,
         id: &str,
         mut old: Option<&mut RoomHistory>,
+        remote_digest: Option<&str>,
     ) -> Result<HistoryUpdate, HostError> {
         let rooms = RoomStore::new(source.data.clone(), source.owner.clone());
         let (cut, rewritten) = source
@@ -258,6 +276,14 @@ impl Publisher<'_> {
         {
             history.cut = cut;
             return Ok(HistoryUpdate::Unchanged);
+        }
+        let digest = room_source_digest(id, &cut);
+        if old.is_none() && remote_digest == Some(digest.as_str()) {
+            return Ok(HistoryUpdate::Published(HistoryState::Room(RoomHistory {
+                cut,
+                tail: None,
+                count: 0,
+            })));
         }
         let (mut count, mut tail) = old
             .filter(|_| !rewritten)
@@ -302,7 +328,7 @@ impl Publisher<'_> {
             let Some(message_id) = page.after else { break };
             position = RoomPosition::After { message_id };
         }
-        if !batcher.finish(count).await? {
+        if !batcher.finish(count, Some(digest)).await? {
             return Ok(HistoryUpdate::Excluded);
         }
         Ok(HistoryUpdate::Published(HistoryState::Room(RoomHistory {
@@ -318,11 +344,21 @@ impl Publisher<'_> {
         agent_client: &mut Option<Client>,
         id: &str,
         old: Option<&mut AgentHistory>,
+        remote_digest: Option<&str>,
     ) -> Result<HistoryUpdate, HostError> {
         let history = SessionHistory::new(source.data.clone(), source.owner.clone(), id.to_owned());
         let cut = history.capture().await?;
         if old.as_ref().is_some_and(|history| history.cut == cut) {
             return Ok(HistoryUpdate::Unchanged);
+        }
+        let digest = agent_source_digest(id, &cut)?;
+        if old.is_none() && remote_digest == Some(digest.as_str()) {
+            return Ok(HistoryUpdate::Published(HistoryState::Agent(
+                AgentHistory {
+                    cut,
+                    checkpoints: BTreeMap::new(),
+                },
+            )));
         }
         let plan = source
             .data
@@ -418,7 +454,7 @@ impl Publisher<'_> {
                 let Some(cursor) = after else { break };
                 position = Position::After { cursor };
             }
-            batcher.finish(count).await
+            batcher.finish(count, Some(digest)).await
         }
         .await;
         let published = match published {
@@ -629,4 +665,39 @@ fn role(role: maka_agent_ports::session::history::Role) -> &'static str {
         ToolCall => "tool_call",
         ToolResult => "tool_result",
     }
+}
+
+fn hex_digest(bytes: [u8; 32]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn agent_source_digest(session_id: &str, cut: &HistoryCut) -> Result<String, HostError> {
+    let owner = serde_json::to_string(&cut.owner)?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"agent ");
+    hasher.update(MIRROR_HISTORY_PROJECTION_VERSION.to_le_bytes());
+    hasher.update((session_id.len() as u64).to_le_bytes());
+    hasher.update(session_id.as_bytes());
+    hasher.update((owner.len() as u64).to_le_bytes());
+    hasher.update(owner.as_bytes());
+    hasher.update(cut.through_sequence.to_le_bytes());
+    hasher.update((cut.digest.len() as u64).to_le_bytes());
+    hasher.update(cut.digest.as_bytes());
+    Ok(hex_digest(hasher.finalize().into()))
+}
+
+fn room_source_digest(session_id: &str, cut: &RoomCut) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"room ");
+    hasher.update(MIRROR_HISTORY_PROJECTION_VERSION.to_le_bytes());
+    hasher.update((session_id.len() as u64).to_le_bytes());
+    hasher.update(session_id.as_bytes());
+    hasher.update(cut.through.to_le_bytes());
+    hasher.update(cut.amendments);
+    hex_digest(hasher.finalize().into())
 }
