@@ -36,8 +36,8 @@ use nsh_base::rich_editor::{
         TransactionOrigin,
     },
     view::{
-        EditorSession, NodeView, NodeViewCx, NodeViews, RichEditorPastedFiles, RichEditorStyles,
-        rich_editor,
+        EditorSession, NodeView, NodeViewCx, NodeViews, RichEditorEvent, RichEditorPastedFiles,
+        RichEditorStyles, rich_editor,
     },
 };
 use nsh_core::{
@@ -226,6 +226,9 @@ pub(crate) struct ComposerSessionReference {
 
 #[derive(Clone, Debug, PartialEq, Event)]
 pub(crate) enum ComposerInputEvent {
+    ContentSizeChange {
+        content_size: Size<Points>,
+    },
     #[args(event)]
     Change(ComposerChange),
     #[args(event)]
@@ -274,14 +277,6 @@ impl ComposerInputApi {
     pub fn caret_bounds(&self) -> Option<Bounds<Points>> {
         self.session
             .page_coords_at_pos(self.session.state().selection().head())
-    }
-    pub fn content_height(&self) -> Option<Points> {
-        let state = self.session.state();
-        let first = self.session.coords_at_pos(1)?;
-        let last = self
-            .session
-            .coords_at_pos(state.doc().content().size().checked_sub(1)?)?;
-        Some(last.origin.y + last.size.height - first.origin.y)
     }
     pub fn replace_range(&self, request: ComposerReplacement) -> bool {
         if self.props.read_only.get_untracked() || self.session.composing() {
@@ -643,6 +638,14 @@ pub(crate) fn ComposerInput(
         .placeholder(move || Some(props.placeholder.get().into()))
         .accessibility_label(move || Some(props.accessibility_label.get().into()))
         .styles(move || props.styles.get())
+        .on_content_size_change(move |event: &RichEditorEvent| {
+            let RichEditorEvent::ContentSizeChange { content_size } = event else {
+                return;
+            };
+            cx.emit(ComposerInputEvent::ContentSizeChange {
+                content_size: *content_size,
+            });
+        })
         .on_change(move |_: &_| {
             change_events.changed(model::source(changed.state().doc()));
         })
