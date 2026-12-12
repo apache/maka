@@ -861,7 +861,17 @@ export function CurrentFile(props: {
     return notice();
   };
 
-  const askEnabled = () => Boolean(props.onAsk && (props.canAsk ? props.canAsk() : true));
+  const isAskableKind = (kind: FileState['kind']) =>
+    kind === 'text' ||
+    kind === 'image' ||
+    kind === 'docx' ||
+    kind === 'spreadsheet' ||
+    kind === 'pdf' ||
+    kind === 'media';
+  const askEnabled = () =>
+    Boolean(
+      props.onAsk && (props.canAsk ? props.canAsk() : true) && isAskableKind(model.state().kind),
+    );
   const askWholeFile = () => {
     if (!props.onAsk) return;
     props.onAsk(
@@ -876,18 +886,12 @@ export function CurrentFile(props: {
   };
   const nonTextTopBar = () => {
     const kind = model.state().kind;
-    if (
-      kind === 'text' ||
-      kind === 'idle' ||
-      kind === 'loading' ||
-      kind === 'absent' ||
-      kind === 'error'
-    )
-      return false;
+    if (kind !== 'image' && kind !== 'media' && kind !== 'changed') return false;
     return Boolean(
-      askEnabled() ||
-        ((model.externalPath || model.reveal || model.openInDefaultApp) &&
-          (kind === 'image' || kind === 'media' || kind === 'changed')),
+      (kind !== 'changed' && askEnabled()) ||
+        model.externalPath ||
+        model.reveal ||
+        model.openInDefaultApp,
     );
   };
 
@@ -897,28 +901,12 @@ export function CurrentFile(props: {
         <View
           style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}
         >
-          <If
-            when={
-              model.state().kind === 'image' ||
-              model.state().kind === 'media' ||
-              model.state().kind === 'changed'
-            }
-          >
-            <ExternalPathLabel path={model.externalPath} />
-          </If>
+          <ExternalPathLabel path={model.externalPath} />
           <If when={askEnabled()}>
             <AskFileAction hasSelection={false} onPress={askWholeFile} />
           </If>
-          <If
-            when={
-              model.state().kind === 'image' ||
-              model.state().kind === 'media' ||
-              model.state().kind === 'changed'
-            }
-          >
-            <RevealFile model={model} />
-            <OpenExternalFile model={model} />
-          </If>
+          <RevealFile model={model} />
+          <OpenExternalFile model={model} />
         </View>
       </If>
       <If when={!readable()}>
@@ -1053,6 +1041,11 @@ export function CurrentFile(props: {
                 externalPathLabel={
                   model.externalPath ? <ExternalPathLabel path={model.externalPath} /> : undefined
                 }
+                askButton={
+                  <If when={askEnabled()}>
+                    <AskFileAction hasSelection={false} onPress={askWholeFile} />
+                  </If>
+                }
                 revealButton={<RevealFile model={model} />}
                 openExternalButton={<OpenExternalFile model={model} />}
               />
@@ -1090,7 +1083,7 @@ export function CurrentFile(props: {
                       : undefined
                   }
                   actions={
-                    model.reveal || model.openInDefaultApp ? (
+                    props.onAsk || model.reveal || model.openInDefaultApp ? (
                       <View
                         style={{
                           flexDirection: 'row',
@@ -1099,6 +1092,9 @@ export function CurrentFile(props: {
                           flexShrink: 0,
                         }}
                       >
+                        <If when={askEnabled()}>
+                          <AskFileAction hasSelection={false} onPress={askWholeFile} />
+                        </If>
                         <RevealFile model={model} />
                         <OpenExternalFile model={model} />
                       </View>
@@ -1108,7 +1104,17 @@ export function CurrentFile(props: {
               </View>
             );
           if (snapshot.kind === 'pdf')
-            return <PdfViewer model={model} pdf={() => value() as PdfFileView} />;
+            return (
+              <PdfViewer
+                model={model}
+                pdf={() => value() as PdfFileView}
+                askButton={
+                  <If when={askEnabled()}>
+                    <AskFileAction hasSelection={false} onPress={askWholeFile} />
+                  </If>
+                }
+              />
+            );
           if (snapshot.kind === 'media')
             return (
               <MediaViewer

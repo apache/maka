@@ -534,6 +534,11 @@ impl Handler for Agent {
             "attachmentIsImage" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(history::attachment_is_image(&owner, context.scope(), decode(input)?).await?)
             }),
+            "attachmentDescriptor" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    history::attachment_descriptor(&owner, context.scope(), decode(input)?).await?,
+                )
+            }),
             "attachmentImage" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(history::attachment_image(&owner, context.scope(), decode(input)?).await?)
             }),

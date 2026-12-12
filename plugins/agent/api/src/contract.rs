@@ -2326,6 +2326,17 @@ pub struct AttachmentIsImageRead {
     pub id: String,
 }
 
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentAttachmentDescriptor")]
+pub struct AttachmentDescriptor {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    pub bytes: u64,
+    pub is_image: bool,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentAttachmentImageRead")]
@@ -2654,6 +2665,10 @@ pub fn contract() -> Contract {
                 (
                     "attachmentIsImage".into(),
                     method::<AttachmentIsImageRead, bool>(MethodMode::Query),
+                ),
+                (
+                    "attachmentDescriptor".into(),
+                    method::<AttachmentIsImageRead, Option<AttachmentDescriptor>>(MethodMode::Query),
                 ),
                 (
                     "attachmentImage".into(),

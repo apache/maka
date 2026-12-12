@@ -372,67 +372,45 @@ impl Owner {
         scope: &Scope,
         context: &Context,
     ) -> Result<Value, String> {
-        let Some(first) = crate::service::history::attachment_chunk(
-            self,
-            scope,
-            &input.session_id,
-            attachment,
-            0,
-            FILE_STREAM_BYTES as u32,
-        )
-        .await?
-        else {
-            self.emit_file_part(FileReadPart::Absent, context).await?;
-            return Ok(Value::Null);
-        };
-        let version = first.record.payload.digest.clone();
-        let digest = version.clone();
-        let total = first.total_bytes;
-        if input
-            .expected_version
-            .as_deref()
-            .is_some_and(|expected| expected != version)
-        {
-            self.emit_file_part(FileReadPart::Changed, context).await?;
-            return Ok(Value::Null);
-        }
-        if input.image_only && total == 0 {
-            self.emit_file_part(FileReadPart::Binary { bytes: 0 }, context)
-                .await?;
-            return Ok(Value::Null);
-        }
-        let sniffed = maka_agent_facts::attachment::sniff_binary_mime(&first.bytes);
-        let is_supported_image = matches!(
-            sniffed,
-            Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
-        );
-        if input.image_only && !is_supported_image {
-            self.emit_file_part(FileReadPart::Binary { bytes: total }, context)
-                .await?;
-            return Ok(Value::Null);
-        }
-        if !is_supported_image
-            && (sniffed.is_some()
-                || first.record.artifact.kind == maka_agent_facts::artifact::ArtifactKind::Pdf
-                || first.bytes.contains(&0)
-                || total > MAX_ATTACHMENT_TEXT_BYTES)
-        {
-            self.emit_file_part(FileReadPart::Binary { bytes: total }, context)
-                .await?;
-            return Ok(Value::Null);
-        }
-        if is_supported_image && total > MAX_ATTACHMENT_IMAGE_BYTES {
-            self.emit_file_part(FileReadPart::Binary { bytes: total }, context)
-                .await?;
-            return Ok(Value::Null);
-        }
-        let Some(bytes) = self
-            .collect_attachment_bytes(&input.session_id, attachment, &first, scope)
+        let (record, bytes, is_supported_image) =
+            match crate::service::history::read_attachment_bytes(
+                self,
+                scope,
+                &input.session_id,
+                attachment,
+                input.expected_version.as_deref(),
+                crate::service::history::AttachmentReadMode::FilePreview {
+                    image_only: input.image_only,
+                    max_text_bytes: MAX_ATTACHMENT_TEXT_BYTES,
+                    max_image_bytes: MAX_ATTACHMENT_IMAGE_BYTES,
+                },
+                &self.stop,
+            )
             .await?
-        else {
-            self.emit_file_part(FileReadPart::Changed, context).await?;
-            return Ok(Value::Null);
-        };
+            {
+                crate::service::history::AttachmentReadOutcome::Absent => {
+                    self.emit_file_part(FileReadPart::Absent, context).await?;
+                    return Ok(Value::Null);
+                }
+                crate::service::history::AttachmentReadOutcome::VersionMismatch { .. } => {
+                    self.emit_file_part(FileReadPart::Changed, context).await?;
+                    return Ok(Value::Null);
+                }
+                crate::service::history::AttachmentReadOutcome::TooLarge { total_bytes }
+                | crate::service::history::AttachmentReadOutcome::Binary { total_bytes } => {
+                    self.emit_file_part(FileReadPart::Binary { bytes: total_bytes }, context)
+                        .await?;
+                    return Ok(Value::Null);
+                }
+                crate::service::history::AttachmentReadOutcome::Ready {
+                    record,
+                    bytes,
+                    is_supported_image,
+                } => (record, bytes, is_supported_image),
+            };
+        let version = record.payload.digest.clone();
+        let digest = version.clone();
+        let total = record.payload.bytes;
         let content = if is_supported_image {
             match maka_fs_tools::image::validate(&bytes) {
                 Ok(mime_type) => FileContent::Image {
@@ -669,48 +647,6 @@ impl Owner {
         })
     }
 
-    async fn collect_attachment_bytes(
-        &self,
-        session_id: &str,
-        attachment: &AttachmentImageSource,
-        first: &maka_agent_state::artifacts::ArtifactChunk,
-        scope: &Scope,
-    ) -> Result<Option<Vec<u8>>, String> {
-        let total = first.total_bytes;
-        let expected_len = usize::try_from(total).map_err(|_| "agent_files_unavailable")?;
-        if first.bytes.len() > expected_len {
-            return Ok(None);
-        }
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(expected_len)
-            .map_err(|_| "agent_files_unavailable")?;
-        bytes.extend_from_slice(&first.bytes);
-        while bytes.len() < expected_len {
-            let Some(next) = crate::service::history::attachment_chunk(
-                self,
-                scope,
-                session_id,
-                attachment,
-                bytes.len() as u64,
-                MAX_RANGE_BYTES as u32,
-            )
-            .await?
-            else {
-                return Ok(None);
-            };
-            if next.record.payload.digest != first.record.payload.digest
-                || next.total_bytes != total
-                || next.bytes.is_empty()
-                || bytes.len().saturating_add(next.bytes.len()) > expected_len
-            {
-                return Ok(None);
-            }
-            bytes.extend_from_slice(&next.bytes);
-        }
-        Ok(Some(bytes))
-    }
-
     pub async fn read_docx_preview(
         self: &Arc<Self>,
         input: DocxPreviewRead,
@@ -720,32 +656,46 @@ impl Owner {
         self.resource_work(scope, move |owner, scope| {
             Box::pin(async move {
                 if let FileReadTarget::Attachment { attachment } = &input.path {
-                    let Some(first) = crate::service::history::attachment_chunk(
+                    let (record, bytes) = match crate::service::history::read_attachment_bytes(
                         &owner,
                         &scope,
                         &input.session_id,
                         attachment,
-                        0,
-                        FILE_STREAM_BYTES as u32,
+                        None,
+                        crate::service::history::AttachmentReadMode::Raw {
+                            max_bytes: MAX_ATTACHMENT_IMAGE_BYTES,
+                        },
+                        &owner.stop,
                     )
                     .await?
-                    else {
-                        return Ok(DocxPreviewResult::Absent);
+                    {
+                        crate::service::history::AttachmentReadOutcome::Absent => {
+                            return Ok(DocxPreviewResult::Absent);
+                        }
+                        crate::service::history::AttachmentReadOutcome::VersionMismatch {
+                            ..
+                        } => {
+                            return Ok(DocxPreviewResult::Changed);
+                        }
+                        crate::service::history::AttachmentReadOutcome::TooLarge {
+                            total_bytes,
+                        } => {
+                            return Ok(DocxPreviewResult::Invalid {
+                                bytes: total_bytes,
+                                reason: DocxInvalidReason::XmlTooLarge,
+                            });
+                        }
+                        crate::service::history::AttachmentReadOutcome::Binary { .. } => {
+                            unreachable!("raw attachment read does not emit Binary")
+                        }
+                        crate::service::history::AttachmentReadOutcome::Ready {
+                            record,
+                            bytes,
+                            ..
+                        } => (record, bytes),
                     };
-                    let total = first.total_bytes;
-                    let version = first.record.payload.digest.clone();
-                    if total > MAX_ATTACHMENT_IMAGE_BYTES {
-                        return Ok(DocxPreviewResult::Invalid {
-                            bytes: total,
-                            reason: DocxInvalidReason::XmlTooLarge,
-                        });
-                    }
-                    let Some(bytes) = owner
-                        .collect_attachment_bytes(&input.session_id, attachment, &first, &scope)
-                        .await?
-                    else {
-                        return Ok(DocxPreviewResult::Changed);
-                    };
+                    let total = record.payload.bytes;
+                    let version = record.payload.digest;
                     let parsed = worktrees::blocking(&scope, &owner.stop, move |cancel| {
                         Ok(maka_docx_preview::parse_docx(
                             std::io::Cursor::new(bytes),
@@ -873,49 +823,53 @@ impl Owner {
                     expected_version: input.expected_version,
                 };
                 if let FileReadTarget::Attachment { attachment } = &input.path {
-                    let Some(first) = crate::service::history::attachment_chunk(
+                    let (record, bytes) = match crate::service::history::read_attachment_bytes(
                         &owner,
                         &scope,
                         &input.session_id,
                         attachment,
-                        0,
-                        FILE_STREAM_BYTES as u32,
+                        options.expected_version.as_deref(),
+                        crate::service::history::AttachmentReadMode::Raw {
+                            max_bytes: maka_fs_tools::files::MAX_SPREADSHEET_FILE_BYTES,
+                        },
+                        &owner.stop,
                     )
                     .await?
-                    else {
-                        return Ok(SpreadsheetPreviewResult::Absent);
-                    };
-                    let total = first.total_bytes;
-                    let version = first.record.payload.digest.clone();
-                    if options
-                        .expected_version
-                        .as_deref()
-                        .is_some_and(|expected| expected != version)
                     {
-                        return Ok(SpreadsheetPreviewResult::VersionMismatch {
-                            current_version: version,
-                            total_bytes: total,
-                        });
-                    }
-                    if total > maka_fs_tools::files::MAX_SPREADSHEET_FILE_BYTES {
-                        return Ok(SpreadsheetPreviewResult::TooLarge {
-                            bytes: total,
-                            max_bytes: maka_fs_tools::files::MAX_SPREADSHEET_FILE_BYTES,
-                        });
-                    }
-                    let extension = std::path::Path::new(&first.record.artifact.name)
+                        crate::service::history::AttachmentReadOutcome::Absent => {
+                            return Ok(SpreadsheetPreviewResult::Absent);
+                        }
+                        crate::service::history::AttachmentReadOutcome::VersionMismatch {
+                            current_version,
+                            total_bytes,
+                        } => {
+                            return Ok(SpreadsheetPreviewResult::VersionMismatch {
+                                current_version,
+                                total_bytes,
+                            });
+                        }
+                        crate::service::history::AttachmentReadOutcome::TooLarge {
+                            total_bytes,
+                        } => {
+                            return Ok(SpreadsheetPreviewResult::TooLarge {
+                                bytes: total_bytes,
+                                max_bytes: maka_fs_tools::files::MAX_SPREADSHEET_FILE_BYTES,
+                            });
+                        }
+                        crate::service::history::AttachmentReadOutcome::Binary { .. } => {
+                            unreachable!("raw attachment read does not emit Binary")
+                        }
+                        crate::service::history::AttachmentReadOutcome::Ready {
+                            record,
+                            bytes,
+                            ..
+                        } => (record, bytes),
+                    };
+                    let version = record.payload.digest;
+                    let extension = std::path::Path::new(&record.artifact.name)
                         .extension()
                         .and_then(|ext| ext.to_str())
                         .map(str::to_ascii_lowercase);
-                    let Some(bytes) = owner
-                        .collect_attachment_bytes(&input.session_id, attachment, &first, &scope)
-                        .await?
-                    else {
-                        return Ok(SpreadsheetPreviewResult::VersionMismatch {
-                            current_version: version,
-                            total_bytes: total,
-                        });
-                    };
                     let capture = worktrees::blocking(&scope, &owner.stop, move |cancel| {
                         Directory::preview_spreadsheet_bytes(
                             &bytes,
@@ -1842,7 +1796,7 @@ mod tests {
                         "consumer": [gateway_key],
                         "import": "agent",
                         "grant": {
-                            "methods": ["create", "uploadAttachment", "send", "history", "readFile", "readFileRange", "readDocxPreview", "previewSpreadsheet", "saveFile", "resolveRevealTarget", "readRemoteImage"],
+                            "methods": ["create", "uploadAttachment", "attachmentDescriptor", "send", "history", "readFile", "readFileRange", "readDocxPreview", "previewSpreadsheet", "saveFile", "resolveRevealTarget", "readRemoteImage"],
                             "recovery": false
                         }
                     }
@@ -3002,7 +2956,32 @@ mod tests {
         let docx_id = fx
             .upload_attachment(&session_a, "handoff.docx", &docx_bytes)
             .await;
-        let docx_target = json!({ "attachment": { "kind": "uploaded", "id": docx_id } });
+        // attachmentDescriptor preserves the real filename for opaque attachment:<id> links with strict isolation.
+        let desc = fx
+            .query(
+                &fx.remote_req(),
+                "attachmentDescriptor",
+                json!({ "sessionId": session_a, "id": docx_id }),
+            )
+            .await
+            .expect("attachmentDescriptor in owner session");
+        assert_eq!(desc["name"], "handoff.docx");
+        assert_eq!(desc["isImage"], false);
+        assert_eq!(desc["bytes"], docx_bytes.len());
+        let desc_cross = fx
+            .query(
+                &fx.remote_req(),
+                "attachmentDescriptor",
+                json!({ "sessionId": session_b, "id": docx_id }),
+            )
+            .await
+            .expect("attachmentDescriptor cross-session");
+        assert!(
+            desc_cross.is_null(),
+            "expected null across sessions, got {desc_cross}"
+        );
+
+        let docx_target = json!({ "attachment": { "kind": "artifact", "id": docx_id } });
 
         let docx_raw = fx
             .query(

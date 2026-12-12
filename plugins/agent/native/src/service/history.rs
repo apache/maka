@@ -41,8 +41,11 @@ mod projection;
 mod source;
 mod stream;
 
-pub(crate) use media::{attachment_chunk, snapshot_attachment_image, snapshot_tool_image};
-pub(super) use media::{attachment_image, attachment_is_image, tool_image};
+pub(crate) use media::{
+    AttachmentReadMode, AttachmentReadOutcome, attachment_chunk, read_attachment_bytes,
+    snapshot_attachment_image, snapshot_tool_image,
+};
+pub(super) use media::{attachment_descriptor, attachment_image, attachment_is_image, tool_image};
 pub(crate) use source::snapshot_source;
 
 pub(super) async fn authorize(owner: &Owner, scope: &Scope, session: &str) -> Result<(), String> {

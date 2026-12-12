@@ -1121,6 +1121,7 @@ function OriginalImage(props: {
   const error = signal('');
   const attempt = signal(0);
   const size = signal<{ width: number; height: number } | null>(null);
+  const resolvedUri = signal<string | null>(null);
   let mounted = true;
   cleanup(() => {
     mounted = false;
@@ -1188,6 +1189,7 @@ function OriginalImage(props: {
             retry={() => {
               error.set('');
               size.set(null);
+              resolvedUri.set(null);
               attempt.set(attempt() + 1);
             }}
             secondaryAction={
@@ -1203,8 +1205,10 @@ function OriginalImage(props: {
             <PreviewImageCanvas
               uri={props.image.uri}
               title={displayTitle()}
-              onLoad={(value) => {
-                if (mounted) size.set(value);
+              onLoad={(value, resolved) => {
+                if (!mounted) return;
+                size.set(value);
+                if (resolved) resolvedUri.set(resolved);
               }}
               onError={(message) => {
                 if (mounted) error.set(message);
@@ -1220,7 +1224,7 @@ function OriginalImage(props: {
             <ImageViewerButton
               open={props.openImageViewer}
               image={{
-                uri: props.image.uri,
+                uri: resolvedUri() ?? props.image.uri,
                 width: size()!.width,
                 height: size()!.height,
                 title: displayTitle(),

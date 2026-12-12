@@ -2039,6 +2039,62 @@ export const contracts: {
           },
           resources: {},
         },
+        attachmentDescriptor: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentAttachmentIsImageRead',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+                minLength: 1,
+              },
+              id: {
+                type: 'string',
+                minLength: 1,
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'id'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'Nullable_AgentAttachmentDescriptor',
+            anyOf: [
+              {
+                $ref: '#/$defs/AgentAttachmentDescriptor',
+              },
+              {
+                type: 'null',
+              },
+            ],
+            $defs: {
+              AgentAttachmentDescriptor: {
+                type: 'object',
+                properties: {
+                  name: {
+                    type: 'string',
+                  },
+                  mimeType: {
+                    type: ['string', 'null'],
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  isImage: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['name', 'bytes', 'isImage'],
+              },
+            },
+          },
+          resources: {},
+        },
         attachmentImage: {
           mode: 'query',
           input: {

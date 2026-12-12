@@ -347,8 +347,11 @@ export function createHost(application: UiHost) {
     async openLink(target: string, sessionId: string) {
       const link = nativeHost.markdownLink(target);
       if (link.kind === 'attachment') {
-        const isImg = await query('agent', 'attachmentIsImage', { sessionId, id: link.id });
-        if (isImg) {
+        const descriptor = await query('agent', 'attachmentDescriptor', {
+          sessionId,
+          id: link.id,
+        });
+        if (descriptor?.isImage) {
           const read = { sessionId, source: { kind: 'artifact' as const, id: link.id }, offset: 0 };
           let uri = nativeHost.assetUri(immutableAsset('attachment-image', read));
           if (nativeResolveImageUri && uri.startsWith('asset:/attachment-image/')) {
@@ -356,13 +359,14 @@ export function createHost(application: UiHost) {
           }
           return { kind: 'image' as const, uri };
         }
+        const title = descriptor?.name?.trim() || link.id;
         return {
           kind: 'file' as const,
           path: { attachment: { kind: 'artifact' as const, id: link.id } } as Input<
             'agent',
             'readFile'
           >['path'],
-          title: link.id,
+          title,
           line: undefined,
           endLine: undefined,
           column: undefined,

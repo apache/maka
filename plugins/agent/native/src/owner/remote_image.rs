@@ -25,14 +25,103 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use maka_agent_facts::artifact::content_digest;
 use maka_host_runtime::application::Context;
 use reqwest::Url;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use std::error::Error as StdError;
+use std::io;
+use std::marker::Send;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub(super) const MAX_REMOTE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REMOTE_IMAGE_URL_LEN: usize = 2048;
 const MAX_REDIRECTS: usize = 5;
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+const HOST_DENIED_CODE: &str = "agent_remote_image_host_denied";
+
+static PROD_REMOTE_IMAGE_CLIENT: tokio::sync::OnceCell<reqwest::Client> =
+    tokio::sync::OnceCell::const_new();
+
+struct SafePublicDnsResolver {
+    policy: FetchPolicy,
+}
+
+impl Resolve for SafePublicDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        let policy = self.policy;
+        Box::pin(async move {
+            let lookup =
+                tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host.as_str(), 0)))
+                    .await
+                    .map_err(|_| {
+                        Box::new(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "agent_remote_image_dns_timeout",
+                        )) as Box<dyn StdError + Send + Sync>
+                    })?
+                    .map_err(|err| Box::new(err) as Box<dyn StdError + Send + Sync>)?;
+
+            let resolved: Vec<SocketAddr> = lookup.collect();
+            if resolved.is_empty()
+                || resolved
+                    .iter()
+                    .any(|addr| !is_allowed_ip(addr.ip(), &policy))
+            {
+                return Err(Box::new(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    HOST_DENIED_CODE,
+                )) as Box<dyn StdError + Send + Sync>);
+            }
+            let addrs: Addrs = Box::new(resolved.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+fn build_remote_image_client(policy: FetchPolicy) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .user_agent("Maka-Workbench")
+        .dns_resolver(Arc::new(SafePublicDnsResolver { policy }))
+        .build()
+        .map_err(|_| "agent_remote_image_fetch_failed".into())
+}
+
+async fn remote_image_client(policy: FetchPolicy) -> Result<reqwest::Client, String> {
+    if !policy.is_custom_test_policy() {
+        let client = PROD_REMOTE_IMAGE_CLIENT
+            .get_or_try_init(|| async {
+                // Platform TLS certificate verification initializes synchronously; keep it off Tokio workers.
+                tokio::task::spawn_blocking(move || build_remote_image_client(policy))
+                    .await
+                    .map_err(|_| "agent_remote_image_fetch_failed".to_owned())?
+            })
+            .await?;
+        return Ok(client.clone());
+    }
+    tokio::task::spawn_blocking(move || build_remote_image_client(policy))
+        .await
+        .map_err(|_| "agent_remote_image_fetch_failed".to_owned())?
+}
+
+fn classify_reqwest_error(err: &reqwest::Error) -> String {
+    let mut source: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(current) = source {
+        if current.to_string().contains(HOST_DENIED_CODE) {
+            return HOST_DENIED_CODE.into();
+        }
+        source = current.source();
+    }
+    "agent_remote_image_fetch_failed".into()
+}
 
 const INTERNAL_SUFFIXES: &[&str] = &[
     ".localhost",
@@ -94,6 +183,20 @@ impl FetchPolicy {
         #[cfg(test)]
         {
             self.allow_any_port_for_test
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    fn is_custom_test_policy(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.allow_http_for_test
+                || self.allow_loopback_for_test
+                || self.allow_any_port_for_test
+                || self.max_bytes_for_test.is_some()
         }
         #[cfg(not(test))]
         {
@@ -328,52 +431,12 @@ pub(super) async fn fetch_verified_remote_image(
 ) -> Result<VerifiedRemoteImage, String> {
     let mut current = validate_remote_image_url(raw_url, true, &policy)?;
     let max_bytes = policy.max_bytes();
+    let client = remote_image_client(policy).await?;
 
     for hop in 0..=MAX_REDIRECTS {
         if cancellation.is_cancelled() || stop.is_cancelled() {
             return Err("agent_files_cancelled".into());
         }
-        let host = current
-            .host_str()
-            .ok_or("agent_remote_image_invalid_url")?
-            .to_owned();
-        let port = current
-            .port_or_known_default()
-            .ok_or("agent_remote_image_invalid_url")?;
-
-        // Resolve DNS once per hop and pin only validated public IPs to block DNS rebinding.
-        let resolved: Vec<SocketAddr> = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => return Err("agent_files_cancelled".into()),
-            _ = stop.cancelled() => return Err("agent_files_cancelled".into()),
-            lookup = tokio::net::lookup_host((host.as_str(), port)) => {
-                lookup
-                    .map_err(|_| "agent_remote_image_fetch_failed")?
-                    .collect()
-            }
-        };
-        if resolved.is_empty()
-            || resolved
-                .iter()
-                .any(|addr| !is_allowed_ip(addr.ip(), &policy))
-        {
-            return Err("agent_remote_image_host_denied".into());
-        }
-
-        let mut builder = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .referer(false)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .user_agent("Maka-Workbench");
-        let is_ip_literal = host.starts_with('[') || host.parse::<Ipv4Addr>().is_ok();
-        if !is_ip_literal {
-            builder = builder.resolve_to_addrs(&host, &resolved);
-        }
-        let client = builder
-            .build()
-            .map_err(|_| "agent_remote_image_fetch_failed")?;
 
         let mut response = tokio::select! {
             biased;
@@ -383,7 +446,7 @@ pub(super) async fn fetch_verified_remote_image(
                 .get(current.clone())
                 .header(reqwest::header::ACCEPT, "image/png, image/jpeg, image/gif, image/webp")
                 .send() => {
-                res.map_err(|_| "agent_remote_image_fetch_failed")?
+                res.map_err(|err| classify_reqwest_error(&err))?
             }
         };
 

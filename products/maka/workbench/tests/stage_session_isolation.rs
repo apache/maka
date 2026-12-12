@@ -248,4 +248,35 @@ fn stage_handoff_isolates_prompt_delivery_and_opens_attachments_and_remote_image
         "text:handoff:scope=session-b:active=image:chart.png:ro=none:ext=https://cdn.example.com/chart.png:delivered=session-a:README.md#L2",
     )
     .unwrap();
+
+    // Non-image attachment:<opaque-id> Markdown link resolves real filename via attachmentDescriptor
+    // and opens the real DocxDocumentView (never falling back to Binary with an opaque ID title).
+    app.press("role:button[Open Docx Attachment Link]").unwrap();
+    app.wait_for(
+        "text:handoff:scope=session-b:active=file:architecture.docx:ro=true:ext=none:delivered=session-a:README.md#L2",
+    )
+    .unwrap();
+    app.wait_for("text:Rendered from opaque attachment link.")
+        .unwrap();
+    app.press("role:button[Ask about this file]").unwrap();
+    app.wait_for(
+        "text:handoff:scope=session-b:active=file:architecture.docx:ro=true:ext=none:delivered=session-b:Attachment",
+    )
+    .unwrap();
+
+    // Viewer error state (encrypted .docx) must not show the Ask button.
+    app.press("role:button[Open Encrypted Docx Attachment Link]")
+        .unwrap();
+    app.wait_for(
+        "text:handoff:scope=session-b:active=file:locked.docx:ro=true:ext=none:delivered=session-b:Attachment",
+    )
+    .unwrap();
+    app.wait_for(
+        "text:This Word document is password-protected or encrypted and cannot be previewed.",
+    )
+    .unwrap();
+    assert!(
+        app.press("role:button[Ask about this file]").is_err(),
+        "Ask button must be hidden in docx_error state"
+    );
 }

@@ -326,7 +326,11 @@ function errorCopy(error: ViewerErrorState): {
   }
 }
 
-export function PdfViewer(props: { model: PdfViewerModel; pdf: () => PdfFileView }) {
+export function PdfViewer(props: {
+  model: PdfViewerModel;
+  pdf: () => PdfFileView;
+  askButton?: JSX.Element;
+}) {
   if (platform.idiom === 'terminal') {
     return <PdfSummaryCard model={props.model} pdf={props.pdf} reason="terminal" />;
   }
@@ -836,10 +840,11 @@ export function PdfViewer(props: { model: PdfViewerModel; pdf: () => PdfFileView
 
             <View style={{ flex: 1, minWidth: 8 }} />
 
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
               <Text style={{ ...captionTextStyle, color: C.muted, paddingRight: 4 }}>
                 {formatByteSize(props.pdf().totalBytes)}
               </Text>
+              {props.askButton}
               <ToolbarIconButton
                 icon="search"
                 label={tr('Find in PDF')}

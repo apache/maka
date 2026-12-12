@@ -62,6 +62,16 @@ pub(crate) async fn attachment_is_image(
     scope: &Scope,
     input: ui::AttachmentIsImageRead,
 ) -> Result<bool, String> {
+    Ok(attachment_descriptor(owner, scope, input)
+        .await?
+        .is_some_and(|descriptor| descriptor.is_image))
+}
+
+pub(crate) async fn attachment_descriptor(
+    owner: &Owner,
+    scope: &Scope,
+    input: ui::AttachmentIsImageRead,
+) -> Result<Option<ui::AttachmentDescriptor>, String> {
     authorize(owner, scope, &input.session_id).await?;
     let descriptor = scoped_state(owner, scope)?
         .artifacts()
@@ -75,7 +85,523 @@ pub(crate) async fn attachment_is_image(
         .await
         .map_err(|e| e.to_string())?;
     authorize(owner, scope, &input.session_id).await?;
-    Ok(descriptor.is_some_and(|record| supported_image(&record.artifact)))
+    Ok(descriptor.map(|record| {
+        let is_image = supported_image(&record.artifact);
+        ui::AttachmentDescriptor {
+            name: record.artifact.name,
+            mime_type: record.artifact.mime_type,
+            bytes: record.payload.bytes,
+            is_image,
+        }
+    }))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AttachmentReadMode {
+    Raw {
+        max_bytes: u64,
+    },
+    FilePreview {
+        image_only: bool,
+        max_text_bytes: u64,
+        max_image_bytes: u64,
+    },
+}
+
+pub(crate) enum AttachmentReadOutcome {
+    Absent,
+    VersionMismatch {
+        current_version: String,
+        total_bytes: u64,
+    },
+    TooLarge {
+        total_bytes: u64,
+    },
+    Binary {
+        total_bytes: u64,
+    },
+    Ready {
+        record: maka_agent_facts::artifact::PublishedArtifact,
+        bytes: Vec<u8>,
+        is_supported_image: bool,
+    },
+}
+
+const ATTACHMENT_READ_CHUNK: usize = 32 * 1024;
+
+fn read_bounded_stream(
+    record: &maka_agent_facts::artifact::PublishedArtifact,
+    reader: &mut dyn std::io::Read,
+    require_user_upload: bool,
+    expected_version: Option<&str>,
+    mode: AttachmentReadMode,
+    cancel: &tokio_util::sync::CancellationToken,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<AttachmentReadOutcome, String> {
+    if require_user_upload
+        && record.artifact.source != maka_agent_facts::artifact::ArtifactSource::UserUpload
+    {
+        return Err("agent_image_source_invalid".into());
+    }
+    let total = record.payload.bytes;
+    let version = record.payload.digest.clone();
+    if expected_version.is_some_and(|expected| expected != version) {
+        return Ok(AttachmentReadOutcome::VersionMismatch {
+            current_version: version,
+            total_bytes: total,
+        });
+    }
+
+    match mode {
+        AttachmentReadMode::Raw { max_bytes } => {
+            if total > max_bytes {
+                return Ok(AttachmentReadOutcome::TooLarge { total_bytes: total });
+            }
+            let expected_len = usize::try_from(total).map_err(|_| "agent_files_unavailable")?;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(expected_len)
+                .map_err(|_| "agent_files_unavailable")?;
+            let mut buf = [0u8; ATTACHMENT_READ_CHUNK];
+            while bytes.len() < expected_len {
+                if cancel.is_cancelled() || stop.is_cancelled() {
+                    return Err("agent_files_cancelled".into());
+                }
+                let want = (expected_len - bytes.len()).min(buf.len());
+                let n = reader
+                    .read(&mut buf[..want])
+                    .map_err(|_| "agent_files_unavailable")?;
+                if n == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buf[..n]);
+            }
+            if bytes.len() != expected_len {
+                return Ok(AttachmentReadOutcome::VersionMismatch {
+                    current_version: version,
+                    total_bytes: total,
+                });
+            }
+            Ok(AttachmentReadOutcome::Ready {
+                record: record.clone(),
+                bytes,
+                is_supported_image: false,
+            })
+        }
+        AttachmentReadMode::FilePreview {
+            image_only,
+            max_text_bytes,
+            max_image_bytes,
+        } => {
+            if image_only && total == 0 {
+                return Ok(AttachmentReadOutcome::Binary { total_bytes: 0 });
+            }
+            let probe_len = usize::try_from(total.min(ATTACHMENT_READ_CHUNK as u64))
+                .map_err(|_| "agent_files_unavailable")?;
+            let mut probe = Vec::new();
+            probe
+                .try_reserve_exact(probe_len)
+                .map_err(|_| "agent_files_unavailable")?;
+            let mut buf = [0u8; ATTACHMENT_READ_CHUNK];
+            while probe.len() < probe_len {
+                if cancel.is_cancelled() || stop.is_cancelled() {
+                    return Err("agent_files_cancelled".into());
+                }
+                let want = (probe_len - probe.len()).min(buf.len());
+                let n = reader
+                    .read(&mut buf[..want])
+                    .map_err(|_| "agent_files_unavailable")?;
+                if n == 0 {
+                    break;
+                }
+                probe.extend_from_slice(&buf[..n]);
+            }
+            let sniffed = maka_agent_facts::attachment::sniff_binary_mime(&probe);
+            let is_supported_image = matches!(
+                sniffed,
+                Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
+            );
+            if image_only && !is_supported_image {
+                return Ok(AttachmentReadOutcome::Binary { total_bytes: total });
+            }
+            if !is_supported_image
+                && (sniffed.is_some()
+                    || record.artifact.kind == ArtifactKind::Pdf
+                    || probe.contains(&0)
+                    || total > max_text_bytes)
+            {
+                return Ok(AttachmentReadOutcome::Binary { total_bytes: total });
+            }
+            if is_supported_image && total > max_image_bytes {
+                return Ok(AttachmentReadOutcome::Binary { total_bytes: total });
+            }
+            let expected_len = usize::try_from(total).map_err(|_| "agent_files_unavailable")?;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(expected_len)
+                .map_err(|_| "agent_files_unavailable")?;
+            bytes.extend_from_slice(&probe);
+            while bytes.len() < expected_len {
+                if cancel.is_cancelled() || stop.is_cancelled() {
+                    return Err("agent_files_cancelled".into());
+                }
+                let want = (expected_len - bytes.len()).min(buf.len());
+                let n = reader
+                    .read(&mut buf[..want])
+                    .map_err(|_| "agent_files_unavailable")?;
+                if n == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buf[..n]);
+            }
+            if bytes.len() != expected_len {
+                return Ok(AttachmentReadOutcome::VersionMismatch {
+                    current_version: version,
+                    total_bytes: total,
+                });
+            }
+            Ok(AttachmentReadOutcome::Ready {
+                record: record.clone(),
+                bytes,
+                is_supported_image,
+            })
+        }
+    }
+}
+
+/// Resolves an attachment target once under pre/post session authorization and reads its
+/// bytes in a single store transaction (or resolved snapshot handle) with cancellation checks.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-resolution attachment reader bundles scope, version, mode, and cancellation tokens"
+)]
+pub(crate) async fn read_attachment_bytes(
+    owner: &Owner,
+    scope: &Scope,
+    session_id: &str,
+    source: &ui::AttachmentImageSource,
+    expected_version: Option<&str>,
+    mode: AttachmentReadMode,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<AttachmentReadOutcome, String> {
+    authorize(owner, scope, session_id).await?;
+    if stop.is_cancelled() {
+        return Err("agent_files_cancelled".into());
+    }
+    let cancel = scope.cancellation.clone();
+    let stop_token = stop.clone();
+    let expected = expected_version.map(str::to_owned);
+
+    let outcome = match source {
+        ui::AttachmentImageSource::Uploaded { id: artifact_id } => scoped_state(owner, scope)?
+            .artifacts()
+            .with_published_content(
+                SessionScope {
+                    owner: owner.run_owner(),
+                    session: session_id.to_owned(),
+                },
+                artifact_id.clone(),
+                move |record, reader| {
+                    read_bounded_stream(
+                        record,
+                        reader,
+                        true,
+                        expected.as_deref(),
+                        mode,
+                        &cancel,
+                        &stop_token,
+                    )
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?
+            .transpose()?
+            .unwrap_or(AttachmentReadOutcome::Absent),
+        ui::AttachmentImageSource::Room {
+            message_id,
+            attachment_index,
+        } => {
+            let Some(message) = scoped_state(owner, scope)?
+                .rooms(owner.run_owner())
+                .get(session_id, message_id)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                authorize(owner, scope, session_id).await?;
+                return Ok(AttachmentReadOutcome::Absent);
+            };
+            let Some(attachment) = message
+                .content
+                .attachments
+                .as_ref()
+                .and_then(|attachments| attachments.get(*attachment_index as usize))
+            else {
+                authorize(owner, scope, session_id).await?;
+                return Ok(AttachmentReadOutcome::Absent);
+            };
+            let artifact_id = id(&attachment.storage_ref, session_id)?;
+            scoped_state(owner, scope)?
+                .artifacts()
+                .with_published_content(
+                    SessionScope {
+                        owner: owner.run_owner(),
+                        session: session_id.to_owned(),
+                    },
+                    artifact_id,
+                    move |record, reader| {
+                        read_bounded_stream(
+                            record,
+                            reader,
+                            true,
+                            expected.as_deref(),
+                            mode,
+                            &cancel,
+                            &stop_token,
+                        )
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string())?
+                .transpose()?
+                .unwrap_or(AttachmentReadOutcome::Absent)
+        }
+        ui::AttachmentImageSource::Artifact { id: artifact_id } => scoped_state(owner, scope)?
+            .artifacts()
+            .with_reference_published_content(
+                SessionScope {
+                    owner: owner.run_owner(),
+                    session: session_id.to_owned(),
+                },
+                artifact_id.clone(),
+                move |record, reader| {
+                    read_bounded_stream(
+                        record,
+                        reader,
+                        false,
+                        expected.as_deref(),
+                        mode,
+                        &cancel,
+                        &stop_token,
+                    )
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?
+            .transpose()?
+            .unwrap_or(AttachmentReadOutcome::Absent),
+        ui::AttachmentImageSource::History {
+            through,
+            position,
+            attachment_index,
+        } => {
+            position.validate().map_err(str::to_owned)?;
+            let history = scoped_state(owner, scope)?
+                .session_history(owner.run_owner(), session_id.to_owned());
+            let cut = cut(&history, Some(*through)).await?;
+            let tree =
+                maka_agent_state::session_history::source_tree::SourceTree::live(&history, &cut)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            let selected = source::selected(
+                &tree,
+                position,
+                &mut source::Cache::default(),
+                &scope.cancellation,
+            )
+            .await?;
+            let Some(attachment) = selected
+                .row
+                .chunk
+                .attachments
+                .get(*attachment_index as usize)
+            else {
+                authorize(owner, scope, session_id).await?;
+                return Ok(AttachmentReadOutcome::Absent);
+            };
+            match &selected.data {
+                data::DataSource::Snapshot(snapshot) => {
+                    use maka_agent_state::session_history::source_tree::SourceItem;
+                    let (run_owner, run_session, run) = match &selected.item {
+                        SourceItem::Canonical(item) => {
+                            let run_source = selected
+                                .data
+                                .run_source(item.recorded.run)
+                                .await
+                                .map_err(|error| error.to_string())?;
+                            (
+                                run_source.spec.owner,
+                                run_source.spec.session_id,
+                                Some(item.recorded.run),
+                            )
+                        }
+                        SourceItem::Imported { message, .. } => (
+                            message.artifact_scope.owner.clone(),
+                            message.artifact_scope.session.clone(),
+                            None,
+                        ),
+                    };
+                    let artifact_id = id(&attachment.storage_ref, &run_session)?;
+                    let Some(record) = snapshot
+                        .artifact(run_owner, run_session, run, artifact_id)
+                        .await
+                        .map_err(|error| error.to_string())?
+                    else {
+                        authorize(owner, scope, session_id).await?;
+                        return Ok(AttachmentReadOutcome::Absent);
+                    };
+                    read_snapshot_attachment(
+                        snapshot,
+                        record,
+                        expected.as_deref(),
+                        mode,
+                        &cancel,
+                        &stop_token,
+                    )
+                    .await?
+                }
+                data::DataSource::Live { .. } => {
+                    let maka_agent_state::session_history::source_tree::SourceItem::Canonical(item) =
+                        &selected.item
+                    else {
+                        return Err("agent_image_source_invalid".into());
+                    };
+                    let run_source = selected
+                        .data
+                        .run_source(item.recorded.run)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let artifact_id = id(&attachment.storage_ref, &run_source.spec.session_id)?;
+                    scoped_state(owner, scope)?
+                        .artifacts()
+                        .with_published_content(
+                            ArtifactScope {
+                                owner: run_source.spec.owner,
+                                session: run_source.spec.session_id,
+                                run: item.recorded.run,
+                                through: item.recorded.revision,
+                            },
+                            artifact_id,
+                            move |record, reader| {
+                                read_bounded_stream(
+                                    record,
+                                    reader,
+                                    false,
+                                    expected.as_deref(),
+                                    mode,
+                                    &cancel,
+                                    &stop_token,
+                                )
+                            },
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .transpose()?
+                        .unwrap_or(AttachmentReadOutcome::Absent)
+                }
+            }
+        }
+    };
+    authorize(owner, scope, session_id).await?;
+    Ok(outcome)
+}
+
+async fn read_snapshot_attachment(
+    snapshot: &maka_agent_state::session_history::snapshot::Snapshot,
+    record: maka_agent_facts::artifact::PublishedArtifact,
+    expected_version: Option<&str>,
+    mode: AttachmentReadMode,
+    cancel: &tokio_util::sync::CancellationToken,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<AttachmentReadOutcome, String> {
+    let total = record.payload.bytes;
+    let version = record.payload.digest.clone();
+    if expected_version.is_some_and(|expected| expected != version) {
+        return Ok(AttachmentReadOutcome::VersionMismatch {
+            current_version: version,
+            total_bytes: total,
+        });
+    }
+    let mut bytes = Vec::new();
+    let is_supported_image = match mode {
+        AttachmentReadMode::Raw { max_bytes } => {
+            if total > max_bytes {
+                return Ok(AttachmentReadOutcome::TooLarge { total_bytes: total });
+            }
+            false
+        }
+        AttachmentReadMode::FilePreview {
+            image_only,
+            max_text_bytes,
+            max_image_bytes,
+        } => {
+            if image_only && total == 0 {
+                return Ok(AttachmentReadOutcome::Binary { total_bytes: 0 });
+            }
+            if cancel.is_cancelled() || stop.is_cancelled() {
+                return Err("agent_files_cancelled".into());
+            }
+            let probe = snapshot
+                .chunk(&record.payload, 0, ATTACHMENT_READ_CHUNK as u32)
+                .await
+                .map_err(|error| error.to_string())?;
+            let sniffed = maka_agent_facts::attachment::sniff_binary_mime(&probe);
+            let is_img = matches!(
+                sniffed,
+                Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
+            );
+            if image_only && !is_img {
+                return Ok(AttachmentReadOutcome::Binary { total_bytes: total });
+            }
+            if !is_img
+                && (sniffed.is_some()
+                    || record.artifact.kind == ArtifactKind::Pdf
+                    || probe.contains(&0)
+                    || total > max_text_bytes)
+            {
+                return Ok(AttachmentReadOutcome::Binary { total_bytes: total });
+            }
+            if is_img && total > max_image_bytes {
+                return Ok(AttachmentReadOutcome::Binary { total_bytes: total });
+            }
+            let expected_len = usize::try_from(total).map_err(|_| "agent_files_unavailable")?;
+            bytes
+                .try_reserve_exact(expected_len)
+                .map_err(|_| "agent_files_unavailable")?;
+            bytes.extend_from_slice(&probe);
+            is_img
+        }
+    };
+    let expected_len = usize::try_from(total).map_err(|_| "agent_files_unavailable")?;
+    if bytes.is_empty() {
+        bytes
+            .try_reserve_exact(expected_len)
+            .map_err(|_| "agent_files_unavailable")?;
+    }
+    while bytes.len() < expected_len {
+        if cancel.is_cancelled() || stop.is_cancelled() {
+            return Err("agent_files_cancelled".into());
+        }
+        let next = snapshot
+            .chunk(
+                &record.payload,
+                bytes.len() as u64,
+                (expected_len - bytes.len()).min(256 * 1024) as u32,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        if next.is_empty() || bytes.len().saturating_add(next.len()) > expected_len {
+            return Ok(AttachmentReadOutcome::VersionMismatch {
+                current_version: version,
+                total_bytes: total,
+            });
+        }
+        bytes.extend_from_slice(&next);
+    }
+    Ok(AttachmentReadOutcome::Ready {
+        record,
+        bytes,
+        is_supported_image,
+    })
 }
 async fn uploaded_chunk(
     owner: &Owner,

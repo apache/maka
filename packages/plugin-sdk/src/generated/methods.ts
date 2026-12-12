@@ -4657,6 +4657,11 @@ export interface ServiceMethods {
             result: AgentAgentRoleOutput_RoleResult;
           };
     };
+    attachmentDescriptor: {
+      mode: 'query';
+      input: Runtime.AgentAttachmentIsImageRead;
+      output: AgentAttachmentDescriptorOutput_AgentAttachmentDescriptor | null;
+    };
     attachmentImage: {
       mode: 'query';
       input: Runtime.AgentAttachmentImageRead;
@@ -8858,6 +8863,12 @@ export interface AgentAgentRoleOutput_RoleDetail {
   summary: AgentAgentRoleOutput_RoleSummary;
   instruction: string;
   digest: string;
+}
+export interface AgentAttachmentDescriptorOutput_AgentAttachmentDescriptor {
+  name: string;
+  mimeType?: string | null;
+  bytes: number;
+  isImage: boolean;
 }
 export interface AgentAutomaticMemoryOutput_AutomaticMemoryReceipt {
   afterSequence: number;
