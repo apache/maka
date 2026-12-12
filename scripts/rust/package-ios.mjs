@@ -40,7 +40,7 @@ const localizedUsageDescriptions = {
   NSSpeechRecognitionUsageDescription: 'Turn speech into editable message text on this device.',
   NSPhotoLibraryAddUsageDescription: 'Save photos and videos you choose to your photo library.',
   NSCameraUsageDescription:
-    'Take photos and videos in chat or scan a QR code to pair with your Maka Host.',
+    'Take photos, record videos and scan documents in chat, or scan a QR code to pair with your Maka Host.',
 };
 const targets = {
   ios: {

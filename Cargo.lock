@@ -7751,6 +7751,7 @@ version = "0.3.0"
 dependencies = [
  "block2 0.6.2",
  "bytes",
+ "cc",
  "core-foundation 0.10.1",
  "dispatch2",
  "futures-util",

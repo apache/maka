@@ -832,7 +832,7 @@ export function ChatScreen(
   } | null>(null);
   const attachments = sideDraft
     ? undefined
-    : createAttachmentComposer(rootId, sessionId, props.active, generation);
+    : createAttachmentComposer(rootId, sessionId, props.active, generation, dictation.active);
   const composerAvailable = () => props.active() && picker() === null && !attachments?.picking();
   let caret: Selection | undefined;
   effect(() => {
@@ -2023,7 +2023,7 @@ export function ChatScreen(
         justifyContent: 'center',
       }) as const;
     const composerItems = (): MenuButtonItem[] => {
-      const items = attachments ? attachmentPickerItems(!attachments.canPick()) : [];
+      const items = attachments ? attachmentPickerItems(attachments) : [];
       if (canReconnect() && primaryAction().kind !== 'reconnect')
         items.unshift({ id: 'reconnect', label: tr('Reconnect'), icon: 'arrow.clockwise' });
       if (hasChatSettings())
@@ -2031,7 +2031,7 @@ export function ChatScreen(
           id: 'templates',
           label: tr('Prompt templates'),
           icon: 'text.badge.plus',
-          disabled: pickerBlocked('templates'),
+          disabled: !composerAvailable() || pickerBlocked('templates'),
         });
       if (!sideDraft && !ctrl.isRoom()) {
         if (primaryAction().kind !== 'dictate')
@@ -2718,7 +2718,7 @@ export function ChatScreen(
                   else if (id === 'latest') jumpToLatest();
                   else if (id === 'quotes') composerSheet.set('quotes');
                   else if (id === 'attachments') composerSheet.set('attachments');
-                  else if (id === 'photos' || id === 'camera' || id === 'files')
+                  else if (id === 'photos' || id === 'camera' || id === 'files' || id === 'scan')
                     void attachments?.pick(id);
                   else if (id === 'pending') openQueue();
                 }}

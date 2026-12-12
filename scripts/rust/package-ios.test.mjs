@@ -76,7 +76,7 @@ test('device and simulator use their own platform and deployment target', () => 
     assert.deepEqual(info.CFBundleURLTypes[0].CFBundleURLSchemes, ['maka']);
     assert.equal(
       info.NSCameraUsageDescription,
-      'Take photos and videos in chat or scan a QR code to pair with your Maka Host.',
+      'Take photos, record videos and scan documents in chat, or scan a QR code to pair with your Maka Host.',
     );
     assert.equal(
       info.NSMicrophoneUsageDescription,
