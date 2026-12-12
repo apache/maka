@@ -158,6 +158,7 @@ import { DraftQuoteStrip, HistoryQuotes, MessageBody, ReplyActions } from './Cha
 import { ChatSheet } from './ChatSheet';
 import { ChatContextLabel, GoalContinuation, GoalSheet } from './GoalSheet';
 import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
+import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
 import { watchRelatedSessions } from '../../state/sessions';
@@ -778,6 +779,14 @@ export function ChatScreen(
       ),
   );
   const familyOpen = signal(false);
+  const generation = computed(() => activeHostInfo(rootId)?.generation);
+  const moving = signal<number | null>(null);
+  const canMove = () => !pending && canMoveToGroup(ctrl.observation()?.session);
+  effect(() => {
+    const target = moving();
+    if (target !== null && (!props.active() || target !== generation() || !canMove()))
+      moving.set(null);
+  });
   const sessionTitle = () => (sideDraft ? tr('Side Question') : session().title);
   const hostName = () => hostById(rootId)?.hostName ?? props.item.hostName;
   const subtitleLine = () => {
@@ -916,7 +925,6 @@ export function ChatScreen(
     if (id === actions.queue.id && !actions.queue.disabled) send('queue', actions.target);
   };
 
-  const generation = computed(() => activeHostInfo(rootId)?.generation);
   const attachments = sideDraft
     ? undefined
     : createAttachmentComposer(rootId, sessionId, props.active, generation);
@@ -1655,6 +1663,7 @@ export function ChatScreen(
               },
             ]
           : []),
+        ...(canMove() ? [{ id: 'move-group', label: tr('Move to group'), icon: 'folder' }] : []),
         ...(ctrl.goal.showEntry()
           ? [
               {
@@ -1706,6 +1715,12 @@ export function ChatScreen(
         return openThinking();
       case 'usage':
         return openDetails();
+      case 'move-group':
+        if (canMove()) {
+          inputRef?.blur();
+          moving.set(generation() ?? null);
+        }
+        return;
       case 'goal':
         if (ctrl.goal.showEntry()) {
           hapticSelection();
@@ -2797,6 +2812,15 @@ export function ChatScreen(
           </InputAccessoryView>
         </If>
 
+        <If when={moving() !== null}>
+          <MoveToGroupSheet
+            rootId={rootId}
+            hostName={hostName()}
+            sessionId={sessionId}
+            generation={moving()!}
+            onClose={() => moving.set(null)}
+          />
+        </If>
         <If when={familyOpen() && familyEnabled()}>
           <ChatFamily
             rootId={rootId}
