@@ -25,7 +25,7 @@ import {
   hostMutate,
   hostQuery,
   watchHost,
-  onWatchResume,
+  onWatchAvailability,
   type HostWatch,
   type AgentInteractionRecord,
   type AgentInteractionSummary,
@@ -324,8 +324,8 @@ export function startInboxStore() {
   if (initialized) return;
   initialized = true;
 
-  onWatchResume(() => {
-    for (const host of inboxHosts.values()) host.watch?.resume();
+  onWatchAvailability((available) => {
+    for (const host of inboxHosts.values()) host.watch?.setAvailable(available);
   });
 
   effect(() => {

@@ -25,7 +25,7 @@ import {
   MutationNotSubmitted,
   MutationRejected,
   watchHost,
-  onWatchResume,
+  onWatchAvailability,
   type HostWatch,
   type AgentBackendPreference,
   type AgentProject,
@@ -381,7 +381,7 @@ export function watchRelatedSessions(
         report(cause);
       },
     );
-    onWatchResume(watch.resume, active);
+    onWatchAvailability(watch.setAvailable, active);
     cleanup(() => {
       epoch++;
       watch.stop();
@@ -944,10 +944,10 @@ export function startSessionsStore() {
   if (initialized) return;
   initialized = true;
 
-  onWatchResume(() => {
+  onWatchAvailability((available) => {
     for (const sub of activeSubscriptions.values()) {
-      sub.catalog?.resume();
-      sub.bot.resume();
+      sub.catalog?.setAvailable(available);
+      sub.bot.setAvailable(available);
     }
   });
 

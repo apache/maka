@@ -687,6 +687,37 @@ async fn reloading_closes_live_subscriptions_and_rejects_late_registrations() {
             true
         );
 
+        channel.send("test.subscribe", input.clone()).unwrap();
+        let mut abrupt = accept().await;
+        let (_, opened) = received.recv().await.unwrap();
+        assert_eq!(read_frame(&mut abrupt).await["kind"], "pull");
+        drop(abrupt); // TCP EOF without a WebSocket Close frame.
+        let (_, lost) = received.recv().await.unwrap();
+        assert_eq!(lost["ended"]["generation"], opened["handle"]["generation"]);
+        assert_eq!(lost["ended"]["interrupted"], true);
+
+        channel.send("test.subscribe", input.clone()).unwrap();
+        let (_, opening) = open_rpc(&listener, session).await;
+        drop(opening);
+        let (_, setup) = received.recv().await.unwrap();
+        assert!(setup["handle"]["interrupted"].is_string());
+
+        channel.send("test.subscribe", input.clone()).unwrap();
+        let mut invalid = accept().await;
+        assert_eq!(
+            received.recv().await.unwrap().1["handle"]["subscriptionId"],
+            id
+        );
+        assert_eq!(read_frame(&mut invalid).await["kind"], "pull");
+        // Reserved opcode, not a transport loss.
+        tokio::io::AsyncWriteExt::write_all(invalid.get_mut(), &[0x83, 0])
+            .await
+            .unwrap();
+        assert_eq!(
+            received.recv().await.unwrap().1["ended"]["interrupted"],
+            false
+        );
+
         channel.send("test.subscribe", input).unwrap();
         let mut stream = accept().await;
         assert_eq!(

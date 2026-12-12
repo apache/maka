@@ -44,6 +44,7 @@ use tokio::{
     sync::{Mutex, Semaphore, oneshot},
     task::AbortHandle,
 };
+use tokio_tungstenite::tungstenite::{Error as WsError, error::ProtocolError};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use operation::Operations;
@@ -168,6 +169,12 @@ struct SubscriptionHandle {
     root_id: RootId,
     subscription_id: String,
     generation: u64,
+}
+
+#[derive(Debug)]
+enum SubscriptionSetup {
+    Opened(RootId, String, u64, oneshot::Sender<()>),
+    Interrupted(String),
 }
 
 struct Attempt {
@@ -641,10 +648,15 @@ impl Bridge {
                     result = tokio::time::timeout(
                         Duration::from_secs(30),
                         self.open_subscription(data, caller.clone()),
-                    ) => result.unwrap_or_else(|_| Err("Host subscription setup timed out".into())),
+                    ) => result.unwrap_or_else(|_| Ok(SubscriptionSetup::Interrupted(
+                        "Host subscription setup timed out".into(),
+                    ))),
                 };
                 match opened {
-                    Ok((root, id, generation, start)) => {
+                    Ok(SubscriptionSetup::Interrupted(detail)) => {
+                        call.reply(Ok(json!({"interrupted": detail})));
+                    }
+                    Ok(SubscriptionSetup::Opened(root, id, generation, start)) => {
                         call.reply(Ok(json!({
                             "rootId": root, "subscriptionId": id, "generation": generation,
                         })));
@@ -1822,14 +1834,17 @@ impl Bridge {
         self: &Arc<Self>,
         data: Value,
         sender: HostSender,
-    ) -> Result<(RootId, String, u64, oneshot::Sender<()>), String> {
+    ) -> Result<SubscriptionSetup, String> {
         let rpc = read_only_rpc(data)?;
         let (root, active, calls) = self.calls(&rpc).await?;
         let id = rpc.subscription_id.ok_or("missing subscription ID")?;
-        let subscription = calls
-            .subscribe(&rpc.endpoint, &rpc.method, rpc.input)
-            .await
-            .map_err(error)?;
+        let subscription = match calls.subscribe(&rpc.endpoint, &rpc.method, rpc.input).await {
+            Ok(subscription) => subscription,
+            Err(cause) if subscription_interrupted(&cause) => {
+                return Ok(SubscriptionSetup::Interrupted(error(cause)));
+            }
+            Err(cause) => return Err(error(cause)),
+        };
         self.register_subscription(root, active, id, sender, subscription)
             .await
     }
@@ -1841,7 +1856,7 @@ impl Bridge {
         id: String,
         sender: HostSender,
         mut subscription: RemoteSubscription,
-    ) -> Result<(RootId, String, u64, oneshot::Sender<()>), String> {
+    ) -> Result<SubscriptionSetup, String> {
         let mut state = self.state.lock().await;
         if sender.is_closed() {
             return Err("app closed during subscription setup".into());
@@ -1906,7 +1921,7 @@ impl Bridge {
         {
             replaced.abort();
         }
-        Ok((root, id, generation, start))
+        Ok(SubscriptionSetup::Opened(root, id, generation, start))
     }
 }
 
@@ -1961,15 +1976,39 @@ fn directory_failure(cause: &RemoteClientError) -> ServerConnectFailure {
 }
 
 fn subscription_interrupted(cause: &RemoteClientError) -> bool {
-    matches!(cause, RemoteClientError::Io(error) if matches!(
-        error.kind(),
+    let error = match cause {
+        RemoteClientError::Io(error) => error,
+        RemoteClientError::Transport(cause) => {
+            let Some(error) = cause.downcast_ref::<std::io::Error>() else {
+                return false;
+            };
+            error
+        }
+        _ => return false,
+    };
+    // WsByteChannel preserves tungstenite's error inside io::Error::other.
+    let kind = match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<WsError>())
+    {
+        Some(WsError::Io(inner)) => inner.kind(),
+        Some(
+            WsError::ConnectionClosed
+            | WsError::AlreadyClosed
+            | WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+        ) => return true,
+        Some(_) => return false,
+        None => error.kind(),
+    };
+    matches!(
+        kind,
         ErrorKind::UnexpectedEof
             | ErrorKind::ConnectionReset
             | ErrorKind::ConnectionAborted
             | ErrorKind::NotConnected
             | ErrorKind::BrokenPipe
             | ErrorKind::TimedOut
-    ))
+    )
 }
 
 fn retryable(cause: &RemoteClientError) -> bool {

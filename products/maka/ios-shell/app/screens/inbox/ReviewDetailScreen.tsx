@@ -42,7 +42,7 @@ import {
 import {
   hostQuery,
   watchHost,
-  onWatchResume,
+  onWatchAvailability,
   type AgentDeliveryPage,
   type AgentInteractionRecord,
 } from '../../bridge';
@@ -128,7 +128,7 @@ export function ReviewDetailScreen(props: {
       },
       (cause) => console.warn('Could not watch review', cause),
     );
-    onWatchResume(watch.resume, props.active);
+    onWatchAvailability(watch.setAvailable, props.active);
     cleanup(watch.stop);
   });
   cleanup(() => {

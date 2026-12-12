@@ -27,7 +27,7 @@ import {
   MutationRejected,
   onRecoveredSend,
   watchHost,
-  onWatchResume,
+  onWatchAvailability,
   type HostWatch,
   type AgentBackendPreference,
   type AgentDeliveryPage,
@@ -1211,7 +1211,7 @@ export function createConversationController(
     if (untracked(loadingEarlier)) earlierState.set(null);
   });
   let subscription: HostWatch | undefined;
-  onWatchResume(() => subscription?.resume(), active);
+  onWatchAvailability((available) => subscription?.setAvailable(available), active);
   let activeGeneration = -1;
 
   const stopWatch = () => {
@@ -2888,7 +2888,10 @@ export function createConversationController(
     models,
     busyInteractionIds,
     livePreview,
-    refreshAll,
+    refreshAll: () => {
+      subscription?.retry();
+      return refreshAll();
+    },
     loadEarlier,
     historyFence,
     readHistoryDetail,
