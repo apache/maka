@@ -61,6 +61,125 @@ fn input(listener: &TcpListener) -> Value {
 }
 
 #[tokio::test]
+async fn directory_membership_survives_failed_sync_and_replacement_retires_old_access() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let attached = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let bridge = &attached.bridge;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let root = "a".repeat(64);
+    let peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+    let join = json!({"serverUrl": origin, "inviteToken": "one-time", "deviceName": "Phone"});
+    let call = async |method: &str, input: Value, status: u16| {
+        let serve = async {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut request = String::new();
+                if socket.read_line(&mut request).await.unwrap() == 0 {
+                    continue;
+                }
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                socket.read_exact(&mut vec![0; length]).await.unwrap();
+                let (code, body) = match request.split_whitespace().nth(1).unwrap() {
+                    "/api/v1/devices/join" => (200, json!({"deviceToken": "device-secret"})),
+                    "/api/v1/health" => (200, json!({"ok": true, "relayUrls": []})),
+                    "/api/v1/directory" => (
+                        status,
+                        json!({
+                            "directoryRevision": 1,
+                            "hosts": [{"rootId": root, "peerId": peer, "displayName": "Desk",
+                                "online": false, "relayUrls": [], "capabilities": [], "joinedAtMs": 1, "revision": 1}],
+                            "devices": [{"peerId": bridge.peer_id, "role": "device", "displayName": "Phone",
+                                "joinedAtMs": 1, "revision": 1}],
+                            "revokedPeers": [], "revokedHosts": []
+                        }),
+                    ),
+                    path => panic!("unexpected request: {path}"),
+                };
+                let body = body.to_string();
+                let reply = format!(
+                    "HTTP/1.1 {code} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        };
+        tokio::select! {
+            result = bridge.dispatch(method, input) => result.unwrap(),
+            _ = serve => unreachable!(),
+        }
+    };
+    let joined = call("ios.enrollServer", join.clone(), 200).await;
+    let generation = &joined["server"]["generation"];
+    assert!(generation.is_number());
+    assert_eq!(
+        joined["server"],
+        json!({"origin":origin,"generation":generation,"sync":"loading"})
+    );
+    let refresh =
+        async |code| call("ios.refreshServer", json!({"generation": generation}), code).await;
+    assert_eq!(refresh(503).await["server"]["sync"], "unavailable");
+    for code in [401, 403] {
+        let synced = refresh(200).await;
+        assert_eq!(synced["server"]["sync"], "ready");
+        assert_eq!(synced["hosts"][0]["rootId"], root);
+        let denied = refresh(code).await;
+        assert_eq!(denied["server"]["sync"], "accessDenied");
+        assert_eq!(denied["hosts"], json!([]));
+    }
+    let previous = refresh(200).await;
+    let old_read = json!({"generation": generation, "request": {"kind": "projects"}});
+    let replace = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut lines = BufReader::new(&mut socket).lines();
+        assert!(
+            lines
+                .next_line()
+                .await
+                .unwrap()
+                .unwrap()
+                .starts_with("GET /api/v1/mirror/projects ")
+        );
+        while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+        let replacement = call("ios.enrollServer", join, 200).await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]")
+            .await
+            .unwrap();
+        replacement
+    };
+    let (result, replacement) = tokio::join!(bridge.dispatch("ios.readMirror", old_read), replace);
+    assert!(result.is_err());
+    assert_eq!(replacement["hosts"], json!([]));
+    assert_eq!(replacement["connections"], json!({}));
+    assert_ne!(
+        replacement["server"]["generation"],
+        previous["server"]["generation"]
+    );
+    tokio::select! {
+        result = bridge.dispatch("ios.refreshServer", json!({"generation": generation})) => assert!(result.is_err()),
+        _ = listener.accept() => panic!("stale refresh reached the replacement server"),
+    }
+    let bootstrap = bridge.dispatch("ios.bootstrap", json!({})).await.unwrap();
+    assert_eq!(bootstrap["server"], replacement["server"]);
+}
+
+#[tokio::test]
 async fn directory_reconnect_distinguishes_missing_routes_denial_and_manual_pause() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -83,6 +202,7 @@ async fn directory_reconnect_distinguishes_missing_routes_denial_and_manual_paus
     let bridge = &attached.bridge;
     let root = "a".repeat(64);
     let peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+    let bootstrap = bridge.dispatch("ios.bootstrap", json!({})).await.unwrap();
     let directory_call = async |call: &str, revoked: bool| {
         let serve = async {
             let directory = json!({
@@ -111,7 +231,12 @@ async fn directory_reconnect_distinguishes_missing_routes_denial_and_manual_paus
                 socket.write_all(reply.as_bytes()).await.unwrap();
             }
         };
-        let (result, ()) = tokio::join!(bridge.dispatch(call, json!({"rootId": root})), serve);
+        let input = if call == "ios.refreshServer" {
+            json!({"generation": bootstrap["server"]["generation"]})
+        } else {
+            json!({"rootId": root})
+        };
+        let (result, ()) = tokio::join!(bridge.dispatch(call, input), serve);
         result.unwrap()["connections"][&root].take()
     };
 

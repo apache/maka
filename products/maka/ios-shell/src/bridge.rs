@@ -337,6 +337,44 @@ impl AttachmentConnection {
     }
 }
 
+#[derive(Deserialize)]
+struct DirectoryRefresh {
+    generation: u64,
+}
+
+#[derive(Deserialize)]
+struct MirrorRead {
+    generation: u64,
+    request: MirrorRequest,
+}
+
+struct JoinedServer {
+    connection: ServerConnection,
+    generation: u64,
+    sync: DirectorySync,
+    directory: Option<Arc<ServerDirectory>>,
+}
+
+impl JoinedServer {
+    fn new(connection: ServerConnection, generation: u64) -> Self {
+        Self {
+            connection,
+            generation,
+            sync: DirectorySync::Loading,
+            directory: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum DirectorySync {
+    Loading,
+    Ready,
+    Unavailable,
+    AccessDenied,
+}
+
 #[derive(Default)]
 struct State {
     generation: u64,
@@ -346,7 +384,7 @@ struct State {
     connections: BTreeMap<String, ActiveHost>,
     admissions: BTreeMap<String, Admission>,
     profiles: BTreeMap<String, HostProfile>,
-    directory: Option<Arc<ServerDirectory>>,
+    server: Option<JoinedServer>,
     paused_directory_hosts: BTreeMap<String, String>,
     credentials: BTreeMap<String, Arc<RelayCredential>>,
     uploads: BTreeMap<ReceiptScope, Vec<UploadReceipt>>,
@@ -356,6 +394,16 @@ impl State {
     fn next_generation(&mut self) -> u64 {
         self.generation += 1;
         self.generation
+    }
+
+    fn mirror_server(&self, generation: u64) -> Result<&ServerConnection, String> {
+        self.server
+            .as_ref()
+            .filter(|server| {
+                server.generation == generation && server.sync != DirectorySync::AccessDenied
+            })
+            .map(|server| &server.connection)
+            .ok_or_else(|| "Maka Server access changed".into())
     }
 
     fn cancel_pairing(&mut self) {
@@ -387,17 +435,19 @@ impl State {
         self.connections.get(root).filter(|active| active.id == id)
     }
 
+    fn directory(&self) -> Option<&ServerDirectory> {
+        self.server.as_ref()?.directory.as_deref()
+    }
+
     fn directory_host(&self, root: &str) -> Option<&ServerHostEntry> {
-        self.directory
-            .as_ref()?
+        self.directory()?
             .hosts
             .iter()
             .find(|host| host.root_id.as_str() == root)
     }
 
     fn revoked(&self, root: &str) -> bool {
-        self.directory
-            .as_ref()
+        self.directory()
             .is_some_and(|directory| directory.revoked.iter().any(|id| id.as_str() == root))
     }
 
@@ -441,7 +491,6 @@ struct Bridge {
     profile_path: PathBuf,
     paused_directory_path: PathBuf,
     server_path: PathBuf,
-    server: SyncMutex<Option<ServerConnection>>,
     server_update: Mutex<()>,
     profile_edits: Mutex<()>,
     pending_uri: SyncMutex<Option<String>>,
@@ -509,6 +558,7 @@ impl HostBridge {
             state: Mutex::new(State {
                 profiles,
                 paused_directory_hosts,
+                server: server.map(|connection| JoinedServer::new(connection, 0)),
                 ..State::default()
             }),
             fleet: FleetRouter::new(journal.clone()),
@@ -519,7 +569,6 @@ impl HostBridge {
             profile_path,
             paused_directory_path,
             server_path,
-            server: SyncMutex::new(server),
             server_update: Mutex::new(()),
             profile_edits: Default::default(),
             pending_uri: Default::default(),
@@ -727,7 +776,7 @@ impl Bridge {
                 })
             })
             .collect();
-        if let Some(directory) = &state.directory {
+        if let Some(directory) = state.directory() {
             for host in &directory.hosts {
                 let root = host.root_id.as_str();
                 let status = connections.entry(root.to_owned()).or_insert_with(|| {
@@ -760,7 +809,11 @@ impl Bridge {
         json!({
             "revision": self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1,
             "devicePeerId": self.peer_id,
-            "serverConfigured": self.server.lock().unwrap().is_some(),
+            "server": state.server.as_ref().map(|server| json!({
+                "origin": server.connection.server_url().trim_end_matches('/'),
+                "generation": server.generation,
+                "sync": server.sync,
+            })),
             "hosts": hosts,
             "connections": connections,
         })
@@ -798,7 +851,13 @@ impl Bridge {
             "ios.enrollServer" => {
                 let _update = self.server_update.lock().await;
                 let input: ServerEnrollment = decode(data)?;
-                let previous = self.server.lock().unwrap().clone();
+                let previous = self
+                    .state
+                    .lock()
+                    .await
+                    .server
+                    .as_ref()
+                    .map(|s| s.connection.clone());
                 let server = ServerConnection::enroll(
                     &self.server_path,
                     &self.identity,
@@ -807,21 +866,27 @@ impl Bridge {
                 )
                 .await
                 .map_err(error)?;
-                *self.server.lock().unwrap() = Some(server);
-                Ok(Value::Null)
+                let _edit = self.profile_edits.lock().await;
+                let mut state = self.state.lock().await;
+                self.retire_directory(&mut state);
+                state.server = Some(JoinedServer::new(server, state.next_generation()));
+                let snapshot = self.snapshot(&state);
+                self.emit("ios.hostState", snapshot.clone());
+                Ok(snapshot)
             }
-            "ios.refreshServer" => self.refresh_directory(None).await,
+            "ios.refreshServer" => {
+                let DirectoryRefresh { generation } = decode(data)?;
+                self.refresh_directory(generation, None).await
+            }
             "ios.readMirror" => {
-                let server = self
-                    .server
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .ok_or("Maka Server is not configured")?;
-                server
-                    .mirror(decode::<MirrorRequest>(data)?)
-                    .await
-                    .map_err(error)
+                let MirrorRead {
+                    generation,
+                    request,
+                } = decode(data)?;
+                let server = self.state.lock().await.mirror_server(generation)?.clone();
+                let result = server.mirror(request).await;
+                self.state.lock().await.mirror_server(generation)?;
+                result.map_err(error)
             }
             "ios.connectHost" => self.connect(decode(data)?).await,
             "ios.connectWebSocket" => self.direct(decode(data)?).await,
@@ -1234,16 +1299,50 @@ impl Bridge {
         Ok(snapshot)
     }
 
+    fn retire_directory(&self, state: &mut State) {
+        if let Some(directory) = state.server.as_mut().and_then(|s| s.directory.take()) {
+            for host in &directory.hosts {
+                state.clear_admission(host.root_id.as_str());
+                self.remove_connection(state, &host.root_id.clone().into());
+            }
+        }
+    }
+
     async fn refresh_directory(
         self: &Arc<Self>,
+        generation: u64,
         manual_root: Option<&str>,
     ) -> Result<Value, String> {
         let _update = self.server_update.lock().await;
-        let server = self.server.lock().unwrap().clone();
-        let Some(server) = server else {
-            return Ok(self.snapshot(&*self.state.lock().await));
+        let server = {
+            let state = self.state.lock().await;
+            let server = state
+                .server
+                .as_ref()
+                .filter(|server| server.generation == generation)
+                .ok_or("Maka Server membership changed")?;
+            server.connection.clone()
         };
-        let directory = Arc::new(server.directory().await.map_err(error)?);
+        let directory = match server.directory().await {
+            Ok(directory) => Arc::new(directory),
+            Err(cause) => {
+                let mut state = self.state.lock().await;
+                let server = state.server.as_mut().unwrap();
+                if cause.is_auth_rejected() {
+                    server.sync = DirectorySync::AccessDenied;
+                    self.retire_directory(&mut state);
+                } else if server.sync != DirectorySync::AccessDenied {
+                    server.sync = DirectorySync::Unavailable;
+                }
+                let snapshot = self.snapshot(&state);
+                self.emit("ios.hostState", snapshot.clone());
+                return if manual_root.is_some() {
+                    Err(error(cause))
+                } else {
+                    Ok(snapshot)
+                };
+            }
+        };
         let device_denial = directory.device_denial(&self.identity);
         let admissions = {
             let mut state = self.state.lock().await;
@@ -1254,7 +1353,7 @@ impl Bridge {
                     retired.push(host.root_id.clone().into());
                 }
             }
-            if let Some(previous) = &state.directory {
+            if let Some(previous) = state.directory() {
                 retired.extend(
                     previous
                         .hosts
@@ -1273,8 +1372,7 @@ impl Bridge {
                 self.remove_connection(&mut state, &root);
             }
             let access_changed = state
-                .directory
-                .as_ref()
+                .directory()
                 .is_some_and(|previous| previous.device_denial(&self.identity) != device_denial);
             let mut admissions = Vec::new();
             for host in &directory.hosts {
@@ -1295,7 +1393,9 @@ impl Bridge {
                     admissions.push((host.clone(), id, cancel));
                 }
             }
-            state.directory = Some(directory.clone());
+            let server = state.server.as_mut().unwrap();
+            server.sync = DirectorySync::Ready;
+            server.directory = Some(directory.clone());
             self.emit("ios.hostState", self.snapshot(&state));
             admissions
         };
@@ -1357,6 +1457,7 @@ impl Bridge {
                 if request.automatic {
                     return Ok(self.snapshot(&state));
                 }
+                let generation = state.server.as_ref().unwrap().generation;
                 let peer = host.peer_id.to_string();
                 let profile = state
                     .profiles
@@ -1369,7 +1470,7 @@ impl Bridge {
                 }
                 self.set_directory_pause(root, &peer, false).await?;
                 drop(edit);
-                return self.refresh_directory(Some(root)).await;
+                return self.refresh_directory(generation, Some(root)).await;
             }
             let supplied = match (request.relay_url, request.relay_token) {
                 (None, None) => None,

@@ -40,12 +40,14 @@ import { currentLocale, tr } from '../../locale';
 import {
   activeHostInfo,
   connectedHosts,
+  directoryStatus,
   dismissRecoveryNotice,
   hostListStatus,
   hostRecoveryNotice,
   hostStatusKind,
   hostStatusText,
   isHostConnected,
+  joinedServer,
   openAddComputerFlow,
   savedHosts,
   scopedHosts,
@@ -495,6 +497,7 @@ export function ChatListScreen(props: {
 
   const pullRefreshing = signal(false);
   const pullKeepEmpty = signal(false);
+  const serverEmpty = () => (scopedHosts().length === 0 ? directoryStatus() : undefined);
   const showEmpty = () =>
     !hasAnySessions() &&
     (!scopedSessionLoad().failed || scopedSessionLoad().hasItems) &&
@@ -840,6 +843,7 @@ export function ChatListScreen(props: {
               <GroupRow
                 leading={<Icon name="search" color={token('primary')} size={17} />}
                 title={tr('Search across computers')}
+                disabled={joinedServer()?.sync === 'accessDenied'}
                 chevron
                 divider={offlineMirroredHosts().length > 0}
                 onPress={() => props.onOpenMirror()}
@@ -955,7 +959,23 @@ export function ChatListScreen(props: {
               {tr('Loading…')}
             </Text>
           </If>
-          <If when={showEmpty()}>
+          <If when={showEmpty() ? serverEmpty() : undefined}>
+            {(status) => (
+              <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
+                <EmptyState
+                  icon="laptop"
+                  tint="muted"
+                  title={status()}
+                  subtitle={
+                    joinedServer()?.sync === 'accessDenied'
+                      ? tr('Use a new invitation in Settings → Maka Server.')
+                      : undefined
+                  }
+                />
+              </View>
+            )}
+          </If>
+          <If when={showEmpty() && !serverEmpty()}>
             <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
               <EmptyState
                 icon="chat"

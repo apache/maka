@@ -106,7 +106,16 @@ export const isBootstrapped = () => bootstrapped();
 export const hostBootstrapError = () => bootstrapError();
 export const savedHosts = computed<SavedHostItem[]>(() => snapshot()?.hosts ?? []);
 export const devicePeerId = computed<string>(() => snapshot()?.devicePeerId ?? '');
-export const serverConfigured = () => snapshot()?.serverConfigured === true;
+export const joinedServer = () => snapshot()?.server;
+export const serverConfigured = () => joinedServer() != null;
+export function directoryStatus() {
+  const status = joinedServer()?.sync;
+  if (!status) return undefined;
+  if (status === 'accessDenied') return tr('Maka Server denied access');
+  if (status === 'unavailable' || !network().online) return tr('Can’t reach Maka Server');
+  if (status === 'loading') return tr('Syncing computers…');
+  return undefined;
+}
 export const hasPairedHosts = computed<boolean>(
   () => savedHosts().length > 0 || serverConfigured(),
 );
@@ -665,19 +674,24 @@ function syncHostReconnect(rootId: string, immediate = false) {
   setReconnect(rootId, scheduled);
 }
 
-let directoryFlight: Promise<void> | undefined;
+let directoryFlight: { generation: number; done: Promise<void> } | undefined;
 
 export function discoverServer() {
-  return (directoryFlight ??= refreshServer()
+  const { generation } = joinedServer()!;
+  if (directoryFlight?.generation === generation) return directoryFlight.done;
+  const done = refreshServer(generation)
     .then(applySnapshot)
     .finally(() => {
-      directoryFlight = undefined;
-    }));
+      if (directoryFlight?.done === done) directoryFlight = undefined;
+    });
+  directoryFlight = { generation, done };
+  return done;
 }
 
 export async function configureServer(input: Parameters<typeof enrollServer>[0]) {
-  await enrollServer(input);
-  await discoverServer();
+  const joined = await enrollServer(input);
+  applySnapshot(joined);
+  if (joined.server?.generation === joinedServer()?.generation) refreshDirectory();
 }
 
 function syncReconnect(immediate = false) {

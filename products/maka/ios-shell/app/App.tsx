@@ -43,7 +43,11 @@ import { isAvailable, TabBar, type TabBarItem } from 'nsh/mobile';
 import { formatCount, tr } from './locale';
 import { ChatListScreen } from './screens/chats/ChatListScreen';
 import { ChatScreen } from './screens/chats/ChatScreen';
-import { ServerEnrollmentScreen, ServerMirror } from './screens/ServerScreens';
+import {
+  ServerEnrollmentScreen,
+  ServerMirror,
+  ServerSettingsScreen,
+} from './screens/ServerScreens';
 import type { ServerInvite, SessionRef } from '../../../../plugins/shared/makaServer';
 import { DiffScreen } from './screens/chats/DiffScreen';
 import { ProjectFilesScreen } from './screens/chats/ProjectFilesScreen';
@@ -99,6 +103,7 @@ import {
   currentToastMessage,
   dismissToast,
   hasPairedHosts,
+  joinedServer,
   hostBootstrapError,
   isBootstrapped,
   isPairingBusy,
@@ -137,6 +142,7 @@ type ChatsRoute =
   | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile };
 type InboxRoute = { name: 'list' } | { name: 'review'; item: InboxItem };
 type SettingsRoute =
+  | { name: 'serverSettings' }
   | { name: 'server'; invitation?: ServerInvite }
   | { name: 'scan'; purpose: 'server' }
   | { name: 'role'; rootId: string; target: RoleTarget }
@@ -277,6 +283,23 @@ function MainTabShell() {
   const modelSettingsRevision = signal(0);
   const modelSettingsChanged = () => modelSettingsRevision.update((value) => value + 1);
   const settingsNav = createNavStack<SettingsRoute>([{ name: 'root' }]);
+
+  let mirrorGeneration = joinedServer()?.generation;
+  effect(() => {
+    const server = joinedServer();
+    const generation = server?.sync === 'accessDenied' ? undefined : server?.generation;
+    if (mirrorGeneration === generation) return;
+    mirrorGeneration = generation;
+    const routes = untracked(() => chatsNav.routes());
+    const index = routes.findIndex(
+      (route) => route.name === 'mirror' || route.name === 'mirrorDetail',
+    );
+    if (index >= 0)
+      chatsNav.setRoutes([
+        ...routes.slice(0, index),
+        ...routes.slice(index).filter((route) => route.name === 'server'),
+      ]);
+  });
 
   const tabItems = (): TabBarItem[] => {
     const pending = totalPendingCount();
@@ -758,12 +781,19 @@ function MainTabShell() {
                   }
                 />
               );
+            if (route.name === 'serverSettings')
+              return (
+                <ServerSettingsScreen
+                  back={() => settingsNav.pop()}
+                  replace={() => settingsNav.push({ name: 'server' })}
+                />
+              );
             if (route.name === 'server')
               return (
                 <ServerEnrollmentScreen
                   invitation={route.invitation}
                   scan={() => settingsNav.push({ name: 'scan', purpose: 'server' })}
-                  backLabel={tr('Settings')}
+                  backLabel={joinedServer() ? tr('Maka Server') : tr('Settings')}
                   close={() => settingsNav.remove(route)}
                 />
               );
@@ -1002,7 +1032,9 @@ function MainTabShell() {
             return (
               <SettingsRootScreen
                 modelSettingsRevision={modelSettingsRevision()}
-                onOpenServer={() => settingsNav.push({ name: 'server' })}
+                onOpenServer={() =>
+                  settingsNav.push(joinedServer() ? { name: 'serverSettings' } : { name: 'server' })
+                }
                 onOpenComputer={(rootId) => settingsNav.push({ name: 'computer', rootId })}
                 onOpenDevice={(rootId) => settingsNav.push({ name: 'device', rootId })}
                 onOpenHostSetting={(domain, rootId) =>
