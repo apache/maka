@@ -25,25 +25,26 @@ import type {
   AgentAttachmentImageRead,
   AgentAttachmentImageSource,
 } from '../../../../../packages/plugin-sdk/src/generated/runtime';
-import { hostQuery } from '../bridge';
+import { attachmentRange, hostQuery } from '../bridge';
 import { isPreviewableImage, type AttachmentInfo } from './attachments';
 import { historyAddressKey } from './chat';
 
 export type { AgentAttachmentImageSource } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 
-type ImageLocation =
+type AttachmentLocation =
   | { kind: 'local'; url: string }
   | { kind: 'remote'; source: AgentAttachmentImageSource };
-type Preview = { info: AttachmentInfo; location: ImageLocation; draftKey?: number };
+type Preview = { info: AttachmentInfo; location: AttachmentLocation; draftKey?: number };
 type PreviewState = { request: Preview } & (
   | { kind: 'loading' }
   | { kind: 'ready'; url: string }
   | { kind: 'failed' }
 );
 
-const maxImageBytes = 32 * 1024 * 1024;
-const pageBytes = 32 * 1024;
-const maxBase64Length = Math.ceil(pageBytes / 3) * 4;
+const maxPreviewBytes = 32 * 1024 * 1024;
+function pageLimit(info: AttachmentInfo) {
+  return isPreviewableImage(info.mimeType) ? 32 * 1024 : 256 * 1024;
+}
 const digestFormat = /^sha256:[a-f0-9]{64}$/;
 const maxCacheBytes = 48 * 1024 * 1024;
 const maxCacheEntries = 24;
@@ -83,24 +84,30 @@ function releaseDownload(download: Download) {
   download.data = undefined;
 }
 
-function decodePage(page: AgentAttachmentImagePage, source: string, offset: number) {
+function decodePage(
+  page: AgentAttachmentImagePage,
+  source: string,
+  offset: number,
+  info: AttachmentInfo,
+) {
   if (
     page.kind !== 'ready' ||
     JSON.stringify(sourceKey(page.source)) !== source ||
     page.offset !== offset ||
     !Number.isSafeInteger(page.totalBytes) ||
     page.totalBytes <= 0 ||
-    page.totalBytes > maxImageBytes ||
-    !isPreviewableImage(page.mimeType) ||
+    page.totalBytes > maxPreviewBytes ||
+    page.mimeType !== info.mimeType ||
+    page.totalBytes !== info.bytes ||
     !digestFormat.test(page.digest) ||
     !page.data.length ||
-    page.data.length > maxBase64Length
+    page.data.length > Math.ceil(pageLimit(info) / 3) * 4
   ) {
-    throw new Error('Invalid attachment image page');
+    throw new Error('Invalid attachment page');
   }
   const chunk = atob(page.data);
-  if (!chunk.length || chunk.length > pageBytes || chunk.length > page.totalBytes - offset) {
-    throw new Error('Invalid attachment image chunk length');
+  if (!chunk.length || chunk.length > pageLimit(info) || chunk.length > page.totalBytes - offset) {
+    throw new Error('Invalid attachment chunk length');
   }
   return { page, chunk };
 }
@@ -110,8 +117,9 @@ function acceptPage(
   input: AgentAttachmentImagePage,
   source: string,
   offset: number,
+  info: AttachmentInfo,
 ) {
-  const { page, chunk } = decodePage(input, source, offset);
+  const { page, chunk } = decodePage(input, source, offset, info);
   const data = (download.data ??= {
     digest: page.digest,
     mimeType: page.mimeType,
@@ -123,7 +131,7 @@ function acceptPage(
     page.mimeType !== data.mimeType ||
     page.totalBytes !== data.bytes.length
   ) {
-    throw new Error('Attachment image changed during download');
+    throw new Error('Attachment changed during download');
   }
   for (let i = 0; i < chunk.length; i++) data.bytes[offset + i] = chunk.charCodeAt(i);
   const end = offset + chunk.length;
@@ -131,21 +139,42 @@ function acceptPage(
   return end;
 }
 
-function queryImagePage(
+async function queryPage(
   rootId: string,
   sessionId: string,
   source: AgentAttachmentImageSource,
   epoch: number,
   offset: number,
-) {
+  info: AttachmentInfo,
+  expectedVersion?: string,
+): Promise<AgentAttachmentImagePage> {
+  if (!isPreviewableImage(info.mimeType)) {
+    const page = await attachmentRange(rootId, epoch, {
+      sessionId,
+      path: { attachment: source },
+      offset,
+      limit: pageLimit(info),
+      expectedVersion,
+    });
+    return {
+      kind: 'ready',
+      source,
+      offset,
+      data: page.dataBase64,
+      digest: page.version,
+      totalBytes: page.totalBytes,
+      mimeType: page.mimeType,
+    };
+  }
   const input = { sessionId, source, offset } satisfies AgentAttachmentImageRead;
   return hostQuery<AgentAttachmentImagePage>('agent', 'attachmentImage', input, rootId, epoch);
 }
 
-async function readImage(
+async function readAttachment(
   rootId: string,
   sessionId: string,
   source: AgentAttachmentImageSource,
+  info: AttachmentInfo,
   first: AgentAttachmentImagePage,
   download: Download,
   epoch: number,
@@ -153,21 +182,22 @@ async function readImage(
 ) {
   const expectedSource = JSON.stringify(sourceKey(source));
   let offset = 0;
+  const pageBytes = pageLimit(info);
   let pages = 0;
   let shortened = false;
   let batch = [first];
   while (current()) {
     for (const page of batch) {
       const before = offset;
-      offset = acceptPage(download, page, expectedSource, offset);
+      offset = acceptPage(download, page, expectedSource, offset, info);
       const { bytes, digest, mimeType, hash } = download.data!;
       if (offset === bytes.length) {
         if ('sha256:' + hash.digest('hex') !== digest)
-          throw new Error('Attachment image digest mismatch');
+          throw new Error('Attachment digest mismatch');
         return new Blob([bytes], { type: mimeType });
       }
       if (++pages >= Math.ceil(bytes.length / pageBytes) + 64)
-        throw new Error('Attachment image exceeded its page budget');
+        throw new Error('Attachment exceeded its page budget');
       // The Host may shorten a page to fit the envelope. Restart at the
       // actual end, not the next speculative offset; never hash across a gap.
       if (offset - before !== pageBytes) {
@@ -182,9 +212,60 @@ async function readImage(
     );
     batch = await Promise.all(
       Array.from({ length: count }, (_, i) =>
-        queryImagePage(rootId, sessionId, source, epoch, start + i * pageBytes),
+        queryPage(rootId, sessionId, source, epoch, start + i * pageBytes, info, first.digest),
       ),
     );
+  }
+}
+
+// History has no duration. Read just the movie header, skipping mdat by its
+// declared size rather than downloading the payload as rows scroll into view.
+async function movieDuration(
+  rootId: string,
+  sessionId: string,
+  epoch: number,
+  source: AgentAttachmentImageSource,
+) {
+  let offset = 0;
+  let version: string | undefined;
+  for (let reads = 0; reads < 3; reads++) {
+    const page = await attachmentRange(rootId, epoch, {
+      sessionId,
+      path: { attachment: source },
+      offset,
+      limit: 4096,
+      expectedVersion: version,
+    });
+    version = page.version;
+    const data = atob(page.dataBase64);
+    const u32 = (at: number) =>
+      data.charCodeAt(at) * 0x1000000 +
+      data.charCodeAt(at + 1) * 65536 +
+      data.charCodeAt(at + 2) * 256 +
+      data.charCodeAt(at + 3);
+    let pos = 0;
+    while (pos + 8 <= data.length) {
+      const size = u32(pos);
+      if (size < 8 || size > page.totalBytes - offset - pos) return;
+      const box = data.slice(pos + 4, pos + 8);
+      if (box === 'mvhd') {
+        if (pos + 9 > data.length) break;
+        const version = data.charCodeAt(pos + 8);
+        if (version > 1) return;
+        const wide = version === 1;
+        const scale = pos + (wide ? 28 : 20);
+        const end = scale + (wide ? 12 : 8);
+        if (end > pos + size) return;
+        if (end > data.length) break;
+        const ticks = wide ? u32(scale + 4) * 0x100000000 + u32(scale + 8) : u32(scale + 4);
+        if (u32(scale) && Number.isSafeInteger(ticks) && ticks > 0 && ticks !== 0xffffffff)
+          return ticks / u32(scale);
+        return;
+      }
+      pos += box === 'moov' ? 8 : size;
+    }
+    if (pos === 0 || offset + pos >= page.totalBytes) return;
+    offset += pos;
   }
 }
 
@@ -245,7 +326,11 @@ export function createAttachmentPreview(
     const key = keyFor(location.source);
     const expectedSource = JSON.stringify(sourceKey(location.source));
     const cached = cache.get(key);
-    if (cached?.validatedSource === expectedSource) {
+    if (
+      cached?.validatedSource === expectedSource &&
+      cached.mimeType === preview.info.mimeType &&
+      cached.bytes === preview.info.bytes
+    ) {
       cache.delete(key);
       cache.set(key, cached);
       state.set({ request: preview, kind: 'ready', url: cached.url });
@@ -258,9 +343,9 @@ export function createAttachmentPreview(
     // window and discard its replies (including when reopening the same image).
     const current = () => downloading === download && active() && generation() === epoch;
     try {
-      const input = await queryImagePage(rootId, sessionId, location.source, epoch, 0);
+      const input = await queryPage(rootId, sessionId, location.source, epoch, 0, preview.info);
       if (!current()) return;
-      const { page } = decodePage(input, expectedSource, 0);
+      const { page } = decodePage(input, expectedSource, 0, preview.info);
       // A newer history fence must authorize this address again. Matching content
       // can then reuse the already verified bytes without downloading them again.
       if (
@@ -282,10 +367,11 @@ export function createAttachmentPreview(
       ) {
         evict(cache.keys().next().value!);
       }
-      const blob = await readImage(
+      const blob = await readAttachment(
         rootId,
         sessionId,
         location.source,
+        preview.info,
         page,
         download,
         epoch,
@@ -307,7 +393,7 @@ export function createAttachmentPreview(
       state.set({ request: preview, kind: 'ready', url });
     } catch (cause) {
       if (!current()) return;
-      console.warn('Could not load attachment image', cause);
+      console.warn('Could not load attachment', cause);
       state.set({ request: preview, kind: 'failed' });
     } finally {
       if (downloading === download) cancelDownload();
@@ -336,16 +422,22 @@ export function createAttachmentPreview(
 
   return {
     state,
+    async duration(source: AgentAttachmentImageSource) {
+      const epoch = generation();
+      if (epoch === undefined || !active()) return;
+      const duration = await movieDuration(rootId, sessionId, epoch, source);
+      if (active() && generation() === epoch) return duration;
+    },
     open,
     close,
     retry() {
       const preview = state();
       if (preview?.kind === 'failed') void open(preview.request);
     },
-    imageFailed(url: string, message: string) {
+    displayFailed(url: string, message: string) {
       const preview = state();
       if (preview?.kind !== 'ready' || preview.url !== url) return;
-      console.warn('Could not display attachment image', message);
+      console.warn('Could not display attachment', message);
       if (preview.request.location.kind === 'remote')
         evict(keyFor(preview.request.location.source));
       state.set({ request: preview.request, kind: 'failed' });

@@ -20,6 +20,7 @@
 mod attachments;
 pub mod bridge;
 mod identity;
+mod media;
 #[cfg(any(target_os = "ios", test))]
 mod scanner;
 

@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import type { ServiceMethods } from '../../../../packages/plugin-sdk/src/generated/methods';
 import type {
   AgentRoomReaction,
   HistoryOrder,
@@ -286,6 +287,37 @@ export async function hostQuery<T = unknown>(
     value: T;
   };
   return res.value;
+}
+
+type AttachmentRange = ServiceMethods['agent']['readFileRange'];
+
+export async function attachmentRange(
+  rootId: string,
+  generation: number,
+  input: AttachmentRange['input'],
+) {
+  const page = await hostQuery<AttachmentRange['output']>(
+    'agent',
+    'readFileRange',
+    input,
+    rootId,
+    generation,
+  );
+  if (
+    page.kind !== 'ready' ||
+    page.offset !== input.offset ||
+    !Number.isSafeInteger(page.bytesRead) ||
+    page.bytesRead <= 0 ||
+    page.bytesRead > input.limit ||
+    !Number.isSafeInteger(page.totalBytes) ||
+    page.offset + page.bytesRead > page.totalBytes ||
+    page.eof !== (page.offset + page.bytesRead === page.totalBytes) ||
+    page.dataBase64.length !== Math.ceil(page.bytesRead / 3) * 4 ||
+    (input.expectedVersion && page.version !== input.expectedVersion)
+  ) {
+    throw new Error('Invalid attachment range');
+  }
+  return page;
 }
 
 export interface MutationProgress {
