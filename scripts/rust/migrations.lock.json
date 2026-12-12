@@ -62,6 +62,10 @@
         "version": 94,
         "sha384": "5271b664d6a0bdfd4f57ab39f651d7c087289f35b17111c528cbe6bbb3794ec8c6dd68c2dacd9b9bf753137ff41b40a7"
       },
+      "platform/event-log/migrations/0097_converge_legacy_archive_retirements.sql": {
+        "version": 97,
+        "sha384": "22c76451ed7fafc8297eb836146ada49483432bf7dbee6bba0618fca25acc6159d8793ca180923752ea0b1ca9a869c2c"
+      },
       "plugins/agent/state/migrations/0002_agent.sql": {
         "version": 2,
         "sha384": "cc1d058e9b871d3ecdb844b7cd525dfa695cadbf0a70c2133def97d2f527089a198d3d433b0daa78bf214cf682a7f0c2"

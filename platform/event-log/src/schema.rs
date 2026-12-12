@@ -128,6 +128,13 @@ pub const ROOT_MIGRATIONS: &[crate::migration::Migration] = &[
         configure: Some(crate::content::register_sql_functions),
         data: None,
     },
+    crate::migration::Migration {
+        version: 97,
+        description: "converge legacy archive retirements",
+        sql: include_str!("../migrations/0097_converge_legacy_archive_retirements.sql"),
+        configure: None,
+        data: None,
+    },
 ];
 
 /// Values written before `RunId` are invocation ids, not UUIDs, and cannot decode.
