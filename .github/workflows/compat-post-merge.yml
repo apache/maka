@@ -39,6 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: ./.github/actions/ci-setup
@@ -65,4 +66,5 @@ jobs:
         run: |
           node scripts/rust/compat-capsule.mjs verify-release \
             --bin "${CARGO_TARGET_DIR:-target}/debug/maka" \
-            --repo "$GITHUB_REPOSITORY"
+            --repo "$GITHUB_REPOSITORY" \
+            --target-commit "$GITHUB_SHA"
