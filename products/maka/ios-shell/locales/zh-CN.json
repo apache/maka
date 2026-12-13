@@ -368,6 +368,7 @@
   "New Goal": "新建目标",
   "New Goal…": "新建目标…",
   "New Room": "新建协作室",
+  "New messages: {count}": "新消息：{count} 条",
   "Next attempt: {time}": "下次尝试：{time}",
   "No MCP servers": "没有 MCP 服务器",
   "No approvals or questions are waiting across your connected computers.": "当前已连接电脑没有等待你处理的审批或提问。",

@@ -759,7 +759,8 @@ export function ChatScreen(
   effect(() => {
     if (!props.active()) goalOpen.set(false);
   });
-  const atBottom = signal(true);
+  // Capture the durable tail once per excursion. Preview deltas are not messages.
+  const awaySince = signal<number | null>(null);
   const queueExpanded = signal(false);
   const composerSheet = signal<'quotes' | 'pending' | 'attachments' | null>(null);
   const openQueue = () => {
@@ -1415,7 +1416,7 @@ export function ChatScreen(
   const scrollToBottom = (animated = true) => {
     followLatest.set(true);
     transcriptRef()?.scrollToEnd({ animated });
-    atBottom.set(true);
+    awaySince.set(null);
   };
 
   const startEarlier = (retry = false) => {
@@ -1917,6 +1918,18 @@ export function ChatScreen(
         selectRunAction(id);
     }
   };
+  const titleStatus = computed(() => {
+    if (!hostOnline()) return hostStatusText(rootId);
+    const run = ctrl.runTarget();
+    if (!run) return null;
+    return ctrl.pendingInteractions().some(({ execution }) => execution.runId === run.runId)
+      ? tr('Waiting for your response')
+      : tr('Running');
+  });
+  const fitsTitleStatus = () =>
+    windowSize().height >= windowSize().width &&
+    (type.headline.lineHeight + type.caption.lineHeight) * fontScale() <= spacing.rowMinHeight;
+
   // NavPage reapplies platform props by object identity, even when only the title was read again.
   const nativeHeader = computed(() => ({
     headerRightItems: sideDraft
@@ -1998,11 +2011,42 @@ export function ChatScreen(
     <NavPage
       style={{ flex: 1 }}
       title={sessionTitle()}
+      headerTitle={
+        fitsTitleStatus() && titleStatus() ? (
+          <View
+            accessible
+            role="header"
+            accessibilityLabel={sessionTitle() + ' · ' + titleStatus()}
+            style={{ flexShrink: 1, minWidth: 0 }}
+          >
+            <Text
+              style={{
+                ...type.headline,
+                color: token('glass-foreground'),
+                textAlign: 'center',
+                numberOfLines: 1,
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {sessionTitle()}
+            </Text>
+            <Text
+              style={{
+                ...type.caption,
+                color: token('glass-muted'),
+                textAlign: 'center',
+                numberOfLines: 1,
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {titleStatus()}
+            </Text>
+          </View>
+        ) : undefined
+      }
       headerBackVisible={!sideDraft?.busy()}
       popOnBack={!sideDraft?.busy()}
       hidesBottomBarWhenPushed
-      headerTransparent
-      headerBackgroundOnScroll
       headerShadowVisible={false}
       ios={nativeHeader()}
       header={
@@ -2077,7 +2121,30 @@ export function ChatScreen(
     const hasPendingDock = () => !sideDraft && (hasQueueDock() || hasDeliveryDock());
     const pendingDockLabel = () =>
       queueCount() ? tr('Queued Messages ({count})', { count: queueCount() }) : tr('Pending');
-    const showLatest = () => !atBottom() && hasLivePreview();
+    const showLatest = () => awaySince() !== null;
+    const newMessages = computed(() => {
+      const through = awaySince();
+      if (through === null) return 0;
+      let count = 0;
+      const rows = transcript();
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const row = rows[i];
+        if (row.kind === 'room') {
+          if (row.message.sequence <= through) break;
+          if (row.message.author.kind !== 'human' && row.message.deletedAt == null) count++;
+        } else {
+          const position = row.bodies.at(-1)?.first.position;
+          if (!position) continue;
+          if (position.kind !== 'live' || position.sequence <= through) break;
+          if (row.role === 'assistant') count++;
+        }
+      }
+      return count;
+    });
+    const latestLabel = () =>
+      newMessages()
+        ? tr('Scroll to latest') + ' · ' + tr('New messages: {count}', { count: newMessages() })
+        : tr('Scroll to latest');
     const jumpToLatest = () => scrollToBottom(!reduceMotion());
 
     const narrow = () => mainDraft() && windowSize().width - insets().left - insets().right < 640;
@@ -2189,9 +2256,7 @@ export function ChatScreen(
         ...(hasPendingDock() && !inlineDock()
           ? [{ id: 'pending', label: pendingDockLabel(), icon: 'tray' }]
           : []),
-        ...(showLatest()
-          ? [{ id: 'latest', label: tr('Scroll to latest'), icon: 'arrow.down' }]
-          : []),
+        ...(showLatest() ? [{ id: 'latest', label: latestLabel(), icon: 'arrow.down' }] : []),
       ];
     };
     const quoteStrip = () => (
@@ -2539,7 +2604,14 @@ export function ChatScreen(
           onScroll={({ offset, delta, size, contentSize }) => {
             transcriptCanScroll = contentSize.height - size.height > 1;
             const nearEnd = contentSize.height - offset.y - size.height <= 64;
-            atBottom.set(nearEnd);
+            if (nearEnd) awaySince.set(null);
+            else if (!showLatest() && ctrl.historyLoaded()) {
+              awaySince.set(
+                ctrl.isRoom()
+                  ? (ctrl.roomMessages().at(-1)?.sequence ?? 0)
+                  : (ctrl.historyFence()?.through ?? 0),
+              );
+            }
             if (!transcriptCanScroll && !ctrl.loadingEarlier()) followLatest.set(true);
             if (delta.y < 0 && !nearEnd) followLatest.set(false);
             if (delta.y > 0 && nearEnd) followLatest.set(true);
@@ -2785,6 +2857,36 @@ export function ChatScreen(
           </View>
         </If>
 
+        <If when={!compact() && showLatest() && !suggestions.visible()}>
+          <Button
+            testID="chat-latest"
+            accessibilityLabel={latestLabel()}
+            onPress={jumpToLatest}
+            activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
+            style={{
+              ...glassSurfaceStyle(spacing.pillRadius, { interactive: true }),
+              position: 'absolute',
+              right: right(),
+              bottom: composerHeight() + 8,
+              marginBottom: keyboardHeight() > 0 ? 'env(keyboard-inset-height)' : insets().bottom,
+              minWidth: spacing.rowMinHeight,
+              minHeight: spacing.rowMinHeight,
+              paddingHorizontal: 10,
+              flexDirection: 'row',
+              gap: 6,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <If when={newMessages() > 0}>
+              <Text style={{ ...type.subheadlineMedium, color: token('glass-accent') }}>
+                {formatCount(newMessages())}
+              </Text>
+            </If>
+            <Icon name="arrowDown" color={token('glass-foreground')} size={20} />
+          </Button>
+        </If>
+
         <View
           testID="chat-composer"
           ios={{
@@ -2817,27 +2919,6 @@ export function ChatScreen(
               insert={editComposer}
             />
           </If>
-          <If when={!compact() && showLatest() && !suggestions.visible()}>
-            <View
-              role="button"
-              accessibilityLabel={tr('Scroll to latest')}
-              hitSlop={2}
-              onPress={jumpToLatest}
-              activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
-              style={{
-                ...glassSurfaceStyle(20, { interactive: true }),
-                alignSelf: 'center',
-                marginBottom: 8,
-                width: 40,
-                height: 40,
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-            >
-              <Icon name="arrowDown" color={token('glass-foreground')} size={18} />
-            </View>
-          </If>
-
           <If when={inlineDock() && hasPendingDock() && !suggestions.visible()}>
             {pendingDock(false)}
           </If>

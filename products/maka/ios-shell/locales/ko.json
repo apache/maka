@@ -368,6 +368,7 @@
   "New Goal": "새 목표",
   "New Goal…": "새 목표…",
   "New Room": "새 룸",
+  "New messages: {count}": "새 메시지: {count}개",
   "Next attempt: {time}": "다음 시도: {time}",
   "No MCP servers": "MCP 서버 없음",
   "No approvals or questions are waiting across your connected computers.": "연결된 컴퓨터에 대기 중인 승인이나 질문이 없습니다.",

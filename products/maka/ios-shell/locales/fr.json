@@ -368,6 +368,7 @@
   "New Goal": "Nouvel objectif",
   "New Goal…": "Nouvel objectif…",
   "New Room": "Nouveau salon",
+  "New messages: {count}": "Nouveaux messages : {count}",
   "Next attempt: {time}": "Prochaine tentative : {time}",
   "No MCP servers": "Aucun serveur MCP",
   "No approvals or questions are waiting across your connected computers.": "Aucune validation ni question en attente sur vos ordinateurs connectés.",

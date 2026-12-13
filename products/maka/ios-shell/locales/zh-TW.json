@@ -368,6 +368,7 @@
   "New Goal": "新增目標",
   "New Goal…": "新增目標…",
   "New Room": "新協作室",
+  "New messages: {count}": "新訊息：{count} 則",
   "Next attempt: {time}": "下次嘗試：{time}",
   "No MCP servers": "沒有 MCP 伺服器",
   "No approvals or questions are waiting across your connected computers.": "目前已連線電腦沒有等待你確認的審核或提問。",
