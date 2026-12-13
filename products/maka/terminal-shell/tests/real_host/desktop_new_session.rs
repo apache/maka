@@ -86,7 +86,9 @@ impl Desktop {
         dimensions: nsh_terminal::Size<nsh_terminal::DevicePixels>,
         appearance: nsh_core::platform::Appearance,
     ) -> Self {
-        Self::open_config(fixture, address, dimensions, appearance, None).await
+        let desktop = Self::open_config(fixture, address, dimensions, appearance, None).await;
+        desktop.target_after(None).await;
+        desktop
     }
 
     async fn open_config(
@@ -167,7 +169,6 @@ impl Desktop {
         } else {
             // The native input sink can focus before the saved draft is editable.
             desktop.control("Focus message composer").await;
-            desktop.target_after(None).await;
         }
         desktop
     }
@@ -3391,8 +3392,8 @@ async fn desktop_external_agent_satisfies_new_session_connection_prompt() {
     // vendor: Antigravity under Google Gemini.
     desktop.press("Add a model connection").await;
     desktop.press("Connect Google Gemini").await;
+    desktop.press("Antigravity").await;
     let toggle_antigravity = async || {
-        desktop.press("Antigravity").await;
         // The connection method tab and the switch below it share a label.
         let switch = desktop
             .until("no Antigravity switch below its tab", || {
@@ -3425,7 +3426,7 @@ async fn desktop_external_agent_satisfies_new_session_connection_prompt() {
         )
         .await;
 
-    // Reopening the Gemini connection form selects the API key tab.
+    // Reopening Settings restores the selected method across the deployment reload.
     desktop.press("Open settings").await;
     toggle_antigravity().await;
     desktop
