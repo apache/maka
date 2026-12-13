@@ -390,6 +390,13 @@ impl Owner {
             self.require_execution_spec(&view.spec)
                 .await
                 .map_err(|error| RunError::InvalidInput(error.to_string()))?;
+            if cancellation.is_cancelled()
+                || (!view.stopped && self.mcp_projects.client_closing(&view.spec.session_id))
+            {
+                return Ok(DriverExit::Retired { run: view.run });
+            }
+            #[cfg(test)]
+            super::queue::e2e_tests::BusyRead::DriverSession.check(&view.spec.session_id)?;
             let current = match self.mutable_session(&view.spec.session_id).await {
                 Ok(current) => current,
                 Err(error) => {
@@ -570,7 +577,8 @@ impl Owner {
                 original_driver = Some(driver.clone());
                 preflight_cells = None;
                 if let Some(effects) = original_external_effects { driver.attach_external_effects(effects)?; }
-                self.runs.state().await.controls.insert(
+                let mut runs = self.runs.state().await;
+                runs.controls.insert(
                     view.spec.session_id.clone(),
                     Control {
                         compacting: false,
@@ -581,7 +589,8 @@ impl Owner {
                         cancellation: cancellation.clone(),
                     },
                 );
-                self.runs.state().await.preparing.remove(&view.spec.session_id);
+                runs.preparing.remove(&view.spec.session_id);
+                drop(runs);
                 if let Some(title) = view
                     .external
                     .as_ref()
