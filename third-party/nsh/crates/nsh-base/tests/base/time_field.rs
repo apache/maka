@@ -13,7 +13,7 @@ use std::{
 
 use chrono::NaiveTime;
 use nsh_base::{HourCycle, TimeFieldSegmentEntry, TimeOfDay, TimePrecision, time_field};
-use nsh_core::{EventKind, EventPayload, MountItem, NodeId, Size, platform::Os, prelude::*};
+use nsh_core::{MountItem, NodeId, Size, platform::Os, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, Screen};
 
@@ -198,28 +198,16 @@ fn digits_fill_the_selected_segment_and_move_on() {
 }
 
 #[test]
-fn native_changes_can_outrun_the_formatted_time() {
+fn a_key_burst_enters_each_digit_once_across_segments() {
     let mut app = start(props());
     app.press("text:09").unwrap();
-    let field = app.screen().id("label:Start time").unwrap();
-    // Native has already queued the next edit against the uncorrected buffer
-    // when the component sends its formatted value back.
-    for (count, text) in [(1, "09:301"), (2, "09:3014"), (3, "14:305")] {
-        app.engine().control().dispatch_event(
-            field,
-            EventKind::ChangeText,
-            EventPayload::Text {
-                text: text.into(),
-                count,
-            },
-        );
-        assert!(app.settle());
-    }
+    app.press_keys(&["1", "4", "5"]).unwrap();
+    assert!(app.settle());
     assert_eq!(log(&app), "01:30:00 14:30:00 14:05:00");
 }
 
 #[test]
-fn a_digit_after_correction_starts_a_new_edit() {
+fn a_digit_after_completing_minutes_starts_a_new_edit() {
     for paste in [true, false] {
         let mut app = start(props());
         app.press("text:30").unwrap();
@@ -238,7 +226,7 @@ fn a_digit_after_correction_starts_a_new_edit() {
 }
 
 #[test]
-fn identical_native_text_after_correction_still_edits_the_next_segment() {
+fn repeating_zero_edits_the_next_segment() {
     let mut app = start(props());
     app.press("text:09").unwrap();
     for _ in 0..3 {
@@ -642,4 +630,47 @@ fn disabled_time_field_blocks_edits_and_drops_focus() {
     assert!(app.screen().shows("10"));
     assert!(app.screen().shows("30"));
     assert_eq!(log(&app), "10:30:00");
+}
+
+#[test]
+fn backspace_in_a_key_burst_clears_the_selected_segment() {
+    for (segment, keys, expected) in [
+        (
+            "30",
+            &["3", "0", "backspace"][..],
+            "09:03:00 09:30:00 09:00:00",
+        ),
+        ("09", &["backspace", "1"], "00:30:00 01:30:00"),
+        ("09", &["backspace", "backspace"], "00:30:00"),
+    ] {
+        let mut app = start(props());
+        app.press(&format!("text:{segment}")).unwrap();
+        see(&mut app, &format!("{segment}^"));
+        app.press_keys(keys).unwrap();
+        assert!(app.settle());
+        assert_eq!(log(&app), expected, "{keys:?}");
+    }
+}
+
+#[test]
+fn paste_after_segment_navigation_includes_the_whole_time() {
+    let mut app = start(props());
+    app.press("text:09").unwrap();
+    see(&mut app, "09^");
+    app.paste("label:Start time", &nsh_core::PasteEvent::new("09"))
+        .unwrap();
+    see(&mut app, "30^");
+    app.press_key("left").unwrap();
+    see(&mut app, "09^");
+    app.paste("label:Start time", &nsh_core::PasteEvent::new("0945"))
+        .unwrap();
+    assert!(app.settle());
+    assert_eq!(
+        app.screen().input_text("label:Start time").unwrap(),
+        Some("09:45")
+    );
+    assert_eq!(
+        log(&app),
+        "00:30:00 09:30:00 00:30:00 09:30:00 09:04:00 09:45:00"
+    );
 }
