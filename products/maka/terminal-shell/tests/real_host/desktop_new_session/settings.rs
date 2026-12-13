@@ -27,7 +27,8 @@ pub(super) async fn desktop_settings_page_shell_preserves_state_and_overlays() {
 
     // 1. Wide desktop: draft & Rooms mode preservation, idempotent mod+, / mod+g,
     // focused-input Escape blur, Select Escape isolation, and Back to app / Escape return.
-    let desktop = Desktop::open_at(
+    // Focus the editable composer before waiting for its input target, not the reverse.
+    let desktop = Desktop::open_config(
         &fixture,
         &fixture.address,
         size(
@@ -35,9 +36,11 @@ pub(super) async fn desktop_settings_page_shell_preserves_state_and_overlays() {
             nsh_terminal::DevicePixels(900),
         ),
         nsh_core::platform::Appearance::Dark,
+        None,
     )
     .await;
     desktop.press("Focus message composer").await;
+    desktop.target_after(None).await;
     desktop.type_text("PRESERVED_SETTINGS_DRAFT").await;
     desktop.press("Open settings").await;
 
