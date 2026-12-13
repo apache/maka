@@ -529,6 +529,7 @@ export function watchHost<T>(
   onError: (cause: unknown) => void,
   onOpen?: () => void,
   endpoint: 'agent' | 'computer' = 'agent',
+  onEnd?: () => void,
 ): HostWatch {
   let state: 'opening' | 'interrupted' | 'ended' | 'stopped' | SubscriptionHandle = 'opening';
   // A wake and the old stream's EOF can arrive in either order. Spend at
@@ -562,7 +563,8 @@ export function watchHost<T>(
     if ('item' in event) onItem(event.item as T);
     else {
       detach(event.interrupted ? 'interrupted' : 'ended');
-      onError(event.error ?? 'Host subscription ended');
+      if (!event.interrupted && event.error === null && onEnd) onEnd();
+      else onError(event.error ?? 'Host subscription ended');
     }
   };
   const cancel = (opened: SubscriptionHandle) =>

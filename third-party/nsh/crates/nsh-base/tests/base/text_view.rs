@@ -680,11 +680,13 @@ fn WideCustomImages() -> impl IntoElement {
                  | A | B |\n|---|---|\n| ![Cell](https://example.com/f.png) | x |",
             )
             .render_image(
-                |InContext(image, _): &InContext<
+                |InContext(image, context): &InContext<
                     nsh_base::text_view::Image,
                     nsh_base::TextViewImageContext,
                 >| {
                     if image.alt == "Inline" {
+                        assert_eq!(context.flow, nsh_base::TextViewImageFlow::Inline);
+                        assert!(context.line_height > 0.0);
                         view().test_id("card:Inline").w(px(20.0)).h(px(10.0))
                     } else if image.alt == "Full" {
                         view().test_id("card:Full").w_full().h(px(40.0))
@@ -693,6 +695,7 @@ fn WideCustomImages() -> impl IntoElement {
                     } else if image.alt == "Small" {
                         view().test_id("card:Small").w(px(100.0)).h(px(40.0))
                     } else {
+                        assert_eq!(context.flow, nsh_base::TextViewImageFlow::Block);
                         wide_card(image)
                     }
                 },
@@ -782,6 +785,32 @@ fn an_apps_image_on_its_own_is_at_most_as_wide_as_the_text() {
     let inline = bounds_of(&app, "card:Inline");
     assert_eq!(inline.size.width, px(20.0), "{inline:?}");
     assert_eq!(inline.size.height, px(10.0), "{inline:?}");
+}
+
+#[test]
+fn custom_image_labels_do_not_group_the_renderers_controls() {
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(400.0), px(800.0)));
+    core.mount_root(&nsh_core::element::Root::of::<WideCustomImages>());
+    let batch = core.commit().expect("initial batch");
+    let wrapper = |label: &str| {
+        batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { props, .. }
+                    if props.accessibility.label.as_deref() == Some(label) =>
+                {
+                    Some(&props.accessibility)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing image label: {label}"))
+    };
+    for label in ["Alone", "Inline"] {
+        assert_eq!(wrapper(label).accessible, Some(false), "{label}");
+    }
+    assert_eq!(wrapper("Linked").role, AccessibilityRole::Link);
+    assert_ne!(wrapper("Linked").accessible, Some(false));
 }
 
 #[test]

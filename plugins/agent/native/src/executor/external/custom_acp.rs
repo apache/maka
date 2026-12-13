@@ -58,10 +58,11 @@ impl ProbeSpec {
         config: &NativeCommand,
         cwd: &str,
     ) -> Self {
+        let args = resolved.args();
         Self {
             executable: resolved.executable,
             cwd: cwd.to_owned(),
-            args: config.args.clone(),
+            args,
             env: config.env.clone(),
         }
     }

@@ -37,7 +37,7 @@ pub(super) fn provider(
         ProviderError::Invalid(_) => ("provider_invalid", None),
         ProviderError::OutcomeUnknown => ("provider_outcome_unknown", None),
         ProviderError::Transport(_) => ("provider_transport", None),
-        ProviderError::Http(_) => ("provider_http", None),
+        ProviderError::Http(_) | ProviderError::RateLimited { .. } => ("provider_http", None),
         ProviderError::InvalidConfiguration => ("provider_invalid", Some("invalid_configuration")),
         ProviderError::InvalidModel => ("provider_invalid", Some("invalid_model")),
         ProviderError::InvalidPreparedModel => ("provider_invalid", Some("invalid_prepared_model")),
@@ -65,6 +65,7 @@ pub(super) fn provider(
     };
     let status = match error {
         ProviderError::Http(status) => Some(*status),
+        ProviderError::RateLimited { .. } => Some(429),
         _ => None,
     };
     tracing::warn!(

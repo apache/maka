@@ -919,18 +919,18 @@ impl Handler for Agent {
                         .await?,
                 )
             }),
+            "memorySection" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    owner
+                        .memory_section(decode(input)?, context.scope())
+                        .await?,
+                )
+            }),
             "memories" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.memories(decode(input)?, context.scope()).await?)
             }),
             "memory" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.memory(decode(input)?, context.scope()).await?)
-            }),
-            "pendingMemories" => json_rpc(&mut args, |owner, input, context| async move {
-                encode(
-                    owner
-                        .pending_memories(decode(input)?, context.scope())
-                        .await?,
-                )
             }),
             "globalInstructions" => json_rpc(&mut args, |owner, input, context| async move {
                 let _: GlobalInstructionsRead = decode(input)?;

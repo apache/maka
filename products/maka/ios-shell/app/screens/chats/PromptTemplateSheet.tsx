@@ -99,8 +99,7 @@ export function PromptTemplateSheet(props: {
     <Sheet
       open
       accessibilityLabel={tr('Prompt templates')}
-      detents={['medium', 'large']}
-      grabber
+      detents={['large']}
       closeOnSwipe
       onOpenChange={({ open }) => {
         if (!open) props.onClose();

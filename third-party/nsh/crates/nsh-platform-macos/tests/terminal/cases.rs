@@ -207,6 +207,8 @@ pub(super) fn focus_admission() {
     );
 
     key(&surface, "f8");
+    // The queued shortcut must use the replacement's onFocusIn binding.
+    key(&surface, "f6");
     pump_until(&surface, || {
         surface.editor_text().as_deref() == Some("editor:1")
     });
@@ -221,7 +223,6 @@ pub(super) fn focus_admission() {
             .unwrap()
     );
     assert_eq!(surface.editor_text().as_deref(), Some("editor:1"));
-    key(&surface, "f6");
     clipboard(&surface, "scope:1");
 
     key(&surface, "f9");

@@ -1172,7 +1172,7 @@ async fn feishu_host_js_boundary_atomic_secret_ws_ack_pairing_and_outbox() {
                     inbox.sequence,
                     1,
                     "hello from maka boundary".into(),
-                )
+                 Vec::new(),)
                 .await
                 .unwrap()
         );

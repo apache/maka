@@ -47,6 +47,8 @@ import { SettingsSkeleton } from '../../../products/maka/workbench/app/Loading';
 import { SettingsBody, SettingsProblem } from '../../../products/maka/workbench/app/SettingsPage';
 import { ConnectionSettings } from '../../../products/maka/workbench/app/ConnectionSettings';
 import { GeneralSettings } from '../../../products/maka/workbench/app/GeneralSettings';
+import { MemorySettings } from '../../../products/maka/workbench/app/MemorySettings';
+import { createMemorySettings } from '../../../products/maka/workbench/app/memorySettingsState';
 import { SystemPermissionSettings } from '../../../products/maka/workbench/app/SystemPermissionSettings';
 import { createPermissionSettings } from '../../../products/maka/workbench/app/permissionSettingsState';
 import { RemoteAccessSettings } from '../../../products/maka/workbench/app/RemoteAccessSettings';
@@ -135,7 +137,8 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const runtime = context.runtime;
   const host = createHost(context.application);
   const operations = createSettingsOperations(host);
-  const defaultRoute: SettingsRoute = { instance: context.instance, id: 'connections' };
+  const defaultRoute: SettingsRoute = { instance: context.instance, id: 'general' };
+  const connectionsRoute: SettingsRoute = { instance: context.instance, id: 'connections' };
   const pluginsRoute: SettingsRoute = { instance: context.instance, id: 'plugins' };
   const isOwnExternalAgents = (candidate: SettingsRoute | null | undefined) =>
     candidate?.id === 'external-agents' && sameValue(candidate.instance, context.instance);
@@ -144,7 +147,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const route = signal<SettingsRoute | null>(
     restored?.route
       ? isOwnExternalAgents(restored.route)
-        ? defaultRoute
+        ? connectionsRoute
         : isOwnMarketplace(restored.route)
           ? pluginsRoute
           : restored.route
@@ -164,6 +167,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           credential: null,
           discovery: 'idle',
           confirmation: null,
+          selectedExternal: null,
           initialModel: null,
         }
       : restored?.connections;
@@ -211,6 +215,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     (locale) => runtime.setLocale(locale),
     (observed) => decisionModel.observePreferences(observed),
   );
+  const memory = createMemorySettings(host, operations, active('memory'));
   const webSearch = createWebSearchSettings(host, operations, active('web-search'));
   const permissions = createPermissionSettings(host);
   const remoteAccess = createRemoteAccessSettings();
@@ -352,6 +357,8 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   operations.onRecovered(async (original, value) => {
     if (original.endpoint === 'agent' && original.method === 'updateGlobalInstructions')
       await general.recovered(value);
+    else if (original.endpoint === 'agent' && original.method === 'changeMemory')
+      await memory.recovered(value);
     else if (original.endpoint === 'agent' && ['saveRole', 'deleteRole'].includes(original.method))
       await roles.recovered(value);
     else if (original.endpoint === 'web') await webSearch.load();
@@ -372,6 +379,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       }
     } else if (original.method === 'updateAssistantPreferences') {
       general.reset();
+      await memory.refresh();
       await decisionModel.loadPreferences();
       await imageGeneration.load();
     } else if (original.method === 'updateNetwork') network.reset();
@@ -434,30 +442,23 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           const input = props.input as SettingsViewInput;
           closeSettings = input.close;
           openStageFromSettings = input.openStageUri ?? null;
-          let restoreOpen = restored !== null && input.opened();
           effect(() => {
             if (!input.opened()) return;
             untracked(() => {
-              if (input.page) {
-                if (input.page === 'external-agents') {
-                  route.set(defaultRoute);
-                  decisionModel.close();
-                  if (externalAgents.confirmation()) externalAgents.cancel(externalAgents.action());
-                  connections.leave(() => {
-                    connections.connectionQuery.set('');
-                    connections.reset();
-                  });
-                } else {
-                  route.set({ instance: context.instance, id: input.page });
-                }
-                restoreOpen = false;
-              } else if (restoreOpen) restoreOpen = false;
-              else {
-                route.set(defaultRoute);
-                if (input.model) {
-                  decisionModel.close();
-                  connections.openModel(input.model);
-                }
+              if (input.page === 'external-agents') {
+                route.set(connectionsRoute);
+                decisionModel.close();
+                if (externalAgents.confirmation()) externalAgents.cancel(externalAgents.action());
+                connections.leave(() => {
+                  connections.connectionQuery.set('');
+                  connections.reset();
+                });
+              } else if (input.page) {
+                route.set({ instance: context.instance, id: input.page });
+              } else if (input.model) {
+                route.set(connectionsRoute);
+                decisionModel.close();
+                connections.openModel(input.model);
               }
             });
           });
@@ -759,6 +760,25 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             ),
           );
         },
+      },
+      memory: {
+        kind: 'settings',
+        search: () => settingsItems('memory'),
+        render: (props) =>
+          mountPage(
+            'memory',
+            memory,
+            props,
+            {
+              title: () => tr('Memory'),
+              nested: () => false,
+              navigation: memory.navigation,
+              back: memory.back,
+              leave: memory.leave,
+              busy: operations.navigationBusy,
+            },
+            () => <MemorySettings owner={memory} />,
+          ),
       },
       roles: {
         kind: 'settings',
