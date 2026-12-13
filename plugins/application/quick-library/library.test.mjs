@@ -23,6 +23,7 @@ import {
   availableSearchPresets,
   compactLinkPreview,
   compactSnippetPreview,
+  createPendingEditQueue,
   draftDefaultTrigger,
   draftProblem,
   expandSafeLink,
@@ -40,6 +41,7 @@ import {
   normalizeLinkAlias,
   normalizeTemplateUrl,
   parseLibrary,
+  resolvePendingEditDraft,
   SEARCH_ENGINE_PRESETS,
   scopedLinkQuery,
   snippetPlaceholders,
@@ -800,4 +802,104 @@ test('libraryItemActions builds contextual ActionPanel menus for snippets and li
     ['copyUrl', 'https://example.com/docs'],
     ['copyUrl', 'https://github.com/search?q=maka'],
   ]);
+});
+
+test('createPendingEditQueue hands off one-shot edits without letting mounted settings steal or clobber drafts', () => {
+  const queue = createPendingEditQueue();
+  const items = [
+    { id: 'snip-1', kind: 'snippet', name: 'Standup', value: '[{date}] Update' },
+    {
+      id: 'link-1',
+      kind: 'link',
+      name: 'GitHub',
+      value: 'https://github.com/search?q={query}',
+      alias: 'gh',
+    },
+  ];
+
+  // Simulate an already-mounted main-window Snippets settings view with an unsaved draft.
+  assert.equal(queue.take('snippet'), null);
+  const mainWindowDraft = {
+    id: 'snip-1',
+    kind: 'snippet',
+    name: 'Standup (unsaved)',
+    value: 'edited locally',
+    alias: '',
+  };
+
+  // Launcher triggers Cmd+K -> Edit for snip-1: queue is non-reactive, so mainWindowDraft stays intact.
+  const clearFirst = queue.request('snip-1', 'snippet');
+  assert.equal(mainWindowDraft.name, 'Standup (unsaved)');
+
+  // A different settings kind (Links) mounting must not consume a Snippet edit request.
+  assert.equal(queue.take('link'), null);
+
+  // The newly mounted launcher Snippets settings view consumes the request once at mount time.
+  const takenId = queue.take('snippet');
+  assert.equal(takenId, 'snip-1');
+  assert.deepEqual(resolvePendingEditDraft(takenId, 'snippet', items), {
+    draft: { id: 'snip-1', kind: 'snippet', name: 'Standup', value: '[{date}] Update', alias: '' },
+    resolved: true,
+  });
+
+  // Queue is now empty: a second mount or manual settings open does not re-open the edit form.
+  assert.equal(queue.take('snippet'), null);
+  clearFirst();
+
+  // If openSettings() fails/no-ops, clear() removes the stale pending edit; a stale clear
+  // from an older request must never cancel a newer request.
+  const clearStale = queue.request('link-1', 'link');
+  const clearCurrent = queue.request('snip-1', 'snippet');
+  clearStale();
+  assert.equal(queue.take('snippet'), 'snip-1');
+
+  const clearUnmounted = queue.request('link-1', 'link');
+  clearUnmounted();
+  assert.equal(queue.take('link'), null);
+  clearCurrent();
+});
+
+test('resolvePendingEditDraft waits for delayed items load and resolves cleanly once loaded', () => {
+  const queue = createPendingEditQueue();
+  queue.request('link-gh', 'link');
+  const pendingId = queue.take('link');
+  assert.equal(pendingId, 'link-gh');
+  assert.equal(queue.take('link'), null);
+
+  // Storage still loading (items === null): stay unresolved until items arrive.
+  assert.deepEqual(resolvePendingEditDraft(pendingId, 'link', null), {
+    draft: null,
+    resolved: false,
+  });
+
+  // Once items load, resolves to the matching draft with normalized alias string.
+  const loaded = [
+    {
+      id: 'link-gh',
+      kind: 'link',
+      name: 'GitHub',
+      value: 'https://github.com/search?q={query}',
+      alias: 'gh',
+    },
+  ];
+  assert.deepEqual(resolvePendingEditDraft(pendingId, 'link', loaded), {
+    draft: {
+      id: 'link-gh',
+      kind: 'link',
+      name: 'GitHub',
+      value: 'https://github.com/search?q={query}',
+      alias: 'gh',
+    },
+    resolved: true,
+  });
+
+  // Deleted or mismatched-kind item resolves cleanly to null without looping.
+  assert.deepEqual(resolvePendingEditDraft('missing-id', 'link', loaded), {
+    draft: null,
+    resolved: true,
+  });
+  assert.deepEqual(resolvePendingEditDraft('link-gh', 'snippet', loaded), {
+    draft: null,
+    resolved: true,
+  });
 });

@@ -20,7 +20,17 @@
 import { randomUUID } from 'crypto';
 import { createSettingsDiscard } from '../../../products/maka/workbench/app/settingsDiscard';
 import type { SettingsPageInput } from '../../../packages/plugin-sdk/src/workbench-views';
-import { cleanup, computed, effect, signal, Text, View, type JSX, type Signal } from 'nsh';
+import {
+  cleanup,
+  computed,
+  effect,
+  signal,
+  Text,
+  untracked,
+  View,
+  type JSX,
+  type Signal,
+} from 'nsh';
 import {
   SettingsBody,
   SettingsDiscard,
@@ -42,6 +52,7 @@ import {
   isTemplate,
   linkScopeTriggers,
   normalizeLinkAlias,
+  resolvePendingEditDraft,
   SNIPPET_PLACEHOLDERS,
   websiteUrl,
   type LibraryDraft,
@@ -53,8 +64,8 @@ import {
 export type Library = {
   items: Signal<readonly LibraryItem[] | null>;
   failure: Signal<unknown>;
-  pendingEdit: Signal<string | null>;
-  requestEdit(id: string): void;
+  requestEdit(id: string, kind: LibraryKind): () => void;
+  takePendingEdit(kind: LibraryKind): string | null;
   save(next: readonly LibraryItem[]): void;
 };
 
@@ -206,21 +217,21 @@ export function LibrarySettings(props: {
   input: SettingsPageInput | undefined;
 }) {
   const { library } = props;
-  const draft = signal<LibraryDraft | null>(null);
-  effect(() => {
-    const id = library.pendingEdit();
-    if (id === null) return;
-    const all = library.items();
-    if (all === null) return;
-    const target = all.find((item) => item.id === id);
-    if (!target) {
-      library.pendingEdit.set(null);
-      return;
-    }
-    if (target.kind !== props.kind) return;
-    library.pendingEdit.set(null);
-    draft.set({ ...target, alias: target.alias ?? '' });
-  });
+  let pendingEditId = library.takePendingEdit(props.kind);
+  const initial = resolvePendingEditDraft(pendingEditId, props.kind, untracked(library.items));
+  if (initial.resolved) pendingEditId = null;
+  const draft = signal<LibraryDraft | null>(initial.draft);
+  if (pendingEditId !== null) {
+    effect(() => {
+      if (pendingEditId === null) return;
+      const next = resolvePendingEditDraft(pendingEditId, props.kind, library.items());
+      if (!next.resolved) return;
+      pendingEditId = null;
+      if (next.draft !== null && untracked(draft) === null) {
+        draft.set(next.draft);
+      }
+    });
+  }
   const discard = createSettingsDiscard(
     () => {
       const form = draft();

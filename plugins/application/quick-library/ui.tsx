@@ -35,6 +35,7 @@ import { afterKeyword, search } from '../../shared/quick-search';
 import {
   compactLinkPreview,
   compactSnippetPreview,
+  createPendingEditQueue,
   expandSafeLink,
   expandSnippet,
   hasSnippetPlaceholders,
@@ -65,7 +66,7 @@ const linkKeywords = () => localizedKeywords(['link', 'links'], 'launcher.keywor
 function createLibrary(): Library {
   const items = signal<readonly LibraryItem[] | null>(null);
   const failure = signal<unknown>(null);
-  const pendingEdit = signal<string | null>(null);
+  const pendingEdit = createPendingEditQueue();
   runQuickLibraryStorageOp(() => Storage.getItem(KEY)).then(
     (stored) => {
       try {
@@ -79,10 +80,8 @@ function createLibrary(): Library {
   return {
     items,
     failure,
-    pendingEdit,
-    requestEdit(id) {
-      pendingEdit.set(id);
-    },
+    requestEdit: pendingEdit.request,
+    takePendingEdit: pendingEdit.take,
     save(next) {
       const owned = next.filter((entry) => entry.kind === 'link' || entry.kind === 'snippet');
       items.set(owned);
@@ -151,16 +150,20 @@ function LibraryTool(props: { input: QuickToolInput; library: Library; kind: Lib
     );
   };
   const editItem = (item: LibraryItem) => {
-    library.requestEdit(item.id);
-    input.openSettings();
+    const clear = library.requestEdit(item.id, kind);
+    try {
+      input.openSettings();
+    } catch (reason) {
+      clear();
+      input.report(reason);
+      return;
+    }
+    queueMicrotask(clear);
   };
   const deleteItem = (item: LibraryItem) => {
     const current = library.items();
     if (!current) return;
     library.save(current.filter((other) => other.id !== item.id));
-    if (kind === 'link' && linkIdFromScopeId(input.activeEntry()) === item.id) {
-      input.open();
-    }
   };
   const itemActions = (item: LibraryItem, expandedUrl?: string) => async () =>
     libraryItemActions(item, {

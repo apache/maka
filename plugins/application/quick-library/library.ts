@@ -568,3 +568,47 @@ export function libraryItemActions(
   );
   return actions;
 }
+
+export interface PendingEditQueue {
+  request(id: string, kind: LibraryKind): () => void;
+  take(kind: LibraryKind): string | null;
+}
+
+/**
+ * Non-reactive one-shot handoff from a launcher edit action to a newly mounted settings view.
+ * Plain closure state ensures already-mounted settings views never react to or steal the request.
+ */
+export function createPendingEditQueue(): PendingEditQueue {
+  let pending: { readonly id: string; readonly kind: LibraryKind; readonly token: number } | null =
+    null;
+  let nextToken = 0;
+  return {
+    request(id, kind) {
+      const token = ++nextToken;
+      pending = { id, kind, token };
+      return () => {
+        if (pending?.token === token) pending = null;
+      };
+    },
+    take(kind) {
+      if (pending === null || pending.kind !== kind) return null;
+      const { id } = pending;
+      pending = null;
+      return id;
+    },
+  };
+}
+
+export function resolvePendingEditDraft(
+  pendingId: string | null,
+  kind: LibraryKind,
+  items: readonly LibraryItem[] | null,
+): { readonly draft: LibraryDraft | null; readonly resolved: boolean } {
+  if (pendingId === null) return { draft: null, resolved: true };
+  if (items === null) return { draft: null, resolved: false };
+  const target = items.find((item) => item.id === pendingId && item.kind === kind);
+  return {
+    draft: target ? { ...target, alias: target.alias ?? '' } : null,
+    resolved: true,
+  };
+}
