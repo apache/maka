@@ -18,9 +18,10 @@
  */
 
 import { trimHostWhitespace } from '../../hostText';
-import { Clipboard, computed, Scroll, signal, Text, token, View, type ViewRef } from 'nsh';
-import { ContextMenu, TextView } from 'nsh/base';
+import { Clipboard, computed, Image, Scroll, signal, Text, token, View, type ViewRef } from 'nsh';
+import { ContextMenu, TextView, type TextViewImage, type TextViewImageContext } from 'nsh/base';
 import type { AgentHistoryChunk } from '../../bridge';
+import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { tr } from '../../locale';
 import {
   isCompleteHistoryRow,
@@ -38,9 +39,124 @@ function isQuotable(row: HistoryRow) {
   return !row.first.sourceCitation && Boolean(trimHostWhitespace(row.text));
 }
 
+type ReplyImages = {
+  inlineImage: AttachmentPreview['inlineImage'];
+  onPreviewImage: (request: Parameters<AttachmentPreview['open']>[0]) => void;
+};
+
+function ReplyImage(
+  props: ReplyImages & { id: string; name: string; context: TextViewImageContext },
+) {
+  const loaded = props.inlineImage(() => props.id);
+  const size = () => loaded()?.size;
+  const linked = () => props.context.link != null;
+  // Inline attachments are measured without a paragraph width constraint.
+  const thumbnail = () =>
+    props.context.flow === 'inline'
+      ? Math.max(props.context.lineHeight, spacing.rowMinHeight)
+      : undefined;
+  const frame = () => ({
+    width: thumbnail() ?? size()?.width,
+    height: thumbnail(),
+    maxWidth: '100%' as const,
+  });
+  const failed = signal<string | undefined>(undefined);
+  const content = () => (
+    <If
+      when={loaded()?.url !== failed() ? loaded()?.url : undefined}
+      else={
+        <Text
+          style={{
+            ...type.body,
+            color: token('primary'),
+            numberOfLines: thumbnail() ? 1 : undefined,
+          }}
+        >
+          {props.name}
+        </Text>
+      }
+    >
+      {(url) => (
+        <Image
+          src={url()}
+          accessibilityLabel={props.name}
+          onError={({ message }) => {
+            console.warn('Could not display reply image', message);
+            failed.set(url());
+          }}
+          style={{
+            width: '100%',
+            maxWidth: '100%',
+            height: thumbnail(),
+            aspectRatio: !thumbnail() && size() ? size()!.width / size()!.height : undefined,
+            objectFit: 'contain',
+            pointerEvents: 'none',
+          }}
+        />
+      )}
+    </If>
+  );
+  return (
+    <View
+      style={{
+        maxWidth: '100%',
+        alignItems: 'flex-start',
+        pointerEvents: linked() ? 'none' : undefined,
+      }}
+    >
+      <If when={!linked()} else={<View style={frame()}>{content()}</View>}>
+        <Button
+          accessibilityLabel={tr('Preview {name}', { name: props.name })}
+          style={{
+            ...frame(),
+            minHeight: spacing.rowMinHeight,
+            alignItems: 'flex-start',
+          }}
+          onPress={() =>
+            props.onPreviewImage({
+              location: { kind: 'remote', source: { kind: 'artifact', id: props.id } },
+            })
+          }
+        >
+          {content()}
+        </Button>
+      </If>
+    </View>
+  );
+}
+
+function replyImage(
+  image: TextViewImage,
+  context: TextViewImageContext,
+  props: Partial<ReplyImages>,
+) {
+  const id = /^(?:maka:\/\/runtime\/attachments\/|attachment:)([A-Za-z0-9_-]+)$/.exec(
+    image.src,
+  )?.[1];
+  if (!id || !props.inlineImage || !props.onPreviewImage) {
+    return (
+      <TextView
+        style={{ pointerEvents: 'none' }}
+        document={{ blocks: [{ type: 'paragraph', content: [{ type: 'image', ...image }] }] }}
+      />
+    );
+  }
+  return (
+    <ReplyImage
+      id={id}
+      name={image.alt?.trim() || tr('Original image')}
+      context={context}
+      inlineImage={props.inlineImage}
+      onPreviewImage={props.onPreviewImage}
+    />
+  );
+}
+
 export function MessageBody(props: {
   rootId: string;
   row: HistoryRow;
+  inlineImage?: ReplyImages['inlineImage'];
+  onPreviewImage?: ReplyImages['onPreviewImage'];
   limitReached: boolean;
   onQuote: (row: HistoryRow, text: string) => boolean;
   onAskSide?: (row: HistoryRow, text?: string) => boolean;
@@ -104,6 +220,13 @@ export function MessageBody(props: {
           else={
             <TextView
               markdown={props.row.text}
+              renderImage={
+                props.inlineImage &&
+                (props.row.text.includes('attachment:') ||
+                  props.row.text.includes('maka://runtime/attachments/'))
+                  ? (image, context) => replyImage(image, context, props)
+                  : undefined
+              }
               sourceId={sourceId()}
               sourceOffset={props.row.first.offset}
               classes={{ codeBlockHeader: 'px-3 text-foreground' }}
@@ -163,6 +286,7 @@ export function ReplyActions(props: {
   limitReached: boolean;
   onQuote: (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) => boolean;
   onAskSide?: () => void;
+  fork?: { disabled: boolean; onPress: () => void };
 }) {
   const sources = computed(() => props.bodies.filter(isQuotable));
   const canQuote = () =>
@@ -206,6 +330,18 @@ export function ReplyActions(props: {
       >
         <Icon name="copy" color={token('muted-foreground')} size={16} />
       </Button>
+      <If when={props.fork}>
+        {(action) => (
+          <Button
+            accessibilityLabel={tr('Fork from this turn')}
+            disabled={action().disabled}
+            style={replyActionStyle}
+            onPress={() => action().onPress()}
+          >
+            <Icon name="fork" color={token('muted-foreground')} size={16} />
+          </Button>
+        )}
+      </If>
       <If when={sources().length}>
         <Button
           accessibilityLabel={tr('Quote')}

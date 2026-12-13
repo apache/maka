@@ -32,6 +32,7 @@ import {
   windowSize,
 } from 'nsh';
 import { SegmentedControl } from 'nsh-system-controls';
+import type { LogicalProjectGroup } from '../../../../workbench/app/scopedRoots';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
 import { AlertDialog, ContextMenu, Input, NavPage, Sheet } from 'nsh/base';
 import { hasAgentEndpoint, type OperationRecovery } from '../../bridge';
@@ -56,9 +57,7 @@ import {
 import {
   changeSessionArchive,
   deleteSession,
-  needsAttentionSessions,
-  pinnedSessions,
-  recentSessions,
+  chatSection,
   setCatalogBrowsing,
   refreshAllSessions,
   hostSessionSync,
@@ -73,7 +72,6 @@ import {
   setShowingArchivedSessions,
   showingArchivedSessions,
   togglePinSession,
-  workingSessions,
   filteredSessions,
   scopedBots,
   scopedCatalogPartial,
@@ -86,6 +84,7 @@ import { spacing, type } from '../../theme/tokens';
 import {
   ActionButton,
   BannerNotice,
+  Button,
   EmptyState,
   GroupDivider,
   GroupRow,
@@ -105,6 +104,7 @@ import { ProjectFilter } from './ProjectFilter';
 import { NewChatSheet } from './NewChatSheet';
 
 const catalogEdge = 160;
+const projectPreviewLimit = 6;
 
 function formatRelativeTime(timestampMs: number): string {
   if (!timestampMs) return '';
@@ -315,17 +315,48 @@ function SessionRow(props: {
 function SessionSection(props: {
   title: string;
   items: readonly ScopedSession[];
+  expanded?: boolean;
+  onToggle?: () => void;
   onOpen: (item: ScopedSession) => void;
   onRequestRename: (item: ScopedSession) => void;
 }) {
+  const preview = computed(() =>
+    props.onToggle && !sessionSearchQuery().trim() && props.items.length > projectPreviewLimit
+      ? props.items.filter((item, index) => index < projectPreviewLimit || item.session.hasUnread)
+      : props.items,
+  );
+  const canExpand = computed(() => preview().length < props.items.length);
+  const visible = () => (props.expanded ? props.items : preview());
+  const action = () => (props.expanded ? tr('Show less') : tr('Show more'));
   return (
     <If when={props.items.length > 0}>
-      <InsetGroup header={props.title}>
-        <Each of={[...props.items]} key={(item) => item.key}>
+      <InsetGroup
+        header={props.title}
+        headerTrailing={
+          canExpand() ? (
+            <Button
+              accessibilityLabel={`${action()} · ${props.title}`}
+              accessibilityState={{ expanded: props.expanded }}
+              onPress={props.onToggle}
+              style={{
+                minHeight: spacing.rowMinHeight,
+                minWidth: spacing.rowMinHeight,
+                paddingHorizontal: 8,
+                justifyContent: 'center',
+                alignItems: 'center',
+                borderRadius: spacing.controlRadius,
+              }}
+            >
+              <Text style={{ ...type.footnote, color: token('primary') }}>{action()}</Text>
+            </Button>
+          ) : undefined
+        }
+      >
+        <Each of={visible()} key={(item) => item.key}>
           {(item, index) => (
             <SessionRow
               item={item()}
-              divider={index() < props.items.length - 1}
+              divider={index() < visible().length - 1}
               onOpen={props.onOpen}
               onRequestRename={props.onRequestRename}
             />
@@ -383,22 +414,42 @@ export function ChatListScreen(props: {
   const viewportHeight = signal(0);
   const catalogEnd = signal(0);
   const bottomPadding = () => insets().bottom + spacing.tabBarClearance;
-  const hasRooms = computed(
-    () => !projects.selected() && filteredSessions().some((item) => item.session.kind === 'room'),
+  const filtered = computed(() =>
+    filteredSessions((item) => {
+      const group = projects.projectFor(item.session);
+      return group && projects.title(group);
+    }),
   );
-  const inCategory = (read: () => ScopedSession[]) =>
-    computed(() => {
-      const items = read();
-      const project = projects.selected();
-      if (project) return items.filter((item) => project.sessions.has(item.session));
-      if (!hasRooms() || category() === 0) return items;
-      const kind = category() === 2 ? 'room' : 'agent';
-      return items.filter((item) => item.session.kind === kind);
-    });
-  const attention = inCategory(needsAttentionSessions);
-  const working = inCategory(workingSessions);
-  const pinned = inCategory(pinnedSessions);
-  const recent = inCategory(recentSessions);
+  const hasRooms = computed(
+    () => !projects.selected() && filtered().some((item) => item.session.kind === 'room'),
+  );
+  const sections = computed(() => {
+    const result: Record<ReturnType<typeof chatSection>, ScopedSession[]> = {
+      attention: [],
+      working: [],
+      pinned: [],
+      recent: [],
+    };
+    const project = projects.selected();
+    const grouped = projects.grouped();
+    const byProject = new Map<string, { group: LogicalProjectGroup; items: ScopedSession[] }>();
+    const kind = !hasRooms() || category() === 0 ? null : category() === 2 ? 'room' : 'agent';
+    for (const item of filtered()) {
+      if (kind && item.session.kind !== kind) continue;
+      const group = grouped || project ? projects.projectFor(item.session) : undefined;
+      if (project && group?.key !== project.key) continue;
+      const section = chatSection(item);
+      if (group && grouped && section === 'recent') {
+        const bucket = byProject.get(group.key);
+        if (bucket) bucket.items.push(item);
+        else byProject.set(group.key, { group, items: [item] });
+      } else {
+        result[section].push(item);
+      }
+    }
+    return { ...result, projects: [...byProject.values()] };
+  });
+  const title = () => (showingArchivedSessions() ? tr('Archived') : tr('Chats'));
   const canCompose = () =>
     connectedHosts().some(
       (c) =>
@@ -429,7 +480,11 @@ export function ChatListScreen(props: {
   ];
 
   const hasAnySessions = () =>
-    attention().length > 0 || working().length > 0 || pinned().length > 0 || recent().length > 0;
+    sections().attention.length > 0 ||
+    sections().working.length > 0 ||
+    sections().pinned.length > 0 ||
+    sections().recent.length > 0 ||
+    sections().projects.length > 0;
 
   const initialLoading = () => {
     const load = scopedSessionLoad();
@@ -506,7 +561,7 @@ export function ChatListScreen(props: {
   return (
     <NavPage
       style={{ flex: 1 }}
-      title={tr('Chats')}
+      title={title()}
       headerLargeTitle
       headerTransparent
       headerBackgroundOnScroll
@@ -515,7 +570,7 @@ export function ChatListScreen(props: {
         headerLeftItems: [
           {
             key: 'chat-projects',
-            symbol: projects.selected() ? 'folder.fill' : 'folder',
+            symbol: projects.selectionKey() ? 'folder.fill' : 'folder',
             title: tr('Projects'),
             onPress: () => projects.open.set(true),
           },
@@ -551,7 +606,7 @@ export function ChatListScreen(props: {
       }}
       header={
         <ScreenHeader
-          title={tr('Chats')}
+          title={title()}
           large
           trailing={
             <If when={canCompose()}>
@@ -845,25 +900,43 @@ export function ChatListScreen(props: {
 
           <SessionSection
             title={tr('Needs Attention')}
-            items={attention()}
+            items={sections().attention}
             onOpen={openRow}
             onRequestRename={openRename}
           />
           <SessionSection
             title={tr('Running')}
-            items={working()}
+            items={sections().working}
             onOpen={openRow}
             onRequestRename={openRename}
           />
           <SessionSection
             title={tr('Pinned')}
-            items={pinned()}
+            items={sections().pinned}
             onOpen={openRow}
             onRequestRename={openRename}
           />
+          <Each of={sections().projects} key={(section) => section.group.key}>
+            {(section) => (
+              <SessionSection
+                title={projects.title(section().group)}
+                items={section().items}
+                expanded={projects.expanded(section().group.key)}
+                onToggle={() => projects.toggle(section().group)}
+                onOpen={openRow}
+                onRequestRename={openRename}
+              />
+            )}
+          </Each>
           <SessionSection
-            title={showingArchivedSessions() ? tr('Archived') : tr('Recent')}
-            items={recent()}
+            title={
+              projects.grouped()
+                ? tr('Rooms')
+                : showingArchivedSessions()
+                  ? tr('Archived')
+                  : tr('Recent')
+            }
+            items={sections().recent}
             onOpen={openRow}
             onRequestRename={openRename}
           />
@@ -888,7 +961,7 @@ export function ChatListScreen(props: {
                 icon="chat"
                 title={
                   sessionSearchQuery().trim() || projects.selected()
-                    ? hasMoreSessions()
+                    ? hasMoreSessions() || scopedCatalogPartial()
                       ? tr('No matches in loaded chats')
                       : tr('No matching chats')
                     : tr('No conversations yet')
@@ -959,7 +1032,7 @@ export function ChatListScreen(props: {
           <If
             when={
               canLoadMoreSessions() &&
-              (projects.selected() !== null ||
+              (projects.selectionKey() !== undefined ||
                 !hasAnySessions() ||
                 (viewportHeight() > 0 && catalogEnd() + bottomPadding() <= viewportHeight() + 1))
             }

@@ -1485,8 +1485,8 @@ async fn cold_archived_session_recall_search_works_without_thaw_and_removal_clea
         .query(maka_agent_state::memory::CaptureEvidence {
             scope: maka_agent_state::memory::Scope {
                 namespace: owner_json.clone(),
-                location: "global".into(),
-                binding: None,
+                location: "personal".into(),
+                binding: maka_agent_state::memory::ScopeBinding::Personal,
             },
             selection: maka_agent_facts::memory::MemorySourceSelection {
                 session_id: session.into(),
@@ -1857,4 +1857,249 @@ async fn cold_archive_auto_thaws_artifacts_history_views_and_inspection() {
         .await
         .unwrap();
     assert!(!inspected.facts.is_empty());
+}
+
+#[tokio::test]
+async fn unknown_tool_outcomes_search_consistently_across_live_and_snapshot() {
+    use maka_agent_facts::tool_output::AcceptedToolResult;
+    use maka_agent_state::session_history::navigation::SourceFind;
+    use maka_agent_state::session_history::snapshot::CaptureRequest;
+    use maka_agent_state::session_history::source_tree::SourceTree;
+
+    let fx = Fixture::open().await;
+    let data = fx.root.data_writer().unwrap();
+    let session = "ma_test_unknown_tool_outcome_search";
+    let t0 = 1_700_000_000_000u64;
+    let (run, head, claim) = fx.admit_at(session, t0).await;
+
+    let step = StepId::new();
+    let attempt = maka_agent_facts::durable::ModelAttemptId::new();
+    let surface_blob = ContentBlob::json(&CompositionSurface {
+        system_prompt: None,
+        tools: Vec::new(),
+        sources: Vec::new(),
+    })
+    .unwrap();
+    let req_spec = step_spec(
+        step,
+        surface_blob.reference().clone(),
+        fx.empty.reference().clone(),
+    );
+    let req_blob = ContentBlob::json(&req_spec).unwrap();
+    let provider_unknown_blob =
+        ContentBlob::json(&AcceptedToolResult::ProviderOutcomeUnknown).unwrap();
+    let outcome_unknown_blob = ContentBlob::json(&AcceptedToolResult::OutcomeUnknown {
+        diagnostic: "tool-timeout-8027".into(),
+    })
+    .unwrap();
+    let local_unknown_blob = ContentBlob::json(&maka_agent_facts::artifact::ToolReturn {
+        schema_version: SCHEMA_VERSION,
+        artifacts: Vec::new(),
+        body: maka_agent_facts::tool_output::StoredToolResult::Inline(Box::new(
+            maka_agent_facts::tool_output::ReturnedToolResult {
+                output: maka_agent_facts::tool_output::ToolOutput::Text(
+                    "local-return-unknown".into(),
+                ),
+                projection: maka_agent_facts::tool_output::DurableToolProjection::Failure,
+                is_error: true,
+                loaded_tools: Default::default(),
+                display_budget_chars: None,
+            },
+        )),
+    })
+    .unwrap();
+
+    let tool_provider = maka_agent_facts::durable::ToolKey {
+        attempt,
+        call: "call-provider-unknown".into(),
+    };
+    let tool_outcome = maka_agent_facts::durable::ToolKey {
+        attempt,
+        call: "call-outcome-unknown".into(),
+    };
+
+    fx.store
+        .append(
+            &claim,
+            head,
+            vec![
+                Change::new(
+                    Fact::StepPrepared {
+                        step,
+                        request: req_blob.reference().clone(),
+                        adjudications: vec![],
+                    },
+                    UnixMillis((t0 + 1) as i64),
+                ),
+                Change::new(
+                    Fact::ModelAttemptPrepared { attempt, step },
+                    UnixMillis((t0 + 2) as i64),
+                ),
+                Change::new(
+                    Fact::ModelAttemptAdmitted {
+                        attempt,
+                        upstream: json!({}),
+                    },
+                    UnixMillis((t0 + 3) as i64),
+                ),
+                Change::new(
+                    Fact::ModelObserved {
+                        attempt,
+                        index: 0,
+                        part: maka_agent_facts::model::ModelPart::ToolCall {
+                            call: maka_agent_facts::model::ModelToolCall {
+                                id: "call-provider-unknown".into(),
+                                name: "web_search".into(),
+                                input: maka_agent_facts::model::ToolInput::Json(json!({})),
+                                provider_options: None,
+                                provider_executed: true,
+                            },
+                        },
+                        continuation: None,
+                    },
+                    UnixMillis((t0 + 4) as i64),
+                ),
+                Change::new(
+                    Fact::ModelObserved {
+                        attempt,
+                        index: 1,
+                        part: maka_agent_facts::model::ModelPart::ToolCall {
+                            call: maka_agent_facts::model::ModelToolCall {
+                                id: "call-outcome-unknown".into(),
+                                name: "Shell".into(),
+                                input: maka_agent_facts::model::ToolInput::Json(json!({})),
+                                provider_options: None,
+                                provider_executed: false,
+                            },
+                        },
+                        continuation: None,
+                    },
+                    UnixMillis((t0 + 5) as i64),
+                ),
+                Change::new(
+                    Fact::ModelClosed {
+                        attempt,
+                        outcome: maka_agent_facts::accounting::Outcome::Success,
+                        diagnostic: None,
+                        usage: maka_agent_facts::model::ModelUsage::default(),
+                        protocol: json!({}),
+                    },
+                    UnixMillis((t0 + 6) as i64),
+                ),
+                Change::new(
+                    Fact::ModelCleanupObserved {
+                        attempt,
+                        cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                    },
+                    UnixMillis((t0 + 7) as i64),
+                ),
+                Change::new(
+                    Fact::ToolDecided {
+                        tool: tool_outcome.clone(),
+                        decision: maka_agent_facts::durable::ToolDecision::Approved {
+                            input: fx.empty.reference().clone(),
+                            resources: vec![],
+                            approval: None,
+                            display: maka_agent_facts::durable::ToolDisplay {
+                                title: None,
+                                presentation: None,
+                            },
+                            semantics: maka_agent_facts::tools::ToolSemantics::Parallel,
+                        },
+                    },
+                    UnixMillis((t0 + 8) as i64),
+                ),
+                Change::new(
+                    Fact::ToolAdmitted {
+                        tool: tool_outcome.clone(),
+                    },
+                    UnixMillis((t0 + 9) as i64),
+                ),
+                Change::new(
+                    Fact::LocalToolReturned {
+                        tool: tool_outcome.clone(),
+                        settlement: maka_agent_facts::tool_call::ToolSettlement::Unknown,
+                        result: local_unknown_blob.reference().clone(),
+                        is_error: true,
+                        cell_observation: None,
+                    },
+                    UnixMillis((t0 + 10) as i64),
+                ),
+                Change::new(
+                    Fact::ToolResultAccepted {
+                        tool: tool_provider,
+                        result: provider_unknown_blob.reference().clone(),
+                        outcome: maka_agent_facts::durable::AcceptedResult::ProviderOutcomeUnknown,
+                    },
+                    UnixMillis((t0 + 10) as i64),
+                ),
+                Change::new(
+                    Fact::ToolResultAccepted {
+                        tool: tool_outcome,
+                        result: outcome_unknown_blob.reference().clone(),
+                        outcome: maka_agent_facts::durable::AcceptedResult::OutcomeUnknown,
+                    },
+                    UnixMillis((t0 + 11) as i64),
+                ),
+                Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Completed,
+                        diagnostic: None,
+                    },
+                    UnixMillis((t0 + 12) as i64),
+                ),
+            ],
+            vec![
+                fx.empty.clone(),
+                surface_blob,
+                req_blob,
+                provider_unknown_blob,
+                outcome_unknown_blob,
+                local_unknown_blob,
+            ],
+        )
+        .await
+        .unwrap();
+
+    let history = SessionHistory::new(data, fx.owner.clone(), session.into());
+    let cut = history.capture().await.unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let snapshot = history
+        .capture_snapshot(
+            CaptureRequest {
+                id: maka_agent_facts::history_snapshot::SnapshotId::new(),
+                cut: cut.clone(),
+            },
+            stop.clone(),
+        )
+        .await
+        .unwrap();
+
+    let live_tree = SourceTree::live(&history, &cut).await.unwrap();
+    let snapshot_tree = SourceTree::snapshot(&snapshot).await.unwrap();
+
+    for query in ["Provider tool outcome unknown", "tool-timeout-8027"] {
+        let req = SourceFind {
+            after: None,
+            query: query.into(),
+            case_sensitive: false,
+            whole_word: false,
+            include_internal: true,
+        };
+        let live_hits = live_tree
+            .find_page(req.clone(), stop.clone())
+            .await
+            .unwrap();
+        let snap_hits = snapshot_tree.find_page(req, stop.clone()).await.unwrap();
+        assert!(
+            !live_hits.matches.is_empty(),
+            "live search must find {query:?}"
+        );
+        assert!(
+            !snap_hits.matches.is_empty(),
+            "snapshot search must find {query:?}"
+        );
+        assert_eq!(live_hits.matches[0].field, snap_hits.matches[0].field);
+    }
+    let _ = run;
 }

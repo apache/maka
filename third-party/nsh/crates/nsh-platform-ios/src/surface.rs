@@ -689,8 +689,16 @@ impl RootView {
         let Some(running) = running.as_ref() else {
             return;
         };
-        let env = self.environment();
-        if self.ivars().environment.get() != Some(env) {
+        let mut env = self.environment();
+        let previous = self.ivars().environment.get();
+        // UIKit samples both appearances for background snapshots. An asynchronous
+        // restyle can land after UIKit has already switched back.
+        if env.lifecycle == Lifecycle::Background
+            && let Some(previous) = previous
+        {
+            env.color_scheme = previous.color_scheme;
+        }
+        if previous != Some(env) {
             self.ivars().environment.set(Some(env));
             running.engine.control().set_environment(env);
         }

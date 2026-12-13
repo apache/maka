@@ -562,13 +562,26 @@ impl ActivationRuntime {
                 method,
                 headers,
                 body,
+                body_binary,
+                response_binary,
+                max_response_bytes,
                 timeout_ms,
             } => {
                 let runtime = self.clone();
                 Ok(Box::pin(async move {
                     runtime
                         .io
-                        .fetch(url, method, headers, body, timeout_ms, cancel)
+                        .fetch(
+                            url,
+                            method,
+                            headers,
+                            body,
+                            body_binary,
+                            response_binary,
+                            max_response_bytes,
+                            timeout_ms,
+                            cancel,
+                        )
                         .await
                 }))
             }

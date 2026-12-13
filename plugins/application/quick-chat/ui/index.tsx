@@ -34,7 +34,8 @@ import { afterKeyword } from '../../../shared/quick-search';
 import { createBrowsing } from '../../../../products/maka/workbench/app/browsing';
 import { isReplyWithActions } from '../../../../products/maka/workbench/app/history';
 import { createHost, type Host, type Output } from '../../../../products/maka/workbench/app/host';
-import { localizedKeywords, messageTime, tr } from '../../../../products/maka/workbench/app/locale';
+import { messageTime } from '../../../../products/maka/workbench/app/localDayClock';
+import { localizedKeywords, tr } from '../../../../products/maka/workbench/app/locale';
 import {
   rememberUsedRole,
   type RoleSummary,

@@ -188,6 +188,7 @@ pub(super) struct DriverModel {
     pub conversation: Arc<std::sync::Mutex<Option<maka_model::Conversation>>>,
     pub replay_cache: replay_cache::ReplayCache,
     pub handoffs: Arc<PromptHandoffs>,
+    pub video_view_enabled: bool,
     pub preview:
         tokio::sync::watch::Sender<Option<Arc<maka_agent_facts::model::assembly::AttemptCut>>>,
 }
@@ -636,6 +637,16 @@ struct ItemContinuation {
 }
 
 impl DriverModel {
+    pub(super) fn media_projection(
+        &self,
+        modalities: maka_agent_facts::configuration::InputModalities,
+    ) -> preparation::MediaProjection {
+        preparation::MediaProjection::new(
+            modalities,
+            self.video_view_enabled && !modalities.video && modalities.image,
+        )
+    }
+
     async fn summary_instruction(
         &self,
         view: &RunView,
@@ -1002,7 +1013,7 @@ impl DriverModel {
                                 },
                                 content,
                                 view.spec.language,
-                                model.input_modalities(),
+                                self.media_projection(model.input_modalities()),
                                 true,
                                 source.message.origin.as_ref(),
                                 &self.resources,
@@ -2734,7 +2745,7 @@ impl DriverModel {
             },
             notification,
             view.spec.language,
-            modalities,
+            self.media_projection(modalities),
             &self.resources,
             &self.cancellation,
         )
@@ -2753,7 +2764,7 @@ impl DriverModel {
                 knowledge.cell,
                 &knowledge.children,
                 view.spec.language,
-                modalities,
+                self.media_projection(modalities),
                 &self.resources,
                 &self.cancellation,
             )
@@ -2906,7 +2917,7 @@ impl DriverModel {
                                 reader.media_source(scope.clone().into()),
                                 projected_content.as_ref(),
                                 view.spec.language,
-                                modalities,
+                                self.media_projection(modalities),
                                 steering,
                                 None,
                                 &self.resources,
@@ -2936,7 +2947,7 @@ impl DriverModel {
                                     reader.media_source(scope.clone().into()),
                                     projected_content.as_ref(),
                                     view.spec.language,
-                                    modalities,
+                                    self.media_projection(modalities),
                                     steering,
                                     source.message.origin.as_ref(),
                                     &self.resources,
@@ -4223,7 +4234,7 @@ impl DriverModel {
                     cell,
                     &evidence,
                     language,
-                    modalities,
+                    self.media_projection(modalities),
                     &self.resources,
                     &self.cancellation,
                 )
@@ -4250,7 +4261,7 @@ impl DriverModel {
                     cell,
                     &knowledge.children,
                     language,
-                    modalities,
+                    self.media_projection(modalities),
                     &self.resources,
                     &self.cancellation,
                 )

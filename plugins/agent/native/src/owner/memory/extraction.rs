@@ -211,7 +211,7 @@ impl Generation<'_> {
                     self.call,
                     MemoryGeneration {
                         resolution: MemoryResolution {
-                            session_id: self.input.session_id.clone(),
+                            session_id: Some(self.input.session_id.clone()),
                             model: self.input.model.clone(),
                         },
                         origin: self.origin.clone(),

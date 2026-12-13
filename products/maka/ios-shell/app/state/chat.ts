@@ -27,14 +27,17 @@ import {
   MutationRejected,
   onRecoveredSend,
   watchHost,
+  onWatchAvailability,
+  type HostWatch,
   type AgentBackendPreference,
   type AgentDeliveryPage,
+  type AgentFork,
+  type AgentForkResult,
   type AgentGitWorkspaceDiff,
   type AgentHistoryChunk,
   type AgentHistoryPage,
   type AgentInteractionRecord,
   type AgentInteractionResult,
-  type AgentInteractionSummary,
   type AgentModelChoice,
   type AgentMetadataResult,
   type AgentQueueAction,
@@ -1206,7 +1209,8 @@ export function createConversationController(
     pageEpoch++;
     if (untracked(loadingEarlier)) earlierState.set(null);
   });
-  let stopSubscription: (() => void) | undefined;
+  let stopSubscription: HostWatch | undefined;
+  onWatchAvailability((available) => stopSubscription?.setAvailable(available), active);
   let activeGeneration = -1;
 
   const stopWatch = () => {
@@ -1216,10 +1220,12 @@ export function createConversationController(
 
   const loadInteractions = async () => {
     try {
-      const res = await hostQuery<{
-        revision: number;
-        entries: AgentInteractionSummary[];
-      }>('agent', 'pendingInteractions', { sessionId }, rootId);
+      const res = await hostQuery<AgentOutput<'pendingInteractions'>>(
+        'agent',
+        'pendingInteractions',
+        { sessionId },
+        rootId,
+      );
       if (disposed) return;
       const records: AgentInteractionRecord[] = [];
       for (const entry of res?.entries ?? []) {
@@ -1566,13 +1572,33 @@ export function createConversationController(
     stopWatch();
     const fence = historyFence();
     const subId = 'watch:' + rootId + ':' + sessionId + ':' + String(++watchSeq);
+    const input = { sessionId, after: fence?.generation === gen ? (fence.through ?? 0) : 0 };
+    let deliveredPending: AgentOutput<'pendingInteractions'> | undefined;
     stopSubscription = watchHost<AgentDeliveryPage>(
       rootId,
       gen,
       subId,
       'watch',
-      { sessionId, after: fence?.generation === gen ? (fence.through ?? 0) : 0 },
-      (page) => applyWatchItem(page, gen),
+      input,
+      (page) => {
+        if (page.kind === 'interactions') {
+          const { revision, entries } = page.pending;
+          // A terminal run can leave the pending set without advancing the interaction head.
+          const matches = (rows: { requestId: string }[]) =>
+            rows.length === entries.length &&
+            entries.every(({ requestId }, i) => rows[i].requestId === requestId);
+          const replay =
+            deliveredPending?.revision === revision && matches(deliveredPending.entries);
+          deliveredPending = page.pending;
+          if (!replay) refreshHostInbox(rootId);
+          if (!replay || !matches(pendingInteractions())) void loadInteractions();
+          return;
+        }
+        applyWatchItem(page, gen);
+        // through can be ahead of the last delivered page during catch-up.
+        if (page.kind === 'events') input.after = page.nextAfter;
+        if (page.kind === 'room') input.after = page.through;
+      },
       (cause) => console.warn('Could not watch conversation', cause),
     );
   };
@@ -1618,7 +1644,7 @@ export function createConversationController(
         const next = new Map(previous);
         if (delivered) for (const id of next.keys()) if (delivered.has(id)) next.delete(id);
         for (const entry of value.entries) {
-          if (entry.kind === 'steering' && entry.origin?.kind !== 'session_completion') {
+          if (entry.kind === 'steering' && entry.origin == null) {
             if (!transcriptMessageIds().has(entry.messageId)) {
               // Keep the existing remote pills; only new contenders wait for
               // a local receipt to tell us which one belongs to our send.
@@ -1801,10 +1827,42 @@ export function createConversationController(
     }
   });
 
+  // A Bot is also an agent. The host-wide outbox may still be cold and only
+  // names the current Bot; a session-scoped head also identifies former Bots.
+  const nonBotGeneration = signal<number>();
+  const nonBotSession = () => {
+    const snapshot = observed();
+    if (snapshot && snapshot.generation === nonBotGeneration() && isCurrent(snapshot.generation))
+      return snapshot.value.session;
+  };
+  const checkBotIdentity = async () => {
+    const generation = activeHostInfo(rootId)?.generation;
+    if (
+      generation === undefined ||
+      !enabled ||
+      initialSession.kind !== 'agent' ||
+      initialSession.branch?.side
+    )
+      return;
+    try {
+      const head = await hostQuery<AgentOutput<'botOutbox'>>(
+        'agent',
+        'botOutbox',
+        { sessionId, limit: 0 },
+        rootId,
+        generation,
+      );
+      if (isCurrent(generation) && head.isBot === false) nonBotGeneration.set(generation);
+    } catch (cause) {
+      if (isCurrent(generation)) console.warn('Could not check Bot identity', cause);
+    }
+  };
+
   const refreshAll = async () => {
     error.set(null);
     loading.set(true);
     const stop = stoppingTarget();
+    void checkBotIdentity();
     void refreshQueue();
     try {
       const [snapshot] = await Promise.all([
@@ -2579,11 +2637,6 @@ export function createConversationController(
       applyQueue(page.queue, generation);
       return;
     }
-    if (page.kind === 'interactions') {
-      void loadInteractions();
-      refreshHostInbox(rootId);
-      return;
-    }
     if (page.kind === 'room') {
       if (typeof page.through === 'number') lastThrough = Math.max(lastThrough ?? 0, page.through);
       void loadHistory();
@@ -2706,6 +2759,71 @@ export function createConversationController(
     stopWatch();
   });
 
+  const forking = signal(false);
+  const fork = async (position: AgentFork['position'], open: (session: AgentSession) => void) => {
+    const generation = activeHostInfo(rootId)?.generation;
+    const source = nonBotSession();
+    if (
+      !enabled ||
+      !active() ||
+      generation === undefined ||
+      !isCurrent(generation) ||
+      source?.kind !== 'agent' ||
+      source.branch?.side ||
+      selectingModel() ||
+      forking()
+    )
+      return;
+    const name = source.title || tr('New Chat');
+    const input: AgentFork = {
+      sessionId,
+      expectedRevision: source.revision,
+      position,
+      title: name.startsWith(tr('Fork · {title}', { title: '' }))
+        ? name
+        : tr('Fork · {title}', { title: name }),
+      labels: source.labels,
+    };
+    forking.set(true);
+    let result: AgentForkResult;
+    try {
+      result = await hostMutate<AgentForkResult>(
+        'agent',
+        'fork',
+        { ...input },
+        { rootId, generation },
+      );
+    } catch (cause) {
+      if (isCurrent(generation) && active())
+        showToast(
+          cause instanceof MutationNotSubmitted
+            ? tr('Could not fork the conversation.')
+            : tr('Could not confirm the fork. Check Chats before trying again.'),
+        );
+      return;
+    } finally {
+      if (!disposed) forking.set(false);
+    }
+    if (!isCurrent(generation)) return;
+    if (result.kind === 'forked') {
+      void refreshHostSessions(rootId, hostById(rootId)?.hostName ?? rootId, 'mutation');
+      if (active()) open(result.session);
+    } else if (active()) {
+      if (result.kind === 'revision_conflict') {
+        void loadObserve();
+        showToast(tr('Chat settings changed. Review them and try again.'));
+      } else if (result.reason === 'history_unavailable') {
+        showToast(
+          tr(
+            'The Host cannot copy this history yet. Fork a completed turn, or wait for the current turn to finish.',
+          ),
+        );
+      } else {
+        showToast(tr('Could not fork the conversation.'));
+      }
+    }
+  };
+
   const goal = createGoalController({
     rootId,
     sessionId,
@@ -2739,6 +2857,8 @@ export function createConversationController(
 
   return {
     goal,
+    fork,
+    forking,
     observation,
     lastObservation,
     predictionObservation,
@@ -2752,6 +2872,7 @@ export function createConversationController(
     chunks: visibleChunks,
     roomMessages: visibleRoomMessages,
     historyLoaded: () => chunks() !== null || roomMessages() !== null,
+    nonBotSession,
     isRoom,
     hasMoreBefore: () => earlierHistory() !== null,
     loading,
@@ -2777,7 +2898,10 @@ export function createConversationController(
     models,
     busyInteractionIds,
     livePreview,
-    refreshAll,
+    refreshAll: () => {
+      stopSubscription?.retry();
+      return refreshAll();
+    },
     loadEarlier,
     historyFence,
     readHistoryDetail,

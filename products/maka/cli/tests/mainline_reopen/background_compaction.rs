@@ -148,7 +148,7 @@ async fn set_global_memory(client: &Client, enabled: bool) {
         "updateAssistantPreferences",
         json!({
             "expectedRevision":preferences["revision"],
-            "mutation":{"kind":"memory","value":{"enabled":enabled,"agentReadEnabled":true}}
+            "mutation":{"kind":"memory","value":{"enabled":enabled,"agentReadEnabled":enabled}}
         }),
         Attachments::new(),
     )
@@ -156,7 +156,7 @@ async fn set_global_memory(client: &Client, enabled: bool) {
     assert_eq!(updated["kind"], "committed", "{updated}");
 }
 
-async fn enable_memory(client: &Client, session: &str) -> Value {
+async fn enable_memory(client: &Client, session: &str, explicit: bool) -> Option<Value> {
     set_global_memory(client, true).await;
     let personal = json!({"kind":"personal"});
     let saved = call(
@@ -182,6 +182,9 @@ async fn enable_memory(client: &Client, session: &str) -> Value {
     )
     .await;
     assert_eq!(pinned["kind"], "saved", "{pinned}");
+    if !explicit {
+        return None;
+    }
     let grant = call(
         client,
         "agent",
@@ -193,7 +196,7 @@ async fn enable_memory(client: &Client, session: &str) -> Value {
     )
     .await;
     assert_eq!(grant["enabled"], true, "{grant}");
-    grant
+    Some(grant)
 }
 
 async fn settled_receipt(client: &Client, session: &str, source_gap: bool) -> Value {
@@ -285,6 +288,208 @@ async fn verify_saved_evidence(client: &Client, session: &str, original: u64, re
         receipt["afterSequence"].as_u64().unwrap() < original && original <= through,
         "{receipt}"
     );
+}
+
+async fn verify_offline_opt_out(client: &Client, sandbox: &Sandbox, connection: &Value) {
+    let workspace = sandbox.directory.path().join("opt-out");
+    let offline = sandbox.directory.path().join("offline");
+    tokio::fs::create_dir(&workspace).await.unwrap();
+    let agent =
+        |method: &'static str, input| call(client, "agent", method, input, Attachments::new());
+    let created = agent("create", json!({
+        "title":"Offline opt-out","automaticTitle":false,"labels":[],
+        "workspace":{"kind":"directory","path":workspace},
+        "backend":{"kind":"model","connectionId":connection,"modelId":"gpt-4.1","thinkingLevel":null}
+    })).await;
+    let session = &created["session"]["id"];
+    let read = || agent("automaticMemory", json!({"sessionId":session}));
+    let inherited = read().await;
+    assert_eq!(inherited["enabled"], true, "{inherited}");
+    assert_eq!(inherited["epoch"], 0, "{inherited}");
+    tokio::fs::rename(&workspace, &offline).await.unwrap();
+    let disabled = agent(
+        "setAutomaticMemory",
+        json!({"sessionId":session,"enabled":false}),
+    )
+    .await;
+    tokio::fs::rename(&offline, &workspace).await.unwrap();
+    assert_eq!(disabled["enabled"], false, "{disabled}");
+    assert_eq!(disabled["epoch"], 1, "{disabled}");
+    assert_eq!(read().await, disabled);
+}
+
+async fn verify_memory_sections(
+    client: &Client,
+    workspace: &std::path::Path,
+    session: &str,
+    connection: &Value,
+    requests: &mut mpsc::Receiver<TurnHandle>,
+) {
+    let agent =
+        |method: &'static str, input| call(client, "agent", method, input, Attachments::new());
+    let directory = agent("projects", json!({"kind":"directory","path":workspace})).await;
+    assert_eq!(directory["kind"], "directory", "{directory}");
+    let project = if directory["location"]["project"].is_null() {
+        let added = agent(
+            "project",
+            json!({"kind":"register","path":workspace,"expected":null}),
+        )
+        .await;
+        assert_eq!(added["kind"], "committed", "{added}");
+        added["project"].clone()
+    } else {
+        directory["location"]["project"].clone()
+    };
+    let scope = json!({"kind":"registered_project","projectId":project["reference"]["id"],"path":project["path"]});
+    let edit = |edit: Value| agent("changeMemory", json!({"scope":scope,"edit":edit}));
+    let page = |section: &str, after: &Value| {
+        agent(
+            "memorySection",
+            json!({"scope":scope,"section":section,"limit":1,"after":after}),
+        )
+    };
+    let pair = async |section: &str, mut expected: [(&Value, &str); 2]| {
+        expected.sort_by_key(|(id, _)| id.as_str().unwrap());
+        let first = page(section, &Value::Null).await;
+        assert_eq!(first["next"], *expected[0].0, "{first}");
+        let second = page(section, &first["next"]).await;
+        assert!(second["next"].is_null(), "{second}");
+        for (response, (id, mode)) in [first, second].iter().zip(expected) {
+            assert_eq!(
+                response["records"].as_array().unwrap().len(),
+                1,
+                "{response}"
+            );
+            assert_eq!(response["records"][0]["id"], *id, "{response}");
+            assert_eq!(response["records"][0]["mode"], mode, "{response}");
+        }
+    };
+
+    let automatic = page("automatic", &Value::Null).await;
+    let extracted = &automatic["records"][0];
+    assert_eq!(extracted["body"], COVERED_INPUT, "{automatic}");
+    assert_eq!(extracted["mode"], "auto_recall");
+    let pin = edit(json!({"kind":"create_always","body":"Run fmt."})).await;
+    assert_eq!(pin["kind"], "saved", "{pin}");
+    let pinned = page("always", &Value::Null).await;
+    assert_eq!(pinned["records"][0]["id"], pin["id"], "{pinned}");
+    assert_eq!(pinned["records"][0]["mode"], "user_always");
+    assert!(pinned["next"].is_null(), "{pinned}");
+    let moved = edit(json!({"kind":"set_always","id":pin["id"],
+        "expectedRevision":pin["revision"],"always":false}))
+    .await;
+    assert_eq!(moved["kind"], "saved", "{moved}");
+    assert_eq!(page("always", &Value::Null).await["records"], json!([]));
+    pair(
+        "automatic",
+        [
+            (&extracted["id"], "auto_recall"),
+            (&pin["id"], "user_recall"),
+        ],
+    )
+    .await;
+
+    let duplicate = edit(json!({"kind":"create_always","body":"Run fmt."})).await;
+    assert_eq!(duplicate["kind"], "evidence_added", "{duplicate}");
+    assert_eq!(duplicate["id"], pin["id"]);
+    let promoted = edit(json!({"kind":"set_always","id":extracted["id"],
+        "expectedRevision":extracted["revision"],"always":true}))
+    .await;
+    assert_eq!(promoted["kind"], "saved", "{promoted}");
+    pair(
+        "always",
+        [
+            (&extracted["id"], "user_always"),
+            (&pin["id"], "user_always"),
+        ],
+    )
+    .await;
+    assert_eq!(page("automatic", &Value::Null).await["records"], json!([]));
+    let deleted = edit(json!({"kind":"delete","id":pin["id"],
+        "expectedRevision":duplicate["revision"]}))
+    .await;
+    assert_eq!(deleted["kind"], "deleted", "{deleted}");
+    let repeated = edit(json!({"kind":"create_always","body":"Run fmt."})).await;
+    assert_eq!(repeated["kind"], "suppressed", "{repeated}");
+
+    let replacement = "I prefer teal-covered-input for this project.";
+    let model = json!({"connectionId":connection,"modelId":"gpt-4.1"});
+    let resolutions = [
+        json!({"model":model}),
+        json!({"sessionId":session,"model":model}),
+    ];
+    let proposal = |resolution: &Value| {
+        json!({
+            "scope":scope,"edit":{"kind":"create_always","body":replacement},
+            "resolution":resolution
+        })
+    };
+    for resolution in &resolutions {
+        let propose = agent("changeMemory", proposal(resolution));
+        let (skipped, ()) = tokio::join!(propose, async {
+            let post = next_post(
+                requests,
+                "compare the suggested pin with the protected memory",
+            )
+            .await;
+            assert!(
+                post.contains(COVERED_INPUT) && post.contains(replacement),
+                "{}",
+                post.body
+            );
+            post.finish(r#"[[{"relation":"conflict","replacement_quote":null}]]"#);
+        });
+        assert_eq!(skipped, json!({"kind":"skipped_conflict"}));
+    }
+    set_global_memory(client, false).await;
+    for resolution in &resolutions {
+        let mut mutation = client
+            .call(
+                "agent",
+                "changeMemory".into(),
+                proposal(resolution),
+                Attachments::new(),
+            )
+            .await
+            .unwrap();
+        mutation.start().await.unwrap();
+        assert!(matches!(
+            mutation.receive().await.unwrap(),
+            Reply::Prepared { .. }
+        ));
+        let terminal = tokio::select! {
+            reply = mutation.confirm(json!({"purpose":"memory-consent"})) => reply.unwrap(),
+            _ = requests.recv() => panic!("memory disabled but provider called for {resolution}"),
+        };
+        terminal.cleanup().unwrap().as_ref().unwrap();
+        let Reply::Mutation { reply, .. } = terminal else {
+            panic!("unexpected reply for {resolution}: {terminal:?}");
+        };
+        match reply.receipt {
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Failure { diagnostic },
+                    },
+                cleanup: OperationCleanup::Confirmed,
+            } => assert!(diagnostic.contains("agent_memory_disabled"), "{diagnostic}"),
+            other => panic!("expected memory consent failure for {resolution}: {other:?}"),
+        }
+    }
+    let original = page("always", &Value::Null).await;
+    assert_eq!(original["records"][0]["id"], extracted["id"]);
+    assert_eq!(original["records"][0]["revision"], promoted["revision"]);
+    assert_eq!(original["records"][0]["body"], COVERED_INPUT);
+    assert!(original["next"].is_null(), "{original}");
+    assert_eq!(page("automatic", &Value::Null).await["records"], json!([]));
+    let corrected = edit(json!({"kind":"correct","id":extracted["id"],
+        "expectedRevision":promoted["revision"],"body":replacement}))
+    .await;
+    assert_eq!(corrected["kind"], "saved", "{corrected}");
+    let current = page("always", &Value::Null).await;
+    assert_eq!(current["records"][0]["id"], extracted["id"], "{current}");
+    assert_eq!(current["records"][0]["body"], replacement);
+    assert!(current["next"].is_null(), "{current}");
 }
 
 async fn verify_cross_run_cut(
@@ -520,7 +725,8 @@ async fn exercise(scenario: Scenario) {
             "sessionId":session,"expectedRevision":metadata["revision"],"prompt":SUMMARY_PROMPT
         }), Attachments::new()).await;
         assert_eq!(updated["kind"], "committed", "{updated}");
-        let grant = if enable_automatic { Some(enable_memory(&client, session).await) } else { None };
+        let explicit = matches!(scenario, Scenario::LaterRun | Scenario::ToolRequested | Scenario::GlobalMemoryOff);
+        let grant = if enable_automatic { enable_memory(&client, session, explicit).await } else { None };
         let disabled_status = if global_off {
             set_global_memory(&client, false).await;
             let status = call(&client, "agent", "automaticMemory", json!({"sessionId":session}), Attachments::new()).await;
@@ -755,6 +961,10 @@ async fn exercise(scenario: Scenario) {
             Some(receipt["throughSequence"].as_u64().unwrap())
         } else { None };
         assert!(requests.try_recv().is_err(), "the Run sent a duplicate provider request");
+        if matches!(scenario, Scenario::WithinRun { image: false }) {
+            verify_offline_opt_out(&client, &sandbox, connection).await;
+            verify_memory_sections(&client, &sandbox.workspace, session, connection, &mut requests).await;
+        }
         let history = call(&client, "agent", "history", history_tail, Attachments::new()).await;
         assert_eq!(history["kind"], "ready", "{history}");
         let compactions = history["chunks"].as_array().unwrap().iter()

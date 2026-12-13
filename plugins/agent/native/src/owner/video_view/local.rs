@@ -41,10 +41,14 @@ const TIME_EPSILON_SECS: f64 = 1e-6;
 const DECODER_TIMEOUT_MS: u64 = 120_000;
 const DECODER_STDOUT_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct LocalExecContext {
     #[cfg(windows)]
     pub(super) backend: Option<std::sync::Arc<dyn maka_process::bootstrap::Backend>>,
+    #[cfg(windows)]
+    pub(super) state_root: Option<PathBuf>,
+    #[cfg(windows)]
+    pub(super) helper: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -146,7 +150,217 @@ fn resolve_binary_on_path(binary: &str) -> Result<PathBuf, ToolError> {
     )))
 }
 
+#[cfg(windows)]
+fn collect_windows_sibling_dlls(executable: &Path, deduplicate_by_identity: bool) -> Vec<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let Some(bin_dir) = executable.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(bin_dir) else {
+        return Vec::new();
+    };
+    let mut candidates = BTreeSet::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+        {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+        {
+            continue;
+        }
+        if let Ok(canonical) = maka_sandbox::canonical_policy_path(&path) {
+            candidates.insert(canonical);
+        }
+    }
+    if !deduplicate_by_identity {
+        return candidates.into_iter().collect();
+    }
+    let mut seen_ids = BTreeSet::<(u64, [u8; 16])>::new();
+    let mut dlls = Vec::with_capacity(candidates.len());
+    for canonical in candidates {
+        let Ok(file) = std::fs::File::open(&canonical) else {
+            continue;
+        };
+        let Ok(id) = maka_sandbox::windows::file_identity(&file) else {
+            continue;
+        };
+        if seen_ids.insert((id.VolumeSerialNumber, id.FileId.Identifier)) {
+            dlls.push(canonical);
+        }
+    }
+    dlls
+}
+
 fn build_decoder_sandbox(
+    executable: &Path,
+    canonical_input: &Path,
+    canonical_work_dir: &Path,
+    exec_ctx: &LocalExecContext,
+) -> Result<Sandbox, ToolError> {
+    #[cfg(windows)]
+    {
+        let windows_mxc = maka_sandbox::windows::mxc::is_available()
+            && maka_sandbox::windows::mxc::supports_deny_paths();
+        return build_decoder_sandbox_windows(
+            executable,
+            canonical_input,
+            canonical_work_dir,
+            windows_mxc,
+            exec_ctx.state_root.as_deref(),
+            exec_ctx.helper.as_deref(),
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exec_ctx;
+        build_decoder_sandbox_unix(executable, canonical_input, canonical_work_dir)
+    }
+}
+
+#[cfg(windows)]
+fn build_decoder_sandbox_windows(
+    executable: &Path,
+    canonical_input: &Path,
+    canonical_work_dir: &Path,
+    windows_mxc: bool,
+    state_root: Option<&Path>,
+    helper: Option<&Path>,
+) -> Result<Sandbox, ToolError> {
+    let account_home = if windows_mxc {
+        None
+    } else {
+        Some(
+            maka_sandbox::account_home()
+                .and_then(|home| {
+                    maka_sandbox::canonical_policy_path(home).map_err(std::io::Error::other)
+                })
+                .map_err(|e| ToolError::Failed(format!("Failed to resolve user profile: {e}")))?,
+        )
+    };
+    build_decoder_sandbox_windows_with_home(
+        executable,
+        canonical_input,
+        canonical_work_dir,
+        windows_mxc,
+        state_root,
+        helper,
+        account_home.as_deref(),
+    )
+}
+
+#[cfg(windows)]
+fn build_decoder_sandbox_windows_with_home(
+    executable: &Path,
+    canonical_input: &Path,
+    canonical_work_dir: &Path,
+    windows_mxc: bool,
+    state_root: Option<&Path>,
+    helper: Option<&Path>,
+    account_home: Option<&Path>,
+) -> Result<Sandbox, ToolError> {
+    let mut rules = Vec::new();
+    let default = if windows_mxc {
+        let mut read_roots = BTreeSet::<PathBuf>::new();
+        for var in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(val) = std::env::var_os(var) {
+                let p = PathBuf::from(val);
+                if p.exists()
+                    && let Ok(canonical) = maka_sandbox::canonical_policy_path(&p)
+                {
+                    read_roots.insert(canonical);
+                }
+            }
+        }
+        if let Some(bin_dir) = executable.parent()
+            && bin_dir
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+            && let Some(prefix) = bin_dir.parent()
+        {
+            for lib_name in ["lib", "lib64"] {
+                let candidate = prefix.join(lib_name);
+                if candidate.is_dir()
+                    && let Ok(canonical) = maka_sandbox::canonical_policy_path(&candidate)
+                {
+                    read_roots.insert(canonical);
+                }
+            }
+        }
+        for root in read_roots {
+            rules.push(Rule::subtree(root, Access::Read));
+        }
+        Access::Deny
+    } else {
+        // Windows account isolation requires a read-default policy without deny
+        // globs; deny the user profile (disabling ReadGroup in the restricted
+        // token), state root, and native task namespace, then grant only the
+        // sandbox helper, decoder executable, sibling DLLs, input file, and work directory.
+        let account_home = account_home
+            .ok_or_else(|| ToolError::Failed("Failed to resolve user profile".into()))?;
+        rules.push(Rule::subtree(account_home.to_path_buf(), Access::Deny));
+
+        if let Some(root) = state_root
+            && root.exists()
+        {
+            let canonical_root = maka_sandbox::canonical_policy_path(root).map_err(|e| {
+                ToolError::Failed(format!("Failed to resolve state root path: {e}"))
+            })?;
+            rules.push(Rule::subtree(canonical_root, Access::Deny));
+        }
+        let namespace = maka_sandbox::native_task_namespace().map_err(|e| {
+            ToolError::Failed(format!("Failed to resolve native task namespace: {e}"))
+        })?;
+        if namespace.exists() {
+            let canonical_ns = maka_sandbox::canonical_policy_path(&namespace).map_err(|e| {
+                ToolError::Failed(format!("Failed to resolve native task namespace: {e}"))
+            })?;
+            rules.push(Rule::subtree(canonical_ns, Access::Deny));
+        }
+        if let Some(helper) = helper {
+            let canonical_helper = maka_sandbox::canonical_policy_path(helper).map_err(|e| {
+                ToolError::Failed(format!("Failed to resolve sandbox helper path: {e}"))
+            })?;
+            rules.push(Rule::exact(canonical_helper, Access::Read));
+        }
+        Access::Read
+    };
+
+    // Hazard: never grant the parent of a bin directory wholesale (e.g. ~/bin/ffmpeg
+    // would expose HOME); grant only the executable and regular sibling DLLs needed
+    // by shared Windows FFmpeg builds (WinGet, Scoop, Chocolatey, Gyan.dev).
+    rules.push(Rule::exact(executable.to_path_buf(), Access::Read));
+    for dll in collect_windows_sibling_dlls(executable, !windows_mxc) {
+        rules.push(Rule::exact(dll, Access::Read));
+    }
+    rules.push(Rule::exact(canonical_input.to_path_buf(), Access::Read));
+    rules.push(Rule::subtree(
+        canonical_work_dir.to_path_buf(),
+        Access::Write,
+    ));
+
+    Ok(Sandbox::Managed {
+        filesystem: Policy {
+            default,
+            rules,
+            deny_globs: Vec::new(),
+        },
+        network: Network::Denied,
+    })
+}
+
+#[cfg(not(windows))]
+fn build_decoder_sandbox_unix(
     executable: &Path,
     canonical_input: &Path,
     canonical_work_dir: &Path,
@@ -169,8 +383,6 @@ fn build_decoder_sandbox(
     let system_dirs: &[&str] = &[
         "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/dev", "/nix",
     ];
-    #[cfg(windows)]
-    let system_dirs: &[&str] = &[];
 
     for dir in system_dirs {
         let path = Path::new(dir);
@@ -178,20 +390,6 @@ fn build_decoder_sandbox(
             && let Ok(canonical) = maka_sandbox::canonical_policy_path(path)
         {
             read_roots.insert(canonical);
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        for var in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)"] {
-            if let Some(val) = std::env::var_os(var) {
-                let p = PathBuf::from(val);
-                if p.exists()
-                    && let Ok(canonical) = maka_sandbox::canonical_policy_path(&p)
-                {
-                    read_roots.insert(canonical);
-                }
-            }
         }
     }
 
@@ -264,10 +462,21 @@ async fn run_sandboxed_tool(
     if cancellation.is_cancelled() {
         return Err(ToolError::Failed("VideoView cancelled".into()));
     }
-    let exe = tokio::task::spawn_blocking(move || resolve_binary_on_path(binary))
-        .await
-        .map_err(|e| ToolError::Failed(format!("Failed to locate {binary}: {e}")))??;
-    let sandbox = build_decoder_sandbox(&exe, canonical_input, canonical_work_dir)?;
+    let input_for_sandbox = canonical_input.to_path_buf();
+    let work_dir_for_sandbox = canonical_work_dir.to_path_buf();
+    let sandbox_ctx = exec_ctx.clone();
+    let (exe, sandbox) = tokio::task::spawn_blocking(move || {
+        let exe = resolve_binary_on_path(binary)?;
+        let sandbox = build_decoder_sandbox(
+            &exe,
+            &input_for_sandbox,
+            &work_dir_for_sandbox,
+            &sandbox_ctx,
+        )?;
+        Ok::<_, ToolError>((exe, sandbox))
+    })
+    .await
+    .map_err(|e| ToolError::Failed(format!("Failed to prepare {binary} sandbox: {e}")))??;
 
     let mut cmd = maka_process::Command::new(&exe, canonical_work_dir);
     for arg in args {
@@ -660,4 +869,123 @@ pub(super) async fn inspect(
         next_cursor,
         backend: "local_ffmpeg",
     })
+}
+
+#[cfg(all(test, windows))]
+mod windows_sandbox_tests {
+    use super::*;
+
+    #[test]
+    fn windows_decoder_sandbox_supports_account_fallback_and_shared_ffmpeg_dlls() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = maka_sandbox::canonical_policy_path(dir.path()).unwrap();
+        let home = root.join("home");
+        let bin = home.join("bin");
+        let work = home.join("work");
+        let state = root.join("state");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+
+        let exe = bin.join("ffmpeg.exe");
+        let dll = bin.join("avcodec-61.dll");
+        let dll_hardlink = bin.join("avcodec-alias.dll");
+        let unrelated = bin.join("secret.txt");
+        let input = home.join("clip.mp4");
+        let helper_dir = home
+            .join("AppData")
+            .join("Local")
+            .join("Programs")
+            .join("Maka");
+        let helper = helper_dir.join("maka.exe");
+        let helper_sibling = helper_dir.join("config.json");
+        std::fs::create_dir_all(&helper_dir).unwrap();
+        std::fs::write(&exe, b"exe").unwrap();
+        std::fs::write(&dll, b"dll").unwrap();
+        std::fs::hard_link(&dll, &dll_hardlink).unwrap();
+        std::fs::write(&unrelated, b"secret").unwrap();
+        std::fs::write(&input, b"mp4").unwrap();
+        std::fs::write(&helper, b"helper").unwrap();
+        std::fs::write(&helper_sibling, b"config").unwrap();
+
+        let account_home =
+            maka_sandbox::canonical_policy_path(maka_sandbox::account_home().unwrap()).unwrap();
+        let home_secret = account_home.join(".maka").join("secrets.txt");
+
+        // 1. Standard Windows account sandbox fallback (no MXC): read-default, no deny globs,
+        // denies user profile + standalone sibling state root, grants exact helper + exe
+        // + deduplicated sibling DLLs + input + work dir.
+        let Sandbox::Managed {
+            filesystem: acct_policy,
+            network: acct_net,
+        } = build_decoder_sandbox_windows_with_home(
+            &exe,
+            &input,
+            &work,
+            false,
+            Some(&state),
+            Some(&helper),
+            Some(&home),
+        )
+        .unwrap()
+        else {
+            panic!("expected managed sandbox");
+        };
+        assert_eq!(acct_net, Network::Denied);
+        assert_eq!(acct_policy.default, Access::Read);
+        assert!(acct_policy.deny_globs.is_empty());
+
+        let compiled = acct_policy.compile().unwrap();
+        assert_eq!(compiled.access(&helper), Access::Read);
+        assert_eq!(compiled.access(&helper_sibling), Access::Deny);
+        assert_eq!(compiled.access(&exe), Access::Read);
+        assert_eq!(compiled.access(&dll), Access::Read);
+        assert_eq!(compiled.access(&unrelated), Access::Deny);
+        assert_eq!(compiled.access(&input), Access::Read);
+        assert_eq!(compiled.access(&work), Access::Write);
+        assert_eq!(
+            compiled.access(&home.join(".maka").join("secrets.txt")),
+            Access::Deny
+        );
+        // `state` is outside simulated `home`, verifying the standalone `state_root` deny rule.
+        assert_eq!(compiled.access(&root.join("outside.txt")), Access::Read);
+        assert_eq!(compiled.access(&state.join("db.sqlite")), Access::Deny);
+
+        // Hardlinked sibling DLLs are deduplicated by file identity in account-sandbox mode.
+        assert_eq!(collect_windows_sibling_dlls(&exe, true).len(), 1);
+        assert_eq!(collect_windows_sibling_dlls(&exe, false).len(), 2);
+
+        // Real account_home wrapper also compiles cleanly and denies real user profile files.
+        let Sandbox::Managed {
+            filesystem: real_acct_policy,
+            ..
+        } = build_decoder_sandbox_windows(&exe, &input, &work, false, Some(&state), Some(&helper))
+            .unwrap()
+        else {
+            panic!("expected managed sandbox");
+        };
+        let compiled_real = real_acct_policy.compile().unwrap();
+        assert_eq!(compiled_real.access(&helper), Access::Read);
+        assert_eq!(compiled_real.access(&home_secret), Access::Deny);
+
+        // 2. MXC mode: deny-default, still grants exact sibling DLLs while denying non-DLL files in bin/.
+        let Sandbox::Managed {
+            filesystem: mxc_policy,
+            network: mxc_net,
+        } = build_decoder_sandbox_windows(&exe, &input, &work, true, Some(&state), Some(&helper))
+            .unwrap()
+        else {
+            panic!("expected managed sandbox");
+        };
+        assert_eq!(mxc_net, Network::Denied);
+        assert_eq!(mxc_policy.default, Access::Deny);
+
+        let compiled_mxc = mxc_policy.compile().unwrap();
+        assert_eq!(compiled_mxc.access(&exe), Access::Read);
+        assert_eq!(compiled_mxc.access(&dll), Access::Read);
+        assert_eq!(compiled_mxc.access(&dll_hardlink), Access::Read);
+        assert_eq!(compiled_mxc.access(&unrelated), Access::Deny);
+        assert_eq!(compiled_mxc.access(&input), Access::Read);
+        assert_eq!(compiled_mxc.access(&work), Access::Write);
+    }
 }

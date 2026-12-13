@@ -67,17 +67,19 @@ pub(super) async fn open(
     retired: &CancellationToken,
 ) -> Result<Session, OpenError> {
     let resolved = match runtime::resolve(config, cwd).await.require() {
-        Ok(resolved) => resolved.executable,
+        Ok(resolved) => resolved,
         Err(error) => return Err(OpenError::BeforeLaunch(Box::new(owner), error)),
     };
-    let resource = match owner.prepare_session(resolved.clone()).await {
+    let args = resolved.args();
+    let executable = resolved.executable;
+    let resource = match owner.prepare_session(executable.clone()).await {
         Ok(resource) => resource,
         Err(error) => return Err(OpenError::BeforeLaunch(Box::new(owner), provider(error))),
     };
     let start = match serde_json::to_vec(&Launch {
-        executable: resolved,
+        executable,
         cwd: PathBuf::from(cwd),
-        args: config.args.clone(),
+        args,
         env: config.env.clone(),
         resource: resource.clone(),
     }) {

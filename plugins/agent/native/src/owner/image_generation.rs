@@ -24,7 +24,6 @@ use maka_agent_facts::configuration::CredentialVersionBasis;
 use maka_agent_facts::{
     capability::ContentBlock,
     configuration::policy::ImageGenerationPolicy,
-    read::ResourceAddress,
     tool_call::{ToolOrigin, ToolRejection},
     tool_output::{ToolContent, ToolOutput, ToolSuccess},
     tools::{
@@ -819,15 +818,29 @@ async fn load_input_image(
             "Reference image path cannot be empty".into(),
         ));
     }
-    let bytes = if let Some(artifact_id) = parse_session_artifact_id(trimmed, session_id)? {
+    let bytes = if let Some((target_session, artifact_id)) =
+        parse_session_artifact_ref(trimmed, session_id)?
+    {
+        owner
+            .authorize_session_attachment_read(session_id, &target_session)
+            .await
+            .map_err(|e| ToolError::Failed(super::session_tools::humanize_agent_error(e)))?;
         let scope = SessionScope {
             owner: owner.run_owner(),
-            session: session_id.to_owned(),
+            session: target_session,
         };
+        let resolved_id = owner
+            .durable
+            .artifacts()
+            .resolve(scope.clone(), artifact_id)
+            .await
+            .map_err(|e| ToolError::Failed(format!("Failed to read session image: {e}")))?
+            .ok_or_else(|| ToolError::Failed(format!("Session image not found: {trimmed}")))?
+            .id;
         let loaded = owner
             .durable
             .artifacts()
-            .with_reference_content(scope, artifact_id, |_artifact, reader| {
+            .with_reference_content(scope, resolved_id, |_artifact, reader| {
                 let mut buf = Vec::new();
                 reader
                     .take((MAX_REFERENCE_IMAGE_BYTES + 1) as u64)
@@ -874,36 +887,12 @@ async fn load_input_image(
     })
 }
 
-fn parse_session_artifact_id(source: &str, session_id: &str) -> Result<Option<String>, ToolError> {
-    if let Some(id) = source.strip_prefix("attachment:") {
-        let id = id.trim();
-        if id.is_empty() {
-            return Err(ToolError::Failed("Invalid attachment reference".into()));
-        }
-        return Ok(Some(id.to_owned()));
-    }
-    if source.starts_with("maka://") {
-        let parsed = ResourceAddress::parse(source)
-            .map_err(|e| ToolError::Failed(format!("Invalid Maka resource URI: {e}")))?;
-        return match parsed {
-            Some(ResourceAddress::SessionAttachment {
-                session_id: target_session,
-                attachment_id,
-            }) => {
-                if target_session != session_id {
-                    return Err(ToolError::Failed(
-                        "Cannot access image attachments from another session".into(),
-                    ));
-                }
-                Ok(Some(attachment_id))
-            }
-            Some(ResourceAddress::Attachment(id)) => Ok(Some(id)),
-            _ => Err(ToolError::Failed(format!(
-                "Unsupported image resource URI: {source}"
-            ))),
-        };
-    }
-    Ok(None)
+fn parse_session_artifact_ref(
+    source: &str,
+    session_id: &str,
+) -> Result<Option<(String, String)>, ToolError> {
+    super::attachments::parse_session_attachment_ref(source, session_id, "image")
+        .map_err(ToolError::Failed)
 }
 
 fn validate_relative_workspace_path(raw: &str) -> Result<PathBuf, String> {
@@ -948,20 +937,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn session_artifact_uri_enforces_same_session_scope() {
+    fn session_artifact_uri_parses_same_and_cross_session_refs() {
         assert_eq!(
-            parse_session_artifact_id("attachment:art-1", "sess-a").unwrap(),
-            Some("art-1".into())
+            parse_session_artifact_ref("attachment:art-1", "sess-a").unwrap(),
+            Some(("sess-a".into(), "art-1".into()))
         );
         assert_eq!(
-            parse_session_artifact_id("maka://session/sess-a/attachments/art-2", "sess-a").unwrap(),
-            Some("art-2".into())
-        );
-        assert!(
-            parse_session_artifact_id("maka://session/sess-b/attachments/art-2", "sess-a").is_err()
+            parse_session_artifact_ref("maka://session/sess-a/attachments/art-2", "sess-a")
+                .unwrap(),
+            Some(("sess-a".into(), "art-2".into()))
         );
         assert_eq!(
-            parse_session_artifact_id("assets/photo.png", "sess-a").unwrap(),
+            parse_session_artifact_ref("maka://session/sess-b/attachments/art-2", "sess-a")
+                .unwrap(),
+            Some(("sess-b".into(), "art-2".into()))
+        );
+        assert_eq!(
+            parse_session_artifact_ref("assets/photo.png", "sess-a").unwrap(),
             None
         );
     }
@@ -1332,7 +1324,9 @@ mod tests {
                 assert_eq!(mime_type, "image/png");
                 assert_eq!(bytes, PNG_1X1);
             }
-            maka_files_native::Output::Json(_) | maka_files_native::Output::MediaRef { .. } => {
+            maka_files_native::Output::Json(_)
+            | maka_files_native::Output::Audio { .. }
+            | maka_files_native::Output::MediaRef { .. } => {
                 panic!("expected Output::Image")
             }
         }

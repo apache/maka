@@ -775,7 +775,7 @@ async fn accepted_document(
             budget,
         )
         .await?;
-    } else if eq(&kind, "rejected", budget).await? {
+    } else if eq(&kind, "rejected", budget).await? || eq(&kind, "outcome_unknown", budget).await? {
         let source = selected.value(budget.clone()).await.map_err(io_error)?;
         text_field(
             doc,
@@ -787,6 +787,8 @@ async fn accepted_document(
             budget,
         )
         .await?;
+    } else if eq(&kind, "provider_outcome_unknown", budget).await? {
+        literal(doc, Field::Result, "Provider tool outcome unknown").await?;
     } else if eq(&kind, "recovered_cell", budget).await? {
         let cell: CellId = small(required(&original, &["cell"], budget).await?, budget).await?;
         let source = selected.value(budget.clone()).await.map_err(io_error)?;

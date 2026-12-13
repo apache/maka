@@ -44,6 +44,9 @@ declare module 'maka/host' {
       mimeType: string,
     ): Promise<{ readonly path: string; dispose(): void }>;
     share(blobUrl: string, name: string): Promise<void>;
+    scanAvailable(): Promise<boolean>;
+    scanDocument(): Promise<File | null>;
+    cancelScan(): void;
     upload(
       rootId: string,
       generation: number,

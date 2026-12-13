@@ -155,6 +155,22 @@ function createHostChannelRuntimeClient(host: HostInstanceContext): ChannelRunti
       });
       return unwrapMutationReply<FenceResult>(reply);
     },
+    async putMedia(input) {
+      return (await host.invoke({
+        operation: 'call',
+        import: 'channelRuntime',
+        method: 'channelMediaPut',
+        input,
+      })) as Awaited<ReturnType<NonNullable<ChannelRuntimeClient['putMedia']>>>;
+    },
+    async getMedia(id, generation, mediaId) {
+      return (await host.invoke({
+        operation: 'call',
+        import: 'channelRuntime',
+        method: 'channelMediaGet',
+        input: { id, generation, mediaId },
+      })) as Awaited<ReturnType<NonNullable<ChannelRuntimeClient['getMedia']>>>;
+    },
   };
 }
 
@@ -167,6 +183,11 @@ function createHostHttpClient(host: RequestContext): HttpClient {
         method: request.method ?? 'GET',
         headers: request.headers ?? {},
         body: request.body ?? null,
+        ...(request.bodyBinary ? { bodyBinary: true } : {}),
+        ...(request.responseBinary ? { responseBinary: true } : {}),
+        ...(request.maxResponseBytes !== undefined
+          ? { maxResponseBytes: request.maxResponseBytes }
+          : {}),
         timeoutMs: request.timeoutMs,
       });
     },

@@ -86,22 +86,17 @@ function status(item: DraftAttachment): string {
   }
 }
 
-export function attachmentPickerItems(disabled: boolean): MenuButtonItem[] {
-  return [
+export function attachmentPickerItems(composer: AttachmentComposer): MenuButtonItem[] {
+  const disabled = !composer.canPick();
+  const items: MenuButtonItem[] = [
     { id: 'photos', label: tr('Photos and videos'), icon: 'photo.on.rectangle', disabled },
     { id: 'camera', label: tr('Take a photo or video'), icon: 'camera', disabled },
     { id: 'files', label: tr('Files'), icon: 'doc', disabled },
   ];
-}
-
-export function AttachmentMenuGlyph(props: { compact?: boolean; failed?: boolean }) {
-  return (
-    <Icon
-      name={props.compact ? (props.failed ? 'warning' : 'more') : 'plus'}
-      size={20}
-      color={token(props.failed ? 'glass-destructive' : 'glass-foreground')}
-    />
-  );
+  if (composer.scanAvailable()) {
+    items.push({ id: 'scan', label: tr('Scan Documents'), icon: 'doc.viewfinder', disabled });
+  }
+  return items;
 }
 
 function AttachmentGlyph(props: { mimeType: string; failed?: boolean }) {
