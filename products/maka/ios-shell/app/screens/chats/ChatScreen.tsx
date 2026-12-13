@@ -374,7 +374,13 @@ function CollapsibleActivity(props: {
   renderBody?: (entry: Accessor<ActivityBody>) => JSX.Element;
 }) {
   const localExpanded = signal(false);
-  const expanded = () => props.history?.expanded ?? localExpanded();
+  const canExpand = () => !!props.history || props.activity.length > 0;
+  const expanded = () => props.history?.expanded ?? (canExpand() && localExpanded());
+  const toggle = () => {
+    hapticSelection();
+    if (props.history) props.history.onToggle();
+    else localExpanded.update((value) => !value);
+  };
   const summary = computed(() =>
     props.history ? props.history.summary : summarizeActivity(props.activity),
   );
@@ -404,14 +410,11 @@ function CollapsibleActivity(props: {
     <If when={props.live || summary()}>
       <View style={{ marginBottom: 8 }}>
         <View
-          role="button"
+          role={canExpand() ? 'button' : undefined}
           accessibilityLabel={summaryText()}
-          onPress={() => {
-            hapticSelection();
-            if (props.history) props.history.onToggle();
-            else localExpanded.update((value) => !value);
-          }}
-          class="active:opacity-70"
+          accessibilityState={canExpand() ? { expanded: expanded() } : undefined}
+          onPress={canExpand() ? toggle : undefined}
+          class={canExpand() ? 'active:opacity-70' : ''}
           style={{
             alignSelf: 'flex-start',
             minHeight: 32,
@@ -436,11 +439,13 @@ function CollapsibleActivity(props: {
             <ThinkingMark size={14} />
             <ShimmerText text={summaryText()} style={type.footnote} surface="inline-card" />
           </If>
-          <Icon
-            name={expanded() ? 'chevronDown' : 'chevronRight'}
-            color={token('tertiary-foreground')}
-            size={13}
-          />
+          <If when={canExpand()}>
+            <Icon
+              name={expanded() ? 'chevronDown' : 'chevronRight'}
+              color={token('tertiary-foreground')}
+              size={13}
+            />
+          </If>
         </View>
 
         <If when={expanded()}>
