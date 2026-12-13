@@ -18,6 +18,7 @@
  */
 
 import {
+  batch,
   cleanup,
   computed,
   effect,
@@ -1597,7 +1598,7 @@ export function ChatScreen(
         row.first.position.kind === 'live' &&
         isCompleteHistoryRow(row)
       )
-        entries.push(row.text);
+        entries.push(row.text.replace(/\r\n?/g, '\n'));
     }
     return dedupePromptHistory(entries);
   });
@@ -1605,10 +1606,10 @@ export function ChatScreen(
   const suggestions = createSuggestions({
     rootId,
     sessionId,
+    composing,
     enabled: () =>
       mainDraft() &&
       composerAvailable() &&
-      !composing() &&
       !dictation.active() &&
       !ctrl.sending() &&
       !ctrl.selectingModel() &&
@@ -2017,6 +2018,13 @@ export function ChatScreen(
     const jumpToLatest = () => scrollToBottom(!reduceMotion());
 
     const narrow = () => mainDraft() && windowSize().width - insets().left - insets().right < 640;
+    const accessoryPadding = (inset: number) => Math.max(4, inset);
+    const showCommandShortcut = () => {
+      const width =
+        windowSize().width - accessoryPadding(insets().left) - accessoryPadding(insets().right);
+      const buttons = canPickThinking() ? 8 : 7;
+      return width >= buttons * 44 + 4;
+    };
     const iconOnlyAccessory = () =>
       narrow() || fontScale() >= 2 || windowSize().width - left() - right() < 320;
     const suggestionHeight = () =>
@@ -2093,7 +2101,7 @@ export function ChatScreen(
           id: 'commands',
           label: tr('Commands'),
           icon: 'command',
-          disabled: !hostOnline() || composing(),
+          disabled: !suggestions.canTrigger(),
         });
       }
       if (!compact()) return items;
@@ -2840,10 +2848,12 @@ export function ChatScreen(
                     unbindComposerSend();
                     closeThinking();
                   }}
-                  onChange={({ value }) => {
-                    editComposer(value);
-                    suggestions.changed(value);
-                  }}
+                  onChange={({ value }) =>
+                    batch(() => {
+                      editComposer(value);
+                      suggestions.changed(value);
+                    })
+                  }
                   onCompositionChange={({ composing: active }) => composing.set(active)}
                   style={{
                     ...type.body,
@@ -2893,8 +2903,8 @@ export function ChatScreen(
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 minHeight: 48,
-                paddingLeft: narrow() ? Math.max(6, insets().left) : left(),
-                paddingRight: narrow() ? Math.max(6, insets().right) : right(),
+                paddingLeft: narrow() ? accessoryPadding(insets().left) : left(),
+                paddingRight: narrow() ? accessoryPadding(insets().right) : right(),
                 gap: narrow() ? 0 : 8,
               }}
             >
@@ -2997,7 +3007,7 @@ export function ChatScreen(
                 >
                   {shortcut(tr('Add a reference'), '@')}
                   {shortcut(tr('Skills'), '$')}
-                  {shortcut(tr('Commands'), '/')}
+                  <If when={showCommandShortcut()}>{shortcut(tr('Commands'), '/')}</If>
                   {shortcut(tr('Recent messages'))}
                 </View>
               </If>

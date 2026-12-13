@@ -108,13 +108,20 @@ export function fileCandidates(
   return stop;
 }
 
+function cached<T>(load: () => Promise<T>) {
+  let value: Promise<T> | undefined;
+  return () =>
+    (value ??= load().catch((error) => {
+      value = undefined;
+      throw error;
+    }));
+}
+
 export function candidateSources(rootId: string, sessionId: string) {
   const rpc = settingsRpc(rootId);
-  const preferences = () => rpc.query('settings', 'assistantPreferences', {});
-  const roles = () => rpc.query('agent', 'roles', { sessionId });
-  let templates: ReturnType<typeof preferences> | undefined;
-  let roleList: ReturnType<typeof roles> | undefined;
-  let model: ReturnType<typeof readDefaultModel> | undefined;
+  const preferences = cached(() => rpc.query('settings', 'assistantPreferences', {}));
+  const roles = cached(() => rpc.query('agent', 'roles', { sessionId }));
+  const model = cached(() => readDefaultModel(rpc));
   return (read: Request, commands: Command[], current: () => boolean) => {
     const { token, backend, endpoints } = read;
     const { query } = token;
@@ -182,7 +189,7 @@ export function candidateSources(rootId: string, sessionId: string) {
           ),
         );
       sources.push(
-        (roleList ??= roles()).then(({ roles }) =>
+        roles().then(({ roles }) =>
           roles
             .filter(
               (r) =>
@@ -205,7 +212,7 @@ export function candidateSources(rootId: string, sessionId: string) {
       const settings = endpoints.includes('settings');
       if (token.kind === 'slash') {
         const slash = async (): Promise<Candidate[]> => {
-          const prompts = settings ? (await (templates ??= preferences())).promptTemplates : [];
+          const prompts = settings ? (await preferences()).promptTemplates : [];
           return slashCandidates(token, commands, prompts);
         };
         return [slash()];
@@ -213,7 +220,7 @@ export function candidateSources(rootId: string, sessionId: string) {
       const skills = async (): Promise<Candidate[]> => {
         let selected = backend;
         if (!selected && settings) {
-          const choice = await (model ??= readDefaultModel(rpc));
+          const choice = await model();
           if (choice) selected = modelBackend(choice);
         }
         if (!selected || !current()) return [];

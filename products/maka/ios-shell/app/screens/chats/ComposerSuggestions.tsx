@@ -65,6 +65,7 @@ export function createSuggestions(options: {
   rootId: string;
   sessionId: string;
   enabled: () => boolean;
+  composing: () => boolean;
   input: () => InputRef | undefined;
   text: () => string;
   backend: () => AgentBackendPreference | null;
@@ -74,26 +75,38 @@ export function createSuggestions(options: {
 }) {
   const { rootId, sessionId, input } = options;
   const focused = signal(false);
-  const selection = signal<Selection>({ start: 0, end: 0 });
+  const caret = signal<Selection | null>(null);
   const mode = signal<'history' | { source: string; fileStart?: number } | null>(null);
   const cursor = signal<PromptHistoryCursor | null>(null);
   const text = computed(options.text);
+  const selection = computed(() => {
+    const range = caret();
+    if (range) return range;
+    const end = text().length;
+    return { start: end, end };
+  });
   const generation = computed(() => activeHostInfo(rootId)?.generation);
   const backendKey = computed(() => JSON.stringify(options.backend()));
   const available = () => options.enabled() && generation() !== undefined;
-  const active = computed(() => focused() && lifecycle() === 'active' && available());
+  const ready = computed(() => focused() && lifecycle() === 'active' && available());
+  const active = computed(() => ready() && !options.composing());
   const canTrigger = () =>
-    available() && selection().start === selection().end && validSelection(text(), selection());
+    available() &&
+    !options.composing() &&
+    selection().start === selection().end &&
+    validSelection(text(), selection());
   const canRecall = () => active() && options.empty();
   const close = () => mode.set(null);
   let inserted: string | undefined;
-  const replace = (edit: Selection & { text: string }, suggest = false) => {
+  const replace = (edit: Selection & { text: string }, suggest?: 'marker' | 'directory') => {
     const editor = input();
     if (!editor) return;
-    if (!suggest) close();
-    inserted = suggest
-      ? undefined
-      : text().slice(0, edit.start) + edit.text + text().slice(edit.end);
+    inserted =
+      text().slice(0, edit.start) + edit.text.replace(/\r\n?/g, '\n') + text().slice(edit.end);
+    if (suggest) {
+      cursor.set(null);
+      mode.set({ source: inserted, fileStart: suggest === 'directory' ? edit.start : undefined });
+    } else close();
     editor.setSelection(edit.start, edit.end);
     editor.insertText(edit.text);
   };
@@ -103,7 +116,7 @@ export function createSuggestions(options: {
       const previous = mode();
       const fileStart = previous && previous !== 'history' ? previous.fileStart : undefined;
       mode.set(
-        active()
+        ready()
           ? {
               source: value,
               fileStart:
@@ -115,9 +128,9 @@ export function createSuggestions(options: {
     inserted = undefined;
   };
   const select = (range: Selection) => {
-    const old = selection();
-    if (old.start === range.start && old.end === range.end) return;
-    selection.set(range);
+    const old = caret();
+    if (old && old.start === range.start && old.end === range.end) return;
+    caret.set(range);
     const current = cursor();
     if (current && current.text === text())
       cursor.set(touchPromptHistoryCursor(current, text(), range));
@@ -134,7 +147,7 @@ export function createSuggestions(options: {
     }
     const prefix = range.start && !/\s/.test(source[range.start - 1]) ? ' ' : '';
     const suffix = range.end < source.length && !/\s/.test(source[range.end]) ? ' ' : '';
-    replace({ ...range, text: prefix + marker + suffix }, true);
+    replace({ ...range, text: prefix + marker + suffix }, 'marker');
     if (suffix)
       input()?.setSelection(range.start + prefix.length + 1, range.start + prefix.length + 1);
   };
@@ -160,7 +173,15 @@ export function createSuggestions(options: {
   });
   const rows = signal<Candidate[]>([]);
   const highlight = signal<Candidate | null>(null);
-  const index = computed(() => (highlight() ? rows().indexOf(highlight()!) : -1));
+  const index = computed(() => {
+    const selected = highlight();
+    if (!selected) return -1;
+    return selected.kind === 'command'
+      ? rows().findIndex(
+          (row) => row.kind === 'command' && row.command.trigger === selected.command.trigger,
+        )
+      : rows().indexOf(selected);
+  });
   let displayed: ReturnType<typeof read> = null;
   const status = signal('');
   let sources: ReturnType<typeof candidateSources> | undefined;
@@ -180,12 +201,18 @@ export function createSuggestions(options: {
       busy = false;
     }
   }
-  effect(() => {
-    generation();
-    active();
+  const reset = () => {
     cursor.set(null);
     inserted = undefined;
+    sources = undefined;
     close();
+  };
+  effect(() => {
+    generation();
+    reset();
+  });
+  effect(() => {
+    if (!ready()) reset();
   });
   effect(() => {
     const target = read();
@@ -197,7 +224,9 @@ export function createSuggestions(options: {
     status.set('');
     if (!target) {
       rows.set([]);
-      sources = undefined;
+      // A deletion can arrive before UIKit moves the caret into the shorter text.
+      if (!options.composing() && (!mode() || validSelection(text(), selection())))
+        sources = undefined;
       return;
     }
     if (target.kind === 'history') {
@@ -318,7 +347,7 @@ export function createSuggestions(options: {
         replace(referenceEdit(source, range, token, candidate.text));
         break;
       case 'directory':
-        replace({ ...token, text: candidate.text }, true);
+        replace({ ...token, text: candidate.text }, 'directory');
         break;
     }
   };
@@ -359,13 +388,19 @@ export function SuggestionList(props: { state: Suggestions; maxHeight: number })
     cleanup(keymap.bind('up', () => move(-1), { when: 'always', repeat: true }));
     cleanup(keymap.bind('down', () => move(1), { when: 'always', repeat: true }));
     cleanup(
-      keymap.bind('tab', () => s.choose(s.rows()[Math.max(0, s.index())]), { when: 'always' }),
+      keymap.bind(
+        'tab',
+        () => {
+          const row = s.rows()[s.highlight() ? s.index() : 0];
+          if (row) s.choose(row);
+        },
+        { when: 'always' },
+      ),
     );
   });
   effect(() => {
-    const selected = s.highlight();
-    if (selected && s.index() >= 0)
-      cleanup(keymap.bind('enter', () => s.choose(selected), { when: 'always' }));
+    const selected = s.rows()[s.index()];
+    if (selected) cleanup(keymap.bind('enter', () => s.choose(selected), { when: 'always' }));
   });
   const fade = reduceMotion()
     ? undefined
@@ -405,7 +440,7 @@ export function SuggestionList(props: { state: Suggestions; maxHeight: number })
               accessibilityLabel={[row().title, row().detail].filter(Boolean).join(', ')}
               onPress={() => s.choose(row())}
               style={{
-                backgroundColor: s.highlight() === row() ? token('row-pressed') : undefined,
+                backgroundColor: s.rows()[s.index()] === row() ? token('row-pressed') : undefined,
                 height: rowHeight(),
                 flexDirection: 'row',
                 alignItems: 'center',
