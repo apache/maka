@@ -115,80 +115,91 @@ pub(in crate::maka_server) fn get_session_transcript(
         "SELECT encoding, logical_bytes, payload
          FROM mirror_message_blocks
          WHERE session_row_id=?1 AND last_seq>?2
-         ORDER BY first_seq",
+         ORDER BY last_seq",
     )?;
     let mut block_rows = block_stmt.query(params![session_row_id, after])?;
     let mut buffered = VecDeque::<StoredPart>::new();
     let after_u64 = if after < 0 { None } else { Some(after as u64) };
 
-    let mut next_part = |buffered: &mut VecDeque<StoredPart>| -> DbResult<Option<StoredPart>> {
-        loop {
-            if let Some(part) = buffered.pop_front() {
-                return Ok(Some(part));
-            }
-            let Some(row) = block_rows.next()? else {
-                return Ok(None);
-            };
-            let encoding: i64 = row.get(0)?;
-            let logical_bytes: Option<i64> = row.get(1)?;
-            let payload: Vec<u8> = row.get(2)?;
-            for part in decode_block(payload, encoding, logical_bytes)? {
-                if after_u64.is_none_or(|cut| part.sequence() > cut) {
-                    buffered.push_back(part);
-                }
-            }
-        }
-    };
-
-    let mut next = next_part(&mut buffered)?;
-    let has_messages = next.is_some();
+    let has_messages = peek_part(&mut buffered, &mut block_rows, after_u64)?.is_some();
     let mut remaining_rows = row_limit;
-    'page: while let Some(part) = next {
-        if remaining_rows == 0 || transcript.messages.len() == message_limit {
+    'page: while remaining_rows > 0 && transcript.messages.len() < message_limit {
+        let Some(first) = pop_part(&mut buffered, &mut block_rows, after_u64)? else {
             break;
+        };
+        let source_id = first.source_message_id().to_owned();
+        let base_offset = first.body_offset();
+        let mut sequence = first.sequence();
+        let mut message = first.into_mirror_message();
+        if base_offset > 0 {
+            message.message_id = format!("{source_id}#{base_offset}");
         }
-        let mut sequence = part.sequence();
-        let mut message = part.into_mirror_message();
+        let comma = usize::from(!transcript.messages.is_empty());
+        let mut message_bytes = json_len(&message)?;
         remaining_rows -= 1;
-        loop {
-            if message.body_text.len() > byte_limit - page_bytes {
-                break 'page;
-            }
-            next = next_part(&mut buffered)?;
-            let Some(part) = next.as_ref() else {
-                break;
-            };
-            let offset = part.body_offset();
-            if offset == 0
-                || offset != message.body_text.len() as u64
-                || part.source_message_id() != message.message_id
+
+        let has_more_after_first = peek_part(&mut buffered, &mut block_rows, after_u64)?.is_some();
+        let first_cursor_bytes = if has_more_after_first {
+            cursor_extra_bytes(revision, sequence)?
+        } else {
+            0
+        };
+        if page_bytes + comma + message_bytes + first_cursor_bytes > byte_limit {
+            break 'page;
+        }
+
+        let mut split_mid_message = false;
+        while let Some(part) = peek_part(&mut buffered, &mut block_rows, after_u64)? {
+            let expected_offset = base_offset + message.body_text.len() as u64;
+            if part.body_offset() == 0
+                || part.body_offset() != expected_offset
+                || part.source_message_id() != source_id
             {
                 break;
             }
             if remaining_rows == 0 {
-                break 'page;
+                if !transcript.messages.is_empty() {
+                    break 'page;
+                }
+                split_mid_message = true;
+                break;
             }
+            let added_bytes = json_str_content_len(part.body_text())?;
+            let candidate_bytes = message_bytes + added_bytes;
+            let candidate_seq = part.sequence();
+            let conservative_cursor = cursor_extra_bytes(revision, candidate_seq)?;
+            let fits = if page_bytes + comma + candidate_bytes + conservative_cursor <= byte_limit {
+                true
+            } else if page_bytes + comma + candidate_bytes <= byte_limit {
+                let candidate = buffered.pop_front().expect("peeked part present");
+                let has_more = peek_part(&mut buffered, &mut block_rows, after_u64)?.is_some();
+                buffered.push_front(candidate);
+                !has_more
+            } else {
+                false
+            };
+            if !fits {
+                if !transcript.messages.is_empty() {
+                    break 'page;
+                }
+                split_mid_message = true;
+                break;
+            }
+            let part = buffered.pop_front().expect("peeked part present");
             message.body_text.push_str(part.body_text());
-            sequence = part.sequence();
+            message_bytes = candidate_bytes;
+            sequence = candidate_seq;
             remaining_rows -= 1;
         }
-        let next_cursor = next
-            .as_ref()
-            .map(|_| MirrorTranscriptCursor { revision, sequence });
-        let updated_size =
-            page_bytes + json_len(&message)? + usize::from(!transcript.messages.is_empty());
-        // page_bytes includes the literal null used when there is no cursor.
-        let cursor_bytes = next_cursor
-            .as_ref()
-            .map(json_len)
-            .transpose()?
-            .map_or(0, |bytes| bytes - 4);
-        if updated_size + cursor_bytes > byte_limit {
-            break;
-        }
-        page_bytes = updated_size;
+
+        let has_more = peek_part(&mut buffered, &mut block_rows, after_u64)?.is_some();
+        let next_cursor = has_more.then_some(MirrorTranscriptCursor { revision, sequence });
+        page_bytes += comma + message_bytes;
         transcript.messages.push(message);
         transcript.next_cursor = next_cursor;
+        if split_mid_message {
+            break 'page;
+        }
     }
 
     if has_messages && transcript.messages.is_empty() {
@@ -199,6 +210,54 @@ pub(in crate::maka_server) fn get_session_transcript(
     Ok(transcript)
 }
 
+fn fill_buffer(
+    buffered: &mut VecDeque<StoredPart>,
+    block_rows: &mut rusqlite::Rows<'_>,
+    after_u64: Option<u64>,
+) -> DbResult<()> {
+    while buffered.is_empty() {
+        let Some(row) = block_rows.next()? else {
+            break;
+        };
+        let encoding: i64 = row.get(0)?;
+        let logical_bytes: Option<i64> = row.get(1)?;
+        let payload: Vec<u8> = row.get(2)?;
+        for part in decode_block(payload, encoding, logical_bytes)? {
+            if after_u64.is_none_or(|cut| part.sequence() > cut) {
+                buffered.push_back(part);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn peek_part<'a>(
+    buffered: &'a mut VecDeque<StoredPart>,
+    block_rows: &mut rusqlite::Rows<'_>,
+    after_u64: Option<u64>,
+) -> DbResult<Option<&'a StoredPart>> {
+    fill_buffer(buffered, block_rows, after_u64)?;
+    Ok(buffered.front())
+}
+
+fn pop_part(
+    buffered: &mut VecDeque<StoredPart>,
+    block_rows: &mut rusqlite::Rows<'_>,
+    after_u64: Option<u64>,
+) -> DbResult<Option<StoredPart>> {
+    fill_buffer(buffered, block_rows, after_u64)?;
+    Ok(buffered.pop_front())
+}
+
 fn json_len(value: &impl Serialize) -> DbResult<usize> {
     Ok(serde_json::to_vec(value)?.len())
+}
+
+fn json_str_content_len(value: &str) -> DbResult<usize> {
+    Ok(serde_json::to_vec(value)?.len().saturating_sub(2))
+}
+
+// page_bytes includes the literal null used when there is no cursor.
+fn cursor_extra_bytes(revision: Uuid, sequence: u64) -> DbResult<usize> {
+    Ok(json_len(&MirrorTranscriptCursor { revision, sequence })? - 4)
 }

@@ -27,13 +27,12 @@ use maka_agent_api::session::StoredSessionConfiguration;
 use maka_agent_facts::{durable::RunOwner, interaction::InteractionRequest};
 use maka_agent_state::{
     interactions::InteractionsStore,
-    session_catalog::{Filter, Position, Record, SessionCatalog, SideQuestions},
+    session_catalog::{Record, SessionCatalog},
 };
 use maka_event_log::{
     projects::ProjectRecord,
     root::RootOwner,
     root_store::{DataWriter, RootStore},
-    sessions::{CatalogFilter, CatalogScope},
 };
 use maka_host_runtime::{
     HostError,
@@ -66,7 +65,7 @@ const SESSION_RETRY_BASE: Duration = Duration::from_secs(20);
 const SESSION_RETRY_MAX: Duration = Duration::from_secs(300);
 const CHECKPOINT_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 const CHECKPOINT_FILE: &str = "mirror-sync-checkpoint.json";
-const CHECKPOINT_VERSION: u32 = 1;
+const CHECKPOINT_VERSION: u32 = 2;
 const ENDPOINT: &str = maka_agent_api::EXPORT;
 
 #[derive(Default, PartialEq, Eq, Deserialize)]
@@ -499,26 +498,13 @@ impl<'a> Source<'a> {
         &self,
         settings: &Settings,
     ) -> Result<BTreeMap<String, CatalogSession>, HostError> {
-        let scope = CatalogScope::IdPrefix(self.prefix.clone());
-        let filter = Filter {
-            base: CatalogFilter {
-                roots_only: false,
-                archived_only: false,
-                include_archived: true,
-            },
-            needs_you_only: false,
-            room: None,
-            side: SideQuestions::Any,
-            exclude_incognito: false,
-            grouped_only: false,
-        };
-        let mut position = Position::Start;
+        let mut after_id = None;
         let mut revision = None;
         let mut sessions = BTreeMap::new();
         loop {
             let page = self
                 .catalog
-                .page(scope.clone(), revision, position, filter.clone(), 32)
+                .page_by_id(Some(self.prefix.clone()), revision, after_id, 256)
                 .await?;
             for record in page.sessions {
                 let configuration = serde_json::from_value::<StoredSessionConfiguration>(
@@ -529,10 +515,10 @@ impl<'a> Source<'a> {
                     sessions.insert(item.session.session_id.clone(), item);
                 }
             }
-            let Some(next) = page.next_cursor else {
+            let Some(next) = page.next_after_id else {
                 return Ok(sessions);
             };
-            position = Position::After(next);
+            after_id = Some(next);
             revision = Some(page.revision);
         }
     }

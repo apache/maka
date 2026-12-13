@@ -127,7 +127,7 @@ pub(super) fn upsert_history_parts(
         .prepare_cached(
             "SELECT first_seq FROM mirror_message_blocks
              WHERE session_row_id=?1 AND last_seq>=?2
-             ORDER BY first_seq LIMIT 1",
+             ORDER BY last_seq LIMIT 1",
         )?
         .query_row(params![session_row_id, min_touched_i64], |r| r.get(0))
         .optional()?;
@@ -342,7 +342,7 @@ fn insert_block(db: &Connection, session_row_id: i64, parts: &[StoredPart]) -> D
 
     let mut fts_body = String::with_capacity(body_bytes as usize + parts.len());
     for (idx, part) in parts.iter().enumerate() {
-        if idx > 0 {
+        if idx > 0 && parts[idx - 1].source_message_id() != part.source_message_id() {
             fts_body.push('\n');
         }
         fts_body.push_str(part.body_text());
@@ -832,5 +832,82 @@ mod tests {
             )
             .unwrap();
         assert_eq!(old_hits, 0);
+    }
+
+    #[test]
+    fn fts_joins_same_message_parts_without_breaking_tokens_and_queries_avoid_temp_btree() {
+        let (db, sid) = test_db();
+        let parts = vec![
+            MirrorMessagePart {
+                message: MirrorMessage {
+                    message_id: "m-split".into(),
+                    sequence: 1,
+                    role: "assistant".into(),
+                    body_text: "prefix splitword".into(),
+                    created_at_ms: Some(100),
+                },
+                offset: 0,
+            },
+            MirrorMessagePart {
+                message: MirrorMessage {
+                    message_id: "m-split".into(),
+                    sequence: 2,
+                    role: "assistant".into(),
+                    body_text: "boundary suffix".into(),
+                    created_at_ms: Some(100),
+                },
+                offset: 16,
+            },
+            MirrorMessagePart {
+                message: MirrorMessage {
+                    message_id: "m-next".into(),
+                    sequence: 3,
+                    role: "user".into(),
+                    body_text: "separate".into(),
+                    created_at_ms: Some(200),
+                },
+                offset: 0,
+            },
+        ];
+        assert!(upsert_history_parts(&db, sid, parts, Some(3)).unwrap());
+
+        let joined_hit: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM mirror_messages_fts WHERE mirror_messages_fts MATCH 'splitwordboundary'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(joined_hit, 1);
+
+        let cross_message_hit: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM mirror_messages_fts WHERE mirror_messages_fts MATCH 'suffixseparate'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cross_message_hit, 0);
+
+        for sql in [
+            "EXPLAIN QUERY PLAN SELECT encoding, logical_bytes, payload FROM mirror_message_blocks WHERE session_row_id=?1 AND last_seq>?2 ORDER BY last_seq",
+            "EXPLAIN QUERY PLAN SELECT first_seq FROM mirror_message_blocks WHERE session_row_id=?1 AND last_seq>=?2 ORDER BY last_seq LIMIT 1",
+        ] {
+            let mut stmt = db.prepare(sql).unwrap();
+            let details: Vec<String> = stmt
+                .query_map(params![sid, 0i64], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let plan = details.join(" | ");
+            assert!(
+                plan.contains("mirror_message_blocks_session_last"),
+                "expected last_seq index in plan: {plan}"
+            );
+            assert!(
+                !plan.contains("TEMP B-TREE"),
+                "unexpected temp B-tree sort in plan: {plan}"
+            );
+        }
     }
 }
