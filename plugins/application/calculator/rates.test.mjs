@@ -380,3 +380,64 @@ test('clears in-flight handle before notifying subscribers and handles invalid h
   assert.equal(second?.rates.CNY, 7.33);
   assert.equal(store.getState().status, 'ready');
 });
+
+test('recovers cleanly when fetcher throws synchronously before returning a Promise', async () => {
+  const nowMs = 2_000_000;
+  let calls = 0;
+  const store = createExchangeRatesStore({
+    storage: createMemoryStorage(),
+    fetcher: () => {
+      calls++;
+      if (calls === 1) {
+        throw new Error('sync host failure');
+      }
+      return Promise.resolve(makeSnapshot(nowMs, '2026-12-13', 7.35));
+    },
+    now: () => nowMs,
+    warn: () => {},
+  });
+
+  assert.equal(await store.ensureLoaded(), null);
+  assert.equal(calls, 1);
+  assert.equal(store.getState().status, 'error');
+
+  // Retrying must not be stuck on a stale settled in-flight Promise.
+  const recovered = await store.retry();
+  assert.equal(calls, 2);
+  assert.equal(recovered?.rates.CNY, 7.35);
+  assert.equal(store.getState().status, 'ready');
+});
+
+test('recovers cleanly when storage.getItem throws synchronously during hydration', async () => {
+  const nowMs = 3_000_000;
+  let getCalls = 0;
+  let fetchCalls = 0;
+  const warnings = [];
+  const store = createExchangeRatesStore({
+    storage: {
+      getItem() {
+        getCalls++;
+        throw new Error('sync storage failure');
+      },
+      async setItem() {},
+    },
+    fetcher: async () => {
+      fetchCalls++;
+      return makeSnapshot(nowMs, '2026-12-13', 7.36);
+    },
+    now: () => nowMs,
+    warn: (message) => warnings.push(message),
+  });
+
+  const first = await store.ensureLoaded();
+  assert.equal(getCalls, 1);
+  assert.equal(fetchCalls, 1);
+  assert.equal(warnings.length, 1);
+  assert.equal(first?.rates.CNY, 7.36);
+  assert.equal(store.getState().status, 'ready');
+
+  // Subsequent ensureLoaded and retry must continue working cleanly without stuck hydrating state.
+  const again = await store.ensureLoaded();
+  assert.equal(again?.rates.CNY, 7.36);
+  assert.equal(getCalls, 1);
+});

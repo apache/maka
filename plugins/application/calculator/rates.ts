@@ -164,12 +164,20 @@ export function createExchangeRatesStore(options: ExchangeRatesStoreOptions): Ex
     if (state.snapshot === null && state.status !== 'loading') {
       setState({ status: 'loading', snapshot: null, error: null });
     }
-    hydrating = (async () => {
+    let settled = false;
+    let task: Promise<ExchangeRatesSnapshot | null> | null = null;
+    const clearHydrating = () => {
+      settled = true;
+      if (task !== null && hydrating === task) {
+        hydrating = null;
+      }
+    };
+    task = (async () => {
       try {
         const raw = await storage.getItem(EXCHANGE_RATES_STORAGE_KEY);
         const cached = parseStoredExchangeRates(raw, warn);
         hydrated = true;
-        hydrating = null;
+        clearHydrating();
         if (cached && state.snapshot === null) {
           setState({ status: 'ready', snapshot: cached, error: null });
         }
@@ -177,11 +185,14 @@ export function createExchangeRatesStore(options: ExchangeRatesStoreOptions): Ex
       } catch (error) {
         warn('calculator: failed to read cached exchange rates from storage', error);
         hydrated = true;
-        hydrating = null;
+        clearHydrating();
         return state.snapshot;
       }
     })();
-    return hydrating;
+    if (!settled) {
+      hydrating = task;
+    }
+    return task;
   };
 
   const refresh = (background: boolean): Promise<ExchangeRatesSnapshot | null> => {
@@ -189,7 +200,15 @@ export function createExchangeRatesStore(options: ExchangeRatesStoreOptions): Ex
     if (!background && state.snapshot === null) {
       setState({ status: 'loading', snapshot: null, error: null });
     }
-    refreshing = (async () => {
+    let settled = false;
+    let task: Promise<ExchangeRatesSnapshot | null> | null = null;
+    const clearRefreshing = () => {
+      settled = true;
+      if (task !== null && refreshing === task) {
+        refreshing = null;
+      }
+    };
+    task = (async () => {
       try {
         const raw = await fetcher();
         const fresh = normalizeExchangeRatesSnapshot(raw);
@@ -198,7 +217,7 @@ export function createExchangeRatesStore(options: ExchangeRatesStoreOptions): Ex
         }
         lastFailureAt = null;
         // Clear in-flight handle before notifying listeners so synchronous retries start fresh.
-        refreshing = null;
+        clearRefreshing();
         setState({ status: 'ready', snapshot: fresh, error: null });
         void storage
           .setItem(EXCHANGE_RATES_STORAGE_KEY, JSON.stringify(fresh))
@@ -207,7 +226,7 @@ export function createExchangeRatesStore(options: ExchangeRatesStoreOptions): Ex
       } catch (reason) {
         lastFailureAt = now();
         const message = errorMessage(reason);
-        refreshing = null;
+        clearRefreshing();
         // Never discard a valid cached snapshot when a background refresh fails.
         if (state.snapshot !== null) {
           setState({ status: 'ready', snapshot: state.snapshot, error: message });
@@ -217,7 +236,10 @@ export function createExchangeRatesStore(options: ExchangeRatesStoreOptions): Ex
         return null;
       }
     })();
-    return refreshing;
+    if (!settled) {
+      refreshing = task;
+    }
+    return task;
   };
 
   const ensureLoaded = async (): Promise<ExchangeRatesSnapshot | null> => {
