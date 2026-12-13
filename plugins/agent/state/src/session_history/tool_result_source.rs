@@ -1825,6 +1825,18 @@ mod tests {
                 },
                 result: None,
             },
+            AcceptedToolResult::Operation {
+                reply: maka_plugin_core::operation::OperationReply {
+                    reference: dummy_recovery_ref(),
+                    receipt: maka_plugin_core::operation::Receipt::Recorded {
+                        outcome: maka_plugin_core::operation::OperationOutcome::Unknown {
+                            diagnostic: "lost".into(),
+                        },
+                        cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                    },
+                },
+                result: Some(return_ref.clone()),
+            },
             AcceptedToolResult::Provider {
                 output: json!({"text": "ok"}),
                 is_error: false,
@@ -1841,17 +1853,28 @@ mod tests {
             },
         ];
 
+        #[derive(Debug, PartialEq, Eq)]
+        enum ExpectedClass {
+            Returned,
+            Provider,
+            Direct,
+        }
+
         for variant in variants {
-            let expect_returned = match &variant {
-                AcceptedToolResult::Local { .. } | AcceptedToolResult::Host { .. } => true,
+            let expected = match &variant {
+                AcceptedToolResult::Local { .. }
+                | AcceptedToolResult::Host { .. }
+                | AcceptedToolResult::Operation {
+                    result: Some(_), ..
+                } => ExpectedClass::Returned,
+                AcceptedToolResult::Provider { .. } => ExpectedClass::Provider,
                 AcceptedToolResult::ProviderOutcomeUnknown
                 | AcceptedToolResult::OutcomeUnknown { .. }
                 | AcceptedToolResult::RecoveredCell { .. }
                 | AcceptedToolResult::ObservedOperation { .. }
-                | AcceptedToolResult::Operation { .. }
-                | AcceptedToolResult::Provider { .. }
+                | AcceptedToolResult::Operation { result: None, .. }
                 | AcceptedToolResult::Rejected { .. }
-                | AcceptedToolResult::RiskAdjudicated { .. } => false,
+                | AcceptedToolResult::RiskAdjudicated { .. } => ExpectedClass::Direct,
             };
             let bytes = serde_json::to_vec(&variant).unwrap();
             let source = JsonSource::new(SourceBytes::Inline(bytes.into()));
@@ -1859,9 +1882,16 @@ mod tests {
                 .classify_result(&fact, &return_ref, source, None, budget.clone())
                 .await
                 .unwrap_or_else(|err| panic!("failed to classify {variant:?}: {err}"));
+            let actual = match classified {
+                ToolResultSource::Returned(_) => ExpectedClass::Returned,
+                ToolResultSource::Provider(_) => ExpectedClass::Provider,
+                ToolResultSource::Direct(_) => ExpectedClass::Direct,
+                ToolResultSource::External { .. } => {
+                    panic!("unexpected external class for {variant:?}")
+                }
+            };
             assert_eq!(
-                matches!(classified, ToolResultSource::Returned(_)),
-                expect_returned,
+                actual, expected,
                 "unexpected classification for {variant:?}"
             );
         }

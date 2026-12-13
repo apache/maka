@@ -62,6 +62,8 @@ use uuid::Uuid;
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(2);
 const PROJECT_REFRESH: Duration = Duration::from_secs(30);
+const SESSION_RETRY_BASE: Duration = Duration::from_secs(20);
+const SESSION_RETRY_MAX: Duration = Duration::from_secs(300);
 const CHECKPOINT_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 const CHECKPOINT_FILE: &str = "mirror-sync-checkpoint.json";
 const CHECKPOINT_VERSION: u32 = 1;
@@ -368,7 +370,9 @@ pub(super) async fn run(
         projects,
         sessions,
         supports_history_digests: false,
+        reconciling: false,
         remote_history_digests: BTreeMap::new(),
+        failed_sessions: BTreeMap::new(),
         settings: None,
         server_policy: MirrorSyncPolicy::default(),
         project_refresh: Instant::now(),
@@ -610,6 +614,39 @@ pub(super) enum SyncStepError {
     Transport(HostError),
 }
 
+impl SyncStepError {
+    fn into_host_error(self) -> HostError {
+        match self {
+            Self::Session(error) | Self::Transport(error) => error,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SessionFingerprint {
+    revision: u64,
+    tail: Option<String>,
+    late_sequence: Option<u64>,
+    updated_at_ms: u64,
+}
+
+impl SessionFingerprint {
+    fn of(item: &CatalogSession) -> Self {
+        Self {
+            revision: item.revision,
+            tail: item.tail.clone(),
+            late_sequence: item.late_sequence,
+            updated_at_ms: item.session.updated_at_ms,
+        }
+    }
+}
+
+struct FailedSession {
+    fingerprint: SessionFingerprint,
+    attempts: u32,
+    next_retry_at: Instant,
+}
+
 struct Publisher<'a> {
     client: &'a MakaServerClient,
     token: &'a str,
@@ -617,7 +654,9 @@ struct Publisher<'a> {
     projects: BTreeMap<String, Option<Arc<MirrorProject>>>,
     sessions: BTreeMap<String, Option<Arc<KnownSession>>>,
     pub(super) supports_history_digests: bool,
+    reconciling: bool,
     remote_history_digests: BTreeMap<String, String>,
+    failed_sessions: BTreeMap<String, FailedSession>,
     settings: Option<Settings>,
     server_policy: MirrorSyncPolicy,
     project_refresh: Instant,
@@ -648,6 +687,8 @@ impl Publisher<'_> {
                 .map(|id| (id, None))
                 .collect();
             self.remote_history_digests = inventory.history_digests;
+            self.reconciling = !self.remote_history_digests.is_empty();
+            self.failed_sessions.clear();
             self.project_refresh = Instant::now();
             self.catalog_dirty = true;
             self.clear_checkpoint().await;
@@ -699,12 +740,14 @@ impl Publisher<'_> {
         self.cursor = None;
         self.projects.clear();
         self.sessions.clear();
+        self.reconciling = false;
         self.remote_history_digests.clear();
+        self.failed_sessions.clear();
         self.clear_checkpoint().await;
     }
 
     async fn persist_checkpoint(&mut self, force: bool) {
-        if !self.remote_history_digests.is_empty() {
+        if self.reconciling {
             return;
         }
         if let Some(store) = self.checkpoint.as_mut() {
@@ -740,6 +783,8 @@ impl Publisher<'_> {
                 .cloned()
                 .collect();
             self.remove_sessions(&removed).await?;
+            self.failed_sessions
+                .retain(|id, _| local_permitted.contains_key(id));
             self.catalog_dirty = false;
         }
         self.settings = Some(settings);
@@ -758,7 +803,12 @@ impl Publisher<'_> {
         if data_changed {
             source.changes.borrow_and_update();
         }
-        self.catalog_dirty |= data_changed || settings_changed || !enabled;
+        let now = Instant::now();
+        let retry_due = self
+            .failed_sessions
+            .values()
+            .any(|failed| failed.next_retry_at <= now);
+        self.catalog_dirty |= data_changed || settings_changed || !enabled || retry_due;
         let mut sessions = None;
         if self.catalog_dirty {
             let excluded = self
@@ -779,6 +829,8 @@ impl Publisher<'_> {
                 .cloned()
                 .collect();
             self.remove_sessions(&removed).await?;
+            self.failed_sessions
+                .retain(|id, _| local_permitted.contains_key(id));
             sessions = Some(local_permitted);
         }
         let refresh_projects = self.project_refresh <= Instant::now() || settings_changed;
@@ -799,8 +851,7 @@ impl Publisher<'_> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
             let mut agent_client: Option<Client> = None;
-            let loop_result: Result<Option<HostError>, HostError> = async {
-                let mut first_session_error: Option<HostError> = None;
+            let loop_result: Result<(), HostError> = async {
                 for (_, item) in sessions {
                     let already_mirrored = self.sessions.contains_key(&item.session.session_id);
                     let active = item.session.activity != MirrorActivity::Idle;
@@ -818,29 +869,57 @@ impl Publisher<'_> {
                     {
                         continue;
                     }
+                    let fingerprint = SessionFingerprint::of(&item);
+                    if self
+                        .failed_sessions
+                        .get(&item.session.session_id)
+                        .is_some_and(|failed| {
+                            failed.fingerprint == fingerprint && failed.next_retry_at > now
+                        })
+                    {
+                        continue;
+                    }
                     let session_id = item.session.session_id.clone();
                     match self.refresh_session(source, &mut agent_client, item).await {
-                        Ok(()) => self.persist_checkpoint(false).await,
+                        Ok(()) => {
+                            self.failed_sessions.remove(&session_id);
+                            self.persist_checkpoint(false).await;
+                        }
                         Err(SyncStepError::Transport(error)) => return Err(error),
                         Err(SyncStepError::Session(error)) => {
-                            log::warn!("Maka Server mirror sync skipped failing session {session_id}: {error}");
-                            if first_session_error.is_none() {
-                                first_session_error = Some(error);
-                            }
+                            let attempts = self
+                                .failed_sessions
+                                .get(&session_id)
+                                .filter(|failed| failed.fingerprint == fingerprint)
+                                .map_or(1, |failed| failed.attempts.saturating_add(1));
+                            let backoff = SESSION_RETRY_BASE
+                                .saturating_mul(1u32 << (attempts - 1).min(4))
+                                .min(SESSION_RETRY_MAX);
+                            log::warn!(
+                                "Maka Server mirror sync skipped failing session {session_id} (retry in {}s): {error}",
+                                backoff.as_secs()
+                            );
+                            self.failed_sessions.insert(
+                                session_id,
+                                FailedSession {
+                                    fingerprint,
+                                    attempts,
+                                    next_retry_at: Instant::now() + backoff,
+                                },
+                            );
                         }
                     }
                 }
-                Ok(first_session_error)
+                Ok(())
             }
             .await;
             if let Some(mut client) = agent_client {
                 let _ = client.close().await;
             }
-            let first_session_error = loop_result?;
-            self.remote_history_digests.clear();
-            if let Some(error) = first_session_error {
-                return Err(error);
-            }
+            loop_result?;
+            self.reconciling = false;
+            self.remote_history_digests
+                .retain(|id, _| self.failed_sessions.contains_key(id));
             self.catalog_dirty = false;
         }
         if self.cursor.is_none() || !enabled && self.cursor == previous_cursor {
@@ -1068,6 +1147,7 @@ impl Publisher<'_> {
             for id in ids {
                 self.sessions.remove(id);
                 self.remote_history_digests.remove(id);
+                self.failed_sessions.remove(id);
             }
         }
         Ok(())
@@ -1137,22 +1217,44 @@ pub(super) async fn query<T: DeserializeOwned>(
     method: &str,
     input: Value,
 ) -> Result<T, HostError> {
+    query_step(client, method, input)
+        .await
+        .map_err(SyncStepError::into_host_error)
+}
+
+pub(super) async fn query_step<T: DeserializeOwned>(
+    client: &Client,
+    method: &str,
+    input: Value,
+) -> Result<T, SyncStepError> {
     let mut call = client
         .call(ENDPOINT, method.into(), input, Default::default())
-        .await?;
-    call.start().await?;
-    match call.receive().await? {
+        .await
+        .map_err(|error| SyncStepError::Transport(error.into()))?;
+    call.start()
+        .await
+        .map_err(|error| SyncStepError::Transport(error.into()))?;
+    match call
+        .receive()
+        .await
+        .map_err(|error| SyncStepError::Transport(error.into()))?
+    {
         Reply::Finished { result, cleanup } => {
-            cleanup?;
-            Ok(serde_json::from_value(result?)?)
+            cleanup.map_err(|error| SyncStepError::Transport(error.into()))?;
+            let value = result.map_err(|error| SyncStepError::Session(error.into()))?;
+            serde_json::from_value(value).map_err(|error| SyncStepError::Session(error.into()))
         }
         Reply::Aborted { reason, cleanup } => {
-            cleanup?;
-            Err(reason.into())
+            cleanup.map_err(|error| SyncStepError::Transport(error.into()))?;
+            Err(SyncStepError::Session(reason.into()))
         }
         _ => {
-            call.close().await?;
-            Err(format!("unexpected reply for Agent {method}").into())
+            call.close()
+                .await
+                .map_err(|error| SyncStepError::Transport(error.into()))?;
+            Err(SyncStepError::Transport(
+                format!("unexpected reply for Agent {method}").into(),
+            ))
         }
     }
 }

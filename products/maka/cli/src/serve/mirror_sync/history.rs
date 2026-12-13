@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::{Publisher, Source, SyncStepError, query};
+use super::{Publisher, Source, SyncStepError, query_step};
 use maka_agent_api::contract::HistoryPage;
 use maka_agent_facts::{
     durable::RunOwner,
@@ -423,7 +423,7 @@ impl Publisher<'_> {
                 let client = agent_client
                     .as_ref()
                     .expect("internal mirror Agent client connected");
-                let page: HistoryPage = query(
+                let page: HistoryPage = query_step(
                     client,
                     "history",
                     json!({
@@ -431,8 +431,7 @@ impl Publisher<'_> {
                         "view": "text", "includeThinking": false,
                     }),
                 )
-                .await
-                .map_err(SyncStepError::Session)?;
+                .await?;
                 let HistoryPage::Ready { chunks, after, .. } = page else {
                     return Err(SyncStepError::Session(
                         "unexpected Agent history page".into(),
@@ -484,8 +483,9 @@ impl Publisher<'_> {
         let published = match published {
             Ok(published) => published,
             Err(error) => {
-                // Drop the shared internal client on query/push error so the next attempt reconnects cleanly.
-                if let Some(mut client) = agent_client.take() {
+                if matches!(error, SyncStepError::Transport(_))
+                    && let Some(mut client) = agent_client.take()
+                {
                     let _ = client.close().await;
                 }
                 return Err(error);
