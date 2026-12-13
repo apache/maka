@@ -251,15 +251,15 @@ impl MetalCapture {
         use objc2_core_foundation::{CGPoint, CGRect, CGSize};
         use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
         use objc2_foundation::{NSDictionary, NSString};
-        use objc2_metal::{MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice};
+        use objc2_metal::{MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily};
         use objc2_quartz_core::{
             CALayer, CARenderer, CATransform3D, kCARendererColorSpace, kCARendererMetalCommandQueue,
         };
 
         let device = MTLCreateSystemDefaultDevice()?;
-        // MTLStorageModeShared 2D textures require unified memory; fall back to
-        // SoftwareCapture on discrete-GPU Macs.
-        if !device.hasUnifiedMemory() {
+        // MTLStorageModeShared 2D textures are only supported on Apple GPU
+        // families (Intel/AMD Macs require Managed); fall back to SoftwareCapture.
+        if !device.supportsFamily(MTLGPUFamily::Apple1) {
             return None;
         }
         let queue = device.newCommandQueue()?;

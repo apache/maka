@@ -1010,25 +1010,30 @@ mod tests {
         assert_eq!(&buf3[p_off..p_off + 4], &[58, 20, 10, 255]);
         drop(buf3);
 
-        // Same-byte-length resize (128x64 -> 64x128) while an old buffer is still
-        // in flight must isolate the old buffer from the new pool and monotonic version.
-        let in_flight_old = acc
-            .commit_bgra_premul(PixelRect::new(0, 0, 1, 1), &[1u8, 2, 3, 255], 4)
-            .unwrap()
-            .0;
-        acc.resize(64, 128);
+        // Fresh accumulator: same-byte-length resize (128x64 -> 64x128) while old
+        // v1 is still in flight and new v1 is held must never reuse old v1's pixels
+        // in untouched tiles (e.g. second 64x64 tile at y=64).
+        let mut isolated = FrameAccumulator::default();
+        isolated.resize(128, 64);
+        let old_full = [11u8, 22, 33, 255].repeat(128 * 64);
+        let (old_v1, _, _) = isolated
+            .commit_bgra_premul(PixelRect::new(0, 0, 128, 64), &old_full, 128 * 4)
+            .unwrap();
+        isolated.resize(64, 128);
         let new_full = [99u8, 99, 99, 255].repeat(64 * 128);
-        let (nb1, nd1, _) = acc
+        let (_new_v1_held, nd1, _) = isolated
             .commit_bgra_premul(PixelRect::new(0, 0, 64, 128), &new_full, 64 * 4)
             .unwrap();
         assert_eq!(nd1, FrameDamage::Full);
-        drop(nb1);
-        drop(in_flight_old);
-        let (nb2, nd2, _) = acc
+        // Drop pre-resize v1 while new v1 is still in flight; only old_v1 could be
+        // popped if pools weren't isolated.
+        drop(old_v1);
+        let (nb2, nd2, _) = isolated
             .commit_bgra_premul(PixelRect::new(0, 0, 1, 1), &[200u8, 150, 100, 255], 4)
             .unwrap();
         assert_eq!(nd2, FrameDamage::Rects(vec![PixelRect::new(0, 0, 64, 64)]));
         assert_eq!(&nb2[0..4], &[100, 150, 200, 255]);
-        assert_eq!(&nb2[4..8], &[99, 99, 99, 255]);
+        let tile2_off = 64 * 64 * 4;
+        assert_eq!(&nb2[tile2_off..tile2_off + 4], &[99, 99, 99, 255]);
     }
 }
