@@ -190,6 +190,9 @@ time focus was lost and rechecks the current policy and key window at delivery.
 Autofocus completion and cancellation release buffered keyboard input, including
 when an unattached input exhausts its focus attempts. A newly opened window
 keeps autofocus pending until AppKit orders its first frame on screen.
+The local macOS input patch hides only lifted editor pads when a subtree
+detaches. In-tree pads move with the subtree and remain available for
+autofocus when the opening batch already has the window's first frame.
 Replayed native keys retain
 their originating window rather than being dispatched to the main window.
 

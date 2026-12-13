@@ -4905,11 +4905,17 @@ fn set_hidden(input: &InputState, hidden: bool) {
 
 /// `view` is leaving its parent (`crate::view::NshView::unparent`): a pad
 /// hosted above it is not in its subtree and would stay where it was, so
-/// hide it. A sync places it again once it is attached somewhere.
+/// hide it. A pad still in the subtree moves with it and must be ready
+/// for autofocus if the new window shows before the next sync.
 pub(crate) fn left(view: &NshView) {
     // Hiding reaches AppKit, which may end the edit before it returns.
-    let input = view.state().input.clone();
-    if let Some(input) = input {
+    let lifted = view
+        .state()
+        .input
+        .as_ref()
+        .filter(|input| input.lift.borrow().is_some())
+        .cloned();
+    if let Some(input) = lifted {
         set_hidden(&input, true);
     }
     if view.state().input_count == 0 {
