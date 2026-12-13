@@ -206,6 +206,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.commit }}
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: ./.github/actions/ci-setup
@@ -258,10 +259,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           MAKA_BIN: ${{ steps.extract-bin.outputs.bin }}
+          TARGET_COMMIT: ${{ inputs.commit }}
         run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
           node scripts/rust/compat-capsule.mjs verify-release \
             --bin "$MAKA_BIN" \
-            --repo "$GITHUB_REPOSITORY"
+            --repo "$GITHUB_REPOSITORY" \
+            --target-commit "$TARGET_COMMIT"
 
       - name: Upload verified candidate time capsule
         uses: actions/upload-artifact@v7

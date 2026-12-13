@@ -53,7 +53,7 @@
   "pkg.maka.channel.telegram.displayName": "Bot Telegram",
   "pkg.maka.channel.wechat.description": "Collega account WeChat tramite accesso QR iLink per messaggistica e associazione dei mittenti.",
   "pkg.maka.channel.wechat.displayName": "WeChat iLink",
-  "pkg.maka.clipboard-history.description": "Digita \"cb\" nell’avvio rapido su macOS o Windows per copiare nuovamente testi, immagini, PDF e file recenti. La cronologia resta in memoria ed esclude le copie contrassegnate come private.",
+  "pkg.maka.clipboard-history.description": "Digita \"cb\" nell’avvio rapido su macOS o Windows per copiare nuovamente testi, immagini, PDF e file recenti. La cronologia non fissata resta in memoria, gli elementi fissati sono salvati localmente e le copie contrassegnate come private vengono escluse.",
   "pkg.maka.clipboard-history.displayName": "Cronologia appunti",
   "pkg.maka.composer.description": "Scrivi messaggi con competenze, file, immagini e controlli di sessione.",
   "pkg.maka.composer.displayName": "Compositore",

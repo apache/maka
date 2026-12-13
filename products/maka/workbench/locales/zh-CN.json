@@ -4612,6 +4612,13 @@
   "Copy raw template": "复制原始模板",
   "Placeholders": "占位符",
   "Use {placeholders} to insert dynamic values when copied.": "使用 {placeholders} 在复制时插入动态值。",
+  "Send to Maka Bot": "发送到 Maka Bot",
+  "No clipboard history yet.": "暂无剪贴板历史。",
+  "Unpinned history stays in memory until Maka quits. Pinned items are saved locally. Copies marked private are skipped.": "未置顶历史只保存在内存中，退出 Maka 后清空；已置顶条目保存在本地；不记录标记为私密的内容。",
+  "{count} pinned": "已置顶 {count} 条",
+  "Delete pinned clipboard item?": "删除已置顶的剪贴板条目？",
+  "Pinned clipboard storage is full. Unpin an item first.": "已置顶剪贴板存储空间已满，请先取消置顶其他条目。",
+  "Could not attach: {files}": "以下附件未能添加：{files}",
   "Fetching exchange rates…": "正在获取汇率…",
   "Exchange rates unavailable": "无法获取汇率",
   "Press Enter to retry": "按 Enter 重试"

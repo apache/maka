@@ -4612,6 +4612,13 @@
   "Copy raw template": "Copier le modèle brut",
   "Placeholders": "Variables",
   "Use {placeholders} to insert dynamic values when copied.": "Utilisez {placeholders} pour insérer des valeurs dynamiques lors de la copie.",
+  "Send to Maka Bot": "Envoyer à Maka Bot",
+  "No clipboard history yet.": "Aucun historique du presse-papiers pour l’instant.",
+  "Unpinned history stays in memory until Maka quits. Pinned items are saved locally. Copies marked private are skipped.": "L’historique non épinglé reste en mémoire jusqu’à la fermeture de Maka. Les éléments épinglés sont enregistrés localement. Les copies marquées comme privées sont ignorées.",
+  "{count} pinned": "{count} épinglés",
+  "Delete pinned clipboard item?": "Supprimer cet élément épinglé du presse-papiers ?",
+  "Pinned clipboard storage is full. Unpin an item first.": "Le stockage des éléments épinglés est plein. Désépinglez d’abord un élément.",
+  "Could not attach: {files}": "Impossible de joindre : {files}",
   "Fetching exchange rates…": "Récupération des taux de change…",
   "Exchange rates unavailable": "Taux de change indisponibles",
   "Press Enter to retry": "Appuyez sur Entrée pour réessayer"
