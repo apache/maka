@@ -1644,11 +1644,7 @@ export function createConversationController(
         const next = new Map(previous);
         if (delivered) for (const id of next.keys()) if (delivered.has(id)) next.delete(id);
         for (const entry of value.entries) {
-          if (
-            entry.kind === 'steering' &&
-            entry.origin?.kind !== 'session' &&
-            entry.origin?.kind !== 'session_completion'
-          ) {
+          if (entry.kind === 'steering' && entry.origin == null) {
             if (!transcriptMessageIds().has(entry.messageId)) {
               // Keep the existing remote pills; only new contenders wait for
               // a local receipt to tell us which one belongs to our send.
