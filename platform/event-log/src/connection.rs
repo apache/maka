@@ -1489,3 +1489,235 @@ fn close(
         error.to_string()
     })
 }
+
+type CloseReceipt = Shared<BoxFuture<'static, Result<(), String>>>;
+
+struct ActiveSharedConnection {
+    connection: std::sync::Weak<OwnedConnection>,
+    closed: CloseReceipt,
+    leases: usize,
+}
+
+#[derive(Default)]
+struct SharedConnectionState {
+    active: Option<ActiveSharedConnection>,
+    closing: Option<CloseReceipt>,
+}
+
+/// Coordinates per-Root reuse of a single physical `OwnedConnection` without
+/// keeping a strong reference cycle back to `RootOwner`.
+#[derive(Default)]
+pub struct SharedConnectionSlot {
+    open_gate: tokio::sync::Mutex<()>,
+    state: Mutex<SharedConnectionState>,
+}
+
+impl SharedConnectionSlot {
+    pub async fn acquire<E, Fut>(
+        self: &Arc<Self>,
+        open: impl FnOnce() -> Fut,
+    ) -> Result<SharedConnectionLease, E>
+    where
+        Fut: Future<Output = Result<OwnedConnection, E>>,
+    {
+        if let Some(lease) = self.try_acquire_active() {
+            return Ok(lease);
+        }
+        let _guard = self.open_gate.lock().await;
+        loop {
+            if let Some(lease) = self.try_acquire_active() {
+                return Ok(lease);
+            }
+            let pending_close = self
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .closing
+                .clone();
+            if let Some(receipt) = pending_close {
+                let _ = receipt.await;
+                let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                if state.active.is_none() {
+                    state.closing = None;
+                }
+                continue;
+            }
+            break;
+        }
+        let connection = Arc::new(open().await?);
+        {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.active = Some(ActiveSharedConnection {
+                connection: Arc::downgrade(&connection),
+                closed: connection.closed.clone(),
+                leases: 1,
+            });
+            state.closing = None;
+        }
+        Ok(SharedConnectionLease {
+            slot: Arc::clone(self),
+            connection: Mutex::new(Some(connection)),
+        })
+    }
+
+    fn try_acquire_active(self: &Arc<Self>) -> Option<SharedConnectionLease> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let active = state.active.as_mut()?;
+        if active.leases == 0 {
+            return None;
+        }
+        let connection = active.connection.upgrade()?;
+        active.leases += 1;
+        Some(SharedConnectionLease {
+            slot: Arc::clone(self),
+            connection: Mutex::new(Some(connection)),
+        })
+    }
+
+    fn release_lease(&self, connection: &Arc<OwnedConnection>) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(active) = state.active.as_mut() else {
+            return false;
+        };
+        debug_assert!(active.connection.ptr_eq(&Arc::downgrade(connection)));
+        active.leases -= 1;
+        if active.leases == 0 {
+            let removed = state.active.take().expect("active shared connection");
+            state.closing = Some(removed.closed);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Independent logical handle to a shared physical `OwnedConnection`.
+/// Closing one lease only revokes that handle; physical shutdown happens once
+/// the final lease closes or drops.
+pub struct SharedConnectionLease {
+    slot: Arc<SharedConnectionSlot>,
+    connection: Mutex<Option<Arc<OwnedConnection>>>,
+}
+
+impl SharedConnectionLease {
+    pub async fn run<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .ok_or(StoreError::ConnectionClosed)?;
+        connection.run(operation).await
+    }
+
+    pub async fn shutdown(&self) -> Result<(), StoreError> {
+        let Some(connection) = self
+            .connection
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        else {
+            return Ok(());
+        };
+        if self.slot.release_lease(&connection) {
+            connection.shutdown().await
+        } else {
+            Ok(())
+        }
+    }
+
+    pub async fn close(self) -> Result<(), StoreError> {
+        self.shutdown().await
+    }
+}
+
+impl Drop for SharedConnectionLease {
+    fn drop(&mut self) {
+        let Some(connection) = self
+            .connection
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        else {
+            return;
+        };
+        if self.slot.release_lease(&connection) {
+            connection.request_shutdown();
+        }
+    }
+}
+
+#[cfg(test)]
+mod shared_slot_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn shared_slot_opens_once_for_concurrent_acquires_and_reopens_after_last_release() {
+        let slot = Arc::new(SharedConnectionSlot::default());
+        let opens = Arc::new(AtomicUsize::new(0));
+
+        let leases = futures_util::future::join_all((0..8).map(|_| {
+            let slot = Arc::clone(&slot);
+            let opens = Arc::clone(&opens);
+            async move {
+                slot.acquire(|| {
+                    let opens = Arc::clone(&opens);
+                    async move {
+                        opens.fetch_add(1, Ordering::AcqRel);
+                        OwnedConnection::open(
+                            OpenOptions::memory(),
+                            ConnectionAuthority::Temporary,
+                            |_| Ok(()),
+                        )
+                        .await
+                    }
+                })
+                .await
+                .unwrap()
+            }
+        }))
+        .await;
+
+        assert_eq!(opens.load(Ordering::Acquire), 1);
+
+        let mut iter = leases.into_iter();
+        let first = iter.next().unwrap();
+        let rest: Vec<_> = iter.collect();
+        first.shutdown().await.unwrap();
+        first.shutdown().await.unwrap();
+        assert!(matches!(
+            first.run(|_| Ok(())).await,
+            Err(StoreError::ConnectionClosed)
+        ));
+
+        for lease in &rest {
+            lease.run(|_| Ok(())).await.unwrap();
+        }
+        for lease in rest {
+            lease.close().await.unwrap();
+        }
+
+        let reopened = slot
+            .acquire(|| {
+                let opens = Arc::clone(&opens);
+                async move {
+                    opens.fetch_add(1, Ordering::AcqRel);
+                    OwnedConnection::open(
+                        OpenOptions::memory(),
+                        ConnectionAuthority::Temporary,
+                        |_| Ok(()),
+                    )
+                    .await
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(opens.load(Ordering::Acquire), 2);
+        reopened.run(|_| Ok(())).await.unwrap();
+        reopened.close().await.unwrap();
+    }
+}
