@@ -64,6 +64,8 @@ pub(super) const COORDINATION_TOOLS: &[&str] = &[
     "SessionRespond",
     "SessionStop",
     "SessionManage",
+    "Read",
+    super::video_view::NAME,
     settings_tools::GET,
     settings_tools::UPDATE,
     super::quick_tools_tools::GET,

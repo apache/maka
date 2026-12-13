@@ -95,8 +95,47 @@ impl QueuedSend {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct PreparedSendCopies {
+    pub copies: Vec<maka_agent_state::artifacts::CopyArtifact>,
+    pub artifacts: maka_agent_state::artifacts::ArtifactStore,
+    pub writer: maka_event_log::root_store::DataWriter,
+}
+
+impl PreparedSendCopies {
+    fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
+        let mut retained = Vec::new();
+        for copy in &self.copies {
+            retained.extend(
+                self.artifacts
+                    .copy_statement(copy.clone(), &self.writer)
+                    .retain(),
+            );
+        }
+        retained
+    }
+
+    fn execute(
+        &self,
+        connection: &rusqlite::Connection,
+    ) -> Result<(bool, maka_event_log::writeback::Notification), StoreError> {
+        let mut changed = false;
+        let mut notification = maka_event_log::writeback::Notification::NONE;
+        for copy in &self.copies {
+            let copied = self
+                .artifacts
+                .copy_statement(copy.clone(), &self.writer)
+                .execute(connection)?;
+            changed |= copied.changed;
+            notification = notification.combine(copied.notification);
+        }
+        Ok((changed, notification))
+    }
+}
+
 pub(super) struct PreparedAgentSend {
     pub independent_append: bool,
+    pub copies: Option<Box<PreparedSendCopies>>,
     pub queue: PreparedEnqueue,
     pub completion: Option<RegisterCompletion>,
     pub order: Option<Arc<runs::Ordered>>,
@@ -123,7 +162,13 @@ impl PreparedAgentSend {
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<maka_agent_state::queue::QueueCommit>, StoreError> {
         self.validate_workspace(connection)?;
+        let (copy_changed, copy_notification) = match &self.copies {
+            Some(copies) => copies.execute(connection)?,
+            None => (false, maka_event_log::writeback::Notification::NONE),
+        };
         let mut queued = self.queue.execute_with_current_revision(connection)?;
+        queued.changed |= copy_changed;
+        queued.notification = queued.notification.combine(copy_notification);
         if let Some(completion) = &self.completion {
             let registered = completion.execute(connection)?;
             queued.changed |= registered.changed;
@@ -137,7 +182,13 @@ impl PreparedAgentSend {
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<maka_agent_state::queue::QueueCommit>, StoreError> {
         self.validate_workspace(connection)?;
+        let (copy_changed, copy_notification) = match &self.copies {
+            Some(copies) => copies.execute(connection)?,
+            None => (false, maka_event_log::writeback::Notification::NONE),
+        };
         let mut queued = self.queue.execute_for_room(connection)?;
+        queued.changed |= copy_changed;
+        queued.notification = queued.notification.combine(copy_notification);
         if let Some(completion) = &self.completion {
             let registered = completion.execute(connection)?;
             queued.changed |= registered.changed;
@@ -152,7 +203,8 @@ impl Statement for PreparedAgentSend {
     type Output = maka_agent_state::queue::QueueCommit;
 
     fn allows_optimistic_batch(&self) -> bool {
-        self.queue.allows_optimistic_batch()
+        self.copies.is_none()
+            && self.queue.allows_optimistic_batch()
             && self
                 .completion
                 .as_ref()
@@ -161,6 +213,9 @@ impl Statement for PreparedAgentSend {
 
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         let mut retained = self.queue.retain();
+        if let Some(copies) = &self.copies {
+            retained.extend(copies.retain());
+        }
         if let Some(order) = &self.order {
             retained.push(order.clone());
         }
@@ -175,7 +230,13 @@ impl Statement for PreparedAgentSend {
             return self.execute_with_current_revision(connection);
         }
         self.validate_workspace(connection)?;
+        let (copy_changed, copy_notification) = match &self.copies {
+            Some(copies) => copies.execute(connection)?,
+            None => (false, maka_event_log::writeback::Notification::NONE),
+        };
         let mut queued = self.queue.execute(connection)?;
+        queued.changed |= copy_changed;
+        queued.notification = queued.notification.combine(copy_notification);
         if let Some(completion) = &self.completion {
             let registered = completion.execute(connection)?;
             queued.changed |= registered.changed;
@@ -570,13 +631,28 @@ impl Owner {
         let mut message: MessageInput = std::mem::take(&mut input.message).into();
         message.quotes = (!input.quotes.is_empty()).then(|| std::mem::take(&mut input.quotes));
         message.stage_context = input.stage_context.take();
-        message.attachments = self
-            .attachment_refs(
-                &input.session_id,
-                std::mem::take(&mut input.attachments),
-                parent,
-            )
-            .await?;
+        let copy_prefix = format!("{}_send_att", self.operation_id(operation));
+        let artifacts = self.durable.artifacts();
+        let (attachments, _, copies) = Box::pin(self.prepare_message_attachments(
+            &input.session_id,
+            std::mem::take(&mut input.attachments),
+            parent,
+            &copy_prefix,
+            now(),
+            &artifacts,
+            false,
+        ))
+        .await?;
+        message.attachments = attachments;
+        let prepared_copies = if copies.is_empty() {
+            None
+        } else {
+            Some(Box::new(PreparedSendCopies {
+                copies,
+                artifacts,
+                writer: self.message_writer(parent)?,
+            }))
+        };
         let origin = match parent.identity.agent() {
             Some(execution) => Some(MessageOrigin::Session {
                 execution: execution.clone(),
@@ -584,8 +660,13 @@ impl Owner {
             }),
             None => None,
         };
-        self.prepare_agent_send(input, message, origin, key, operation, parent)
-            .await
+        let mut prepared =
+            Box::pin(self.prepare_agent_send(input, message, origin, key, operation, parent))
+                .await?;
+        if let PreparedSend::Ready { statement, .. } = &mut prepared {
+            statement.copies = prepared_copies;
+        }
+        Ok(prepared)
     }
 
     pub(super) fn send_key(
@@ -968,6 +1049,7 @@ impl Owner {
         .then(|| Arc::new(admission.expect("admission").into_ordered()));
         let statement = PreparedAgentSend {
             independent_append,
+            copies: None,
             queue: PreparedEnqueue {
                 session: id.clone(),
                 command,

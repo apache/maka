@@ -123,61 +123,229 @@ impl Owner {
         .await
     }
 
-    pub(super) async fn attachment_refs(
+    pub(in crate::owner) async fn authorize_session_attachment_read(
         &self,
-        session: &str,
+        caller_session_id: &str,
+        target_session_id: &str,
+    ) -> Result<(), String> {
+        if target_session_id == caller_session_id {
+            return Ok(());
+        }
+        self.session(target_session_id).await.map(|_| ())
+    }
+
+    /// Resolves input attachments for local `SessionSend` and Room sends.
+    ///
+    /// Accepts raw artifact IDs (preferring an existing registration on `target_session`,
+    /// then falling back to an Agent caller's own session), `attachment:<id>`,
+    /// `maka://attachment/<id>`, and authorized cross-session
+    /// `maka://session/<src>/attachments/<id>` URIs. Any artifact not already
+    /// registered canonically in `target_session` (including Run-produced tool/cell
+    /// artifacts) is projected via zero-byte `CopyArtifact`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn prepare_message_attachments(
+        &self,
+        target_session: &str,
         ids: Vec<String>,
         scope: &maka_capabilities::call::Scope,
-    ) -> Result<Option<Vec<AttachmentRef>>, String> {
+        copy_key_prefix: &str,
+        at: u64,
+        artifacts: &maka_agent_state::artifacts::ArtifactStore,
+        forbid_incognito_sources: bool,
+    ) -> Result<
+        (
+            Option<Vec<AttachmentRef>>,
+            Vec<maka_agent_state::artifacts::CopySource>,
+            Vec<maka_agent_state::artifacts::CopyArtifact>,
+        ),
+        String,
+    > {
         if ids.is_empty() {
-            return Ok(None);
+            return Ok((None, Vec::new(), Vec::new()));
         }
-        self.scoped_session(scope, session).await?;
+        self.scoped_session(scope, target_session).await?;
+        let caller_session = scope.identity.agent().map(|e| e.session_id.as_str());
         let mut seen = std::collections::BTreeSet::new();
-        let mut attachments = Vec::with_capacity(ids.len());
-        for id in ids {
-            if maka_agent_facts::interaction::entity_id(&id).is_err() || !seen.insert(id.clone()) {
+        let mut refs = Vec::with_capacity(ids.len());
+        let mut sources = Vec::with_capacity(ids.len());
+        let mut copies = Vec::new();
+        let target_scope = SessionScope {
+            owner: self.run_owner(),
+            session: target_session.to_owned(),
+        };
+
+        for (index, raw) in ids.iter().enumerate() {
+            let source = self
+                .resolve_attachment_copy_source(
+                    target_session,
+                    caller_session,
+                    raw,
+                    scope,
+                    artifacts,
+                )
+                .await?;
+            let art = &source.record().artifact;
+            if forbid_incognito_sources
+                && self
+                    .scoped_session(scope, &art.session_id)
+                    .await?
+                    .configuration
+                    .incognito
+            {
+                return Err("Private Session attachments cannot be forwarded across Roots".into());
+            }
+            if !seen.insert((art.session_id.clone(), art.id.clone())) {
                 return Err("agent_attachments_invalid".into());
             }
-            let record = self
-                .durable
-                .artifacts()
-                .get(
-                    SessionScope {
-                        owner: self.run_owner(),
-                        session: session.into(),
-                    },
-                    id.clone(),
-                )
-                .await
-                .map_err(|error| error.to_string())?
-                .map(|record| record.artifact)
-                .filter(|record| {
-                    record.source == ArtifactSource::UserUpload && record.session_id == session
-                })
-                .ok_or("agent_attachment_unavailable")?;
-            let mime_type = record
+            let mime_type = art
                 .mime_type
                 .clone()
                 .ok_or("agent_attachment_unavailable")?;
-            let attachment = AttachmentRef {
-                kind: AttachmentKind::from_metadata(&mime_type, &record.name),
-                name: record.name.clone(),
-                mime_type,
-                bytes: record.size_bytes,
-                storage_ref: StorageRef::SessionFile {
-                    session_id: session.into(),
-                    relative_path: id,
-                },
-            };
-            record
-                .validate_attachment(&attachment)
-                .map_err(|_| "agent_attachment_invalid")?;
-            attachments.push(attachment);
+            if source.is_session_registration_in(target_session) {
+                let attachment = AttachmentRef {
+                    kind: AttachmentKind::from_metadata(&mime_type, &art.name),
+                    name: art.name.clone(),
+                    mime_type,
+                    bytes: art.size_bytes,
+                    storage_ref: StorageRef::SessionFile {
+                        session_id: target_session.to_owned(),
+                        relative_path: art.id.clone(),
+                    },
+                };
+                art.validate_attachment(&attachment)
+                    .map_err(|_| "agent_attachment_invalid")?;
+                refs.push(attachment);
+                sources.push(source);
+            } else {
+                let copy_key = format!("{copy_key_prefix}_{index}");
+                let copy = maka_agent_state::artifacts::CopyArtifact::new(
+                    source.clone(),
+                    target_scope.clone(),
+                    copy_key,
+                    at,
+                );
+                let attachment = AttachmentRef {
+                    kind: AttachmentKind::from_metadata(&mime_type, &art.name),
+                    name: art.name.clone(),
+                    mime_type,
+                    bytes: art.size_bytes,
+                    storage_ref: StorageRef::SessionFile {
+                        session_id: target_session.to_owned(),
+                        relative_path: copy.artifact().id.clone(),
+                    },
+                };
+                copy.artifact()
+                    .validate_attachment(&attachment)
+                    .map_err(|_| "agent_attachment_invalid")?;
+                refs.push(attachment);
+                sources.push(source);
+                copies.push(copy);
+            }
         }
-        Ok(Some(attachments))
+        Ok((Some(refs), sources, copies))
+    }
+
+    async fn resolve_attachment_copy_source(
+        &self,
+        target_session: &str,
+        caller_session: Option<&str>,
+        raw: &str,
+        scope: &maka_capabilities::call::Scope,
+        artifacts: &maka_agent_state::artifacts::ArtifactStore,
+    ) -> Result<maka_agent_state::artifacts::CopySource, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("agent_attachments_invalid".into());
+        }
+        if let Some((source_session, id_or_prefix)) =
+            parse_explicit_attachment_input(trimmed, caller_session.unwrap_or(target_session))?
+        {
+            if source_session != target_session && caller_session != Some(source_session.as_str()) {
+                self.scoped_session(scope, &source_session).await?;
+            }
+            let src_scope = SessionScope {
+                owner: self.run_owner(),
+                session: source_session,
+            };
+            let resolved = artifacts
+                .resolve(src_scope.clone(), id_or_prefix)
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or("agent_attachment_unavailable")?;
+            return artifacts
+                .reference_copy_source(src_scope, resolved.id)
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "agent_attachment_unavailable".to_owned());
+        }
+
+        if maka_agent_facts::interaction::entity_id(trimmed).is_err() {
+            return Err("agent_attachments_invalid".into());
+        }
+        let target_scope = SessionScope {
+            owner: self.run_owner(),
+            session: target_session.to_owned(),
+        };
+        if let Some(source) = artifacts
+            .reference_copy_source(target_scope, trimmed.to_owned())
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(source);
+        }
+        let Some(caller_id) = caller_session.filter(|id| *id != target_session) else {
+            return Err("agent_attachment_unavailable".into());
+        };
+        let caller_scope = SessionScope {
+            owner: self.run_owner(),
+            session: caller_id.to_owned(),
+        };
+        artifacts
+            .reference_copy_source(caller_scope, trimmed.to_owned())
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "agent_attachment_unavailable".to_owned())
     }
 }
+/// Parses an `attachment:<id>` or `maka://...` session attachment reference into
+/// `(target_session_id, id_or_prefix)`. Returns `Ok(None)` for non-resource paths.
+pub(in crate::owner) fn parse_session_attachment_ref(
+    source: &str,
+    caller_session_id: &str,
+    media_label: &str,
+) -> Result<Option<(String, String)>, String> {
+    if let Some(id) = source.strip_prefix("attachment:") {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err("Invalid attachment reference".into());
+        }
+        return Ok(Some((caller_session_id.to_owned(), id.to_owned())));
+    }
+    if source.starts_with("maka://") {
+        let parsed = maka_agent_facts::read::ResourceAddress::parse(source)
+            .map_err(|e| format!("Invalid Maka resource URI: {e}"))?;
+        return match parsed {
+            Some(maka_agent_facts::read::ResourceAddress::SessionAttachment {
+                session_id,
+                attachment_id,
+            }) => Ok(Some((session_id, attachment_id))),
+            Some(maka_agent_facts::read::ResourceAddress::Attachment(id)) => {
+                Ok(Some((caller_session_id.to_owned(), id)))
+            }
+            _ => Err(format!("Unsupported {media_label} resource URI: {source}")),
+        };
+    }
+    Ok(None)
+}
+
+pub(in crate::owner) fn parse_explicit_attachment_input(
+    source: &str,
+    default_session_id: &str,
+) -> Result<Option<(String, String)>, String> {
+    parse_session_attachment_ref(source, default_session_id, "attachment")
+        .map_err(|_| "agent_attachments_invalid".to_owned())
+}
+
 struct ResourceStreamReader<'a> {
     resource: &'a dyn ReadResource,
     offset: usize,

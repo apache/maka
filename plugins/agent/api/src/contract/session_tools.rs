@@ -230,6 +230,20 @@ pub struct SessionReadInput {
     pub row: Option<SessionRowLookup>,
 }
 
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentSessionAttachmentEntry")]
+pub struct SessionAttachmentEntry {
+    pub name: String,
+    pub mime_type: String,
+    #[schemars(range(max = MAX_SAFE_INT))]
+    pub bytes: u64,
+    pub kind: AttachmentKind,
+    /// Pass directly to Read({ path }), VideoView({ path }), or SessionSend({ attachments }).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_path: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionRunOverview")]
@@ -244,6 +258,9 @@ pub struct SessionRunOverview {
     pub reply_preview: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blockers: Vec<String>,
+    /// Artifacts produced by tools or cells during this Run (with canonical maka:// URIs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<SessionAttachmentEntry>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -279,6 +296,8 @@ pub struct AgentTranscriptEntry {
     pub total_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub source_citation: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<SessionAttachmentEntry>,
     pub text: String,
 }
 
