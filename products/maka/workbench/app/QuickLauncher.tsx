@@ -65,6 +65,7 @@ import type { UiContributionRef } from '../../../../packages/plugin-sdk/src/work
 import {
   quickPanelView,
   quickToolView,
+  type QuickBotDraftInput,
   type QuickFallback,
   type QuickIcon,
   type QuickInlineScope,
@@ -76,7 +77,10 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { matchOf } from '../../../../plugins/shared/quick-search';
 import { Icon } from './Icon';
-import { loadDraft, saveDraft } from './host';
+import { loadDraft, saveDraft, type Output } from './host';
+import { stageBotDraft } from './quick-bot-draft';
+import { roomResult } from './roomMessage';
+import { getToastStore } from './toastStore';
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import {
   MakaMark,
@@ -1905,21 +1909,7 @@ export function QuickLauncher(
       if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
         return false;
       let message = options?.initialMessage;
-      const draftText = options?.draftMessage;
-      if (draftText) {
-        const session = host.session(id);
-        const draft = await loadDraft(session);
-        if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
-          return false;
-        await saveDraft(session, draft.revision, {
-          text: draft.text.trim() ? `${draft.text}\n\n${draftText}` : draftText,
-          attachments: draft.attachments,
-          quotes: draft.quotes,
-        });
-        message = undefined;
-        if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
-          return false;
-      } else if (message && options?.preserveDraft) {
+      if (message && options?.preserveDraft) {
         const session = host.session(id);
         const draft = await loadDraft(session);
         if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
@@ -1949,6 +1939,50 @@ export function QuickLauncher(
         opened = true;
       });
       return opened;
+    } finally {
+      creating = false;
+    }
+  };
+  const stageToolBotDraft = async (
+    target: UiContributionRef,
+    draft: QuickBotDraftInput,
+  ): Promise<boolean> => {
+    const active = () =>
+      props.opened() && !props.conversing() && quick.enabled() && hasActiveTool(target);
+    if (creating || !active()) return false;
+    creating = true;
+    try {
+      return await stageBotDraft(draft, {
+        isActive: active,
+        openBotSession: async () => {
+          const observed = (await host.control('openBot', {})) as { reply: unknown };
+          const result = roomResult<Output<'agent', 'openBot'>>(observed.reply);
+          if (result.kind !== 'opened') throw Error(result.reason);
+          return result.sessionId;
+        },
+        vacate: props.vacate,
+        loadDraft: (sessionId) => loadDraft(host.session(sessionId)),
+        saveDraft: (sessionId, revision, edit) =>
+          saveDraft(host.session(sessionId), revision, edit),
+        beginIntake: (sessionId, intake) => host.session(sessionId).beginIntake(intake),
+        open: (sessionId) => {
+          let opened = false;
+          batch(() => {
+            if (!props.open(sessionId, undefined)) return;
+            back();
+            page.set(null);
+            opened = true;
+          });
+          return opened;
+        },
+        onPartialFailure: (failed) => {
+          const files = failed.map((item) => item.name ?? item.error).join(', ');
+          getToastStore().show({
+            tone: 'warning',
+            message: tr('Could not attach: {files}', { files }),
+          });
+        },
+      });
     } finally {
       creating = false;
     }
@@ -2018,6 +2052,7 @@ export function QuickLauncher(
         openSettings: () => openToolSettings(tool),
         openPanel: (viewId, options) => openToolPanel(tool, viewId, options),
         openSession: (sessionId, options) => openToolSession(tool, sessionId, options),
+        stageBotDraft: (draft) => stageToolBotDraft(tool, draft),
         openStageUri: (uri) => openToolStageUri(tool, uri),
         currentSession: props.currentSession,
         visible: props.opened,

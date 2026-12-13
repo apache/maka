@@ -297,12 +297,17 @@ export interface QuickOpenSessionOptions {
    * by appending to the draft instead of sending immediately.
    */
   readonly preserveDraft?: boolean | undefined;
-  /**
-   * Optional text to stage into the session's composer draft without sending immediately.
-   * Appends to any existing saved draft with a blank line separator.
-   */
-  readonly draftMessage?: string | undefined;
 }
+
+export type QuickBotDraftInput =
+  | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'files'; readonly paths: readonly string[] }
+  | {
+      readonly kind: 'binary';
+      readonly name: string;
+      readonly mime: string;
+      readonly data: Uint8Array;
+    };
 
 export interface QuickPanelInput {
   readonly params?: unknown;
@@ -326,6 +331,11 @@ export interface QuickToolInput {
   openPanel(viewId: string, options?: QuickPanelOptions): boolean | Promise<boolean> | void;
   /** Open a conversation session in the launcher or the main window. */
   openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
+  /**
+   * Stage text, files, or binary attachments into Maka Bot's composer draft and open
+   * Maka Bot in the launcher without auto-sending.
+   */
+  stageBotDraft?(draft: QuickBotDraftInput): Promise<boolean>;
   /** Dismiss the launcher and open a Stage URI (for example `note://...`) in the main window. */
   openStageUri(uri: string): Promise<boolean>;
   /** The conversation session currently active in the main window, if any. */

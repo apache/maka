@@ -34,7 +34,8 @@ import { isPinned, LIMITS, type HistoryEntry, type Limit } from './history';
 export type History = {
   entries: Signal<readonly HistoryEntry[]>;
   limit: Signal<Limit>;
-  failure: Signal<unknown>;
+  failure(): unknown;
+  setWatcherFailure(reason: unknown): void;
   rememberEntry(entry: HistoryEntry): void;
   setLimit(limit: Limit): void;
   togglePin(id: string): void;

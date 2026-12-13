@@ -26,17 +26,15 @@ import {
   type QuickItem,
   type QuickToolInput,
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
-import { createHost, type Host, type Output } from '../../../products/maka/workbench/app/host';
 import { currentLocale, localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
-import { roomResult } from '../../../products/maka/workbench/app/roomMessage';
 import { UiError } from '../../../products/maka/workbench/app/text';
 import { search } from '../../shared/quick-search';
 import {
   notifyQuickToolsLocalChange,
   subscribeQuickToolsExternalApply,
 } from '../../../products/maka/workbench/app/quickToolsSettingsBus';
-import { sendClipboardEntryToBot } from './bot';
 import {
+  botPayloadForEntry,
   canSendEntryToBot,
   DEFAULT_LIMIT,
   isPinned,
@@ -45,8 +43,6 @@ import {
   TEXT_FORMAT,
   type HistoryEntry,
   type Limit,
-  type PinBudgetError,
-  type PinnedBudget,
 } from './history';
 import { createClipboardStore } from './store';
 import { HistorySettings, type History } from './settings';
@@ -55,19 +51,9 @@ const keywords = () => localizedKeywords(['cb', 'clipboard'], 'launcher.keywords
 const POLL_MS = 1000;
 const UNPINNED_MATCH_OFFSET = 1000;
 
-function pinBudgetUiError(reason: PinBudgetError, budget: PinnedBudget): UiError {
-  if (reason === 'count') {
-    return new UiError('You can pin up to {count} clipboard items.', { count: budget.maxEntries });
-  }
-  if (reason === 'entry_too_large') {
-    return new UiError('This clipboard item is too large to pin.');
-  }
-  return new UiError('Pinned clipboard storage is full. Unpin an item first.');
-}
-
 /**
  * Unpinned history stays in memory only (clipboard text may be private).
- * Explicitly pinned entries are persisted in Storage within a bounded budget.
+ * Explicitly pinned entries are persisted in Storage within a dedicated 1 MiB budget.
  */
 function createHistory(): History {
   const entries = signal<readonly HistoryEntry[]>([]);
@@ -79,7 +65,7 @@ function createHistory(): History {
     onEntriesChange: (next) => entries.set(next),
     onLimitChange: (next) => limit.set(next),
     onFailureChange: (reason) => failure.set(reason),
-    onBudgetExceeded: pinBudgetUiError,
+    onBudgetExceeded: () => new UiError('Pinned clipboard storage is full. Unpin an item first.'),
     onLimitSaved: () => notifyQuickToolsLocalChange('clipboardHistoryLimit'),
   });
 
@@ -92,6 +78,7 @@ function createHistory(): History {
     entries,
     limit,
     failure,
+    setWatcherFailure: (reason) => store.setWatcherFailure(reason),
     rememberEntry: (entry) => store.rememberEntry(entry),
     setLimit: (next) => store.setLimit(next),
     togglePin: (id) => {
@@ -106,7 +93,6 @@ function watchClipboard(host: ApplicationHost, history: History) {
   let active = true;
   let seen: number | null = null;
   let reading = false;
-  let readFailure: unknown = null;
   const poll = () => {
     if (reading) return;
     reading = true;
@@ -114,8 +100,7 @@ function watchClipboard(host: ApplicationHost, history: History) {
       .clipboardHistoryChange(seen)
       .then(({ change, entry }) => {
         if (!active) return;
-        if (readFailure !== null && history.failure() === readFailure) history.failure.set(null);
-        readFailure = null;
+        history.setWatcherFailure(null);
         // The first read only learns the position; what was already there is not history.
         if (seen !== null && entry) {
           const copiedAt = Date.now();
@@ -130,8 +115,7 @@ function watchClipboard(host: ApplicationHost, history: History) {
       })
       .catch((reason) => {
         if (!active) return;
-        readFailure = reason;
-        history.failure.set(reason);
+        history.setWatcherFailure(reason);
       })
       .finally(() => {
         reading = false;
@@ -169,9 +153,8 @@ function ClipboardHistory(props: {
   input: QuickToolInput;
   history: History;
   host: ApplicationHost;
-  appHost: Host;
 }) {
-  const { input, history, appHost } = props;
+  const { input, history } = props;
   let alive = true;
   let sendingToBot = false;
   cleanup(() => {
@@ -183,23 +166,13 @@ function ClipboardHistory(props: {
     if (history.failure() !== null) input.report(history.failure());
   });
 
-  const openBotSession = async (): Promise<string> => {
-    const receipt = await appHost.control('openBot', {});
-    const result = roomResult<Output<'agent', 'openBot'>>(receipt.reply);
-    if (result.kind !== 'opened') throw Error(result.reason);
-    return result.sessionId;
-  };
-
   const sendToBot = async (entry: HistoryEntry) => {
-    if (!alive || sendingToBot) return;
+    if (!alive || sendingToBot || !input.stageBotDraft) return;
+    const payload = botPayloadForEntry(entry);
+    if (!payload) return;
     sendingToBot = true;
     try {
-      await sendClipboardEntryToBot(entry, {
-        isActive: () => alive && input.visible(),
-        openBotSession,
-        openSession: (sessionId, options) => input.openSession(sessionId, options),
-        beginIntake: (sessionId, intake) => appHost.session(sessionId).beginIntake(intake),
-      });
+      await input.stageBotDraft(payload);
     } catch (reason) {
       if (alive) input.report(reason);
     } finally {
@@ -226,7 +199,7 @@ function ClipboardHistory(props: {
           shortcut: 'mod+shift+p',
           run: () => history.togglePin(entry.id),
         },
-        ...(canSendEntryToBot(entry)
+        ...(input.stageBotDraft && canSendEntryToBot(entry)
           ? [
               {
                 icon: 'bot' as const,
@@ -319,19 +292,17 @@ function ClipboardHistory(props: {
 
 export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const history = platform.os === 'macos' || platform.os === 'windows' ? createHistory() : null;
-  const appHost = history ? createHost(context.application) : null;
   return {
     exports: {
       tool: {
         kind: 'view',
         contract: quickToolView.id,
         render: ({ input }: UiEmbeddedViewProps<QuickToolInput, JSX.Element>) =>
-          history && appHost ? (
+          history ? (
             <ClipboardHistory
               input={input}
               history={history}
               host={context.application as ApplicationHost}
-              appHost={appHost}
             />
           ) : null,
       },

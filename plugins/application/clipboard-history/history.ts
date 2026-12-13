@@ -17,6 +17,8 @@
  * under the License.
  */
 
+import type { QuickBotDraftInput } from '../../../packages/plugin-sdk/src/workbench-views.js';
+
 /** How many entries the history may keep, the second the default. */
 export const LIMITS = [20, 50, 100, 200] as const;
 export type Limit = (typeof LIMITS)[number];
@@ -24,35 +26,14 @@ export const DEFAULT_LIMIT: Limit = 50;
 export const PINNED_STORAGE_KEY = 'maka.clipboard-history.pinned';
 
 /**
- * Dedicated pinned storage budget inside nsh.Storage's 5 MiB shared quota so pinned
- * clipboard items can never starve themes, shortcuts, quick library, or settings.
+ * Dedicated total UTF-8 byte budget for persisted pinned entries inside nsh.Storage's
+ * 5 MiB shared quota so pinned items cannot starve themes, shortcuts, or settings.
  */
-const MAX_PINNED_ENTRIES = 50;
-const MAX_PINNED_ENTRY_BYTES = 512 * 1024;
-const MAX_PINNED_STORAGE_BYTES = 1024 * 1024;
-
-export interface PinnedBudget {
-  readonly maxEntries: number;
-  readonly maxEntryBytes: number;
-  readonly maxTotalBytes: number;
-}
-
-export const DEFAULT_PINNED_BUDGET: PinnedBudget = {
-  maxEntries: MAX_PINNED_ENTRIES,
-  maxEntryBytes: MAX_PINNED_ENTRY_BYTES,
-  maxTotalBytes: MAX_PINNED_STORAGE_BYTES,
-};
-
-export type PinBudgetError = 'count' | 'entry_too_large' | 'total_too_large';
+export const MAX_PINNED_STORAGE_BYTES = 1024 * 1024;
 
 export type PinBudgetCheck =
   | { readonly ok: true; readonly serialized: string; readonly bytes: number }
-  | { readonly ok: false; readonly reason: PinBudgetError };
-
-export type PinnedTombstones = {
-  readonly ids: ReadonlySet<string>;
-  readonly entries: readonly HistoryEntry[];
-};
+  | { readonly ok: false };
 
 export type HistoryEntry = {
   id: string;
@@ -85,6 +66,7 @@ const BINARY_MIME_FORMATS: Readonly<
   'public.tiff': { name: 'clipboard-image.tiff', mime: 'image/tiff' },
 };
 
+const utf8Encoder = new TextEncoder();
 let idCounter = 0;
 
 export function makeEntryId(copiedAt: number, change: number): string {
@@ -96,7 +78,7 @@ export function isPinned(entry: Pick<HistoryEntry, 'pinnedAt'>): boolean {
   return typeof entry.pinnedAt === 'number' && Number.isFinite(entry.pinnedAt);
 }
 
-function sameEntry(a: HistoryEntry, b: HistoryEntry): boolean {
+export function sameEntry(a: HistoryEntry, b: HistoryEntry): boolean {
   return (
     a.format === b.format &&
     a.data === b.data &&
@@ -105,28 +87,8 @@ function sameEntry(a: HistoryEntry, b: HistoryEntry): boolean {
   );
 }
 
-/** Exact UTF-8 byte length matching nsh.Storage quota accounting without allocating buffers. */
-export function utf8ByteLength(text: string): number {
-  let bytes = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code < 0x80) {
-      bytes += 1;
-    } else if (code < 0x800) {
-      bytes += 2;
-    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
-      const next = text.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        bytes += 4;
-        i += 1;
-      } else {
-        bytes += 3;
-      }
-    } else {
-      bytes += 3;
-    }
-  }
-  return bytes;
+function utf8Bytes(text: string): number {
+  return utf8Encoder.encode(text).byteLength;
 }
 
 function entryBytes(item: HistoryEntry): number {
@@ -154,52 +116,55 @@ function sortHistory(entries: readonly HistoryEntry[]): HistoryEntry[] {
   });
 }
 
+export function serializePinnedEntries(history: readonly HistoryEntry[]): string {
+  return JSON.stringify(sortHistory(history).filter(isPinned));
+}
+
 export function checkPinnedBudget(
   entries: readonly HistoryEntry[],
-  candidateId?: string,
-  budget: PinnedBudget = DEFAULT_PINNED_BUDGET,
+  maxTotalBytes = MAX_PINNED_STORAGE_BYTES,
 ): PinBudgetCheck {
-  const pinned = sortHistory(entries).filter(isPinned);
-  if (pinned.length > budget.maxEntries) {
-    return { ok: false, reason: 'count' };
-  }
-  if (candidateId !== undefined) {
-    const candidate = pinned.find((item) => item.id === candidateId);
-    if (candidate && utf8ByteLength(JSON.stringify(candidate)) > budget.maxEntryBytes) {
-      return { ok: false, reason: 'entry_too_large' };
-    }
-  }
-  const serialized = JSON.stringify(pinned);
-  const bytes = utf8ByteLength(serialized);
-  if (bytes > budget.maxTotalBytes) {
-    return { ok: false, reason: 'total_too_large' };
+  const serialized = serializePinnedEntries(entries);
+  const bytes = utf8Bytes(serialized);
+  if (bytes > maxTotalBytes) {
+    return { ok: false };
   }
   return { ok: true, serialized, bytes };
 }
 
+/** Bounds hydrated pinned entries to the total UTF-8 budget (newest pinned kept first). */
+export function fitPinnedBudget(
+  entries: readonly HistoryEntry[],
+  maxTotalBytes = MAX_PINNED_STORAGE_BYTES,
+): HistoryEntry[] {
+  const kept: HistoryEntry[] = [];
+  let used = 2; // "[]"
+  for (const item of sortHistory(entries)) {
+    if (!isPinned(item)) continue;
+    const itemBytes = utf8Bytes(JSON.stringify(item));
+    const separator = kept.length > 0 ? 1 : 0;
+    if (used + separator + itemBytes > maxTotalBytes) continue;
+    used += separator + itemBytes;
+    kept.push(item);
+  }
+  return kept;
+}
+
 /**
- * Bounds unpinned history by `limit` and `MAX_HISTORY_BYTES` while keeping pinned entries
- * protected from automatic unpinned eviction and bounded by their own explicit storage budget.
+ * Keeps all pinned entries intact without serializing on the hot path, and bounds
+ * unpinned history by `limit` and `MAX_HISTORY_BYTES`.
  */
 export function trimHistory(
   entries: readonly HistoryEntry[],
   limit: Limit,
   maxBytes = MAX_HISTORY_BYTES,
-  pinnedBudget: PinnedBudget = DEFAULT_PINNED_BUDGET,
 ): HistoryEntry[] {
   const ordered = sortHistory(entries);
   const pinned: HistoryEntry[] = [];
   const unpinned: HistoryEntry[] = [];
-  let pinnedBytes = 2; // "[]"
   let unpinnedBytes = 0;
   for (const item of ordered) {
     if (isPinned(item)) {
-      if (pinned.length >= pinnedBudget.maxEntries) continue;
-      const itemBytes = utf8ByteLength(JSON.stringify(item));
-      if (itemBytes > pinnedBudget.maxEntryBytes) continue;
-      const separator = pinned.length > 0 ? 1 : 0;
-      if (pinnedBytes + separator + itemBytes > pinnedBudget.maxTotalBytes) continue;
-      pinnedBytes += separator + itemBytes;
       pinned.push(item);
       continue;
     }
@@ -220,7 +185,7 @@ export function remember(
   entry: HistoryEntry,
   limit: Limit,
   maxBytes = MAX_HISTORY_BYTES,
-  pinnedBudget: PinnedBudget = DEFAULT_PINNED_BUDGET,
+  maxPinnedBytes = MAX_PINNED_STORAGE_BYTES,
 ): readonly HistoryEntry[] {
   const existing = history.find((older) => sameEntry(older, entry));
   let merged: HistoryEntry = existing
@@ -233,10 +198,10 @@ export function remember(
         dimensions: entry.dimensions ?? existing.dimensions,
       }
     : entry;
-  // Never let larger fresh preview/thumbnail metadata push an already-pinned item over budget.
+  // Only check serialized pinned budget when an already-pinned entry is refreshed.
   if (existing && isPinned(existing)) {
     const candidate = [merged, ...history.filter((older) => !sameEntry(older, entry))];
-    if (!checkPinnedBudget(candidate, merged.id, pinnedBudget).ok) {
+    if (!checkPinnedBudget(candidate, maxPinnedBytes).ok) {
       merged = {
         ...existing,
         change: entry.change,
@@ -245,7 +210,7 @@ export function remember(
     }
   }
   const remaining = history.filter((older) => !sameEntry(older, entry));
-  return trimHistory([merged, ...remaining], limit, maxBytes, pinnedBudget);
+  return trimHistory([merged, ...remaining], limit, maxBytes);
 }
 
 export function togglePin(
@@ -254,7 +219,6 @@ export function togglePin(
   now: number,
   limit: Limit,
   maxBytes = MAX_HISTORY_BYTES,
-  pinnedBudget: PinnedBudget = DEFAULT_PINNED_BUDGET,
 ): readonly HistoryEntry[] {
   let found = false;
   const updated = history.map((entry) => {
@@ -266,7 +230,7 @@ export function togglePin(
     }
     return { ...entry, pinnedAt: now };
   });
-  return found ? trimHistory(updated, limit, maxBytes, pinnedBudget) : history;
+  return found ? trimHistory(updated, limit, maxBytes) : history;
 }
 
 /** Reverts a failed pin write only if the entry still holds the exact `pinnedAt` from that attempt. */
@@ -276,7 +240,6 @@ export function rollbackPin(
   expectedPinnedAt: number,
   limit: Limit,
   maxBytes = MAX_HISTORY_BYTES,
-  pinnedBudget: PinnedBudget = DEFAULT_PINNED_BUDGET,
 ): readonly HistoryEntry[] {
   let changed = false;
   const updated = history.map((entry) => {
@@ -285,7 +248,7 @@ export function rollbackPin(
     const { pinnedAt: _removed, ...rest } = entry;
     return rest;
   });
-  return changed ? trimHistory(updated, limit, maxBytes, pinnedBudget) : history;
+  return changed ? trimHistory(updated, limit, maxBytes) : history;
 }
 
 export function deleteEntry(history: readonly HistoryEntry[], id: string): readonly HistoryEntry[] {
@@ -299,16 +262,15 @@ export function clearUnpinned(history: readonly HistoryEntry[]): readonly Histor
   return next.length === history.length ? history : next;
 }
 
-export function serializePinnedEntries(history: readonly HistoryEntry[]): string {
-  return JSON.stringify(sortHistory(history).filter(isPinned));
-}
-
 function optionalNullableString(value: unknown): string | null | undefined {
   if (value === undefined || value === null || typeof value === 'string') return value;
   return undefined;
 }
 
-/** Parses persisted pinned entries; damaged non-array storage throws so edits do not overwrite it silently. */
+/**
+ * Parses persisted pinned entries strictly; damaged JSON or invalid elements throw so later
+ * edits do not silently overwrite damaged storage.
+ */
 export function parsePinnedEntries(stored: string | null): HistoryEntry[] {
   if (stored === null || stored.trim() === '') return [];
   const parsed: unknown = JSON.parse(stored);
@@ -317,7 +279,9 @@ export function parsePinnedEntries(stored: string | null): HistoryEntry[] {
   }
   const entries: HistoryEntry[] = [];
   for (const raw of parsed) {
-    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) continue;
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      throw new Error('The saved pinned clipboard history is damaged.');
+    }
     const item = raw as Record<string, unknown>;
     if (
       typeof item.format !== 'string' ||
@@ -329,7 +293,7 @@ export function parsePinnedEntries(stored: string | null): HistoryEntry[] {
       typeof item.pinnedAt !== 'number' ||
       !Number.isFinite(item.pinnedAt)
     ) {
-      continue;
+      throw new Error('The saved pinned clipboard history is damaged.');
     }
     const change =
       typeof item.change === 'number' && Number.isFinite(item.change) ? item.change : 0;
@@ -356,89 +320,44 @@ export function parsePinnedEntries(stored: string | null): HistoryEntry[] {
   return sortHistory(entries);
 }
 
-const EMPTY_TOMBSTONES: PinnedTombstones = { ids: new Set(), entries: [] };
-
-function isTombstoned(item: HistoryEntry, tombstones: PinnedTombstones): boolean {
-  return (
-    tombstones.ids.has(item.id) || tombstones.entries.some((removed) => sameEntry(removed, item))
-  );
-}
-
-/**
- * Merges asynchronously loaded pinned entries with live in-memory history while respecting
- * entries deleted or unpinned before storage finished loading (matched by both id and content).
- */
+/** Merges hydrated pinned entries with any live unpinned copies captured during startup. */
 export function mergePinnedEntries(
   current: readonly HistoryEntry[],
   loaded: readonly HistoryEntry[],
   limit: Limit,
-  tombstones: PinnedTombstones = EMPTY_TOMBSTONES,
   maxBytes = MAX_HISTORY_BYTES,
-  pinnedBudget: PinnedBudget = DEFAULT_PINNED_BUDGET,
 ): readonly HistoryEntry[] {
   if (loaded.length === 0) return current;
   const next = [...current];
   for (const item of loaded) {
-    if (isTombstoned(item, tombstones)) continue;
     const matchIndex = next.findIndex((existing) => sameEntry(existing, item));
     if (matchIndex >= 0) {
       const existing = next[matchIndex]!;
-      if (!isPinned(existing) && !isTombstoned(existing, tombstones)) {
+      if (!isPinned(existing)) {
         next[matchIndex] = { ...existing, pinnedAt: item.pinnedAt };
       }
       continue;
     }
     next.push(item);
   }
-  return trimHistory(next, limit, maxBytes, pinnedBudget);
+  return trimHistory(next, limit, maxBytes);
 }
 
-const BASE64_TABLE = new Int16Array(128).fill(-1);
-{
-  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  for (let i = 0; i < alphabet.length; i += 1) {
-    BASE64_TABLE[alphabet.charCodeAt(i)] = i;
-  }
-}
-
-export function decodeBase64(input: string): Uint8Array | null {
+function decodeBase64(input: string): Uint8Array | null {
   const cleaned = input.replace(/\s+/g, '');
-  if (cleaned.length === 0 || cleaned.length % 4 !== 0) return null;
-  let padding = 0;
-  if (cleaned.endsWith('==')) padding = 2;
-  else if (cleaned.endsWith('=')) padding = 1;
-  const outputLength = (cleaned.length / 4) * 3 - padding;
-  if (outputLength <= 0) return null;
-  const out = new Uint8Array(outputLength);
-  let outIndex = 0;
-  for (let i = 0; i < cleaned.length; i += 4) {
-    const c0 = cleaned.charCodeAt(i);
-    const c1 = cleaned.charCodeAt(i + 1);
-    const c2 = cleaned.charCodeAt(i + 2);
-    const c3 = cleaned.charCodeAt(i + 3);
-    const isLast = i + 4 === cleaned.length;
-    const v0 = c0 < 128 ? BASE64_TABLE[c0]! : -1;
-    const v1 = c1 < 128 ? BASE64_TABLE[c1]! : -1;
-    const v2 = c2 === 61 && isLast && padding === 2 ? 0 : c2 < 128 ? BASE64_TABLE[c2]! : -1;
-    const v3 = c3 === 61 && isLast && padding >= 1 ? 0 : c3 < 128 ? BASE64_TABLE[c3]! : -1;
-    if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return null;
-    const triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
-    out[outIndex++] = (triple >> 16) & 0xff;
-    if (outIndex < outputLength) out[outIndex++] = (triple >> 8) & 0xff;
-    if (outIndex < outputLength) out[outIndex++] = triple & 0xff;
+  if (cleaned.length === 0) return null;
+  try {
+    const binary = atob(cleaned);
+    if (binary.length === 0) return null;
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  } catch {
+    return null;
   }
-  return out;
 }
-
-export type BotClipboardPayload =
-  | { readonly kind: 'text'; readonly text: string }
-  | { readonly kind: 'files'; readonly paths: readonly string[] }
-  | {
-      readonly kind: 'binary';
-      readonly name: string;
-      readonly mime: string;
-      readonly data: Uint8Array;
-    };
 
 /** Lightweight hot-path predicate for UI menu availability without base64 decoding. */
 export function canSendEntryToBot(entry: HistoryEntry): boolean {
@@ -447,13 +366,12 @@ export function canSendEntryToBot(entry: HistoryEntry): boolean {
   return Object.hasOwn(BINARY_MIME_FORMATS, entry.format) && entry.data.length > 0;
 }
 
-export function botPayloadForEntry(entry: HistoryEntry): BotClipboardPayload | null {
+export function botPayloadForEntry(entry: HistoryEntry): QuickBotDraftInput | null {
   if (entry.paths.length > 0) {
     return { kind: 'files', paths: [...entry.paths] };
   }
   if (entry.format === TEXT_FORMAT) {
-    const trimmed = entry.data.trim();
-    return trimmed.length > 0 ? { kind: 'text', text: trimmed } : null;
+    return entry.data.trim().length > 0 ? { kind: 'text', text: entry.data } : null;
   }
   const binaryFormat = Object.hasOwn(BINARY_MIME_FORMATS, entry.format)
     ? BINARY_MIME_FORMATS[entry.format]

@@ -4613,7 +4613,6 @@
   "Unpinned history stays in memory until Maka quits. Pinned items are saved locally. Copies marked private are skipped.": "El historial sin fijar permanece en memoria hasta que Maka se cierra. Los elementos fijados se guardan localmente. Se omiten las copias marcadas como privadas.",
   "{count} pinned": "{count} fijados",
   "Delete pinned clipboard item?": "¿Eliminar el elemento fijado del portapapeles?",
-  "You can pin up to {count} clipboard items.": "Puedes fijar hasta {count} elementos del portapapeles.",
-  "This clipboard item is too large to pin.": "Este elemento del portapapeles es demasiado grande para fijarlo.",
-  "Pinned clipboard storage is full. Unpin an item first.": "El almacenamiento de elementos fijados está lleno. Desfija un elemento primero."
+  "Pinned clipboard storage is full. Unpin an item first.": "El almacenamiento de elementos fijados está lleno. Desfija un elemento primero.",
+  "Could not attach: {files}": "No se pudieron adjuntar: {files}"
 }

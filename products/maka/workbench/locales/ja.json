@@ -4613,7 +4613,6 @@
   "Unpinned history stays in memory until Maka quits. Pinned items are saved locally. Copies marked private are skipped.": "ピン留めされていない履歴は Maka を終了するまでメモリ内にのみ保持されます。ピン留めした項目はローカルに保存されます。プライベート指定のコピーは除外されます。",
   "{count} pinned": "{count} 件ピン留め",
   "Delete pinned clipboard item?": "ピン留めしたクリップボード項目を削除しますか？",
-  "You can pin up to {count} clipboard items.": "ピン留めできるクリップボード項目は最大 {count} 件です。",
-  "This clipboard item is too large to pin.": "このクリップボード項目は大きすぎるためピン留めできません。",
-  "Pinned clipboard storage is full. Unpin an item first.": "ピン留め済みクリップボードの保存容量がいっぱいです。先に他の項目のピン留めを解除してください。"
+  "Pinned clipboard storage is full. Unpin an item first.": "ピン留め済みクリップボードの保存容量がいっぱいです。先に他の項目のピン留めを解除してください。",
+  "Could not attach: {files}": "添付できませんでした: {files}"
 }

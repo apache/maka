@@ -21,28 +21,26 @@ import {
   checkPinnedBudget,
   clearUnpinned,
   DEFAULT_LIMIT,
-  DEFAULT_PINNED_BUDGET,
   deleteEntry,
+  fitPinnedBudget,
   isPinned,
   LIMITS,
+  MAX_PINNED_STORAGE_BYTES,
   mergePinnedEntries,
   parsePinnedEntries,
   PINNED_STORAGE_KEY,
   remember,
   rollbackPin,
+  sameEntry,
   serializePinnedEntries,
   togglePin,
   touchesPinnedEntry,
   trimHistory,
   type HistoryEntry,
   type Limit,
-  type PinBudgetError,
-  type PinnedBudget,
 } from './history.ts';
 
 const LIMIT_STORAGE_KEY = 'maka.clipboard-history.limit';
-
-export type PinnedLoadState = 'loading' | 'ready' | 'failed';
 
 export interface ClipboardStorage {
   getItem(key: string): Promise<string | null>;
@@ -52,11 +50,11 @@ export interface ClipboardStorage {
 export interface ClipboardStoreOptions {
   readonly storage: ClipboardStorage;
   readonly now?: () => number;
-  readonly budget?: PinnedBudget;
+  readonly maxPinnedBytes?: number;
   readonly onEntriesChange?: (entries: readonly HistoryEntry[]) => void;
   readonly onLimitChange?: (limit: Limit) => void;
   readonly onFailureChange?: (failure: unknown) => void;
-  readonly onBudgetExceeded?: (reason: PinBudgetError, budget: PinnedBudget) => unknown;
+  readonly onBudgetExceeded?: () => unknown;
   readonly onLimitSaved?: () => void;
 }
 
@@ -64,8 +62,7 @@ export interface ClipboardStore {
   entries(): readonly HistoryEntry[];
   limit(): Limit;
   failure(): unknown;
-  pinnedState(): PinnedLoadState;
-  setFailure(reason: unknown): void;
+  setWatcherFailure(reason: unknown): void;
   applyExternalLimit(limit: Limit): void;
   rememberEntry(entry: HistoryEntry): void;
   setLimit(limit: Limit): void;
@@ -76,39 +73,35 @@ export interface ClipboardStore {
   flush(): Promise<void>;
 }
 
-function defaultBudgetError(reason: PinBudgetError, budget: PinnedBudget): Error {
-  if (reason === 'count') {
-    return new Error(`You can pin up to ${budget.maxEntries} clipboard items.`);
-  }
-  if (reason === 'entry_too_large') {
-    return new Error('This clipboard item is too large to pin.');
-  }
+function defaultBudgetError(): Error {
   return new Error('Pinned clipboard storage is full. Unpin an item first.');
 }
 
 /**
- * Pure state & persistence controller for clipboard history:
- * - Unpinned entries stay in memory only; pinned entries persist under `PINNED_STORAGE_KEY`.
- * - Enforces explicit pinned count/entry/total budgets and rolls back on `Storage.setItem` failure.
- * - Uses 3-state hydrate (`'loading' | 'ready' | 'failed'`) so damaged/unreadable storage is never
- *   silently overwritten by later edits.
+ * Clipboard history store with serialized post-hydrate persistence:
+ * - Unpinned history stays strictly in memory; pinned entries persist under `PINNED_STORAGE_KEY`
+ *   within a dedicated 1 MiB UTF-8 total budget.
+ * - All persistent mutations serialize after initial storage hydrate so pre-load deletes persist
+ *   to disk, pre-load pins validate against hydrated data, and unreadable/corrupt storage is never
+ *   silently overwritten or masked by fake success.
+ * - Storage failures and clipboard-watcher failures are tracked independently so clearing one
+ *   never wipes the other.
  */
 export function createClipboardStore(options: ClipboardStoreOptions): ClipboardStore {
   const { storage } = options;
   const now = options.now ?? Date.now;
-  const budget = options.budget ?? DEFAULT_PINNED_BUDGET;
+  const maxPinnedBytes = options.maxPinnedBytes ?? MAX_PINNED_STORAGE_BYTES;
   const makeBudgetError = options.onBudgetExceeded ?? defaultBudgetError;
 
   let currentEntries: readonly HistoryEntry[] = [];
   let currentLimit: Limit = DEFAULT_LIMIT;
-  let currentFailure: unknown = null;
+  let storageFailure: unknown = null;
+  let watcherFailure: unknown = null;
   let limitChosen = false;
-  let loadState: PinnedLoadState = 'loading';
-  let dirtyBeforeLoad = false;
-  const tombstonedIds = new Set<string>();
-  const tombstonedEntries: HistoryEntry[] = [];
-  let saving: Promise<void> = Promise.resolve();
+  let hydrated = false;
+  let hydrateError: unknown = null;
 
+  const notifyFailure = () => options.onFailureChange?.(storageFailure ?? watcherFailure);
   const setEntries = (next: readonly HistoryEntry[]) => {
     currentEntries = next;
     options.onEntriesChange?.(next);
@@ -117,46 +110,13 @@ export function createClipboardStore(options: ClipboardStoreOptions): ClipboardS
     currentLimit = next;
     options.onLimitChange?.(next);
   };
-  const setFailure = (reason: unknown) => {
-    currentFailure = reason;
-    options.onFailureChange?.(reason);
+  const setStorageFailure = (reason: unknown) => {
+    storageFailure = reason;
+    notifyFailure();
   };
-
-  let budgetFailure: unknown = null;
-
-  const clearBudgetFailure = () => {
-    if (budgetFailure !== null && currentFailure === budgetFailure) {
-      setFailure(null);
-    }
-    budgetFailure = null;
-  };
-
-  const persistPinned = (rollback?: { readonly id: string; readonly pinnedAt: number }) => {
-    if (loadState === 'loading') {
-      dirtyBeforeLoad = true;
-      return;
-    }
-    if (loadState === 'failed') return;
-    saving = saving
-      .then(() => {
-        if (loadState !== 'ready') return;
-        return storage.setItem(PINNED_STORAGE_KEY, serializePinnedEntries(currentEntries));
-      })
-      .catch((reason) => {
-        if (rollback) {
-          setEntries(
-            rollbackPin(
-              currentEntries,
-              rollback.id,
-              rollback.pinnedAt,
-              currentLimit,
-              undefined,
-              budget,
-            ),
-          );
-        }
-        setFailure(reason);
-      });
+  const setWatcherFailure = (reason: unknown) => {
+    watcherFailure = reason;
+    notifyFailure();
   };
 
   const limitLoad = storage.getItem(LIMIT_STORAGE_KEY).then(
@@ -164,112 +124,143 @@ export function createClipboardStore(options: ClipboardStoreOptions): ClipboardS
       const value = Number(stored);
       if (!limitChosen && LIMITS.includes(value as Limit)) {
         setLimitValue(value as Limit);
-        setEntries(trimHistory(currentEntries, value as Limit, undefined, budget));
+        setEntries(trimHistory(currentEntries, value as Limit));
       }
     },
-    (reason) => setFailure(reason),
+    (reason) => setStorageFailure(reason),
   );
 
   const pinnedLoad = storage.getItem(PINNED_STORAGE_KEY).then(
     (stored) => {
       let loaded: HistoryEntry[];
       try {
-        loaded = parsePinnedEntries(stored);
+        loaded = fitPinnedBudget(parsePinnedEntries(stored), maxPinnedBytes);
       } catch (reason) {
-        loadState = 'failed';
-        setFailure(reason);
+        hydrateError = reason;
+        hydrated = true;
+        setStorageFailure(reason);
         return;
       }
-      loadState = 'ready';
+      hydrated = true;
       if (loaded.length > 0) {
-        setEntries(
-          mergePinnedEntries(
-            currentEntries,
-            loaded,
-            currentLimit,
-            { ids: tombstonedIds, entries: tombstonedEntries },
-            undefined,
-            budget,
-          ),
-        );
-      }
-      if (dirtyBeforeLoad) {
-        dirtyBeforeLoad = false;
-        persistPinned();
+        setEntries(mergePinnedEntries(currentEntries, loaded, currentLimit));
       }
     },
     (reason) => {
-      loadState = 'failed';
-      setFailure(reason);
+      hydrateError = reason;
+      hydrated = true;
+      setStorageFailure(reason);
     },
   );
 
   const initialLoad = Promise.all([limitLoad, pinnedLoad]).then(() => undefined);
+  let queue: Promise<void> = initialLoad;
+
+  const persistSnapshot = (rollback?: { readonly id: string; readonly pinnedAt: number }) => {
+    queue = queue.then(async () => {
+      if (hydrateError !== null) return;
+      try {
+        await storage.setItem(PINNED_STORAGE_KEY, serializePinnedEntries(currentEntries));
+      } catch (reason) {
+        if (rollback) {
+          setEntries(rollbackPin(currentEntries, rollback.id, rollback.pinnedAt, currentLimit));
+        }
+        setStorageFailure(reason);
+      }
+    });
+  };
+
+  const applyPinIntent = (
+    target: HistoryEntry,
+    wantPinned: boolean,
+    timestamp: number,
+  ): boolean => {
+    if (hydrateError !== null) {
+      setStorageFailure(hydrateError);
+      return false;
+    }
+    const live =
+      currentEntries.find((item) => item.id === target.id) ??
+      currentEntries.find((item) => sameEntry(item, target));
+    if (!live) return false;
+    if (isPinned(live) === wantPinned) return true;
+    const next = togglePin(currentEntries, live.id, timestamp, currentLimit);
+    if (wantPinned && !checkPinnedBudget(next, maxPinnedBytes).ok) {
+      setStorageFailure(makeBudgetError());
+      return false;
+    }
+    setStorageFailure(null);
+    setEntries(next);
+    persistSnapshot(wantPinned ? { id: live.id, pinnedAt: timestamp } : undefined);
+    return true;
+  };
 
   return {
     entries: () => currentEntries,
     limit: () => currentLimit,
-    failure: () => currentFailure,
-    pinnedState: () => loadState,
-    setFailure,
+    failure: () => storageFailure ?? watcherFailure,
+    setWatcherFailure,
     applyExternalLimit(next) {
       limitChosen = true;
       setLimitValue(next);
-      setEntries(trimHistory(currentEntries, next, undefined, budget));
+      setEntries(trimHistory(currentEntries, next));
     },
     rememberEntry(entry) {
       const refreshedPinned = touchesPinnedEntry(currentEntries, entry);
-      const next = remember(currentEntries, entry, currentLimit, undefined, budget);
+      const next = remember(currentEntries, entry, currentLimit, undefined, maxPinnedBytes);
       setEntries(next);
-      if (refreshedPinned) persistPinned();
+      if (refreshedPinned) persistSnapshot();
     },
     setLimit(next) {
       limitChosen = true;
       setLimitValue(next);
-      setEntries(trimHistory(currentEntries, next, undefined, budget));
+      setEntries(trimHistory(currentEntries, next));
       const value = String(next);
-      saving = saving
-        .then(async () => {
+      queue = queue.then(async () => {
+        try {
           await storage.setItem(LIMIT_STORAGE_KEY, value);
           options.onLimitSaved?.();
-        })
-        .catch((reason) => setFailure(reason));
+        } catch (reason) {
+          setStorageFailure(reason);
+        }
+      });
     },
     togglePin(id) {
       const target = currentEntries.find((item) => item.id === id);
       if (!target) return false;
-      const pinning = !isPinned(target);
+      const wantPinned = !isPinned(target);
       const timestamp = now();
-      if (pinning) {
-        const candidate = currentEntries.map((item) =>
-          item.id === id ? { ...item, pinnedAt: timestamp } : item,
-        );
-        const check = checkPinnedBudget(candidate, id, budget);
-        if (!check.ok) {
-          budgetFailure = makeBudgetError(check.reason, budget);
-          setFailure(budgetFailure);
-          return false;
-        }
-      } else if (loadState === 'loading') {
-        tombstonedIds.add(id);
-        tombstonedEntries.push(target);
-      }
-      clearBudgetFailure();
-      const next = togglePin(currentEntries, id, timestamp, currentLimit, undefined, budget);
-      setEntries(next);
-      persistPinned(pinning ? { id, pinnedAt: timestamp } : undefined);
+      if (hydrated) return applyPinIntent(target, wantPinned, timestamp);
+      queue = queue.then(() => {
+        applyPinIntent(target, wantPinned, timestamp);
+      });
       return true;
     },
     remove(id) {
       const target = currentEntries.find((item) => item.id === id);
       if (!target) return;
-      if (loadState === 'loading') {
-        tombstonedIds.add(id);
-        tombstonedEntries.push(target);
+      setEntries(deleteEntry(currentEntries, id));
+      if (hydrated) {
+        if (isPinned(target)) persistSnapshot();
+        return;
       }
-      const next = deleteEntry(currentEntries, id);
-      setEntries(next);
-      if (isPinned(target)) persistPinned();
+      // After hydrate finishes, remove any disk-pinned match by id or content and persist.
+      queue = queue.then(async () => {
+        const match =
+          currentEntries.find((item) => item.id === target.id) ??
+          currentEntries.find((item) => sameEntry(item, target));
+        if (match) {
+          setEntries(deleteEntry(currentEntries, match.id));
+        }
+        if (hydrateError !== null) return;
+        if (isPinned(target) || (match !== undefined && isPinned(match))) {
+          try {
+            await storage.setItem(PINNED_STORAGE_KEY, serializePinnedEntries(currentEntries));
+          } catch (reason) {
+            setStorageFailure(reason);
+          }
+        }
+      });
     },
     clear() {
       // Preserve user-pinned entries; only clear transient in-memory history.
@@ -278,7 +269,13 @@ export function createClipboardStore(options: ClipboardStoreOptions): ClipboardS
     ready: () => initialLoad,
     flush: async () => {
       await initialLoad;
-      await saving;
+      // Drain nested follow-up writes queued during pre-load mutations (e.g. pre-load togglePin).
+      let settled = queue;
+      while (true) {
+        await settled;
+        if (queue === settled) break;
+        settled = queue;
+      }
     },
   };
 }
