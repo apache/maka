@@ -3209,3 +3209,261 @@ async fn bot_multimodal_ax_foundation_end_to_end() {
     host.cleanup().await.unwrap();
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_send_user_delivers_projected_worker_attachments_and_attachment_only_messages() {
+    let nonce = format!("bot-send-att-{}", std::process::id());
+    let shared_worker_uri: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let observed_mismatch_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let observed_dup_ok: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+
+    let swu = shared_worker_uri.clone();
+    let ome = observed_mismatch_err.clone();
+    let odo = observed_dup_ok.clone();
+    let nonce_h = nonce.clone();
+
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("gpt-4.1")],
+            ..Default::default()
+        })
+        .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
+            let tool_outputs: Vec<(&str, &str)> = request
+                .messages
+                .iter()
+                .filter(|m| m.role == NormalizedRole::Tool)
+                .map(|m| (m.tool_call_id.as_deref().unwrap_or(""), m.text.as_str()))
+                .collect();
+            let uri = swu
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("worker attachment URI must be ready");
+
+            // 1. SendUser with text+attachment AND attachment-only message.
+            if !tool_outputs.iter().any(|(id, _)| *id == "su-1") {
+                return TurnPlan::new()
+                    .push_tool_call(
+                        "su-1",
+                        "SendUser",
+                        json!({
+                            "messageId": format!("deliver-{nonce_h}"),
+                            "messages": [
+                                { "text": "Here is the worker image.", "attachments": [uri] },
+                                { "text": "", "attachments": [uri] }
+                            ]
+                        }),
+                    )
+                    .finish(FinishReason::ToolCalls)
+                    .with_usage(Usage::new(10, 5));
+            }
+            // 2. Idempotent retry with identical messageId and attachments.
+            if !tool_outputs.iter().any(|(id, _)| *id == "su-dup") {
+                return TurnPlan::new()
+                    .push_tool_call(
+                        "su-dup",
+                        "SendUser",
+                        json!({
+                            "messageId": format!("deliver-{nonce_h}"),
+                            "messages": [
+                                { "text": "Here is the worker image.", "attachments": [uri] },
+                                { "text": "", "attachments": [uri] }
+                            ]
+                        }),
+                    )
+                    .finish(FinishReason::ToolCalls)
+                    .with_usage(Usage::new(10, 5));
+            }
+            if let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "su-dup") {
+                if body.contains("Already sent: 2 message(s)") {
+                    *odo.lock().unwrap() = true;
+                }
+            }
+            // 3. Reuse same messageId with different content (missing attachments) -> must fail.
+            if !tool_outputs.iter().any(|(id, _)| *id == "su-mismatch") {
+                return TurnPlan::new()
+                    .push_tool_call(
+                        "su-mismatch",
+                        "SendUser",
+                        json!({
+                            "messageId": format!("deliver-{nonce_h}"),
+                            "messages": [
+                                { "text": "Here is the worker image." }
+                            ]
+                        }),
+                    )
+                    .finish(FinishReason::ToolCalls)
+                    .with_usage(Usage::new(10, 5));
+            }
+            if ome.lock().unwrap().is_none() {
+                if let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "su-mismatch") {
+                    *ome.lock().unwrap() = Some((*body).to_owned());
+                }
+            }
+            if !tool_outputs.iter().any(|(id, _)| *id == "su-sleep") {
+                return TurnPlan::new()
+                    .push_tool_call("su-sleep", "sleep", json!({}))
+                    .finish(FinishReason::ToolCalls)
+                    .with_usage(Usage::new(10, 5));
+            }
+            TurnPlan::new().finish(FinishReason::Stop)
+        })
+        .start()
+        .await
+        .unwrap();
+
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let connection = save_connection(&client, &server.base_url()).await;
+    let backend = json!({
+        "kind": "model",
+        "connectionId": connection,
+        "modelId": "gpt-4.1",
+        "thinkingLevel": null,
+    });
+
+    let open = call(
+        &client,
+        "agent",
+        "openBot",
+        json!({ "title": "Bot SendUser Att" }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(open["kind"], "opened", "{open}");
+    let bot = open["sessionId"].as_str().unwrap().to_owned();
+
+    // Create a separate worker session and upload a PNG into it.
+    let worker_created = call(
+        &client,
+        "agent",
+        "create",
+        json!({
+            "title": "Attachment Worker",
+            "labels": [],
+            "workspace": { "kind": "directory", "path": sandbox.workspace.to_string_lossy() },
+            "backend": backend,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(worker_created["kind"], "created", "{worker_created}");
+    let worker_id = worker_created["session"]["id"].as_str().unwrap().to_owned();
+    let worker_att_id = upload_bytes(
+        &client,
+        &worker_id,
+        "result-chart.png",
+        PNG_1X1_BYTES.to_vec(),
+    )
+    .await;
+    *shared_worker_uri.lock().unwrap() = Some(format!(
+        "maka://session/{worker_id}/attachments/{worker_att_id}"
+    ));
+
+    let sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": bot,
+            "message": format!("deliver-{nonce}"),
+            "delivery": "queue",
+            "backend": backend,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(sent["kind"], "queued", "{sent}");
+    wait_completed(&client, &bot, &sent["messageId"]).await;
+
+    assert!(
+        *observed_dup_ok.lock().unwrap(),
+        "retrying SendUser with identical messageId and attachments must return duplicate:true"
+    );
+    let mismatch = observed_mismatch_err
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("mismatched SendUser retry must be recorded");
+    assert!(
+        mismatch.contains("different content"),
+        "retrying SendUser with same messageId and different attachments must be rejected: {mismatch}"
+    );
+
+    let outbox = call(
+        &client,
+        "agent",
+        "botOutbox",
+        json!({ "after": 0, "limit": 10 }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(
+        outbox["through"], 2,
+        "must record exactly 2 messages: {outbox}"
+    );
+    assert_eq!(
+        outbox["preview"], "[result-chart.png]",
+        "attachment-only tail message must supply a non-empty preview: {outbox}"
+    );
+    let msgs = outbox["messages"].as_array().expect("messages array");
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0]["text"], "Here is the worker image.");
+    assert_eq!(msgs[1]["text"], "");
+    let bot_att = &msgs[1]["attachments"][0];
+    let bot_att_id = bot_att["id"].as_str().expect("projected Bot attachment id");
+    assert_ne!(
+        bot_att_id, worker_att_id,
+        "SendUser must project a Bot-session-owned CopyArtifact rather than referencing worker id"
+    );
+    assert_eq!(bot_att["name"], "result-chart.png");
+    assert_eq!(bot_att["mimeType"], "image/png");
+    assert_eq!(bot_att["kind"], "image");
+
+    // Archive the worker session and confirm the Bot's projected attachment still reads cleanly.
+    let worker_obs = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({ "sessionId": worker_id }),
+        Attachments::new(),
+    )
+    .await;
+    let archived = call(
+        &client,
+        "agent",
+        "changeSession",
+        json!({
+            "sessionId": worker_id,
+            "expectedRevision": worker_obs["session"]["revision"],
+            "action": "archive",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(archived["kind"], "changed", "{archived}");
+
+    let img_chunk = call(
+        &client,
+        "agent",
+        "attachmentImage",
+        json!({
+            "sessionId": bot,
+            "source": { "kind": "artifact", "id": bot_att_id },
+            "offset": 0,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(
+        img_chunk["kind"], "ready",
+        "Bot-owned projected attachment must remain readable after worker archive: {img_chunk}"
+    );
+    assert_eq!(img_chunk["mimeType"], "image/png");
+    assert_eq!(img_chunk["totalBytes"], PNG_1X1_BYTES.len());
+
+    server.assert_no_panics();
+    host.cleanup().await.unwrap();
+    server.shutdown().await;
+}
