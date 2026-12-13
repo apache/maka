@@ -1882,7 +1882,10 @@ export function createConversationController(
     }
   };
 
-  const loadEarlier = async (retry = false) => {
+  const loadEarlier = async (
+    retry = false,
+    seek?: { reached: (row: AgentHistoryChunk) => boolean; current: () => boolean },
+  ) => {
     const edge = earlierHistory();
     const generation = activeHostInfo(rootId)?.generation;
     if (
@@ -1902,6 +1905,7 @@ export function createConversationController(
       active() &&
       pageEpoch === epoch &&
       earlierState() === flight &&
+      (!seek || seek.current()) &&
       earlierHistory() === edge &&
       generation === activeHostInfo(rootId)?.generation;
     try {
@@ -1930,7 +1934,7 @@ export function createConversationController(
           edge.cursor,
           edge.through,
           current,
-          earlierTurnBoundary(head),
+          seek ? (page) => page.some(seek.reached) : earlierTurnBoundary(head),
         );
         if (!result || !current()) return;
         pagedHistory = true;

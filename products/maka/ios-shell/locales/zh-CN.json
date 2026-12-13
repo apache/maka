@@ -526,6 +526,8 @@
   "Scan up to 10 pages and 16 MiB at a time.": "每次最多扫描 10 页，文件不能超过 16 MiB。",
   "Take photos, record videos and scan documents in chat, or scan a QR code to pair with your Maka Host.": "在聊天中拍摄照片和视频、扫描文稿，或扫描二维码与 Maka 主机配对。",
   "Scan again": "重新扫描",
+  "Back to reading position": "回到刚才的位置",
+  "Show original: {text}": "查看原文：{text}",
   "Scroll to latest": "回到底部",
   "Search authentication": "搜索认证",
   "Search chats or projects": "搜索对话或项目",
