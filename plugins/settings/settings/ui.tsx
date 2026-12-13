@@ -60,11 +60,6 @@ import {
   ChannelsSettings,
   channelsSettingsSearch,
 } from '../../../products/maka/workbench/app/ChannelsSettings';
-import {
-  channelSettingsPages,
-  createChannelStatusRefresher,
-} from '../../../products/maka/workbench/app/channelSettingsCore';
-import type { SettingsTabStatusTone } from '../../../products/maka/workbench/app/settingsTabsCore';
 import { WebSearchSettings } from '../../../products/maka/workbench/app/WebSearchSettings';
 import { createWebSearchSettings } from '../../../products/maka/workbench/app/webSearchSettingsState';
 import { PluginSettings } from '../../../products/maka/workbench/app/PluginSettings';
@@ -161,18 +156,6 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const selectedChannelKey = signal<string | null>(
     typeof restored?.channels?.selectedKey === 'string' ? restored.channels.selectedKey : null,
   );
-  const CHANNEL_STATUS_POLL_MS = 5_000;
-  const channelStatuses = signal<Record<string, SettingsTabStatusTone>>({});
-  const channelsMounted = signal(false);
-  let channelsMountCount = 0;
-  const channelStatusRefresher = createChannelStatusRefresher({
-    query: async () => (await host.query('settings', 'channelQuery', {})).channels,
-    onStatuses: (next) => {
-      if (!sameValue(untracked(channelStatuses), next)) {
-        channelStatuses.set(next);
-      }
-    },
-  });
   const restoredConnections: ModelSettingsSnapshot | undefined =
     isOwnExternalAgents(restored?.route) && restored?.connections
       ? {
@@ -932,42 +915,19 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       channels: {
         kind: 'settings',
         search: () => channelsSettingsSearch(runtime),
-        render: (props) => {
-          channelsMountCount += 1;
-          channelsMounted.set(true);
-          channelStatusRefresher.mount();
-          cleanup(() => {
-            channelsMountCount = Math.max(0, channelsMountCount - 1);
-            channelStatusRefresher.unmount();
-            if (channelsMountCount === 0) channelsMounted.set(false);
-          });
-          effect(() => {
-            if (!channelsMounted()) return;
-            const visibleChannels = channelSettingsPages(runtime.settings());
-            selectedChannelKey();
-            const isForeground = lifecycle() === 'active';
-            if (visibleChannels.length <= 1 || !isForeground) return;
-            untracked(() => channelStatusRefresher.refresh());
-            const timer = setInterval(() => {
-              channelStatusRefresher.refresh();
-            }, CHANNEL_STATUS_POLL_MS);
-            cleanup(() => clearInterval(timer));
-          });
-          return (
-            <ChannelsSettings
-              runtime={runtime}
-              input={props.input as SettingsPageInput<JSX.Element> | undefined}
-              selectedKey={selectedChannelKey}
-              statusByKey={channelStatuses}
-              busy={operations.navigationBusy}
-              openPlugins={() => {
-                if (operations.navigationBusy()) return;
-                plugins.returnToRoot();
-                route.set(pluginsRoute);
-              }}
-            />
-          );
-        },
+        render: (props) => (
+          <ChannelsSettings
+            runtime={runtime}
+            input={props.input as SettingsPageInput<JSX.Element> | undefined}
+            selectedKey={selectedChannelKey}
+            busy={operations.navigationBusy}
+            openPlugins={() => {
+              if (operations.navigationBusy()) return;
+              plugins.returnToRoot();
+              route.set(pluginsRoute);
+            }}
+          />
+        ),
       },
       network: {
         kind: 'settings',

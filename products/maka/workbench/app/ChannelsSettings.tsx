@@ -30,7 +30,6 @@ import {
   buildChannelSearchItems,
   channelSettingsPages,
   decodeChannelSearchTarget,
-  resolveChannelTabStatus,
   resolveSelectedChannel,
 } from './channelSettingsCore';
 import { SettingsSkeleton } from './Loading';
@@ -44,7 +43,6 @@ import {
   SettingsRow,
   SettingsSection,
   SettingsTabs,
-  type SettingsTabStatusTone,
 } from './SettingsPage';
 
 type InnerRegistration = { key: string; value: SettingsPageNavigation<JSX.Element> };
@@ -63,7 +61,6 @@ export function ChannelsSettings(props: {
   runtime: UiRuntime<JSX.Element>;
   input: SettingsPageInput<JSX.Element> | undefined;
   selectedKey?: Signal<string | null> | undefined;
-  statusByKey?: (() => Readonly<Record<string, SettingsTabStatusTone>>) | undefined;
   openPlugins?: (() => void) | undefined;
   busy?: (() => boolean) | undefined;
 }): JSX.Element {
@@ -217,18 +214,16 @@ export function ChannelsSettings(props: {
   const canOpenPlugins = () =>
     Boolean(props.openPlugins) && props.runtime.settings().some((item) => item.id === 'plugins');
 
-  const channelTabs = computed(() => {
-    const statuses = props.statusByKey?.();
-    return channels().map((item) => {
+  const channelTabs = computed(() =>
+    channels().map((item) => {
       const title = contributionTitle(item);
       return {
         key: item.key,
         label: title,
         accessibilityLabel: tr('Channel {channel}', { channel: title }),
-        statusTone: resolveChannelTabStatus(item, statuses),
       };
-    });
-  });
+    }),
+  );
 
   return (
     <If

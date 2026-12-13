@@ -17,8 +17,6 @@
  * under the License.
  */
 
-export type SettingsTabStatusTone = 'success' | 'warning' | 'danger';
-
 export interface SettingsTabKeyItem {
   readonly key: string;
   readonly disabled?: boolean | undefined;

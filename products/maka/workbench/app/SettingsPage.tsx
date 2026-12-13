@@ -40,7 +40,7 @@ import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
 import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';
 import { tr } from './locale';
-import { nextSettingsTabKey, rovingTabKey, type SettingsTabStatusTone } from './settingsTabsCore';
+import { nextSettingsTabKey, rovingTabKey } from './settingsTabsCore';
 import {
   ActionButton,
   Button,
@@ -205,13 +205,10 @@ export function SettingsBody(props: {
   );
 }
 
-export type { SettingsTabStatusTone } from './settingsTabsCore';
-
 export type SettingsTabItem<K extends string = string> = {
   key: K;
   label: string;
   accessibilityLabel?: string | undefined;
-  statusTone?: SettingsTabStatusTone | undefined;
   count?: number | undefined;
   disabled?: boolean | undefined;
 };
@@ -237,10 +234,12 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
   let alive = true;
   let pendingFocusKey: string | null = null;
   let sawModal = false;
+  let scheduledFocusKey: string | null = null;
   cleanup(() => {
     alive = false;
     pendingFocusKey = null;
     sawModal = false;
+    scheduledFocusKey = null;
   });
 
   const revealTab = (key: string) => {
@@ -252,8 +251,11 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
   };
 
   const scheduleFocus = (key: string) => {
+    if (scheduledFocusKey === key) return;
+    scheduledFocusKey = key;
     // NSH ignores focus() while focusable is false; wait for reactive focusable prop flush.
     queueMicrotask(() => {
+      if (scheduledFocusKey === key) scheduledFocusKey = null;
       if (!alive || untracked(() => props.disabled) || untracked(() => props.value) !== key) {
         return;
       }
@@ -313,8 +315,22 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
     } else if (modalOpen) {
       sawModal = true;
     } else if (sawModal) {
-      pendingFocusKey = null;
-      sawModal = false;
+      const dismissedKey = pendingFocusKey;
+      // createSettingsDiscard().discard() unmounts the dialog before invoking exit()
+      // without batch(); defer clearing so a synchronous tab switch right after dismissal
+      // still restores focus to the newly activated tab.
+      queueMicrotask(() => {
+        if (
+          !alive ||
+          pendingFocusKey !== dismissedKey ||
+          untracked(() => props.value) === dismissedKey ||
+          untracked(hasOpenModalSurface)
+        ) {
+          return;
+        }
+        pendingFocusKey = null;
+        sawModal = false;
+      });
     }
   });
 
@@ -344,18 +360,6 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
 
   const indicatorHeight = () => (terminal ? 0 : Math.max(2, lineWidth()));
   const baselineHeight = () => (terminal ? 1 : lineWidth());
-  const toneColor = (tone: SettingsTabStatusTone | undefined) => {
-    switch (tone) {
-      case 'success':
-        return C.success;
-      case 'warning':
-        return C.warning;
-      case 'danger':
-        return C.danger;
-      default:
-        return undefined;
-    }
-  };
 
   return (
     <View
@@ -449,17 +453,6 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
                     disabledStyle={controlDisabledStyle}
                   >
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                      <If when={item().statusTone !== undefined}>
-                        <View
-                          style={{
-                            width: terminal ? 4 : 6,
-                            height: terminal ? 4 : 6,
-                            borderRadius: 999,
-                            backgroundColor: toneColor(item().statusTone),
-                            flexShrink: 0,
-                          }}
-                        />
-                      </If>
                       <Text
                         style={[
                           {

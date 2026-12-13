@@ -109,8 +109,8 @@ fn channels_hub_modal_discard_guard_keyboard_switching_and_modifier_safety() {
     app.press_key("end").unwrap();
     assert!(app.shows("Alpha panel active"));
 
-    // Switching tabs with a dirty draft opens a real SettingsDiscard modal; confirming
-    // inside batch() must complete the transition instead of being blocked by the closing modal.
+    // Switching tabs with a dirty draft opens a real createSettingsDiscard modal (non-batched);
+    // confirming must complete the transition and restore keyboard focus to the target tab.
     app.press("role:tab[Channel Beta Channel]").unwrap();
     app.wait_for("text:Discard unsaved changes?").unwrap();
     app.press("role:button[Keep editing]").unwrap();

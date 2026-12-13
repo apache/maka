@@ -137,14 +137,12 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
   cleanup(() => {
     alive = false;
   });
-  const selectCategory = (next: CommunityPluginCategory, focusNode = false) => {
+  const selectCategory = (next: CommunityPluginCategory) => {
     category.set(next);
-    if (focusNode) {
-      categoryNodes.get(next)?.focus();
-      queueMicrotask(() => {
-        if (alive && untracked(category) === next) categoryNodes.get(next)?.focus();
-      });
-    }
+    categoryNodes.get(next)?.focus();
+    queueMicrotask(() => {
+      if (alive && untracked(category) === next) categoryNodes.get(next)?.focus();
+    });
   };
   effect(() => {
     if (!categoryBarFocused() || hasOpenModalSurface()) return;
@@ -160,7 +158,7 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
           stroke,
           () => {
             const next = nextSettingsTabKey(categories, category(), key);
-            if (next !== null) selectCategory(next as CommunityPluginCategory, true);
+            if (next !== null) selectCategory(next as CommunityPluginCategory);
           },
           opts,
         ),
@@ -227,7 +225,7 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                   focusable={focusableCategory() === item().key}
                   accessibilityLabel={item().label()}
                   selected={selected()}
-                  onPress={() => selectCategory(item().key, true)}
+                  onPress={() => selectCategory(item().key)}
                   style={{
                     minHeight: terminal ? 16 : 28,
                     paddingHorizontal: terminal ? 4 : 10,
