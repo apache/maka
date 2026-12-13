@@ -5857,6 +5857,17 @@ fn last_row_resized(
 }
 
 #[test]
+fn follow_end_keeps_the_tail_when_a_row_shrinks_and_regrows_in_one_frame() {
+    let (mut c, last) = list_following_its_end(false);
+    // The engine can coalesce intermediate content sizes before mounting.
+    // No platform scroll report arrives between these two commits.
+    let (_, shrink) = last_row_resized(&mut c, last, 10.0);
+    let (_, grow) = last_row_resized(&mut c, last, 80.0);
+    let movement: f32 = shrink.iter().chain(&grow).sum();
+    assert_eq!(4600.0 + movement, 4630.0);
+}
+
+#[test]
 fn follow_end_animated_animates_a_large_step_of_the_end() {
     // A chart appears in the last row: 300 pt at once.
     let (mut c, last) = list_following_its_end(true);
