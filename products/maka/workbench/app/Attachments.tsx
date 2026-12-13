@@ -24,9 +24,9 @@ import { Image, inputAction, Scroll, signal, Text, View } from 'nsh';
 import type { JSX, ViewRef } from 'nsh';
 import type {
   AgentAttachmentImageRead,
-  AgentBotAttachment,
   AgentHistoryAttachment,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import type { BotTranscriptMessage } from './botTranscript';
 import type { ComposerAttachments } from '../../../../packages/plugin-sdk/src/composer-view.js';
 
 export type AttachmentFilePreview = {
@@ -521,7 +521,7 @@ export function HistoryAttachments(props: {
 
 export function ArtifactAttachments(props: {
   sessionId: string;
-  attachments: readonly AgentBotAttachment[];
+  attachments: Readonly<NonNullable<BotTranscriptMessage['attachments']>>;
   preview?(image: ImagePreview): void;
   openAttachment?(attachment: AttachmentFilePreview): void;
   userScroll(): void;
