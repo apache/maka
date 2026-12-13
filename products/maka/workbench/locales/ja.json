@@ -4548,5 +4548,9 @@
   "See what changed in {version}.": "{version} の変更点を確認します。",
   "Loading release notes…": "リリースノートを読み込み中…",
   "Full release notes": "すべてのリリースノート",
-  "Updated to {version}. Open the full release notes on GitHub to view every change.": "{version} に更新しました。すべての変更点は GitHub のリリースノートで確認できます。"
+  "Updated to {version}. Open the full release notes on GitHub to view every change.": "{version} に更新しました。すべての変更点は GitHub のリリースノートで確認できます。",
+  "Copy expanded": "展開してコピー",
+  "Copy raw template": "元のテンプレートをコピー",
+  "Placeholders": "プレースホルダー",
+  "Use {placeholders} to insert dynamic values when copied.": "コピー時に動的な値を挿入するには {placeholders} を使用します。"
 }

@@ -20,7 +20,7 @@
 import { randomUUID } from 'crypto';
 import { createSettingsDiscard } from '../../../products/maka/workbench/app/settingsDiscard';
 import type { SettingsPageInput } from '../../../packages/plugin-sdk/src/workbench-views';
-import { cleanup, computed, signal, Text, View, type JSX, type Signal } from 'nsh';
+import { cleanup, computed, effect, signal, Text, View, type JSX, type Signal } from 'nsh';
 import {
   SettingsBody,
   SettingsDiscard,
@@ -36,11 +36,13 @@ import { C, fontSizes } from '../../../products/maka/workbench/app/ui';
 import { errorText, renderText } from '../../../products/maka/workbench/app/text';
 import {
   availableSearchPresets,
+  compactSnippetPreview,
   draftDefaultTrigger,
   draftProblem,
   isTemplate,
   linkScopeTriggers,
   normalizeLinkAlias,
+  SNIPPET_PLACEHOLDERS,
   websiteUrl,
   type LibraryDraft,
   type LibraryItem,
@@ -51,6 +53,8 @@ import {
 export type Library = {
   items: Signal<readonly LibraryItem[] | null>;
   failure: Signal<unknown>;
+  pendingEdit: Signal<string | null>;
+  requestEdit(id: string): void;
   save(next: readonly LibraryItem[]): void;
 };
 
@@ -60,7 +64,7 @@ const sections: readonly { kind: LibraryKind; title(): string; value(): string }
 ];
 
 function rowDescription(item: LibraryItem): string {
-  const preview = item.value.replace(/\s+/g, ' ').slice(0, 120);
+  const preview = compactSnippetPreview(item.value);
   if (item.kind !== 'link' || !isTemplate(item)) return preview;
   const trigger = linkScopeTriggers(item).triggers[0];
   return trigger ? `${trigger} · ${preview}` : preview;
@@ -99,7 +103,9 @@ function Section(props: {
       note={
         section.kind === 'link'
           ? tr('Put {query} in a URL to search after its name or directly from the quick launcher.')
-          : undefined
+          : tr('Use {placeholders} to insert dynamic values when copied.', {
+              placeholders: SNIPPET_PLACEHOLDERS.join(', '),
+            })
       }
       trailing={
         <>
@@ -201,6 +207,20 @@ export function LibrarySettings(props: {
 }) {
   const { library } = props;
   const draft = signal<LibraryDraft | null>(null);
+  effect(() => {
+    const id = library.pendingEdit();
+    if (id === null) return;
+    const all = library.items();
+    if (all === null) return;
+    const target = all.find((item) => item.id === id);
+    if (!target) {
+      library.pendingEdit.set(null);
+      return;
+    }
+    if (target.kind !== props.kind) return;
+    library.pendingEdit.set(null);
+    draft.set({ ...target, alias: target.alias ?? '' });
+  });
   const discard = createSettingsDiscard(
     () => {
       const form = draft();

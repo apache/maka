@@ -4548,5 +4548,9 @@
   "See what changed in {version}.": "查看 {version} 的更新内容。",
   "Loading release notes…": "正在加载更新说明…",
   "Full release notes": "完整更新日志",
-  "Updated to {version}. Open the full release notes on GitHub to view every change.": "已更新至 {version}。可前往 GitHub 查看完整更新日志。"
+  "Updated to {version}. Open the full release notes on GitHub to view every change.": "已更新至 {version}。可前往 GitHub 查看完整更新日志。",
+  "Copy expanded": "复制展开内容",
+  "Copy raw template": "复制原始模板",
+  "Placeholders": "占位符",
+  "Use {placeholders} to insert dynamic values when copied.": "使用 {placeholders} 在复制时插入动态值。"
 }

@@ -582,5 +582,7 @@
   "launcher.keywords.calculator": "計數機,計算",
   "Ask about selection": "就所選內容提問",
   "Ask about this file": "就呢個檔案提問",
-  "Updated from {version}": "由 {version} 升級而來"
+  "Updated from {version}": "由 {version} 升級而來",
+  "Copy raw template": "複製原始模板",
+  "Placeholders": "佔位符"
 }

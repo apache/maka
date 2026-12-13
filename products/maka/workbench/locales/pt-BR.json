@@ -4548,5 +4548,9 @@
   "See what changed in {version}.": "Veja o que mudou na {version}.",
   "Loading release notes…": "Carregando notas da versão…",
   "Full release notes": "Notas completas da versão",
-  "Updated to {version}. Open the full release notes on GitHub to view every change.": "Atualizado para {version}. Abra as notas completas no GitHub para ver todas as mudanças."
+  "Updated to {version}. Open the full release notes on GitHub to view every change.": "Atualizado para {version}. Abra as notas completas no GitHub para ver todas as mudanças.",
+  "Copy expanded": "Copiar expandido",
+  "Copy raw template": "Copiar modelo bruto",
+  "Placeholders": "Espaços reservados",
+  "Use {placeholders} to insert dynamic values when copied.": "Use {placeholders} para inserir valores dinâmicos ao copiar."
 }

@@ -4548,5 +4548,9 @@
   "See what changed in {version}.": "{version}의 변경 사항을 확인합니다.",
   "Loading release notes…": "릴리스 노트를 불러오는 중…",
   "Full release notes": "전체 릴리스 노트",
-  "Updated to {version}. Open the full release notes on GitHub to view every change.": "{version} 버전으로 업데이트되었습니다. GitHub에서 전체 릴리스 노트를 확인하세요."
+  "Updated to {version}. Open the full release notes on GitHub to view every change.": "{version} 버전으로 업데이트되었습니다. GitHub에서 전체 릴리스 노트를 확인하세요.",
+  "Copy expanded": "확장된 내용 복사",
+  "Copy raw template": "원본 템플릿 복사",
+  "Placeholders": "플레이스홀더",
+  "Use {placeholders} to insert dynamic values when copied.": "복사할 때 동적 값을 삽입하려면 {placeholders}을(를) 사용하세요."
 }

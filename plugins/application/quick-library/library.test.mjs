@@ -22,9 +22,14 @@ import test from 'node:test';
 import {
   availableSearchPresets,
   compactLinkPreview,
+  compactSnippetPreview,
   draftDefaultTrigger,
   draftProblem,
   expandSafeLink,
+  expandSnippet,
+  expandSnippetSync,
+  hasSnippetPlaceholders,
+  libraryItemActions,
   librarySearchTerms,
   linkDirectKeywords,
   linkFallbacks,
@@ -37,6 +42,8 @@ import {
   parseLibrary,
   SEARCH_ENGINE_PRESETS,
   scopedLinkQuery,
+  snippetPlaceholders,
+  snippetPreview,
   websiteUrl,
 } from './library.ts';
 
@@ -546,4 +553,251 @@ test('compactLinkPreview truncates long URL previews to 120 chars without trunca
 
   fallbacks[0].run(longQuery);
   assert.deepEqual(opened, [expanded]);
+});
+
+test('expandSnippet performs strict single-pass expansion and blocks clipboard placeholder injection', async () => {
+  const fixed = new Date(2026, 3, 5, 9, 7, 3, 123);
+  const hostileClipboard = 'Copied {date} {time} {datetime} {iso_date} {clipboard} $& $1 $$';
+  let clipboardReads = 0;
+
+  const result = await expandSnippet('[{date} {time}] {clipboard} -> {clipboard} ({iso_date})', {
+    now: fixed,
+    clipboard: async () => {
+      clipboardReads += 1;
+      return hostileClipboard;
+    },
+  });
+
+  assert.equal(clipboardReads, 1);
+  assert.equal(
+    result,
+    `[2026-04-05 09:07] ${hostileClipboard} -> ${hostileClipboard} (${fixed.toISOString()})`,
+  );
+});
+
+test('expandSnippet preserves unknown placeholders and code braces untouched', async () => {
+  const fixed = new Date(2026, 11, 24, 18, 30, 0);
+  const template =
+    'const obj = { foo: "{foo}", upper: "{DATE}", query: "{query}", unclosed: "{clipboard", nested: "{{date}}" };';
+
+  assert.deepEqual(snippetPlaceholders(template), ['{date}']);
+  assert.equal(hasSnippetPlaceholders(template), true);
+  assert.equal(hasSnippetPlaceholders('const obj = { foo: "{bar}" };'), false);
+
+  let clipboardTouched = false;
+  const expanded = await expandSnippet(template, {
+    now: fixed,
+    clipboard: async () => {
+      clipboardTouched = true;
+      return 'should-not-read';
+    },
+  });
+
+  assert.equal(clipboardTouched, false);
+  assert.equal(
+    expanded,
+    'const obj = { foo: "{foo}", upper: "{DATE}", query: "{query}", unclosed: "{clipboard", nested: "{2026-12-24}" };',
+  );
+});
+
+test('expandSnippet degrades safely to empty string when clipboard is empty, null, or fails', async () => {
+  const fixed = new Date(2026, 0, 2, 3, 4, 5);
+
+  assert.equal(
+    await expandSnippet('Link: [{clipboard}] on {date}', {
+      now: fixed,
+      clipboard: async () => {
+        throw new Error('clipboard permission denied');
+      },
+    }),
+    'Link: [] on 2026-01-02',
+  );
+
+  assert.equal(
+    await expandSnippet('Link: [{clipboard}]', {
+      now: fixed,
+      clipboard: () => {
+        throw new Error('sync failure');
+      },
+    }),
+    'Link: []',
+  );
+
+  assert.equal(
+    await expandSnippet('Link: [{clipboard}]', {
+      now: fixed,
+      clipboard: async () => null,
+    }),
+    'Link: []',
+  );
+
+  assert.equal(
+    await expandSnippet('Link: [{clipboard}]', {
+      now: fixed,
+    }),
+    'Link: []',
+  );
+});
+
+test('expandSnippet formats deterministic clock placeholders from a single clock snapshot', async () => {
+  const fixedUtc = new Date('2026-06-15T14:05:09.123Z');
+  const expectedDate = `${String(fixedUtc.getFullYear()).padStart(4, '0')}-${String(
+    fixedUtc.getMonth() + 1,
+  ).padStart(2, '0')}-${String(fixedUtc.getDate()).padStart(2, '0')}`;
+  const expectedTime = `${String(fixedUtc.getHours()).padStart(2, '0')}:${String(
+    fixedUtc.getMinutes(),
+  ).padStart(2, '0')}`;
+
+  let clockReads = 0;
+  const expanded = await expandSnippet('{date} | {time} | {datetime} | {iso_date}', {
+    now: () => {
+      clockReads += 1;
+      return fixedUtc;
+    },
+  });
+
+  assert.equal(clockReads, 1);
+  assert.equal(
+    expanded,
+    `${expectedDate} | ${expectedTime} | ${expectedDate} ${expectedTime} | 2026-06-15T14:05:09.123Z`,
+  );
+
+  // Plain text without placeholders should not read clock or clipboard.
+  let plainClockReads = 0;
+  assert.equal(
+    expandSnippetSync('Plain text snippet', {
+      now: () => {
+        plainClockReads += 1;
+        return fixedUtc;
+      },
+    }),
+    'Plain text snippet',
+  );
+  assert.equal(plainClockReads, 0);
+
+  // Invalid Date input falls back cleanly to a valid date rather than producing NaN.
+  const invalidFallback = expandSnippetSync('{date} {time} {iso_date}', {
+    now: new Date(Number.NaN),
+  });
+  assert.match(
+    invalidFallback,
+    /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
+  );
+});
+
+test('snippetPreview surfaces live preview for clock placeholders and omits preview when clipboard is needed', () => {
+  const fixed = new Date(2026, 7, 9, 8, 5, 0);
+  const labels = { preview: 'Preview', placeholders: 'Placeholders' };
+
+  assert.deepEqual(snippetPreview('Simple sign-off', labels, fixed), {
+    text: 'Simple sign-off',
+    fields: [],
+  });
+
+  assert.deepEqual(snippetPreview('Standup {date}\nAt {time}', labels, fixed), {
+    text: 'Standup {date}\nAt {time}',
+    fields: [
+      { label: 'Preview', value: 'Standup 2026-08-09 At 08:05' },
+      { label: 'Placeholders', value: '{date}, {time}' },
+    ],
+  });
+
+  assert.deepEqual(snippetPreview('Review {clipboard} ({date})', labels, fixed), {
+    text: 'Review {clipboard} ({date})',
+    fields: [{ label: 'Placeholders', value: '{clipboard}, {date}' }],
+  });
+
+  assert.equal(compactSnippetPreview('a\n\t  b   c'), 'a b c');
+});
+
+test('libraryItemActions builds contextual ActionPanel menus for snippets and links', () => {
+  const labels = {
+    copyUrl: 'Copy URL',
+    copyRawTemplate: 'Copy raw template',
+    edit: 'Edit',
+    remove: 'Delete',
+    confirmDelete: 'Delete item?',
+  };
+  const log = [];
+  const handlers = {
+    copyUrl: (url) => log.push(['copyUrl', url]),
+    copyRaw: (raw) => log.push(['copyRaw', raw]),
+    onEdit: (item) => log.push(['edit', item.id]),
+    onDelete: (item) => log.push(['delete', item.id]),
+  };
+
+  // 1. Dynamic snippet: includes Copy raw template + Edit (new group) + Delete (confirmed).
+  const dynamicSnippet = {
+    id: 'snip-dyn',
+    kind: 'snippet',
+    name: 'Daily Note',
+    value: '[{date}] {clipboard}',
+  };
+  const dynActions = libraryItemActions(dynamicSnippet, { labels, handlers });
+  assert.deepEqual(
+    dynActions.map((a) => ({
+      title: a.title,
+      icon: a.icon,
+      startsGroup: Boolean(a.startsGroup),
+      confirm: a.confirm,
+    })),
+    [
+      { title: 'Copy raw template', icon: 'copy', startsGroup: false, confirm: undefined },
+      { title: 'Edit', icon: 'edit', startsGroup: true, confirm: undefined },
+      { title: 'Delete', icon: 'trash', startsGroup: false, confirm: 'Delete item?' },
+    ],
+  );
+  dynActions[0].run();
+  dynActions[1].run();
+  dynActions[2].run();
+
+  // 2. Plain snippet: omits redundant Copy raw template.
+  const plainSnippet = {
+    id: 'snip-plain',
+    kind: 'snippet',
+    name: 'Greeting',
+    value: 'Hello there',
+  };
+  const plainActions = libraryItemActions(plainSnippet, { labels, handlers });
+  assert.deepEqual(
+    plainActions.map((a) => a.title),
+    ['Edit', 'Delete'],
+  );
+  assert.equal(plainActions[0].startsGroup, true);
+
+  // 3. Regular link: Copy URL copies raw link value.
+  const plainLink = {
+    id: 'link-docs',
+    kind: 'link',
+    name: 'Docs',
+    value: 'https://example.com/docs',
+  };
+  const linkActions = libraryItemActions(plainLink, { labels, handlers });
+  assert.deepEqual(
+    linkActions.map((a) => a.title),
+    ['Copy URL', 'Edit', 'Delete'],
+  );
+  linkActions[0].run();
+
+  // 4. Expanded search link: Copy URL copies expanded URL rather than raw template.
+  const searchLink = {
+    id: 'link-gh',
+    kind: 'link',
+    name: 'GitHub',
+    value: 'https://github.com/search?q={query}',
+  };
+  const expandedActions = libraryItemActions(searchLink, {
+    expandedUrl: 'https://github.com/search?q=maka',
+    labels,
+    handlers,
+  });
+  expandedActions[0].run();
+
+  assert.deepEqual(log, [
+    ['copyRaw', '[{date}] {clipboard}'],
+    ['edit', 'snip-dyn'],
+    ['delete', 'snip-dyn'],
+    ['copyUrl', 'https://example.com/docs'],
+    ['copyUrl', 'https://github.com/search?q=maka'],
+  ]);
 });
