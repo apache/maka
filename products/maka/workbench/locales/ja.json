@@ -4620,5 +4620,8 @@
   "Pinned clipboard storage is full. Unpin an item first.": "ピン留め済みクリップボードの保存容量がいっぱいです。先に他の項目のピン留めを解除してください。",
   "Could not attach: {files}": "添付できませんでした: {files}",
   "Fetching exchange rates…": "為替レートを取得中…",
-  "Exchange rates unavailable": "為替レートを取得できません"
+  "Exchange rates unavailable": "為替レートを取得できません",
+  "Host logs": "ホストログ",
+  "No diagnostic logs": "診断ログはありません",
+  "{count} diagnostic log files": "診断ログファイル {count} 件"
 }

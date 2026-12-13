@@ -4620,5 +4620,8 @@
   "Pinned clipboard storage is full. Unpin an item first.": "已釘選剪貼簿儲存空間已滿，請先取消釘選其他項目。",
   "Could not attach: {files}": "以下附件無法加入：{files}",
   "Fetching exchange rates…": "正在取得匯率…",
-  "Exchange rates unavailable": "無法取得匯率"
+  "Exchange rates unavailable": "無法取得匯率",
+  "Host logs": "主機日誌",
+  "No diagnostic logs": "無診斷日誌",
+  "{count} diagnostic log files": "{count} 個診斷日誌檔案"
 }

@@ -4620,5 +4620,8 @@
   "Pinned clipboard storage is full. Unpin an item first.": "Pinned clipboard storage is full. Unpin an item first.",
   "Could not attach: {files}": "Could not attach: {files}",
   "Fetching exchange rates…": "Fetching exchange rates…",
-  "Exchange rates unavailable": "Exchange rates unavailable"
+  "Exchange rates unavailable": "Exchange rates unavailable",
+  "Host logs": "Host logs",
+  "No diagnostic logs": "No diagnostic logs",
+  "{count} diagnostic log files": "{count} diagnostic log files"
 }

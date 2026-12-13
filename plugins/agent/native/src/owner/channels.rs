@@ -258,6 +258,7 @@ impl Owner {
     async fn channel_supervisor(self: Arc<Self>) {
         let mut config_changes = self.configuration.subscribe_changes();
         let mut running: BTreeMap<Uuid, RunningWorker> = BTreeMap::new();
+        let mut configuration_unavailable = false;
         loop {
             if let Some(rx) = config_changes.as_mut() {
                 rx.borrow_and_update();
@@ -276,6 +277,7 @@ impl Owner {
                 .await
             {
                 Ok(accounts) => {
+                    configuration_unavailable = false;
                     let obsolete: Vec<_> = running
                         .iter()
                         .filter(|(id, worker)| {
@@ -319,7 +321,12 @@ impl Owner {
                             tracing::error!("Channel bridge worker cleanup failed");
                         }
                     }
-                    tracing::error!("Channel configuration unavailable; bridge workers stopped");
+                    if !configuration_unavailable {
+                        configuration_unavailable = true;
+                        tracing::error!(
+                            "Channel configuration unavailable; bridge workers stopped"
+                        );
+                    }
                 }
             }
             tokio::select! {

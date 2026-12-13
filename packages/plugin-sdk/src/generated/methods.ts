@@ -4301,6 +4301,7 @@ export type SettingsStorageCleanupInput_SettingsStorageCleanupAction =
 export type SettingsStorageCleanupInput_SettingsStorageSafeTarget =
   | 'database'
   | 'updates_cache'
+  | 'host_logs'
   | 'orphan_checkpoints'
   | 'clean_worktrees'
   | 'orphan_plugin_data';
@@ -11498,6 +11499,8 @@ export interface SettingsStorageOverviewOutput_SettingsStorageOverviewDetails {
   clientStateBytes: number;
   updatesCacheBytes: number;
   updatesCacheFiles: number;
+  hostLogsBytes: number;
+  hostLogsFiles: number;
   checkpointOrphanBytes: number;
   checkpointOrphanObjects: number;
   checkpointOrphanSessions: number;

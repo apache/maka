@@ -4620,5 +4620,8 @@
   "Pinned clipboard storage is full. Unpin an item first.": "O armazenamento de itens fixados está cheio. Desafixe um item primeiro.",
   "Could not attach: {files}": "Não foi possível anexar: {files}",
   "Fetching exchange rates…": "Buscando taxas de câmbio…",
-  "Exchange rates unavailable": "Taxas de câmbio indisponíveis"
+  "Exchange rates unavailable": "Taxas de câmbio indisponíveis",
+  "Host logs": "Logs do host",
+  "No diagnostic logs": "Nenhum log de diagnóstico",
+  "{count} diagnostic log files": "{count} arquivos de log de diagnóstico"
 }

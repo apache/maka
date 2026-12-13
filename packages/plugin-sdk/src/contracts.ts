@@ -90744,6 +90744,7 @@ export const contracts: {
                 enum: [
                   'database',
                   'updates_cache',
+                  'host_logs',
                   'orphan_checkpoints',
                   'clean_worktrees',
                   'orphan_plugin_data',
@@ -90980,6 +90981,16 @@ export const contracts: {
                     format: 'uint64',
                     minimum: 0,
                   },
+                  hostLogsBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  hostLogsFiles: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
                   checkpointOrphanBytes: {
                     type: 'integer',
                     format: 'uint64',
@@ -91030,6 +91041,8 @@ export const contracts: {
                   'clientStateBytes',
                   'updatesCacheBytes',
                   'updatesCacheFiles',
+                  'hostLogsBytes',
+                  'hostLogsFiles',
                   'checkpointOrphanBytes',
                   'checkpointOrphanObjects',
                   'checkpointOrphanSessions',
