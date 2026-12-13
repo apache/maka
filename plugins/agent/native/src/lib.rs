@@ -22,7 +22,7 @@
 /// Public wire types and generated contracts. 公开协议类型与生成契约。
 use maka_agent_api::contract;
 pub mod checkpoints;
-pub use service::history::snapshot_page as checkpoint_history_page;
+pub use service::history::stream_snapshot_text_chunks as stream_checkpoint_history;
 mod diagnostics;
 pub mod executor;
 pub use executor::external::agy_front::{FRONT_HELPER, serve_front};
