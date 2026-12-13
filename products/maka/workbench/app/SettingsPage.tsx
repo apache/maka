@@ -20,6 +20,7 @@
 import {
   Canvas,
   cleanup,
+  computed,
   context,
   effect,
   keymap,
@@ -39,7 +40,7 @@ import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
 import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';
 import { tr } from './locale';
-import { nextSettingsTabKey, type SettingsTabStatusTone } from './settingsTabsCore';
+import { nextSettingsTabKey, rovingTabKey, type SettingsTabStatusTone } from './settingsTabsCore';
 import {
   ActionButton,
   Button,
@@ -230,9 +231,14 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
   const constrain = () => props.constrained !== false;
   const tabBarFocused = signal(false);
   const tabNodes = new Map<string, ViewRef>();
+  const focusableKey = computed(() =>
+    props.disabled ? null : rovingTabKey(props.items, props.value),
+  );
+  let alive = true;
   let pendingFocusKey: string | null = null;
   let sawModal = false;
   cleanup(() => {
+    alive = false;
     pendingFocusKey = null;
     sawModal = false;
   });
@@ -245,6 +251,17 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
     });
   };
 
+  const scheduleFocus = (key: string) => {
+    // NSH ignores focus() while focusable is false; wait for reactive focusable prop flush.
+    queueMicrotask(() => {
+      if (!alive || untracked(() => props.disabled) || untracked(() => props.value) !== key) {
+        return;
+      }
+      tabNodes.get(key)?.focus();
+      revealTab(key);
+    });
+  };
+
   const activateTab = (targetKey: K) => {
     if (props.disabled) return;
     const target = props.items.find((item) => item.key === targetKey);
@@ -254,20 +271,45 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
     props.onChange(targetKey);
     if (untracked(() => props.value) === targetKey) {
       pendingFocusKey = null;
+      sawModal = false;
       tabNodes.get(targetKey)?.focus();
       revealTab(targetKey);
+      scheduleFocus(targetKey);
+      return;
     }
+    if (untracked(hasOpenModalSurface)) {
+      sawModal = true;
+      return;
+    }
+    queueMicrotask(() => {
+      if (
+        !alive ||
+        pendingFocusKey !== targetKey ||
+        untracked(() => props.value) === targetKey ||
+        untracked(hasOpenModalSurface)
+      ) {
+        return;
+      }
+      pendingFocusKey = null;
+      sawModal = false;
+    });
   };
 
   effect(() => {
     const current = props.value;
+    const disabled = Boolean(props.disabled);
     const modalOpen = hasOpenModalSurface();
     if (current !== null) revealTab(current);
+    if (disabled) {
+      pendingFocusKey = null;
+      sawModal = false;
+      return;
+    }
     if (pendingFocusKey === null) return;
     if (current === pendingFocusKey) {
       pendingFocusKey = null;
       sawModal = false;
-      tabNodes.get(current)?.focus();
+      scheduleFocus(current);
     } else if (modalOpen) {
       sawModal = true;
     } else if (sawModal) {
@@ -332,7 +374,13 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
           cleanup(() => tabBarFocused.set(false));
         }}
         onFocusIn={() => tabBarFocused.set(true)}
-        onFocusOut={() => tabBarFocused.set(false)}
+        onFocusOut={() => {
+          tabBarFocused.set(false);
+          if (!untracked(hasOpenModalSurface)) {
+            pendingFocusKey = null;
+            sawModal = false;
+          }
+        }}
         style={{ position: 'relative' }}
       >
         <View
@@ -377,6 +425,7 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
                       });
                     }}
                     surface="quiet"
+                    focusable={focusableKey() === item().key}
                     accessibilityLabel={item().accessibilityLabel ?? item().label}
                     disabled={itemDisabled()}
                     selected={active()}
@@ -414,7 +463,6 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
                       <Text
                         style={[
                           {
-                            ...captionTextStyle,
                             fontSize: fontSizes.secondary,
                             lineHeight: terminal ? 16 : 20,
                             fontWeight: fontWeights.medium,

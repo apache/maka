@@ -91,6 +91,61 @@ export function resolveChannelTabStatus(
   return statusByKey[channel.key] ?? statusByKey[channel.instance.package.id];
 }
 
+export interface ChannelStatusRefresher {
+  mount(): void;
+  unmount(): void;
+  refresh(): void;
+}
+
+export function createChannelStatusRefresher(options: {
+  query(): Promise<readonly ChannelStatusAccount[] | null | undefined>;
+  onStatuses(next: Record<string, SettingsTabStatusTone>): void;
+}): ChannelStatusRefresher {
+  let mountCount = 0;
+  let generation = 0;
+  let inFlight = false;
+  let queued = false;
+
+  const refresh = () => {
+    if (mountCount === 0) return;
+    if (inFlight) {
+      queued = true;
+      return;
+    }
+    const gen = ++generation;
+    inFlight = true;
+    queued = false;
+    void options
+      .query()
+      .then((accounts) => {
+        if (gen !== generation || mountCount === 0) return;
+        options.onStatuses(aggregateChannelStatuses(accounts));
+      })
+      .catch(() => {})
+      .finally(() => {
+        inFlight = false;
+        if (queued && mountCount > 0) {
+          queued = false;
+          refresh();
+        }
+      });
+  };
+
+  return {
+    mount() {
+      mountCount += 1;
+    },
+    unmount() {
+      mountCount = Math.max(0, mountCount - 1);
+      if (mountCount === 0) {
+        generation += 1;
+        queued = false;
+      }
+    },
+    refresh,
+  };
+}
+
 export function isChannelSettingsContribution(
   item: Pick<UiContributionRef, 'declaration'>,
 ): boolean {

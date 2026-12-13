@@ -43,7 +43,7 @@ import {
   SettingsSection,
   settingsInset,
 } from './SettingsPage';
-import { nextSettingsTabKey } from './settingsTabsCore';
+import { nextSettingsTabKey, rovingTabKey } from './settingsTabsCore';
 import {
   Button,
   C,
@@ -51,6 +51,7 @@ import {
   fontWeights,
   interactiveTransition,
   PILL,
+  quietActiveStyle,
   quietFocusStyle,
   radius,
   stateLayer,
@@ -131,9 +132,19 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
   ];
   const categoryBarFocused = signal(false);
   const categoryNodes = new Map<CommunityPluginCategory, ViewRef>();
+  const focusableCategory = () => rovingTabKey(categories, category());
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
   const selectCategory = (next: CommunityPluginCategory, focusNode = false) => {
     category.set(next);
-    if (focusNode) categoryNodes.get(next)?.focus();
+    if (focusNode) {
+      categoryNodes.get(next)?.focus();
+      queueMicrotask(() => {
+        if (alive && untracked(category) === next) categoryNodes.get(next)?.focus();
+      });
+    }
   };
   effect(() => {
     if (!categoryBarFocused() || hasOpenModalSurface()) return;
@@ -185,6 +196,7 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
         </View>
         <View
           role="tablist"
+          accessibilityLabel={tr('Categories')}
           ref={() => {
             // NSH does not dispatch onFocusOut when a focused subtree unmounts.
             cleanup(() => categoryBarFocused.set(false));
@@ -212,10 +224,10 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                       if (categoryNodes.get(key) === node) categoryNodes.delete(key);
                     });
                   }}
-                  surface="quiet"
+                  focusable={focusableCategory() === item().key}
                   accessibilityLabel={item().label()}
                   selected={selected()}
-                  onPress={() => selectCategory(item().key)}
+                  onPress={() => selectCategory(item().key, true)}
                   style={{
                     minHeight: terminal ? 16 : 28,
                     paddingHorizontal: terminal ? 4 : 10,
@@ -230,6 +242,12 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                     alignItems: 'center',
                     ...interactiveTransition(),
                   }}
+                  hoverStyle={
+                    terminal
+                      ? { backgroundColor: selected() ? C.cardRaised : C.raised }
+                      : { backgroundColor: stateLayer(selected() ? 'selected' : 'hover') }
+                  }
+                  activeStyle={terminal ? { backgroundColor: C.pressed } : quietActiveStyle()}
                   focusVisibleStyle={
                     terminal && selected() ? { backgroundColor: C.pressed } : quietFocusStyle()
                   }

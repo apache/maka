@@ -24,6 +24,7 @@ import {
   buildChannelSearchItems,
   channelAccountStatusTone,
   channelSettingsPages,
+  createChannelStatusRefresher,
   decodeChannelSearchTarget,
   encodeChannelSearchTarget,
   isChannelSettingsContribution,
@@ -346,4 +347,99 @@ test('resolveChannelTabStatus resolves by contribution key first and falls back 
     'danger',
   );
   assert.equal(resolveChannelTabStatus(beta, { 'maka.channel.alpha': 'success' }), undefined);
+});
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test('createChannelStatusRefresher runs queued refresh after unmount and quick remount while in flight', async () => {
+  const requests = [];
+  const published = [];
+  const refresher = createChannelStatusRefresher({
+    query() {
+      const req = deferred();
+      requests.push(req);
+      return req.promise;
+    },
+    onStatuses(next) {
+      published.push(next);
+    },
+  });
+
+  refresher.mount();
+  refresher.refresh();
+  assert.equal(requests.length, 1);
+
+  refresher.unmount();
+  refresher.mount();
+  refresher.refresh();
+  assert.equal(requests.length, 1);
+
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  requests[0].resolve([{ providerPackage: 'maka.channel.alpha', enabled: true, status: 'error' }]);
+  await flush();
+
+  assert.deepEqual(published, []);
+  assert.equal(requests.length, 2);
+
+  requests[1].resolve([
+    { providerPackage: 'maka.channel.alpha', enabled: true, status: 'connected' },
+  ]);
+  await flush();
+
+  assert.deepEqual(published, [{ 'maka.channel.alpha': 'success' }]);
+});
+
+test('createChannelStatusRefresher drops stale results on unmount and recovers after query failure', async () => {
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const requests = [];
+  const published = [];
+  const refresher = createChannelStatusRefresher({
+    query() {
+      const req = deferred();
+      requests.push(req);
+      return req.promise;
+    },
+    onStatuses(next) {
+      published.push(next);
+    },
+  });
+
+  refresher.refresh();
+  assert.equal(requests.length, 0);
+
+  refresher.mount();
+  refresher.refresh();
+  refresher.refresh();
+  refresher.refresh();
+  assert.equal(requests.length, 1);
+
+  refresher.unmount();
+  requests[0].resolve([{ providerPackage: 'maka.channel.alpha', enabled: true, status: 'error' }]);
+  await flush();
+  assert.equal(requests.length, 1);
+  assert.deepEqual(published, []);
+
+  refresher.mount();
+  refresher.refresh();
+  refresher.refresh();
+  assert.equal(requests.length, 2);
+
+  requests[1].reject(new Error('transient_network_error'));
+  await flush();
+  assert.equal(requests.length, 3);
+
+  requests[2].resolve([
+    { providerPackage: 'maka.channel.beta', enabled: true, status: 'connecting' },
+  ]);
+  await flush();
+  assert.deepEqual(published, [{ 'maka.channel.beta': 'warning' }]);
 });

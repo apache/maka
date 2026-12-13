@@ -61,8 +61,8 @@ import {
   channelsSettingsSearch,
 } from '../../../products/maka/workbench/app/ChannelsSettings';
 import {
-  aggregateChannelStatuses,
   channelSettingsPages,
+  createChannelStatusRefresher,
 } from '../../../products/maka/workbench/app/channelSettingsCore';
 import type { SettingsTabStatusTone } from '../../../products/maka/workbench/app/settingsTabsCore';
 import { WebSearchSettings } from '../../../products/maka/workbench/app/WebSearchSettings';
@@ -165,36 +165,14 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const channelStatuses = signal<Record<string, SettingsTabStatusTone>>({});
   const channelsMounted = signal(false);
   let channelsMountCount = 0;
-  let channelStatusGeneration = 0;
-  let channelStatusInFlight = false;
-  let channelStatusQueued = false;
-  const refreshChannelStatuses = () => {
-    if (!untracked(channelsMounted)) return;
-    if (channelStatusInFlight) {
-      channelStatusQueued = true;
-      return;
-    }
-    const gen = ++channelStatusGeneration;
-    channelStatusInFlight = true;
-    channelStatusQueued = false;
-    void host
-      .query('settings', 'channelQuery', {})
-      .then((snapshot) => {
-        if (gen !== channelStatusGeneration || !untracked(channelsMounted)) return;
-        const next = aggregateChannelStatuses(snapshot.channels);
-        if (!sameValue(untracked(channelStatuses), next)) {
-          channelStatuses.set(next);
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        channelStatusInFlight = false;
-        if (channelStatusQueued && gen === channelStatusGeneration && untracked(channelsMounted)) {
-          channelStatusQueued = false;
-          refreshChannelStatuses();
-        }
-      });
-  };
+  const channelStatusRefresher = createChannelStatusRefresher({
+    query: async () => (await host.query('settings', 'channelQuery', {})).channels,
+    onStatuses: (next) => {
+      if (!sameValue(untracked(channelStatuses), next)) {
+        channelStatuses.set(next);
+      }
+    },
+  });
   const restoredConnections: ModelSettingsSnapshot | undefined =
     isOwnExternalAgents(restored?.route) && restored?.connections
       ? {
@@ -957,13 +935,11 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         render: (props) => {
           channelsMountCount += 1;
           channelsMounted.set(true);
+          channelStatusRefresher.mount();
           cleanup(() => {
             channelsMountCount = Math.max(0, channelsMountCount - 1);
-            if (channelsMountCount === 0) {
-              channelsMounted.set(false);
-              channelStatusGeneration += 1;
-              channelStatusQueued = false;
-            }
+            channelStatusRefresher.unmount();
+            if (channelsMountCount === 0) channelsMounted.set(false);
           });
           effect(() => {
             if (!channelsMounted()) return;
@@ -971,9 +947,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             selectedChannelKey();
             const isForeground = lifecycle() === 'active';
             if (visibleChannels.length <= 1 || !isForeground) return;
-            untracked(() => refreshChannelStatuses());
+            untracked(() => channelStatusRefresher.refresh());
             const timer = setInterval(() => {
-              refreshChannelStatuses();
+              channelStatusRefresher.refresh();
             }, CHANNEL_STATUS_POLL_MS);
             cleanup(() => clearInterval(timer));
           });

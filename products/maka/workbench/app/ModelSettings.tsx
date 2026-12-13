@@ -627,6 +627,7 @@ export function ModelSettings(props: {
   };
   const wide = signal(false);
   const columnMaxWidth = () => (wide() ? settingsWideColumnWidth : settingsColumnWidth);
+  const headerGutter = () => (terminal ? 0 : windowSize().width < 640 ? 12 : settingsGutter);
   const insets = () => safeArea();
   const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);
   return (
@@ -749,8 +750,8 @@ export function ModelSettings(props: {
               alignItems: 'center',
               gap: 8,
               minHeight: terminal ? 16 : rail() ? 56 : 52,
-              paddingLeft: settingsGutter + settingsInset,
-              paddingRight: terminal ? 0 : settingsGutter,
+              paddingLeft: headerGutter() + settingsInset,
+              paddingRight: headerGutter(),
             }}
           >
             <If when={page()?.nested() ?? false}>

@@ -56,3 +56,14 @@ export function nextSettingsTabKey(
   if (!target || target.key === currentKey) return null;
   return target.key;
 }
+
+export function rovingTabKey(
+  items: readonly SettingsTabKeyItem[],
+  activeKey: string | null,
+): string | null {
+  if (activeKey !== null) {
+    const active = items.find((item) => item.key === activeKey && !item.disabled);
+    if (active) return active.key;
+  }
+  return items.find((item) => !item.disabled)?.key ?? null;
+}

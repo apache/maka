@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { nextSettingsTabKey } from '../app/settingsTabsCore.ts';
+import { nextSettingsTabKey, rovingTabKey } from '../app/settingsTabsCore.ts';
 
 test('nextSettingsTabKey handles empty and single-item lists', () => {
   assert.equal(nextSettingsTabKey([], null, 'ArrowRight'), null);
@@ -88,4 +88,33 @@ test('nextSettingsTabKey skips disabled tabs and handles all-disabled lists', ()
   assert.equal(nextSettingsTabKey(singleEnabled, 'y', 'ArrowRight'), null);
   assert.equal(nextSettingsTabKey(singleEnabled, 'y', 'Home'), null);
   assert.equal(nextSettingsTabKey(singleEnabled, 'y', 'End'), null);
+});
+
+test('rovingTabKey keeps only the active enabled tab or first enabled fallback focusable', () => {
+  assert.equal(rovingTabKey([], null), null);
+  assert.equal(rovingTabKey([], 'a'), null);
+
+  const tabs = [
+    { key: 'a', disabled: true },
+    { key: 'b' },
+    { key: 'c' },
+    { key: 'd', disabled: true },
+  ];
+
+  assert.equal(rovingTabKey(tabs, 'c'), 'c');
+  assert.equal(rovingTabKey(tabs, 'b'), 'b');
+  assert.equal(rovingTabKey(tabs, 'a'), 'b');
+  assert.equal(rovingTabKey(tabs, 'missing'), 'b');
+  assert.equal(rovingTabKey(tabs, null), 'b');
+
+  assert.equal(
+    rovingTabKey(
+      [
+        { key: 'x', disabled: true },
+        { key: 'y', disabled: true },
+      ],
+      'x',
+    ),
+    null,
+  );
 });
