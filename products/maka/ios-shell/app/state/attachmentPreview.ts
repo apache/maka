@@ -19,7 +19,7 @@
 
 /// <reference lib="es2024.arraybuffer" />
 
-import { cleanup, effect, signal, untracked, type Accessor } from 'nsh';
+import { cleanup, effect, Image, signal, untracked, type Accessor } from 'nsh';
 import type {
   AgentAttachmentImagePage,
   AgentAttachmentImageRead,
@@ -361,6 +361,118 @@ export function createAttachmentPreview(
       return entry;
   }
 
+  // Inline images belong to virtualized rows, not to the modal. Bound the
+  // number of page windows and the encoded bytes held by mounted rows.
+  const pending = new Set<() => Promise<void>>();
+  let reading = 0;
+  let inlineBytes = 0;
+  function pump() {
+    while (reading < 2 && pending.size) {
+      const next = pending.values().next().value!;
+      pending.delete(next);
+      reading++;
+      void next().finally(() => {
+        reading--;
+        pump();
+      });
+    }
+  }
+
+  function inlineImage(id: Accessor<string>) {
+    const image = signal<
+      { url: string; size: { width: number; height: number }; request(): Preview } | undefined
+    >(undefined);
+    effect(() => {
+      const epoch = generation();
+      if (!active() || epoch === undefined) return;
+      const source = { kind: 'artifact', id: id() } as const;
+      const location = { kind: 'remote', source } as const;
+      let mounted = true;
+      let url: string | undefined;
+      let reserved = 0;
+      const download: Download = {};
+      const current = () => mounted && active() && generation() === epoch;
+      const load = async () => {
+        try {
+          const first = await queryPage(rootId, sessionId, source, epoch, 0, undefined);
+          if (!current()) return;
+          const info = replyImageInfo(first);
+          if (
+            !Number.isSafeInteger(info.bytes) ||
+            info.bytes <= 0 ||
+            info.bytes > maxCacheBytes - inlineBytes
+          )
+            return;
+          const { digest } = first;
+          reserved = info.bytes;
+          inlineBytes += reserved;
+          const blob = await readAttachment(
+            rootId,
+            sessionId,
+            source,
+            info,
+            first,
+            download,
+            epoch,
+            current,
+          );
+          if (!blob || !current()) return;
+          url = URL.createObjectURL(blob);
+          const size = await Image.getSize(url);
+          if (!current()) return;
+          image.set({
+            url,
+            size,
+            request() {
+              if (current()) remember(source, blob, epoch, digest);
+              return { location, info };
+            },
+          });
+        } catch (cause) {
+          if (!current()) return;
+          if (url) URL.revokeObjectURL(url);
+          url = undefined;
+          console.warn('Could not load reply image', cause);
+        } finally {
+          if (mounted && !url) {
+            inlineBytes -= reserved;
+            reserved = 0;
+          }
+          releaseDownload(download);
+        }
+      };
+      pending.add(load);
+      untracked(pump);
+      cleanup(() => {
+        mounted = false;
+        pending.delete(load);
+        releaseDownload(download);
+        inlineBytes -= reserved;
+        if (url) URL.revokeObjectURL(url);
+        image.set(undefined);
+      });
+    });
+    return image;
+  }
+
+  function remember(source: AgentAttachmentImageSource, blob: Blob, epoch: number, digest: string) {
+    const key = keyFor(source);
+    if (cache.has(key)) evict(key);
+    const url = URL.createObjectURL(blob);
+    cache.set(key, {
+      url,
+      blob,
+      epoch,
+      digest,
+      validatedSource: JSON.stringify(sourceKey(source)),
+    });
+    cachedBytes += blob.size;
+    while (cache.size > maxCacheEntries || cachedBytes > maxCacheBytes) {
+      evict(cache.keys().next().value!);
+    }
+    return url;
+  }
+
   async function open(preview: Preview) {
     if (!active()) return;
     cancelDownload();
@@ -430,18 +542,7 @@ export function createAttachmentPreview(
         current,
       );
       if (!blob || !current()) return;
-      const url = URL.createObjectURL(blob);
-      cache.set(key, {
-        url,
-        blob,
-        epoch,
-        digest: page.digest,
-        validatedSource: expectedSource,
-      });
-      cachedBytes += blob.size;
-      while (cache.size > maxCacheEntries || cachedBytes > maxCacheBytes) {
-        evict(cache.keys().next().value!);
-      }
+      const url = remember(location.source, blob, epoch, page.digest);
       state.set({ request, kind: 'ready', url });
     } catch (cause) {
       if (!current()) return;
@@ -474,6 +575,7 @@ export function createAttachmentPreview(
 
   return {
     state,
+    inlineImage,
     replyImage() {
       const preview = state();
       if (preview?.kind !== 'ready' || !active()) return;
