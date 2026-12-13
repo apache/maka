@@ -155,6 +155,9 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   transitions off the frame clock, and platform layout hooks clear displayed
   surfaces and child masks immediately (including UIKit and desktop root
   resizes for screen shaders).
+- **iOS background snapshots:** keep the last visible color scheme while UIKit
+  samples background appearances. Foreground entry publishes the current
+  scheme again without delaying other environment changes.
 - **iOS keyboard geometry:** `nsh-platform-ios` ignores floating or undocked
   keyboard frames that leave the bottom edge clear when the docked guide covers
   only the safe area. Animated updates start from the notification's end
