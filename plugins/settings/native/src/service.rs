@@ -31,6 +31,8 @@ pub(crate) struct Settings {
     pub configuration: Arc<maka_config::ConfigurationStore>,
     pub log: Arc<maka_event_log::root_store::RootStore>,
     pub channel_deployment: Arc<super::channels::DeploymentIndex>,
+    pub usage_limits_cache:
+        Arc<super::usage_cache::UsageLimitsCache<super::usage_cache::UsageLimitsKey>>,
     pub configured_locale: maka_agent_facts::language::LanguagePreference,
     pub native_language: maka_agent_facts::language::Language,
 }
@@ -289,6 +291,7 @@ impl Handler for Settings {
         let public_catalog = self.catalog.clone();
         let log = self.log.clone();
         let channel_deployment = self.channel_deployment.clone();
+        let usage_limits_cache = self.usage_limits_cache.clone();
         let configured_locale = self.configured_locale.clone();
         let native_language = self.native_language;
         let source = self.source.clone();
@@ -393,6 +396,7 @@ impl Handler for Settings {
                         .clone();
                     super::connections::usage_limits(
                         &store,
+                        &usage_limits_cache,
                         input,
                         snapshot,
                         context.scope().cancellation.clone(),
@@ -823,11 +827,14 @@ impl NativeOwner for Settings {
     }
     fn close(&self) -> BoxFuture<'static, Result<(), String>> {
         let store = self.configuration.clone();
+        let usage_limits_cache = self.usage_limits_cache.clone();
         Box::pin(async move {
-            store
+            let cache_closed = usage_limits_cache.close().await;
+            let store_closed = store
                 .shutdown()
                 .await
-                .map_err(|_| "settings_cleanup_unconfirmed".into())
+                .map_err(|_| "settings_cleanup_unconfirmed".to_owned());
+            cache_closed.and(store_closed)
         })
     }
 }

@@ -29,6 +29,7 @@ mod service;
 mod setup;
 pub mod storage;
 pub mod usage;
+mod usage_cache;
 use futures_util::future::BoxFuture;
 use maka_agent_facts::language::LanguagePreference;
 use maka_host_runtime::application::{NativeActivation, NativeOwner, NativeRegistry};
@@ -109,6 +110,7 @@ pub fn provide_with_configuration_root(
                             channel_deployment: Arc::new(channels::DeploymentIndex::new(
                                 persistence.plan(),
                             )),
+                            usage_limits_cache: Arc::new(usage_cache::UsageLimitsCache::new()),
                             configured_locale: LanguagePreference::from_locale(
                                 &configuration.locale,
                             ),
