@@ -345,3 +345,63 @@ async fn concurrent_fresh_workspace_creation_converges_on_single_project() {
     assert_eq!(projects.len(), 1);
     Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
 }
+
+#[test]
+fn validate_current_notifies_control_changes_only_on_invalidation_edge() {
+    let temp = tempfile::tempdir().unwrap();
+    let ns = namespaces(temp.path());
+    let path = temp.path().join("root");
+    let owner = RootOwner::create(&path, &ns).unwrap();
+    let mut changes = owner.control_changes();
+    changes.borrow_and_update();
+
+    fs::remove_dir_all(&path).unwrap();
+
+    assert!(owner.validate_current().is_err());
+    assert!(
+        changes.has_changed().unwrap(),
+        "first invalidation must wake control_changes subscribers"
+    );
+    changes.borrow_and_update();
+
+    for _ in 0..5 {
+        assert!(owner.validate_current().is_err());
+        assert!(
+            !changes.has_changed().unwrap(),
+            "repeated validate_current failures must not self-wake subscribers"
+        );
+    }
+}
+
+#[test]
+fn try_acquire_existing_root_lease_tracks_live_and_released_owners() {
+    let temp = tempfile::tempdir().unwrap();
+    let ns = namespaces(temp.path());
+    let path = temp.path().join("root");
+    let owner = RootOwner::create(&path, &ns).unwrap();
+    let lock_path = owner.lock_path().to_path_buf();
+
+    assert!(
+        maka_event_log::root::try_acquire_existing_root_lease(&lock_path)
+            .unwrap()
+            .is_none(),
+        "live RootOwner must hold an exclusive lock"
+    );
+
+    drop(owner);
+
+    let guard = maka_event_log::root::try_acquire_existing_root_lease(&lock_path)
+        .unwrap()
+        .expect("released RootOwner lock should be acquirable");
+    assert!(
+        maka_event_log::root::try_acquire_existing_root_lease(&lock_path)
+            .unwrap()
+            .is_none(),
+        "RootLeaseGuard must hold the lock exclusively while alive"
+    );
+    drop(guard);
+    assert!(
+        lock_path.exists(),
+        "releasing RootLeaseGuard must never unlink the coordination lock file"
+    );
+}

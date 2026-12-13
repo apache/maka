@@ -324,6 +324,7 @@ test('Windows process, sandbox and account-guard regressions are selected from t
   };
   for (const path of [
     'platform/host-runtime/src/sandbox/windows/guards.rs',
+    'platform/host-runtime/src/ipc/windows.rs',
     'platform/process/tests/integration/conpty.rs',
     'products/maka/cli/tests/integration/sandbox/windows/isolated.rs',
     'plugins/agent/native/src/executor/external/claude/interactive.rs',
@@ -346,6 +347,7 @@ test('Windows process, sandbox and account-guard regressions are selected from t
       /native_task_namespace_can_be_denied_by_policy/,
     );
     assert.match(plan.suites['windows-shell'].filter, /sandbox::windows::policy::tests::/);
+    assert.match(plan.suites['windows-shell'].filter, /ipc::windows::tests::/);
     assert.ok(
       plan.suites['windows-shell'].filter.includes(
         '(binary_id(=maka-cli::blackbox) & test(sandbox::isolated::))',
@@ -1248,6 +1250,47 @@ test('scheduled CI events plan full validation across all maintained workers', a
     planned.workers.map((worker) => worker.id),
     workers.map((worker) => worker.id),
   );
+});
+
+test('shared history and Room changes select iOS without selecting it for unrelated Workbench UI', () => {
+  const selectsIos = (file) => {
+    const plan = createPlan({
+      root,
+      changes: ['products/maka/workbench/app/' + file],
+      metadata: {},
+      revision: 'test',
+      baseline: 'base',
+    });
+    return plan.suites.root?.filter.includes('package(=maka-ios-shell)') ?? false;
+  };
+  assert.ok(selectsIos('history.ts'));
+  assert.ok(selectsIos('roomMessage.ts'));
+  assert.ok(selectsIos('skillTokenText.ts'));
+  assert.equal(selectsIos('Conversation.tsx'), false);
+});
+
+test('iOS and tooling checks discover app behavior tests alongside packaging tests', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'maka-ios-validation-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const app = 'products/maka/ios-shell/tests/chat.test.ts';
+  for (const file of [app, iosValidation.scriptTest]) {
+    mkdirSync(dirname(join(dir, file)), { recursive: true });
+    writeFileSync(join(dir, file), '');
+  }
+  for (const check of ['ios', 'tooling-tests']) {
+    const files = [];
+    await executor(
+      dir,
+      {},
+      {
+        run: async (exe, args) => {
+          if (exe === process.execPath && args[0] === '--test')
+            files.push(...args.slice(1).map((file) => file.replaceAll('\\', '/')));
+        },
+      },
+    ).check(check);
+    assert.deepEqual(files.sort(), [app, iosValidation.scriptTest], check);
+  }
 });
 
 test('an iOS app-only change runs the TypeScript contracts suite', () => {

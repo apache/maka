@@ -101,5 +101,6 @@ pub use crate::{
     image::AssetBase,
     native::{ComponentContext, ComponentFactory, Components, NativeComponent},
     presenting::{native_view, presenting_view},
+    system::system_locale_settings,
     text::CoreTextEngine,
 };

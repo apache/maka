@@ -81,6 +81,7 @@ pub struct RootOwner {
     runtime_policy_revision: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
     capability_changes: tokio::sync::watch::Sender<()>,
     control_changes: tokio::sync::watch::Sender<()>,
+    invalidated: std::sync::atomic::AtomicBool,
     pub(crate) operation_live: std::sync::Arc<crate::applications::operations::LiveOperations>,
     canonical_path: PathBuf,
     marker: Marker,
@@ -101,6 +102,21 @@ pub struct RootOwner {
     control_identity: MountedIdentity,
     lock_path: PathBuf,
     durable_lease: File,
+}
+
+/// Exclusive guard for an existing root lock file using the same OS locking
+/// protocol as `RootOwner::open` (OFD lock on Linux, `File::try_lock` elsewhere).
+/// Dropping the guard releases the lock without unlinking the file.
+pub struct RootLeaseGuard(#[allow(dead_code)] File);
+
+/// Try to exclusively lock an existing root coordination lock file without creating
+/// or repairing it. Returns `Ok(None)` when another live `RootOwner` holds the lock.
+pub fn try_acquire_existing_root_lease(lock_path: &Path) -> io::Result<Option<RootLeaseGuard>> {
+    match lock::acquire_existing(lock_path) {
+        Ok(file) => Ok(Some(RootLeaseGuard(file))),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// A verified location, not a writer lease. Every mutation still needs RootOwner.
@@ -281,6 +297,7 @@ impl RootOwner {
             runtime_policy_revision: std::sync::Arc::new(tokio::sync::watch::channel(0).0),
             capability_changes: tokio::sync::watch::channel(()).0,
             control_changes: tokio::sync::watch::channel(()).0,
+            invalidated: std::sync::atomic::AtomicBool::new(false),
             operation_live: std::sync::Arc::new(
                 crate::applications::operations::LiveOperations::default(),
             ),
@@ -333,7 +350,15 @@ impl RootOwner {
             self.validate_leases()
         })();
         if result.is_err() {
-            self.control_changes.send_replace(());
+            if !self
+                .invalidated
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                self.control_changes.send_replace(());
+            }
+        } else {
+            self.invalidated
+                .store(false, std::sync::atomic::Ordering::Release);
         }
         result
     }

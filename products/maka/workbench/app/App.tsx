@@ -172,6 +172,7 @@ import {
   type ScopedSessionRef,
   type WslEnvironmentInfo,
 } from './scopedRoots';
+import { ensurePredictionPreferences } from './messagePrediction';
 import { errorText, renderText, UiError } from './text';
 
 type Configuration = {
@@ -467,6 +468,8 @@ function App(
       settingsOpened.set(false);
       settingsActivatingWsl.set(null);
       settingsRootId.set(null);
+      settingsModel.set(undefined);
+      settingsPage.set(undefined);
     });
   };
   const activeSettingsRootId = computed<string | null>(() => {
@@ -614,8 +617,10 @@ function App(
       setLocaleAuthorityRoot(rootId());
     });
   } else {
-    void appHost
-      .query('settings', 'assistantPreferences', {})
+    void ensurePredictionPreferences(
+      () => appHost.query('settings', 'assistantPreferences', {}),
+      localRootId,
+    )
       .then((preferences) => {
         if (alive) promptTemplates.observe(preferences, localRootId);
       })
@@ -2168,9 +2173,7 @@ function App(
       settingsActivatingWsl.set(null);
       settingsRootId.set(nextRootId);
       settingsModel.set(undefined);
-      if (settingsPage() === 'system-permissions' && nextRootId !== localRootId) {
-        settingsPage.set(undefined);
-      }
+      settingsPage.set(undefined);
       settingsNavigation.set(settingsNavigation() + 1);
     });
   };
@@ -2680,9 +2683,11 @@ function App(
         sideSessionIds: besides(),
         sidebarExpanded: sidebarExpanded(),
         sidebarWidth: sidebarWidth(),
-        settings: settingsOpened()
-          ? { model: settingsModel(), page: settingsPage(), rootId: settingsRootId() }
-          : null,
+        settings: !settingsOpened()
+          ? null
+          : settingsHandle() !== null
+            ? { rootId: settingsRootId() }
+            : { model: settingsModel(), page: settingsPage(), rootId: settingsRootId() },
       };
     }),
   );
@@ -3021,7 +3026,7 @@ function App(
                         sidebarWidth,
                         setSidebarWidth: sidebarWidth.set,
                         openSession: (id) => void openSession(id),
-                        openSettings: () => shell.openSettings(),
+                        openSettings: (model, page) => shell.openSettings(model, page),
                         modeSwitch,
                         flushSessionDraft,
                         sessionRemoved,

@@ -67,6 +67,7 @@ export function createToolSource(
     path: path === null ? null : (path.slice() as NonNullable<AgentHistorySourceRead['path']>),
   };
   const content = signal(''),
+    loadedBytes = signal(0),
     total = signal<number | null>(null),
     format = signal('');
   const busy = signal(false),
@@ -75,10 +76,10 @@ export function createToolSource(
   cleanup(() => {
     alive = false;
   });
-  const complete = () => total() !== null && messageBytes(content()) === total();
+  const complete = () => total() !== null && loadedBytes() === total();
   const read = async () => {
     if (!alive || busy() || complete()) return;
-    const offset = messageBytes(content());
+    const offset = loadedBytes();
     busy.set(true);
     error.set('');
     try {
@@ -109,7 +110,7 @@ export function createToolSource(
         (original.presentation !== undefined &&
           tool?.call?.presentation !== original.presentation) ||
         source.offset !== offset ||
-        messageBytes(content()) !== offset ||
+        loadedBytes() !== offset ||
         !Number.isSafeInteger(source.totalBytes) ||
         source.totalBytes < 0 ||
         end > source.totalBytes ||
@@ -125,6 +126,7 @@ export function createToolSource(
         throw new UiError('The original tool source could not be verified.');
       total.set(source.totalBytes);
       format.set(source.format);
+      loadedBytes.set(end);
       content.set(content() + source.text);
     } catch (reason) {
       if (alive) error.set(errorText(reason, 'Could not read the tool details.'));
@@ -144,7 +146,18 @@ export function createToolSource(
       return undefined;
     }
   };
-  return { original, content, total, format, busy, error, complete, read, json };
+  return {
+    original,
+    content,
+    bytes: loadedBytes,
+    total,
+    format,
+    busy,
+    error,
+    complete,
+    read,
+    json,
+  };
 }
 export type ToolSource = ReturnType<typeof createToolSource>;
 
@@ -257,8 +270,8 @@ export function OriginalToolSource(props: { source: ToolSource; label: string; t
           })}
         >
           <Text style={{ color: C.muted }}>
-            {source.error() ? tr('Retry original source') : tr('Reading…')} ·{' '}
-            {messageBytes(source.content())}/{source.total() ?? '?'} {tr('bytes')}
+            {source.error() ? tr('Retry original source') : tr('Reading…')} · {source.bytes()}/
+            {source.total() ?? '?'} {tr('bytes')}
           </Text>
         </Button>
       </If>

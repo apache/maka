@@ -1013,6 +1013,151 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
 }
 
 #[tokio::test]
+async fn failing_session_does_not_starve_healthy_sessions_or_stall_sync() {
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut fixture = CandidateFixture::new(sandbox.root.clone());
+    let server_dir = tempfile::tempdir().unwrap();
+    let bin = crate::maka_executable();
+    let mut options = local_options(server_dir.path());
+    options.admin_token = Some(ADMIN.into());
+    let (server, ready) = MakaServer::bind(options).await.unwrap();
+    let client = MakaServerClient::new(&ready.server_url, TlsTrust::System).unwrap();
+    let _root_id = join(&bin, &sandbox, &client, "Mac", false).await;
+    let invite = client
+        .invite(ADMIN, &invite_request(InviteRole::Device))
+        .await
+        .unwrap();
+    let device_token = client
+        .join_device(
+            &invite.token,
+            &maka_remote_pairing::DeviceIdentity::generate().unwrap(),
+            "Reader".into(),
+        )
+        .await
+        .unwrap()
+        .device_token;
+
+    let mut host = spawn_isolated(&bin, &sandbox);
+    let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(120), async {
+        let (mut rpc, socket) = host.ready().await.unwrap();
+        let proj = project(&rpc, &sandbox.workspace).await;
+        let room_a = room(
+            &rpc,
+            &sandbox.workspace,
+            &proj,
+            "Room A",
+            false,
+            &[],
+            "firstseed8027",
+        )
+        .await;
+        let room_b = room(
+            &rpc,
+            &sandbox.workspace,
+            &proj,
+            "Room B",
+            false,
+            &[],
+            "secondseed8027",
+        )
+        .await;
+
+        let (bad_room, good_room, good_seed) = if room_a < room_b {
+            (room_a, room_b, "secondseed8027")
+        } else {
+            (room_b, room_a, "firstseed8027")
+        };
+
+        host.retire(&mut rpc, &socket).await.unwrap();
+
+        {
+            let db_path = sandbox.root.join(maka_event_log::root::ROOT_DATABASE);
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let updated = conn
+                .execute(
+                    "UPDATE agent_room_messages SET body_json = '{}', edited_at = at WHERE session = ?1",
+                    rusqlite::params![&bad_room],
+                )
+                .unwrap();
+            assert_eq!(updated, 1, "expected one room message row to corrupt");
+        }
+        let checkpoint_path = sandbox.root.join("mirror-sync-checkpoint.json");
+        let _ = tokio::fs::remove_file(&checkpoint_path).await;
+
+        host = spawn_isolated(&bin, &sandbox);
+        let (mut rpc, socket) = host.ready().await.unwrap();
+
+        eventually(|| async {
+            let search = client
+                .mirror_search(&device_token, good_seed, None)
+                .await
+                .unwrap();
+            if search.hits.len() != 1 || search.hits[0].session_id != good_room {
+                return None;
+            }
+            let bytes = tokio::fs::read(&checkpoint_path).await.ok()?;
+            let cp: Value = serde_json::from_slice(&bytes).ok()?;
+            let sessions = cp.get("sessions")?.as_object()?;
+            let good_ready = sessions.get(&good_room).is_some_and(|v| !v.is_null());
+            let bad_not_marked_complete = sessions.get(&bad_room).is_none_or(Value::is_null);
+            (good_ready && bad_not_marked_complete).then_some(())
+        })
+        .await;
+
+        let before_post = std::time::Instant::now();
+        post(&rpc, &good_room, "fastdelta8027").await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let search = client
+                    .mirror_search(&device_token, "fastdelta8027", None)
+                    .await
+                    .unwrap();
+                if search.hits.len() == 1 && search.hits[0].session_id == good_room {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .expect("healthy session update should not be stalled by 20s global backoff");
+        assert!(
+            before_post.elapsed() < Duration::from_secs(10),
+            "healthy session update took {:?}",
+            before_post.elapsed()
+        );
+
+        host.retire(&mut rpc, &socket).await.unwrap();
+        host = spawn_isolated(&bin, &sandbox);
+        let (mut rpc, socket) = host.ready().await.unwrap();
+        post(&rpc, &good_room, "afterrestart8027").await;
+        eventually(|| async {
+            let search = client
+                .mirror_search(&device_token, "afterrestart8027", None)
+                .await
+                .unwrap();
+            (search.hits.len() == 1 && search.hits[0].session_id == good_room).then_some(())
+        })
+        .await;
+        let bytes = tokio::fs::read(&checkpoint_path).await.unwrap();
+        let cp: Value = serde_json::from_slice(&bytes).unwrap();
+        let sessions = cp.get("sessions").unwrap().as_object().unwrap();
+        assert!(sessions.get(&good_room).is_some_and(|v| !v.is_null()));
+        assert!(sessions.get(&bad_room).is_none_or(Value::is_null));
+
+        host.retire(&mut rpc, &socket).await.unwrap();
+        server.shutdown().await.unwrap();
+    }))
+    .catch_unwind()
+    .await;
+    host.cleanup().await.unwrap();
+    assert!(fixture.cleanup());
+    match outcome {
+        Ok(result) => result.expect("mirror isolation integration timed out"),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[tokio::test]
 async fn lost_checkpoint_skips_unchanged_history_via_source_digest_and_syncs_later_edits() {
     let sandbox = Sandbox::new().await.unwrap();
     let mut fixture = CandidateFixture::new(sandbox.root.clone());

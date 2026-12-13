@@ -228,6 +228,13 @@ impl RunAccess {
             .data_writer_for_work(self.custody.as_ref(), &self.execution.session_id)
             .map_err(|error| error.to_string())
     }
+    /// Bot sessions are restricted to Maka resource URIs for Read/VideoView
+    /// (never local workspace disk paths).
+    pub(crate) fn resources_only(&self) -> bool {
+        self.owner
+            .upgrade()
+            .is_some_and(|owner| owner.settings.bot && owner.bot.is(&self.execution.session_id))
+    }
     pub(crate) fn state_root(&self) -> Result<std::path::PathBuf, ToolError> {
         let root = self
             .owner()

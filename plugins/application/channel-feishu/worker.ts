@@ -38,11 +38,13 @@ import {
 import {
   BoundedDedupCache,
   DEFAULT_MAX_OUTBOUND_CODE_POINTS,
+  FEISHU_MAX_MEDIA_BYTES,
   FeishuProtocolError,
   FrameReassembler,
   MAX_INBOUND_UTF8_BYTES,
   PAIRING_GUIDANCE_TEXT,
   TenantTokenManager,
+  downloadFeishuMessageResource,
   fetchBotInfo,
   fetchWsEndpoint,
   parseClientConfig,
@@ -52,12 +54,15 @@ import {
   parseReplyTarget,
   redactDiagnostic,
   resolveFeishuBaseUrl,
+  sendFeishuMediaMessage,
   sendFeishuTextMessage,
   splitOutboundText,
   truncateUtf8Safe,
   type FeishuClientConfig,
+  type FeishuMediaKind,
   type HttpClient,
   type ParsedFeishuAccountConfig,
+  type ParsedFeishuInboundMessage,
 } from './protocol.js';
 
 export interface WorkerAccountRecord {
@@ -89,6 +94,25 @@ export type AdmissionResult =
   | { outcome: 'revoked' }
   | { outcome: 'stale_generation' };
 
+export interface ChannelAttachmentRef {
+  mediaId: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: FeishuMediaKind;
+}
+
+export type MediaPutResult =
+  | { kind: 'stored'; attachment: ChannelAttachmentRef }
+  | { kind: 'stale_generation' }
+  | { kind: 'revoked' };
+
+export type MediaGetResult =
+  | { kind: 'ready'; attachment: ChannelAttachmentRef; dataBase64: string }
+  | { kind: 'not_found' }
+  | { kind: 'stale_generation' }
+  | { kind: 'revoked' };
+
 export interface OutboxItemRecord {
   id: number;
   accountId: string;
@@ -100,6 +124,7 @@ export interface OutboxItemRecord {
   senderId: string;
   replyTarget: unknown;
   text: string;
+  attachments?: ChannelAttachmentRef[];
   attempts: number;
   lastError?: string | null;
   updatedAt: number;
@@ -146,6 +171,7 @@ export interface ChannelRuntimeClient {
     senderId: string;
     externalMessageId: string;
     text: string;
+    attachments?: ChannelAttachmentRef[];
     replyTarget: unknown;
   }): Promise<AdmissionResult>;
   pullOutbox(id: string, generation: number, limit?: number): Promise<OutboxPullResult>;
@@ -157,6 +183,14 @@ export interface ChannelRuntimeClient {
     error?: string | null;
   }): Promise<OutboxAckResult>;
   ackFeedback(id: string, generation: number, throughSequence: number): Promise<FenceResult>;
+  putMedia?(input: {
+    id: string;
+    generation: number;
+    name: string;
+    mimeType: string;
+    dataBase64: string;
+  }): Promise<MediaPutResult>;
+  getMedia?(id: string, generation: number, mediaId: string): Promise<MediaGetResult>;
 }
 
 export type WebSocketRecvMessage =
@@ -737,8 +771,10 @@ export class FeishuAccountWorker {
       return;
     }
 
-    const boundedText = truncateUtf8Safe(inbound.text, MAX_INBOUND_UTF8_BYTES).trim();
-    if (!boundedText) return;
+    const staged = await this.stageInboundMedia(inbound);
+    if (this.stopped || staged === null) return;
+    const boundedText = truncateUtf8Safe(staged.text, MAX_INBOUND_UTF8_BYTES).trim();
+    if (!boundedText && staged.attachments.length === 0) return;
 
     const admission = await this.runtime.submitInbound({
       id: this.accountId,
@@ -747,6 +783,7 @@ export class FeishuAccountWorker {
       senderId: inbound.senderId,
       externalMessageId: inbound.messageId,
       text: boundedText,
+      ...(staged.attachments.length > 0 ? { attachments: staged.attachments } : {}),
       replyTarget: inbound.replyTarget,
     });
     if (this.stopped || isFenced(admission)) {
@@ -842,6 +879,62 @@ export class FeishuAccountWorker {
     }
   }
 
+  private async stageInboundMedia(
+    inbound: ParsedFeishuInboundMessage,
+  ): Promise<{ text: string; attachments: ChannelAttachmentRef[] } | null> {
+    if (!inbound.media || inbound.media.length === 0) {
+      return { text: inbound.text, attachments: [] };
+    }
+    if (!this.runtime.putMedia || !this.config || !this.tokenManager) {
+      const text =
+        inbound.text.trim().length > 0
+          ? inbound.text
+          : inbound.media.map((m) => `[Attachment: ${m.name}]`).join('\n');
+      return { text, attachments: [] };
+    }
+    const attachments: ChannelAttachmentRef[] = [];
+    const fallbackNotes: string[] = [];
+    for (const media of inbound.media) {
+      if (this.stopped) return null;
+      try {
+        const downloaded = await downloadFeishuMessageResource(
+          this.http,
+          this.config.baseUrl,
+          this.tokenManager,
+          inbound.messageId,
+          media,
+          {
+            maxBytes: FEISHU_MAX_MEDIA_BYTES,
+            timeoutMs: Math.max(this.options.httpTimeoutMs, 30_000),
+          },
+        );
+        if (this.stopped) return null;
+        const stored = await this.runtime.putMedia({
+          id: this.accountId,
+          generation: this.generation,
+          name: media.name,
+          mimeType: downloaded.mimeType,
+          dataBase64: downloaded.dataBase64,
+        });
+        if (this.stopped || isFenced(stored)) {
+          this.stop();
+          return null;
+        }
+        if (stored.kind === 'stored') {
+          attachments.push(stored.attachment);
+        }
+      } catch {
+        fallbackNotes.push(`[Attachment unavailable: ${media.name}]`);
+      }
+    }
+    let text = inbound.text;
+    if (fallbackNotes.length > 0) {
+      const joined = fallbackNotes.join('\n');
+      text = text.trim().length > 0 ? `${text}\n\n${joined}` : joined;
+    }
+    return { text, attachments };
+  }
+
   private async deliverOutboxItem(item: OutboxItemRecord): Promise<boolean> {
     if (!this.config || !this.tokenManager || this.stopped) return false;
     const target = parseReplyTarget(item.replyTarget);
@@ -861,28 +954,84 @@ export class FeishuAccountWorker {
       return true;
     }
 
-    const chunks = splitOutboundText(item.text, this.options.maxOutboundCodePoints);
-    const startChunk = Math.min(this.sentChunkProgress.get(item.id) ?? 0, chunks.length);
-    for (let idx = startChunk; idx < chunks.length; idx += 1) {
+    type DeliveryStep =
+      | { kind: 'text'; text: string }
+      | { kind: 'media'; attachment: ChannelAttachmentRef };
+    const steps: DeliveryStep[] = splitOutboundText(
+      item.text,
+      this.options.maxOutboundCodePoints,
+    ).map((text) => ({ kind: 'text', text }));
+    for (const attachment of Array.isArray(item.attachments) ? item.attachments : []) {
+      steps.push({ kind: 'media', attachment });
+    }
+    const startStep = Math.min(this.sentChunkProgress.get(item.id) ?? 0, steps.length);
+    for (let idx = startStep; idx < steps.length; idx += 1) {
       if (this.stopped) return false;
+      const step = steps[idx]!;
       try {
         const useReply =
           idx === 0 &&
           item.inboxSequence != null &&
           target.chatType === 'group' &&
           Boolean(target.messageId);
-        await sendFeishuTextMessage(
-          this.http,
-          this.config.baseUrl,
-          this.tokenManager,
-          target,
-          chunks[idx]!,
-          {
-            ...(useReply && target.messageId ? { replyToMessageId: target.messageId } : {}),
-            uuid: `maka-${item.id}-${idx}`,
-            timeoutMs: this.options.httpTimeoutMs,
-          },
-        );
+        const replyOpts = {
+          ...(useReply && target.messageId ? { replyToMessageId: target.messageId } : {}),
+          uuid: `maka-${item.id}-${idx}`,
+          timeoutMs: this.options.httpTimeoutMs,
+        };
+        if (step.kind === 'text') {
+          await sendFeishuTextMessage(
+            this.http,
+            this.config.baseUrl,
+            this.tokenManager,
+            target,
+            step.text,
+            replyOpts,
+          );
+        } else if (!this.runtime.getMedia) {
+          await sendFeishuTextMessage(
+            this.http,
+            this.config.baseUrl,
+            this.tokenManager,
+            target,
+            `[Attachment: ${step.attachment.name}]`,
+            replyOpts,
+          );
+        } else {
+          const fetched = await this.runtime.getMedia(
+            this.accountId,
+            this.generation,
+            step.attachment.mediaId,
+          );
+          if (this.stopped || isFenced(fetched)) {
+            this.stop();
+            return false;
+          }
+          if (fetched.kind === 'ready') {
+            await sendFeishuMediaMessage(
+              this.http,
+              this.config.baseUrl,
+              this.tokenManager,
+              target,
+              {
+                name: fetched.attachment.name,
+                mimeType: fetched.attachment.mimeType,
+                kind: fetched.attachment.kind,
+                bytes: base64ToBytes(fetched.dataBase64),
+              },
+              replyOpts,
+            );
+          } else {
+            await sendFeishuTextMessage(
+              this.http,
+              this.config.baseUrl,
+              this.tokenManager,
+              target,
+              `[Attachment unavailable: ${step.attachment.name}]`,
+              replyOpts,
+            );
+          }
+        }
         if (this.stopped) return false;
         setBounded(this.sentChunkProgress, item.id, idx + 1);
       } catch (error) {

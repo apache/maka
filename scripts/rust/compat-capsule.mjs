@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -238,12 +238,70 @@ function queryReleaseByTag(repo, tag) {
   }
 }
 
+const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
+
+export function assertFullGitHistory(targetCommit, gitDir = repoRoot) {
+  const shallow = spawnSync('git', ['rev-parse', '--is-shallow-repository'], {
+    cwd: gitDir,
+    encoding: 'utf8',
+  });
+  if (shallow.status !== 0) {
+    throw new Error(
+      `Failed to inspect git repository at ${gitDir}: ${(shallow.stderr || '').trim()}`,
+    );
+  }
+  if (shallow.stdout.trim() !== 'false') {
+    throw new Error(
+      `Cannot filter compatibility capsules against ${targetCommit} in a shallow git checkout; fetch full history (fetch-depth: 0).`,
+    );
+  }
+  const resolved = spawnSync('git', ['rev-parse', '--verify', `${targetCommit}^{commit}`], {
+    cwd: gitDir,
+    encoding: 'utf8',
+  });
+  if (resolved.status !== 0) {
+    throw new Error(
+      `Target commit ${targetCommit} could not be resolved in ${gitDir}: ${(resolved.stderr || '').trim()}`,
+    );
+  }
+  return resolved.stdout.trim();
+}
+
+export function isCapsuleApplicable({ capsulePath, targetCommit, gitDir = repoRoot }) {
+  const resolvedTarget = assertFullGitHistory(targetCommit, gitDir);
+  const manifest = readTarManifest(capsulePath);
+  const capsuleSha = typeof manifest.gitSha === 'string' ? manifest.gitSha.trim() : '';
+  if (!FULL_SHA_RE.test(capsuleSha)) {
+    return { applicable: true, capsuleSha: capsuleSha || null };
+  }
+  const check = spawnSync('git', ['merge-base', '--is-ancestor', capsuleSha, resolvedTarget], {
+    cwd: gitDir,
+    encoding: 'utf8',
+  });
+  if (check.status === 0) {
+    return { applicable: true, capsuleSha };
+  }
+  if (check.status === 1) {
+    const known = spawnSync('git', ['cat-file', '-e', `${capsuleSha}^{commit}`], {
+      cwd: gitDir,
+      encoding: 'utf8',
+    });
+    if (known.status === 0) {
+      return { applicable: false, capsuleSha, reason: 'not-ancestor' };
+    }
+  }
+  throw new Error(
+    `Could not determine git ancestry of capsule ${basename(capsulePath)} (${capsuleSha}) against ${resolvedTarget}: ${(check.stderr || '').trim() || `exit ${check.status}`}`,
+  );
+}
+
 export function verifyReleaseCapsules({
   bin,
   repo,
   tag = DEFAULT_CAPSULE_TAG,
   testBin,
   requireExisting = false,
+  targetCommit,
 }) {
   const release = queryReleaseByTag(repo, tag);
   if (!release) {
@@ -268,9 +326,11 @@ export function verifyReleaseCapsules({
       `Release ${repo}@${tag} is missing required permanent baseline asset ${FIRST_CAPSULE_ASSET}`,
     );
   }
+  const resolvedTarget = targetCommit ? assertFullGitHistory(targetCommit) : null;
   const downloadDir = mkdtempSync(join(tmpdir(), 'maka-capsule-dl-'));
   const failures = [];
   const verified = [];
+  const skipped = [];
   try {
     for (const asset of capsules) {
       execFileSync(
@@ -279,6 +339,19 @@ export function verifyReleaseCapsules({
         { stdio: 'inherit' },
       );
       const localTarball = join(downloadDir, asset.name);
+      if (resolvedTarget) {
+        const check = isCapsuleApplicable({
+          capsulePath: localTarball,
+          targetCommit: resolvedTarget,
+        });
+        if (!check.applicable) {
+          console.log(
+            `SKIP: ${asset.name} (source sha ${check.capsuleSha} is not an ancestor of ${resolvedTarget})`,
+          );
+          skipped.push(asset.name);
+          continue;
+        }
+      }
       try {
         verifyCapsule({ bin, capsule: localTarball, testBin });
         verified.push(asset.name);
@@ -293,8 +366,15 @@ export function verifyReleaseCapsules({
     const names = failures.map((f) => f.name).join(', ');
     throw new Error(`Upgrade compatibility failed for ${failures.length} capsule(s): ${names}`);
   }
-  console.log(`All ${verified.length} historical capsule(s) passed upgrade verification.`);
-  return { verified };
+  if (verified.length === 0) {
+    throw new Error(
+      `Zero historical capsules were verified for ${resolvedTarget ?? 'current HEAD'} (skipped: ${skipped.join(', ') || 'none'})`,
+    );
+  }
+  console.log(
+    `All ${verified.length} applicable historical capsule(s) passed upgrade verification (skipped ${skipped.length}).`,
+  );
+  return { verified, skipped };
 }
 
 export function publishCapsule({ capsule, repo, name, tag = DEFAULT_CAPSULE_TAG, maxRolling = 3 }) {
@@ -374,6 +454,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       tag: flags.tag ?? DEFAULT_CAPSULE_TAG,
       testBin: flags['test-bin'],
       requireExisting: Boolean(flags['require-existing']),
+      targetCommit: flags['target-commit'],
     });
   } else if (subcommand === 'publish') {
     publishCapsule({
