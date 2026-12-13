@@ -4618,5 +4618,7 @@
   "{count} pinned": "{count} pinned",
   "Delete pinned clipboard item?": "Delete pinned clipboard item?",
   "Pinned clipboard storage is full. Unpin an item first.": "Pinned clipboard storage is full. Unpin an item first.",
-  "Could not attach: {files}": "Could not attach: {files}"
+  "Could not attach: {files}": "Could not attach: {files}",
+  "Fetching exchange rates…": "Fetching exchange rates…",
+  "Exchange rates unavailable": "Exchange rates unavailable"
 }

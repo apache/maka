@@ -4618,5 +4618,7 @@
   "{count} pinned": "{count} fixados",
   "Delete pinned clipboard item?": "Excluir item fixado da área de transferência?",
   "Pinned clipboard storage is full. Unpin an item first.": "O armazenamento de itens fixados está cheio. Desafixe um item primeiro.",
-  "Could not attach: {files}": "Não foi possível anexar: {files}"
+  "Could not attach: {files}": "Não foi possível anexar: {files}",
+  "Fetching exchange rates…": "Buscando taxas de câmbio…",
+  "Exchange rates unavailable": "Taxas de câmbio indisponíveis"
 }

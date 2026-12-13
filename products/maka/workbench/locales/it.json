@@ -4618,5 +4618,7 @@
   "{count} pinned": "{count} fissati",
   "Delete pinned clipboard item?": "Eliminare l’elemento fissato negli appunti?",
   "Pinned clipboard storage is full. Unpin an item first.": "Lo spazio per gli elementi fissati è pieno. Rimuovi prima un elemento fissato.",
-  "Could not attach: {files}": "Impossibile allegare: {files}"
+  "Could not attach: {files}": "Impossibile allegare: {files}",
+  "Fetching exchange rates…": "Recupero dei tassi di cambio…",
+  "Exchange rates unavailable": "Tassi di cambio non disponibili"
 }

@@ -278,10 +278,10 @@ type Row = {
   section?: string | undefined;
   pinned?: boolean | undefined;
   unread?: boolean;
-  action: string;
+  action?: string | undefined;
   /** The tool behind the row, whose settings the row opens. */
   tool?: UiContributionRef | undefined;
-  run(): void;
+  run?: (() => void) | undefined;
 };
 
 type Section = LauncherSection<Row>;
@@ -608,10 +608,12 @@ export function Launcher(props: {
             recommendedAt: item.recommendedAt,
             unread: item.recommendedAt !== undefined,
             remembered: item.remembered === true,
-            run() {
-              if (item.remembered) props.usage.record(key, props.context?.());
-              item.run();
-            },
+            run: item.run
+              ? () => {
+                  if (item.remembered) props.usage.record(key, props.context?.());
+                  item.run?.();
+                }
+              : undefined,
           };
         });
       }),
@@ -851,7 +853,7 @@ export function Launcher(props: {
     }
   };
   const executeRow = (row: Row) => {
-    if (menuOpen() || confirm()) return;
+    if (!row.run || menuOpen() || confirm()) return;
     cancelVoice();
     if (shouldRememberQuery(props.scope() !== null, row.privateQuery)) props.remember(query());
     row.run();
@@ -996,11 +998,16 @@ export function Launcher(props: {
     }
     const row = rows()[selected()];
     if (!row) return;
-    const first: QuickAction = {
-      icon: row.icon === 'maka' ? 'command' : row.icon,
-      title: row.action,
-      run: () => executeRow(row),
-    };
+    const primary: QuickAction[] =
+      row.run && row.action
+        ? [
+            {
+              icon: row.icon === 'maka' ? 'command' : row.icon,
+              title: row.action,
+              run: () => executeRow(row),
+            },
+          ]
+        : [];
     const settings: QuickAction[] = row.tool
       ? [
           {
@@ -1012,14 +1019,14 @@ export function Launcher(props: {
         ]
       : [];
     if (Array.isArray(row.actions)) {
-      choices.set([first, ...row.actions, ...settings]);
+      choices.set([...primary, ...row.actions, ...settings]);
       return;
     }
-    choices.set([first, ...settings]);
+    choices.set([...primary, ...settings]);
     if (typeof row.actions === 'function')
       void row.actions().then(
         (extra) => {
-          if (ticket === menuRequest) choices.set([first, ...extra, ...settings]);
+          if (ticket === menuRequest) choices.set([...primary, ...extra, ...settings]);
         },
         (reason) => failure.set(errorText(reason, 'Could not run {tool}.', { tool: row.title })),
       );
@@ -1488,7 +1495,7 @@ export function Launcher(props: {
           <QuickFooter
             menuOpen={menuOpen()}
             title={rows()[selected()]?.title ?? ''}
-            onAction={activate}
+            onAction={rows()[selected()]?.run ? activate : undefined}
             action={rows()[selected()]?.action ?? ''}
             menu={
               <Menu

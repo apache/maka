@@ -4618,5 +4618,7 @@
   "{count} pinned": "закреплено: {count}",
   "Delete pinned clipboard item?": "Удалить закреплённую запись буфера обмена?",
   "Pinned clipboard storage is full. Unpin an item first.": "Хранилище закреплённых записей заполнено. Сначала открепите одну из них.",
-  "Could not attach: {files}": "Не удалось прикрепить: {files}"
+  "Could not attach: {files}": "Не удалось прикрепить: {files}",
+  "Fetching exchange rates…": "Загрузка курсов валют…",
+  "Exchange rates unavailable": "Курсы валют недоступны"
 }
