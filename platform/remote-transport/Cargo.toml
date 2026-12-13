@@ -28,7 +28,8 @@ host = ["dep:maka-host-runtime", "dep:tokio-util", "dep:tracing"]
 relay-server = [
     "iroh-relay/server", "dep:axum", "dep:flate2", "dep:futures-util", "dep:hyper", "dep:hyper-util",
     "dep:maka-event-log", "dep:netdev", "dep:rcgen", "dep:reqwest", "dep:rusqlite", "dep:socket2",
-    "dep:serde", "dep:serde_json", "dep:subtle", "dep:tempfile", "dep:tokio-util", "dep:tracing", "dep:uuid",
+    "dep:serde", "dep:serde_json", "dep:subtle", "dep:tempfile", "dep:tokio-util", "dep:tracing",
+    "dep:unicode-normalization", "dep:uuid",
 ]
 
 [dependencies]
@@ -63,6 +64,7 @@ tokio-util = { workspace = true, optional = true }
 # Match iroh-relay's native WebSocket dependency so downcasts use the same type.
 tokio-websockets = { version = "0.13", default-features = false, features = ["client"] }
 tracing = { workspace = true, optional = true }
+unicode-normalization = { version = "0.1.26", optional = true }
 url = "2.5.9"
 x509-parser = { version = "0.18.1", default-features = false }
 

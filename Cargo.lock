@@ -8247,6 +8247,7 @@ dependencies = [
  "tokio-util",
  "tokio-websockets",
  "tracing",
+ "unicode-normalization",
  "url",
  "uuid",
  "x509-parser",
