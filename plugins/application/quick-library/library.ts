@@ -384,10 +384,7 @@ const SNIPPET_PLACEHOLDER_TEST = /\{(clipboard|date|time|datetime|iso_date)\}/;
 
 export interface SnippetExpandOptions {
   readonly now?: Date | (() => Date) | undefined;
-  readonly clipboard?:
-    | string
-    | (() => string | Promise<string | null | undefined> | null | undefined)
-    | undefined;
+  readonly clipboard?: string | (() => string | Promise<string>) | undefined;
 }
 
 export interface SnippetSyncExpandOptions {
@@ -412,8 +409,8 @@ export function hasSnippetPlaceholders(template: string): boolean {
 }
 
 function resolveClock(now?: Date | (() => Date)): Date {
-  const candidate = typeof now === 'function' ? now() : now;
-  return candidate instanceof Date && !Number.isNaN(candidate.getTime()) ? candidate : new Date();
+  if (typeof now === 'function') return now();
+  return now ?? new Date();
 }
 
 function pad2(value: number): string {
@@ -432,10 +429,6 @@ function formatLocalTime(date: Date): string {
   return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
 }
 
-/**
- * Single-pass synchronous placeholder expansion for text snippets.
- * Replacement values are never re-scanned, and unrecognized `{...}` tokens are left intact.
- */
 export function expandSnippetSync(template: string, options?: SnippetSyncExpandOptions): string {
   if (!hasSnippetPlaceholders(template)) return template;
   let resolvedNow: Date | null = null;
@@ -464,10 +457,6 @@ export function expandSnippetSync(template: string, options?: SnippetSyncExpandO
   });
 }
 
-/**
- * Single-pass asynchronous placeholder expansion for text snippets.
- * Reads the clipboard at most once when `{clipboard}` is present and degrades to `""` on failure.
- */
 export async function expandSnippet(
   template: string,
   options?: SnippetExpandOptions,
@@ -479,12 +468,7 @@ export async function expandSnippet(
     if (typeof options?.clipboard === 'string') {
       clipboardText = options.clipboard;
     } else if (typeof options?.clipboard === 'function') {
-      try {
-        const value = await options.clipboard();
-        clipboardText = typeof value === 'string' ? value : '';
-      } catch {
-        clipboardText = '';
-      }
+      clipboardText = await options.clipboard();
     }
   }
   return expandSnippetSync(template, { now: options?.now, clipboard: clipboardText });
@@ -599,16 +583,11 @@ export function createPendingEditQueue(): PendingEditQueue {
   };
 }
 
-export function resolvePendingEditDraft(
-  pendingId: string | null,
-  kind: LibraryKind,
-  items: readonly LibraryItem[] | null,
-): { readonly draft: LibraryDraft | null; readonly resolved: boolean } {
-  if (pendingId === null) return { draft: null, resolved: true };
-  if (items === null) return { draft: null, resolved: false };
-  const target = items.find((item) => item.id === pendingId && item.kind === kind);
-  return {
-    draft: target ? { ...target, alias: target.alias ?? '' } : null,
-    resolved: true,
-  };
+export function upsertLibraryItem(
+  existing: readonly LibraryItem[],
+  item: LibraryItem,
+): LibraryItem[] {
+  return existing.some((other) => other.id === item.id)
+    ? existing.map((other) => (other.id === item.id ? item : other))
+    : [...existing, item];
 }

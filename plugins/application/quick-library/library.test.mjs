@@ -41,11 +41,11 @@ import {
   normalizeLinkAlias,
   normalizeTemplateUrl,
   parseLibrary,
-  resolvePendingEditDraft,
   SEARCH_ENGINE_PRESETS,
   scopedLinkQuery,
   snippetPlaceholders,
   snippetPreview,
+  upsertLibraryItem,
   websiteUrl,
 } from './library.ts';
 
@@ -602,15 +602,13 @@ test('expandSnippet preserves unknown placeholders and code braces untouched', a
   );
 });
 
-test('expandSnippet degrades safely to empty string when clipboard is empty, null, or fails', async () => {
+test('expandSnippet expands empty clipboard and propagates clipboard read failures', async () => {
   const fixed = new Date(2026, 0, 2, 3, 4, 5);
 
   assert.equal(
     await expandSnippet('Link: [{clipboard}] on {date}', {
       now: fixed,
-      clipboard: async () => {
-        throw new Error('clipboard permission denied');
-      },
+      clipboard: async () => '',
     }),
     'Link: [] on 2026-01-02',
   );
@@ -618,26 +616,30 @@ test('expandSnippet degrades safely to empty string when clipboard is empty, nul
   assert.equal(
     await expandSnippet('Link: [{clipboard}]', {
       now: fixed,
-      clipboard: () => {
-        throw new Error('sync failure');
-      },
     }),
     'Link: []',
   );
 
-  assert.equal(
-    await expandSnippet('Link: [{clipboard}]', {
-      now: fixed,
-      clipboard: async () => null,
-    }),
-    'Link: []',
+  await assert.rejects(
+    () =>
+      expandSnippet('Link: [{clipboard}] on {date}', {
+        now: fixed,
+        clipboard: async () => {
+          throw new Error('clipboard permission denied');
+        },
+      }),
+    /clipboard permission denied/,
   );
 
-  assert.equal(
-    await expandSnippet('Link: [{clipboard}]', {
-      now: fixed,
-    }),
-    'Link: []',
+  await assert.rejects(
+    () =>
+      expandSnippet('Link: [{clipboard}]', {
+        now: fixed,
+        clipboard: () => {
+          throw new Error('sync failure');
+        },
+      }),
+    /sync failure/,
   );
 });
 
@@ -676,15 +678,6 @@ test('expandSnippet formats deterministic clock placeholders from a single clock
     'Plain text snippet',
   );
   assert.equal(plainClockReads, 0);
-
-  // Invalid Date input falls back cleanly to a valid date rather than producing NaN.
-  const invalidFallback = expandSnippetSync('{date} {time} {iso_date}', {
-    now: new Date(Number.NaN),
-  });
-  assert.match(
-    invalidFallback,
-    /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
-  );
 });
 
 test('snippetPreview surfaces live preview for clock placeholders and omits preview when clipboard is needed', () => {
@@ -804,102 +797,43 @@ test('libraryItemActions builds contextual ActionPanel menus for snippets and li
   ]);
 });
 
-test('createPendingEditQueue hands off one-shot edits without letting mounted settings steal or clobber drafts', () => {
+test('createPendingEditQueue enforces one-shot, kind-scoped handoff and token-guarded cleanup', () => {
   const queue = createPendingEditQueue();
-  const items = [
-    { id: 'snip-1', kind: 'snippet', name: 'Standup', value: '[{date}] Update' },
-    {
-      id: 'link-1',
-      kind: 'link',
-      name: 'GitHub',
-      value: 'https://github.com/search?q={query}',
-      alias: 'gh',
-    },
-  ];
 
-  // Simulate an already-mounted main-window Snippets settings view with an unsaved draft.
   assert.equal(queue.take('snippet'), null);
-  const mainWindowDraft = {
-    id: 'snip-1',
-    kind: 'snippet',
-    name: 'Standup (unsaved)',
-    value: 'edited locally',
-    alias: '',
-  };
-
-  // Launcher triggers Cmd+K -> Edit for snip-1: queue is non-reactive, so mainWindowDraft stays intact.
   const clearFirst = queue.request('snip-1', 'snippet');
-  assert.equal(mainWindowDraft.name, 'Standup (unsaved)');
 
-  // A different settings kind (Links) mounting must not consume a Snippet edit request.
+  // Different settings kind must not consume a Snippet edit request.
   assert.equal(queue.take('link'), null);
 
-  // The newly mounted launcher Snippets settings view consumes the request once at mount time.
-  const takenId = queue.take('snippet');
-  assert.equal(takenId, 'snip-1');
-  assert.deepEqual(resolvePendingEditDraft(takenId, 'snippet', items), {
-    draft: { id: 'snip-1', kind: 'snippet', name: 'Standup', value: '[{date}] Update', alias: '' },
-    resolved: true,
-  });
-
-  // Queue is now empty: a second mount or manual settings open does not re-open the edit form.
+  // Target settings kind consumes the request once; subsequent reads return null.
+  assert.equal(queue.take('snippet'), 'snip-1');
   assert.equal(queue.take('snippet'), null);
   clearFirst();
 
-  // If openSettings() fails/no-ops, clear() removes the stale pending edit; a stale clear
-  // from an older request must never cancel a newer request.
+  // Stale clear from a superseded request must not cancel a newer request.
   const clearStale = queue.request('link-1', 'link');
   const clearCurrent = queue.request('snip-1', 'snippet');
   clearStale();
   assert.equal(queue.take('snippet'), 'snip-1');
 
+  // Unconsumed request is cleared when openSettings() fails or no-ops.
   const clearUnmounted = queue.request('link-1', 'link');
   clearUnmounted();
   assert.equal(queue.take('link'), null);
   clearCurrent();
 });
 
-test('resolvePendingEditDraft waits for delayed items load and resolves cleanly once loaded', () => {
-  const queue = createPendingEditQueue();
-  queue.request('link-gh', 'link');
-  const pendingId = queue.take('link');
-  assert.equal(pendingId, 'link-gh');
-  assert.equal(queue.take('link'), null);
+test('upsertLibraryItem updates existing items in place and preserves drafts deleted from another surface', () => {
+  const first = { id: 'snip-1', kind: 'snippet', name: 'Standup', value: '[{date}] Update' };
+  const second = { id: 'snip-2', kind: 'snippet', name: 'Sign-off', value: 'Thanks' };
 
-  // Storage still loading (items === null): stay unresolved until items arrive.
-  assert.deepEqual(resolvePendingEditDraft(pendingId, 'link', null), {
-    draft: null,
-    resolved: false,
-  });
+  assert.deepEqual(
+    upsertLibraryItem([first, second], { ...first, value: '[{date}] Daily Update' }),
+    [{ ...first, value: '[{date}] Daily Update' }, second],
+  );
 
-  // Once items load, resolves to the matching draft with normalized alias string.
-  const loaded = [
-    {
-      id: 'link-gh',
-      kind: 'link',
-      name: 'GitHub',
-      value: 'https://github.com/search?q={query}',
-      alias: 'gh',
-    },
-  ];
-  assert.deepEqual(resolvePendingEditDraft(pendingId, 'link', loaded), {
-    draft: {
-      id: 'link-gh',
-      kind: 'link',
-      name: 'GitHub',
-      value: 'https://github.com/search?q={query}',
-      alias: 'gh',
-    },
-    resolved: true,
-  });
-
-  // Deleted or mismatched-kind item resolves cleanly to null without looping.
-  assert.deepEqual(resolvePendingEditDraft('missing-id', 'link', loaded), {
-    draft: null,
-    resolved: true,
-  });
-  assert.deepEqual(resolvePendingEditDraft('link-gh', 'snippet', loaded), {
-    draft: null,
-    resolved: true,
-  });
+  // If snip-1 was deleted via Cmd+K while edited in Settings, saving re-inserts the edited draft instead of dropping it.
+  const editedAfterDelete = { ...first, name: 'Standup v2', value: '[{date}] Recovered' };
+  assert.deepEqual(upsertLibraryItem([second], editedAfterDelete), [second, editedAfterDelete]);
 });

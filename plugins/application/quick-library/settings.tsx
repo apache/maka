@@ -20,17 +20,7 @@
 import { randomUUID } from 'crypto';
 import { createSettingsDiscard } from '../../../products/maka/workbench/app/settingsDiscard';
 import type { SettingsPageInput } from '../../../packages/plugin-sdk/src/workbench-views';
-import {
-  cleanup,
-  computed,
-  effect,
-  signal,
-  Text,
-  untracked,
-  View,
-  type JSX,
-  type Signal,
-} from 'nsh';
+import { cleanup, computed, signal, Text, untracked, View, type JSX, type Signal } from 'nsh';
 import {
   SettingsBody,
   SettingsDiscard,
@@ -52,8 +42,8 @@ import {
   isTemplate,
   linkScopeTriggers,
   normalizeLinkAlias,
-  resolvePendingEditDraft,
   SNIPPET_PLACEHOLDERS,
+  upsertLibraryItem,
   websiteUrl,
   type LibraryDraft,
   type LibraryItem,
@@ -217,21 +207,16 @@ export function LibrarySettings(props: {
   input: SettingsPageInput | undefined;
 }) {
   const { library } = props;
-  let pendingEditId = library.takePendingEdit(props.kind);
-  const initial = resolvePendingEditDraft(pendingEditId, props.kind, untracked(library.items));
-  if (initial.resolved) pendingEditId = null;
-  const draft = signal<LibraryDraft | null>(initial.draft);
-  if (pendingEditId !== null) {
-    effect(() => {
-      if (pendingEditId === null) return;
-      const next = resolvePendingEditDraft(pendingEditId, props.kind, library.items());
-      if (!next.resolved) return;
-      pendingEditId = null;
-      if (next.draft !== null && untracked(draft) === null) {
-        draft.set(next.draft);
-      }
-    });
-  }
+  const pendingEditId = library.takePendingEdit(props.kind);
+  const initialItem =
+    pendingEditId === null
+      ? undefined
+      : untracked(library.items)?.find(
+          (item) => item.id === pendingEditId && item.kind === props.kind,
+        );
+  const draft = signal<LibraryDraft | null>(
+    initialItem ? { ...initialItem, alias: initialItem.alias ?? '' } : null,
+  );
   const discard = createSettingsDiscard(
     () => {
       const form = draft();
@@ -301,11 +286,7 @@ export function LibrarySettings(props: {
       value,
       ...(alias ? { alias } : {}),
     };
-    library.save(
-      current.id === null
-        ? [...existing, item]
-        : existing.map((other) => (other.id === current.id ? item : other)),
-    );
+    library.save(upsertLibraryItem(existing, item));
     draft.set(null);
   };
   return (
