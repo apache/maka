@@ -1258,19 +1258,21 @@ export function ChatScreen(
   const composerInputHeight = () => Math.max(30, type.body.lineHeight * fontScale() + 8);
   // Three lines on a short screen leave the attachment strip and the last reply visible.
   const inputLimit = () => Math.max(composerInputHeight(), availableHeight() < 320 ? 72 : 116);
-  // Leave room for the input at full height, context and at least two lines of transcript.
-  // On short pages the secondary controls move into a menu, not on top of the reader.
+  const transcriptReserve = () => 112 + (hasLivePreview() ? 44 : 0);
+  const dockReserve = () =>
+    sideDraft
+      ? 0
+      : (hasQueueDock() ? pendingDockLimits.queue : 0) +
+        (hasDeliveryDock() ? pendingDockLimits.delivery : 0);
+  // Decide which controls fit independently of the draft and the dock's expanded state.
   const compact = computed(
     () =>
       availableHeight() <
       inputLimit() +
-        112 +
+        transcriptReserve() +
+        dockReserve() +
         (attachmentCount() ? attachmentStripReserve() : 0) +
-        (hasReferences() ? (canAskFromTray() ? 148 : 104) : 0) +
-        // Reserve the expanded dock too, so opening it cannot change the mode.
-        (hasQueueDock() && !sideDraft ? pendingDockLimits.queue : 0) +
-        (hasDeliveryDock() && !sideDraft ? pendingDockLimits.delivery : 0) +
-        (hasLivePreview() ? 44 : 0),
+        (hasReferences() ? (canAskFromTray() ? 148 : 104) : 0),
   );
 
   const backend = ctrl.selectedBackend;
@@ -2013,6 +2015,12 @@ export function ChatScreen(
 
     const iconOnlyAccessory = () => fontScale() >= 2 || windowSize().width - left() - right() < 320;
     const inlineDock = () => composerSheet() !== 'pending' && (!compact() || !!queueEditor());
+    const inputMaxHeight = () => {
+      if (!compact()) return inputLimit();
+      const remaining =
+        availableHeight() - transcriptReserve() - (inlineDock() ? dockReserve() : 0);
+      return Math.max(composerInputHeight(), Math.min(inputLimit(), remaining));
+    };
     effect(() => {
       // A keyboard-only resize must not reparent the focused editor.
       // An actual rotation to a short page may move it to the sheet.
@@ -2808,7 +2816,7 @@ export function ChatScreen(
                     flex: 1,
                     minWidth: 0,
                     alignSelf: 'center',
-                    maxHeight: compact() ? composerInputHeight() : inputLimit(),
+                    maxHeight: inputMaxHeight(),
                   }}
                 />
                 <If when={composerMenu().length > 0}>
