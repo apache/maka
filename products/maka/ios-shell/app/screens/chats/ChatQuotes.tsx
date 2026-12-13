@@ -19,7 +19,7 @@
 
 import { trimHostWhitespace } from '../../hostText';
 import { Clipboard, computed, Image, Scroll, signal, Text, token, View, type ViewRef } from 'nsh';
-import { ContextMenu, TextView, type TextViewImage } from 'nsh/base';
+import { ContextMenu, TextView, type TextViewImage, type TextViewImageContext } from 'nsh/base';
 import type { AgentHistoryChunk } from '../../bridge';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { tr } from '../../locale';
@@ -44,14 +44,37 @@ type ReplyImages = {
   onPreviewImage: (request: Parameters<AttachmentPreview['open']>[0]) => void;
 };
 
-function ReplyImage(props: ReplyImages & { id: string; name: string; linked: boolean }) {
+function ReplyImage(
+  props: ReplyImages & { id: string; name: string; context: TextViewImageContext },
+) {
   const loaded = props.inlineImage(() => props.id);
   const size = () => loaded()?.size;
+  const linked = () => props.context.link != null;
+  // Inline attachments are measured without a paragraph width constraint.
+  const thumbnail = () =>
+    props.context.flow === 'inline'
+      ? Math.max(props.context.lineHeight, spacing.rowMinHeight)
+      : undefined;
+  const frame = () => ({
+    width: thumbnail() ?? size()?.width,
+    height: thumbnail(),
+    maxWidth: '100%' as const,
+  });
   const failed = signal<string | undefined>(undefined);
   const content = () => (
     <If
       when={loaded()?.url !== failed() ? loaded()?.url : undefined}
-      else={<Text style={{ ...type.body, color: token('primary') }}>{props.name}</Text>}
+      else={
+        <Text
+          style={{
+            ...type.body,
+            color: token('primary'),
+            numberOfLines: thumbnail() ? 1 : undefined,
+          }}
+        >
+          {props.name}
+        </Text>
+      }
     >
       {(url) => (
         <Image
@@ -64,7 +87,8 @@ function ReplyImage(props: ReplyImages & { id: string; name: string; linked: boo
           style={{
             width: '100%',
             maxWidth: '100%',
-            aspectRatio: size() ? size()!.width / size()!.height : undefined,
+            height: thumbnail(),
+            aspectRatio: !thumbnail() && size() ? size()!.width / size()!.height : undefined,
             objectFit: 'contain',
             pointerEvents: 'none',
           }}
@@ -78,18 +102,14 @@ function ReplyImage(props: ReplyImages & { id: string; name: string; linked: boo
       style={{
         maxWidth: '100%',
         alignItems: 'flex-start',
-        pointerEvents: props.linked ? 'none' : undefined,
+        pointerEvents: linked() ? 'none' : undefined,
       }}
     >
-      <If
-        when={!props.linked}
-        else={<View style={{ width: size()?.width, maxWidth: '100%' }}>{content()}</View>}
-      >
+      <If when={!linked()} else={<View style={frame()}>{content()}</View>}>
         <Button
           accessibilityLabel={tr('Preview {name}', { name: props.name })}
           style={{
-            width: size()?.width,
-            maxWidth: '100%',
+            ...frame(),
             minHeight: spacing.rowMinHeight,
             alignItems: 'flex-start',
           }}
@@ -108,7 +128,11 @@ function ReplyImage(props: ReplyImages & { id: string; name: string; linked: boo
   );
 }
 
-function replyImage(image: TextViewImage, linked: boolean, props: Partial<ReplyImages>) {
+function replyImage(
+  image: TextViewImage,
+  context: TextViewImageContext,
+  props: Partial<ReplyImages>,
+) {
   const id = /^(?:maka:\/\/runtime\/attachments\/|attachment:)([A-Za-z0-9_-]+)$/.exec(
     image.src,
   )?.[1];
@@ -124,7 +148,7 @@ function replyImage(image: TextViewImage, linked: boolean, props: Partial<ReplyI
     <ReplyImage
       id={id}
       name={image.alt?.trim() || tr('Original image')}
-      linked={linked}
+      context={context}
       inlineImage={props.inlineImage}
       onPreviewImage={props.onPreviewImage}
     />
@@ -203,7 +227,7 @@ export function MessageBody(props: {
                 props.inlineImage &&
                 (props.row.text.includes('attachment:') ||
                   props.row.text.includes('maka://runtime/attachments/'))
-                  ? (image, context) => replyImage(image, context.link != null, props)
+                  ? (image, context) => replyImage(image, context, props)
                   : undefined
               }
               sourceId={sourceId()}
