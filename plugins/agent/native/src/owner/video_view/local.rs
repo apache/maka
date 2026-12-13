@@ -41,7 +41,7 @@ const TIME_EPSILON_SECS: f64 = 1e-6;
 const DECODER_TIMEOUT_MS: u64 = 120_000;
 const DECODER_STDOUT_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct LocalExecContext {
     #[cfg(windows)]
     pub(super) backend: Option<std::sync::Arc<dyn maka_process::bootstrap::Backend>>,
@@ -318,9 +318,10 @@ fn build_decoder_sandbox_windows_with_home(
             })?;
             rules.push(Rule::subtree(canonical_root, Access::Deny));
         }
-        if let Ok(namespace) = maka_sandbox::native_task_namespace()
-            && namespace.exists()
-        {
+        let namespace = maka_sandbox::native_task_namespace().map_err(|e| {
+            ToolError::Failed(format!("Failed to resolve native task namespace: {e}"))
+        })?;
+        if namespace.exists() {
             let canonical_ns = maka_sandbox::canonical_policy_path(&namespace).map_err(|e| {
                 ToolError::Failed(format!("Failed to resolve native task namespace: {e}"))
             })?;
@@ -461,10 +462,21 @@ async fn run_sandboxed_tool(
     if cancellation.is_cancelled() {
         return Err(ToolError::Failed("VideoView cancelled".into()));
     }
-    let exe = tokio::task::spawn_blocking(move || resolve_binary_on_path(binary))
-        .await
-        .map_err(|e| ToolError::Failed(format!("Failed to locate {binary}: {e}")))??;
-    let sandbox = build_decoder_sandbox(&exe, canonical_input, canonical_work_dir, exec_ctx)?;
+    let input_for_sandbox = canonical_input.to_path_buf();
+    let work_dir_for_sandbox = canonical_work_dir.to_path_buf();
+    let sandbox_ctx = exec_ctx.clone();
+    let (exe, sandbox) = tokio::task::spawn_blocking(move || {
+        let exe = resolve_binary_on_path(binary)?;
+        let sandbox = build_decoder_sandbox(
+            &exe,
+            &input_for_sandbox,
+            &work_dir_for_sandbox,
+            &sandbox_ctx,
+        )?;
+        Ok::<_, ToolError>((exe, sandbox))
+    })
+    .await
+    .map_err(|e| ToolError::Failed(format!("Failed to prepare {binary} sandbox: {e}")))??;
 
     let mut cmd = maka_process::Command::new(&exe, canonical_work_dir);
     for arg in args {
@@ -867,8 +879,9 @@ mod windows_sandbox_tests {
     fn windows_decoder_sandbox_supports_account_fallback_and_shared_ffmpeg_dlls() {
         let dir = tempfile::tempdir().unwrap();
         let root = maka_sandbox::canonical_policy_path(dir.path()).unwrap();
-        let bin = root.join("bin");
-        let work = root.join("work");
+        let home = root.join("home");
+        let bin = home.join("bin");
+        let work = home.join("work");
         let state = root.join("state");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&work).unwrap();
@@ -878,8 +891,8 @@ mod windows_sandbox_tests {
         let dll = bin.join("avcodec-61.dll");
         let dll_hardlink = bin.join("avcodec-alias.dll");
         let unrelated = bin.join("secret.txt");
-        let input = root.join("clip.mp4");
-        let helper_dir = root
+        let input = home.join("clip.mp4");
+        let helper_dir = home
             .join("AppData")
             .join("Local")
             .join("Programs")
@@ -900,8 +913,8 @@ mod windows_sandbox_tests {
         let home_secret = account_home.join(".maka").join("secrets.txt");
 
         // 1. Standard Windows account sandbox fallback (no MXC): read-default, no deny globs,
-        // denies user profile + state root, grants exact helper + exe + deduplicated sibling DLLs
-        // + input + work dir.
+        // denies user profile + standalone sibling state root, grants exact helper + exe
+        // + deduplicated sibling DLLs + input + work dir.
         let Sandbox::Managed {
             filesystem: acct_policy,
             network: acct_net,
@@ -912,7 +925,7 @@ mod windows_sandbox_tests {
             false,
             Some(&state),
             Some(&helper),
-            Some(&root),
+            Some(&home),
         )
         .unwrap()
         else {
@@ -931,9 +944,11 @@ mod windows_sandbox_tests {
         assert_eq!(compiled.access(&input), Access::Read);
         assert_eq!(compiled.access(&work), Access::Write);
         assert_eq!(
-            compiled.access(&root.join(".maka").join("secrets.txt")),
+            compiled.access(&home.join(".maka").join("secrets.txt")),
             Access::Deny
         );
+        // `state` is outside simulated `home`, verifying the standalone `state_root` deny rule.
+        assert_eq!(compiled.access(&root.join("outside.txt")), Access::Read);
         assert_eq!(compiled.access(&state.join("db.sqlite")), Access::Deny);
 
         // Hardlinked sibling DLLs are deduplicated by file identity in account-sandbox mode.
