@@ -811,3 +811,83 @@ export function acceptedSend(reply: any, sessionId: string): any | null {
     return result;
   return null;
 }
+
+export interface PrunableRowState {
+  expanded(): boolean;
+  sourceMode(): boolean;
+  edit?: () => unknown;
+}
+
+export interface PrunableTurnState {
+  expanded(): boolean | null;
+}
+
+export interface PrunableGroupState {
+  open(): boolean;
+  following(): boolean;
+  revealRow?: unknown;
+  list?: unknown;
+}
+
+export function pruneConversationWindowStates(input: {
+  rowStates: Map<string, PrunableRowState>;
+  turnStates: Map<string, PrunableTurnState>;
+  groupStates: Map<string, PrunableGroupState>;
+  history: Pick<HistoryRows, 'byId' | 'byKey' | 'byTurn'>;
+  liveById: ReadonlyMap<string, Row>;
+  liveRows: readonly Row[];
+  pendingIds: ReadonlySet<string>;
+  entriesByKey: ReadonlyMap<string, unknown>;
+  projectedTurns: ReadonlySet<string>;
+}): void {
+  const {
+    rowStates,
+    turnStates,
+    groupStates,
+    history,
+    liveById,
+    liveRows,
+    pendingIds,
+    entriesByKey,
+    projectedTurns,
+  } = input;
+
+  for (const [id, state] of rowStates) {
+    if (
+      !history.byId.has(id) &&
+      !history.byKey.has(id) &&
+      !liveById.has(id) &&
+      !pendingIds.has(id) &&
+      !entriesByKey.has(id) &&
+      !state.expanded() &&
+      !state.sourceMode() &&
+      (state.edit?.() ?? null) === null
+    ) {
+      rowStates.delete(id);
+    }
+  }
+
+  const activeTurns = new Set<string>(projectedTurns);
+  for (const key of history.byTurn.keys()) activeTurns.add(key);
+  for (const row of liveRows) {
+    const key = historyTurnKey(row);
+    if (key !== undefined) activeTurns.add(key);
+  }
+  for (const [key, state] of turnStates) {
+    if (!activeTurns.has(key) && state.expanded() === null) {
+      turnStates.delete(key);
+    }
+  }
+
+  for (const [key, state] of groupStates) {
+    if (
+      !entriesByKey.has(key) &&
+      !state.open() &&
+      !state.following() &&
+      state.revealRow === undefined &&
+      !state.list
+    ) {
+      groupStates.delete(key);
+    }
+  }
+}
