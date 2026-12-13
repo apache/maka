@@ -2715,6 +2715,22 @@ async fn antigravity_accepts_steers_through_cancel_and_resume() {
         .await;
     acp_stamp("outcome");
     let cleanup = rig.cleanup().await;
+    let root = rig.sandbox.root.clone();
+    tokio::task::spawn_blocking(move || {
+        let owner =
+            RootOwner::open_existing(&root, &RootNamespaces::for_current_account().unwrap())
+                .unwrap();
+        let log = maka_host_runtime::logs::Source::from_owner(&owner).unwrap();
+        let bytes = std::fs::read(log.path()).unwrap();
+        for line in String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter(|s| s.starts_with("ACP_COST "))
+        {
+            eprintln!("{line}");
+        }
+    })
+    .await
+    .unwrap();
     match outcome {
         Err(panic) => std::panic::resume_unwind(panic),
         Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
