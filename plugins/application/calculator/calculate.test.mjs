@@ -139,13 +139,17 @@ test('math functions and constants support nesting and reject domain or arity er
   assert.equal(calculate('sin(0)'), '0');
   assert.equal(calculate('sin(pi / 2)'), '1');
   assert.equal(calculate('sin(pi)'), '0');
+  assert.equal(calculate('sin(10 * pi)'), '0');
   assert.equal(calculate('cos(0)'), '1');
   assert.equal(calculate('cos(pi)'), '-1');
   assert.equal(calculate('cos(pi / 2)'), '0');
+  assert.equal(calculate('cos(11 * pi / 2)'), '0');
   assert.equal(calculate('tan(0)'), '0');
   assert.equal(calculate('tan(pi / 4)'), '1');
   assert.equal(calculate('tan(pi)'), '0');
+  assert.equal(calculate('tan(10 * pi)'), '0');
   assert.equal(calculate('tan(pi / 2)'), null);
+  assert.equal(calculate('tan(11 * pi / 2)'), null);
   assert.equal(calculate('log(1000)'), '3');
   assert.equal(calculate('ln(e)'), '1');
   assert.equal(calculate('ln(1)'), '0');
@@ -169,6 +173,13 @@ test('math functions and constants support nesting and reject domain or arity er
   assert.equal(calculate('log(-10)'), null);
   assert.equal(calculate('ln(0)'), null);
   assert.equal(calculate('ln(-1)'), null);
+  assert.equal(calculate('max(1, log(0))'), null);
+  assert.equal(calculate('max(1, ln(0))'), null);
+  assert.equal(calculate('min(1, 1 / 0)'), null);
+  assert.equal(calculate('min(1, 10^400)'), null);
+  assert.equal(calculate('1 / log(0)'), null);
+  assert.equal(calculate('1 / (1 / 0)'), null);
+  assert.equal(calculate('pow(2, log(0))'), null);
   assert.equal(calculate('pow(-2, 0.5)'), null);
   assert.equal(calculate('sqrt()'), null);
   assert.equal(calculate('sqrt(4, 9)'), null);
@@ -191,7 +202,13 @@ test('natural percentage expressions evaluate % of, relative +/-, and preserve s
   assert.equal(calculate('10 + 20% of 150'), '40');
   assert.equal(calculate('20% of (100 + 50)'), '30');
   assert.equal(calculate('(10 + 10)% of 150'), '30');
+  assert.equal(calculate('(20%) of 150'), '30');
+  assert.equal(calculate('(10% + 10%) of 150'), '30');
+  assert.equal(calculate('100 + (20%)'), '120');
+  assert.equal(calculate('2 * 20% of 100'), '40');
+  assert.equal(calculate('100 / 20% of 50'), '10');
   assert.equal(calculate('50% of 20% of 100'), '10');
+  assert.equal(calculate('100 + 50% of 20%'), '110');
   assert.equal(calculate('100 + 15% to hex'), '0x73');
   assert.equal(calculate('50% + 25%'), '0.75');
   assert.equal(calculate('50% - 25%'), '0.25');
@@ -233,6 +250,7 @@ test('plain English words, bare numbers/constants, and malformed text are never 
     'sign in',
     'round table',
     'floor plan',
+    'ec to f',
     'pic to f',
     'em to km',
     'go to settings',

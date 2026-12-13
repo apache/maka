@@ -79,8 +79,16 @@ const RADIX_TARGETS: Record<string, readonly [radix: number, prefix: string]> = 
 
 const CONSTANTS: Record<string, number> = { pi: Math.PI, e: Math.E };
 
+const TRIG_SNAP_MAX_X = 1e6;
+
+function trigEpsilon(x: number): number {
+  return Math.max(1, Math.abs(x)) * TRIG_ZERO_EPSILON;
+}
+
 function snapTrigZero(x: number, result: number): number {
-  return Math.abs(x) >= 1 && Math.abs(result) < TRIG_ZERO_EPSILON ? 0 : result;
+  return Math.abs(x) >= 1 && Math.abs(x) <= TRIG_SNAP_MAX_X && Math.abs(result) < trigEpsilon(x)
+    ? 0
+    : result;
 }
 
 const FUNCTIONS: Record<string, (args: readonly number[]) => number> = {
@@ -94,11 +102,17 @@ const FUNCTIONS: Record<string, (args: readonly number[]) => number> = {
   tan: (a) => {
     if (a.length !== 1) return NaN;
     const x = a[0]!;
-    if (Math.abs(x) >= 1 && Math.abs(Math.cos(x)) < TRIG_ZERO_EPSILON) return NaN;
+    if (
+      Math.abs(x) >= 1 &&
+      Math.abs(x) <= TRIG_SNAP_MAX_X &&
+      Math.abs(Math.cos(x)) < trigEpsilon(x)
+    ) {
+      return NaN;
+    }
     return snapTrigZero(x, Math.tan(x));
   },
-  log: (a) => (a.length === 1 ? Math.log10(a[0]!) : NaN),
-  ln: (a) => (a.length === 1 ? Math.log(a[0]!) : NaN),
+  log: (a) => (a.length === 1 && a[0]! > 0 ? Math.log10(a[0]!) : NaN),
+  ln: (a) => (a.length === 1 && a[0]! > 0 ? Math.log(a[0]!) : NaN),
   pow: (a) => (a.length === 2 ? a[0]! ** a[1]! : NaN),
   min: (a) => (a.length >= 1 ? Math.min(...a) : NaN),
   max: (a) => (a.length >= 1 ? Math.max(...a) : NaN),
@@ -144,9 +158,12 @@ function evaluate(source: string): { value: number; active: boolean } {
   const primary = (): Term => {
     const token = tokens[at++];
     let value = NaN;
+    let percent = false;
     if (token === '(') {
-      value = sum().value;
+      const inner = sum();
       if (tokens[at++] !== ')') return INVALID;
+      value = inner.value;
+      percent = inner.percent;
     } else if (token !== undefined && /^0[xbo]/.test(token)) {
       value = parseRadixLiteral(token);
       if (Number.isNaN(value)) return INVALID;
@@ -162,14 +179,13 @@ function evaluate(source: string): { value: number; active: boolean } {
           at++;
           args.push(sum().value);
         }
-        if (tokens[at++] !== ')' || args.some((arg) => Number.isNaN(arg))) return INVALID;
+        if (tokens[at++] !== ')' || args.some((arg) => !Number.isFinite(arg))) return INVALID;
         active = true;
         value = FUNCTIONS[token]!(args);
       } else if (Object.hasOwn(CONSTANTS, token)) {
         value = CONSTANTS[token]!;
       }
     }
-    let percent = false;
     while (tokens[at] === '%') {
       at++;
       active = true;
@@ -195,19 +211,32 @@ function evaluate(source: string): { value: number; active: boolean } {
     return { value: sign === '-' ? -inner.value : inner.value, percent: inner.percent };
   };
 
-  const product = (): Term => {
+  const percentOf = (): Term => {
     let left = unary();
-    while (tokens[at] === '*' || tokens[at] === '/' || (tokens[at] === 'of' && left.percent)) {
-      const operator = tokens[at++];
+    while (tokens[at] === 'of' && left.percent) {
+      at++;
       active = true;
       const right = unary();
-      left =
-        operator === 'of'
-          ? { value: left.value * right.value, percent: right.percent }
-          : {
-              value: operator === '*' ? left.value * right.value : left.value / right.value,
-              percent: false,
-            };
+      left = { value: left.value * right.value, percent: right.percent };
+    }
+    return left;
+  };
+
+  const product = (): Term => {
+    let left = percentOf();
+    while (tokens[at] === '*' || tokens[at] === '/') {
+      const operator = tokens[at++];
+      active = true;
+      const right = percentOf();
+      left = {
+        value:
+          operator === '*'
+            ? left.value * right.value
+            : right.value === 0
+              ? NaN
+              : left.value / right.value,
+        percent: false,
+      };
     }
     return left;
   };
@@ -266,7 +295,7 @@ export function calculate(input: string): string | null {
   const unitConversion = source.match(/^(.+?)(\s*)([a-z°]+)(?:\s+(?:to|in)\s+|\s*转\s*)([a-z°]+)$/);
   if (unitConversion) {
     const [, lhs, gap, fromUnit, toUnit] = unitConversion;
-    // Prevent splitting inside a radix literal (e.g. "0x1c to f") or plain word (e.g. "pic to f").
+    // Prevent splitting inside a radix literal (e.g. "0x1c to f") or plain word (e.g. "ec to f", "em to km").
     if (
       gap === '' &&
       /^[a-z]/.test(fromUnit!) &&
