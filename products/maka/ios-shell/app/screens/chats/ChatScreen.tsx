@@ -334,7 +334,8 @@ function groupHistoryTurns(chunks: readonly AgentHistoryChunk[]): DisplayTurn[] 
         kind: 'agent',
         key: row.key,
         role: 'assistant',
-        activityKey: turn ?? row.key,
+        // A steer can split one Host turn into independently expandable segments.
+        activityKey: row.key,
         activity: [],
         bodies: [],
         groups: [],
