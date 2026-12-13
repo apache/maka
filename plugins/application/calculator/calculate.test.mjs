@@ -179,8 +179,25 @@ test('math functions and constants support nesting and reject domain or arity er
   assert.equal(calculate('min(1, 10^400)'), null);
   assert.equal(calculate('1 / log(0)'), null);
   assert.equal(calculate('1 / (1 / 0)'), null);
+  assert.equal(calculate('1 / (10^400)'), null);
+  assert.equal(calculate('1 / pow(10, 400)'), null);
+  assert.equal(calculate('1 / (0 ^ -1)'), null);
+  assert.equal(calculate('1 / pow(0, -1)'), null);
+  assert.equal(calculate('1 / (10^200 * 10^200)'), null);
+  assert.equal(calculate('1 / (10^308 + 10^308)'), null);
+  assert.equal(calculate('1 / (10^200 / 10^-200)'), null);
+  assert.equal(calculate('2 ^ -(10^400)'), null);
   assert.equal(calculate('pow(2, log(0))'), null);
+  assert.equal(calculate('pow(sqrt(-1), 0)'), null);
   assert.equal(calculate('pow(-2, 0.5)'), null);
+  assert.equal(calculate('hello ^ 0'), null);
+  assert.equal(calculate('1 + foo ^ 0'), null);
+  assert.equal(calculate('$ ^ 0'), null);
+  assert.equal(calculate('0xGG ^ 0'), null);
+  assert.equal(calculate('sqrt(-1) ^ 0'), null);
+  assert.equal(calculate('(1 / 0) ^ 0'), null);
+  assert.equal(calculate('hello ^ 0 km to m'), null);
+  assert.equal(calculate('foo ^ 0 to hex'), null);
   assert.equal(calculate('sqrt()'), null);
   assert.equal(calculate('sqrt(4, 9)'), null);
   assert.equal(calculate('pow(2)'), null);
@@ -213,8 +230,20 @@ test('natural percentage expressions evaluate % of, relative +/-, and preserve s
   assert.equal(calculate('50% + 25%'), '0.75');
   assert.equal(calculate('50% - 25%'), '0.25');
   assert.equal(calculate('50%'), '0.5');
+  assert.equal(calculate('20%%'), '0.002');
+  assert.equal(calculate('10% + 20%%'), '0.102');
   assert.equal(calculate('200 * 50%'), '100');
   assert.equal(calculate('200 / 50%'), '400');
+  assert.equal(calculate('ceil(55% of 100)'), '55');
+  assert.equal(calculate('floor(29% of 100)'), '29');
+  assert.equal(calculate('floor(100 - 55%)'), '45');
+  assert.equal(calculate('55% of 100 to hex'), '0x37');
+  assert.equal(calculate('100 * 55% to hex'), '0x37');
+  assert.equal(calculate('55 / 55% to hex'), '0x64');
+  for (let p = 1; p <= 100; p++) {
+    assert.equal(calculate(`${p}% of 100 to hex`), `0x${p.toString(16).toUpperCase()}`);
+    assert.equal(calculate(`100 - ${p}% to hex`), `0x${(100 - p).toString(16).toUpperCase()}`);
+  }
 
   // Guard against plain English phrases around "of" and "%".
   assert.equal(calculate('20 of 150'), null);
@@ -260,9 +289,16 @@ test('plain English words, bare numbers/constants, and malformed text are never 
     '()',
     '(1, 2)',
     '1e6',
-    'a'.repeat(257),
   ];
   for (const query of negatives) {
     assert.equal(calculate(query), null, `expected null for ${JSON.stringify(query)}`);
   }
+
+  // Exercise MAX_LENGTH (256) with valid arithmetic expressions at the exact boundary.
+  const validAtLimit = `10${'+1'.repeat(127)}`;
+  const validOverLimit = `1${'+1'.repeat(128)}`;
+  assert.equal(validAtLimit.length, 256);
+  assert.equal(validOverLimit.length, 257);
+  assert.equal(calculate(validAtLimit), '137');
+  assert.equal(calculate(validOverLimit), null);
 });

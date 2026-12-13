@@ -111,8 +111,8 @@ const FUNCTIONS: Record<string, (args: readonly number[]) => number> = {
     }
     return snapTrigZero(x, Math.tan(x));
   },
-  log: (a) => (a.length === 1 && a[0]! > 0 ? Math.log10(a[0]!) : NaN),
-  ln: (a) => (a.length === 1 && a[0]! > 0 ? Math.log(a[0]!) : NaN),
+  log: (a) => (a.length === 1 ? Math.log10(a[0]!) : NaN),
+  ln: (a) => (a.length === 1 ? Math.log(a[0]!) : NaN),
   pow: (a) => (a.length === 2 ? a[0]! ** a[1]! : NaN),
   min: (a) => (a.length >= 1 ? Math.min(...a) : NaN),
   max: (a) => (a.length >= 1 ? Math.max(...a) : NaN),
@@ -127,9 +127,8 @@ function parseRadixLiteral(token: string): number {
 }
 
 function formatNumber(value: number): string {
-  if (Number.isSafeInteger(value)) return String(value === 0 ? 0 : value);
-  const rounded = Number(value.toPrecision(12));
-  return String(rounded === 0 ? 0 : rounded);
+  if (Number.isSafeInteger(value)) return String(value);
+  return String(Number(value.toPrecision(12)));
 }
 
 function convertTemperature(value: number, from: TempScale, to: TempScale): number {
@@ -146,10 +145,19 @@ function formatRadix(value: number, [radix, prefix]: readonly [number, string]):
   return `${sign}${prefix}${radix === 16 ? digits.toUpperCase() : digits}`;
 }
 
-type Term = { value: number; percent: boolean };
-const INVALID: Term = { value: NaN, percent: false };
+type Term = { value: number; scale: number };
+const INVALID: Term = { value: NaN, scale: 1 };
+const finite = (value: number): number => (Number.isFinite(value) ? value : NaN);
+const scalar = (term: Term): number =>
+  term.scale === 1 ? finite(term.value) : finite(term.value / term.scale);
 
-/** NaN stands for malformed input and carries through every operator. */
+function scaleProduct(a: number, b: number, scale: number): number {
+  if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(scale)) return NaN;
+  const prod = a * b;
+  return finite(Number.isFinite(prod) ? prod / scale : (a / scale) * b);
+}
+
+/** NaN stands for malformed or non-finite input and carries through every operator. */
 function evaluate(source: string): { value: number; active: boolean } {
   const tokens = source.match(/0[xbo][0-9a-z]*|\d+(?:\.\d*)?|\.\d+|[a-z]+|\S/g) ?? [];
   let at = 0;
@@ -158,30 +166,30 @@ function evaluate(source: string): { value: number; active: boolean } {
   const primary = (): Term => {
     const token = tokens[at++];
     let value = NaN;
-    let percent = false;
+    let scale = 1;
     if (token === '(') {
       const inner = sum();
       if (tokens[at++] !== ')') return INVALID;
       value = inner.value;
-      percent = inner.percent;
+      scale = inner.scale;
     } else if (token !== undefined && /^0[xbo]/.test(token)) {
       value = parseRadixLiteral(token);
       if (Number.isNaN(value)) return INVALID;
       active = true;
     } else if (token !== undefined && /^[\d.]/.test(token)) {
-      value = token === '.' ? NaN : Number(token);
+      value = token === '.' ? NaN : finite(Number(token));
     } else if (token !== undefined && /^[a-z]+$/.test(token)) {
       if (tokens[at] === '(' && Object.hasOwn(FUNCTIONS, token)) {
         at++;
         if (tokens[at] === ')') return INVALID;
-        const args = [sum().value];
+        const args = [scalar(sum())];
         while (tokens[at] === ',') {
           at++;
-          args.push(sum().value);
+          args.push(scalar(sum()));
         }
-        if (tokens[at++] !== ')' || args.some((arg) => !Number.isFinite(arg))) return INVALID;
+        if (tokens[at++] !== ')' || args.some((arg) => Number.isNaN(arg))) return INVALID;
         active = true;
-        value = FUNCTIONS[token]!(args);
+        value = finite(FUNCTIONS[token]!(args));
       } else if (Object.hasOwn(CONSTANTS, token)) {
         value = CONSTANTS[token]!;
       }
@@ -189,10 +197,10 @@ function evaluate(source: string): { value: number; active: boolean } {
     while (tokens[at] === '%') {
       at++;
       active = true;
-      value /= 100;
-      percent = true;
+      scale = finite(scale * 100);
+      if (Number.isNaN(scale)) return INVALID;
     }
-    return { value, percent };
+    return { value, scale };
   };
 
   const power = (): Term => {
@@ -200,7 +208,12 @@ function evaluate(source: string): { value: number; active: boolean } {
     if (tokens[at] !== '^') return base;
     at++;
     active = true;
-    return { value: base.value ** unary().value, percent: false };
+    const baseVal = scalar(base);
+    const expVal = scalar(unary());
+    return {
+      value: Number.isFinite(baseVal) && Number.isFinite(expVal) ? finite(baseVal ** expVal) : NaN,
+      scale: 1,
+    };
   };
 
   const unary = (): Term => {
@@ -208,16 +221,21 @@ function evaluate(source: string): { value: number; active: boolean } {
     if (sign !== '-' && sign !== '+') return power();
     at++;
     const inner = unary();
-    return { value: sign === '-' ? -inner.value : inner.value, percent: inner.percent };
+    return { value: finite(sign === '-' ? -inner.value : inner.value), scale: inner.scale };
   };
 
   const percentOf = (): Term => {
     let left = unary();
-    while (tokens[at] === 'of' && left.percent) {
+    while (tokens[at] === 'of' && left.scale > 1) {
       at++;
       active = true;
       const right = unary();
-      left = { value: left.value * right.value, percent: right.percent };
+      if (right.scale > 1) {
+        const scale = finite(left.scale * right.scale);
+        left = Number.isNaN(scale) ? INVALID : { value: finite(left.value * right.value), scale };
+      } else {
+        left = { value: scaleProduct(left.value, right.value, left.scale), scale: 1 };
+      }
     }
     return left;
   };
@@ -228,15 +246,20 @@ function evaluate(source: string): { value: number; active: boolean } {
       const operator = tokens[at++];
       active = true;
       const right = percentOf();
-      left = {
-        value:
-          operator === '*'
-            ? left.value * right.value
-            : right.value === 0
-              ? NaN
-              : left.value / right.value,
-        percent: false,
-      };
+      if (operator === '*') {
+        const scale = finite(left.scale * right.scale);
+        left = { value: scaleProduct(left.value, right.value, scale), scale: 1 };
+      } else if (left.scale === 1 && right.scale > 1) {
+        const scaled = left.value * right.scale;
+        left = {
+          value: finite(
+            Number.isFinite(scaled) ? scaled / right.value : left.value / scalar(right),
+          ),
+          scale: 1,
+        };
+      } else {
+        left = { value: finite(scalar(left) / scalar(right)), scale: 1 };
+      }
     }
     return left;
   };
@@ -247,23 +270,33 @@ function evaluate(source: string): { value: number; active: boolean } {
       const operator = tokens[at++];
       active = true;
       const right = product();
-      if (!left.percent && right.percent) {
-        const delta = left.value * right.value;
+      if (left.scale === 1 && right.scale > 1) {
+        const delta = scaleProduct(left.value, right.value, right.scale);
         left = {
-          value: operator === '+' ? left.value + delta : left.value - delta,
-          percent: false,
+          value: finite(operator === '+' ? left.value + delta : left.value - delta),
+          scale: 1,
+        };
+      } else if (left.scale > 1 && right.scale > 1) {
+        const scale = Math.max(left.scale, right.scale);
+        const lv = left.value * (scale / left.scale);
+        const rv = right.value * (scale / right.scale);
+        left = {
+          value: finite(operator === '+' ? lv + rv : lv - rv),
+          scale,
         };
       } else {
+        const l = scalar(left);
+        const r = scalar(right);
         left = {
-          value: operator === '+' ? left.value + right.value : left.value - right.value,
-          percent: left.percent && right.percent,
+          value: finite(operator === '+' ? l + r : l - r),
+          scale: 1,
         };
       }
     }
     return left;
   };
 
-  const { value } = sum();
+  const value = scalar(sum());
   return { value: at === tokens.length ? value : NaN, active };
 }
 
