@@ -4600,5 +4600,12 @@
   "Moving to Trash…": "Trasladando a la Papelera…",
   "Move {app} to the Trash?": "¿Trasladar {app} a la Papelera?",
   "Quit {app} and move it to the Trash?": "¿Salir de {app} y trasladarla a la Papelera?",
-  "Move {name} ({path}) to the Trash?": "¿Trasladar {name} ({path}) a la Papelera?"
+  "Move {name} ({path}) to the Trash?": "¿Trasladar {name} ({path}) a la Papelera?",
+  "composer.hint.makabot.channels": "Conecta una app de mensajería para recibir notificaciones en el móvil",
+  "composer.hint.makabot.schedule": "Programa una revisión diaria para resumir mis novedades",
+  "composer.hint.makabot.quickTools": "Ayúdame a personalizar los atajos de Herramientas rápidas",
+  "composer.hint.makabot.notes": "Revisa y organiza mis notas personales",
+  "composer.hint.workspace.overview": "Dame un resumen rápido de la estructura de este espacio de trabajo",
+  "composer.hint.workspace.changes": "Revisa mis cambios sin confirmar y resume qué cambió",
+  "composer.hint.workspace.nextSteps": "Revisa los cambios recientes y sugiere qué abordar después"
 }

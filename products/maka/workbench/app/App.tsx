@@ -172,6 +172,7 @@ import {
   type ScopedSessionRef,
   type WslEnvironmentInfo,
 } from './scopedRoots';
+import { ensurePredictionPreferences } from './messagePrediction';
 import { errorText, renderText, UiError } from './text';
 
 type Configuration = {
@@ -616,8 +617,10 @@ function App(
       setLocaleAuthorityRoot(rootId());
     });
   } else {
-    void appHost
-      .query('settings', 'assistantPreferences', {})
+    void ensurePredictionPreferences(
+      () => appHost.query('settings', 'assistantPreferences', {}),
+      localRootId,
+    )
       .then((preferences) => {
         if (alive) promptTemplates.observe(preferences, localRootId);
       })

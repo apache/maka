@@ -4600,5 +4600,12 @@
   "Moving to Trash…": "正在丟到垃圾桶…",
   "Move {app} to the Trash?": "將「{app}」丟到垃圾桶？",
   "Quit {app} and move it to the Trash?": "結束「{app}」並將其丟到垃圾桶？",
-  "Move {name} ({path}) to the Trash?": "將「{name}」（{path}）丟到垃圾桶？"
+  "Move {name} ({path}) to the Trash?": "將「{name}」（{path}）丟到垃圾桶？",
+  "composer.hint.makabot.channels": "幫我連接手機端通訊管道，方便隨時收發通知",
+  "composer.hint.makabot.schedule": "幫我安排一個每天定時的巡檢任務，彙整待辦與動態",
+  "composer.hint.makabot.quickTools": "幫我自訂常用的快速工具與快捷鍵",
+  "composer.hint.makabot.notes": "幫我檢視並整理一下個人筆記",
+  "composer.hint.workspace.overview": "幫我概覽一下目前工作區的目錄結構",
+  "composer.hint.workspace.changes": "檢查一下目前尚未提交的變更並幫我總結",
+  "composer.hint.workspace.nextSteps": "看看最近的變更，幫我梳理接下來可以做什麼"
 }
