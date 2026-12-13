@@ -96,7 +96,7 @@ import {
   stateLayer,
   textTooltip,
   fontWeights,
-  fontSizes,
+  pageTitleTextStyle,
 } from './ui';
 
 const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> = {
@@ -748,7 +748,7 @@ export function ModelSettings(props: {
               flexDirection: 'row',
               alignItems: 'center',
               gap: 8,
-              minHeight: terminal ? 16 : rail() ? 56 : 48,
+              minHeight: terminal ? 16 : rail() ? 56 : 52,
               paddingLeft: settingsGutter + settingsInset,
               paddingRight: terminal ? 0 : settingsGutter,
             }}
@@ -776,10 +776,7 @@ export function ModelSettings(props: {
                   flex: 1,
                   minWidth: 0,
                   color: C.text,
-                  fontWeight: fontWeights.semibold,
-                  fontSize: fontSizes.title,
-                  lineHeight: terminal ? 16 : 24,
-                  ...(terminal ? {} : { letterSpacing: -0.2 }),
+                  ...pageTitleTextStyle,
                 },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}

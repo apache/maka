@@ -20,12 +20,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  aggregateChannelStatuses,
   buildChannelSearchItems,
+  channelAccountStatusTone,
   channelSettingsPages,
   decodeChannelSearchTarget,
   encodeChannelSearchTarget,
   isChannelSettingsContribution,
   nextChannelKey,
+  resolveChannelTabStatus,
   resolveSelectedChannel,
 } from '../app/channelSettingsCore.ts';
 import { filterSettings } from '../app/settingsSearch.ts';
@@ -230,4 +233,117 @@ test('buildChannelSearchItems preserves sub-channel and anchor searchability thr
     channelKey: beta.key,
     anchorId: 'beta-webhook',
   });
+});
+
+test('channelAccountStatusTone maps account states and ignores disabled or unknown states', () => {
+  assert.equal(channelAccountStatusTone({ enabled: false, status: 'error' }), undefined);
+  assert.equal(
+    channelAccountStatusTone({
+      enabled: false,
+      status: 'connected',
+      pairings: [{ decision: 'pending' }],
+    }),
+    undefined,
+  );
+  assert.equal(channelAccountStatusTone({ enabled: true, status: 'error' }), 'danger');
+  assert.equal(channelAccountStatusTone({ enabled: true, status: 'session_expired' }), 'danger');
+  assert.equal(channelAccountStatusTone({ enabled: true, status: 'failed' }), 'danger');
+  assert.equal(
+    channelAccountStatusTone({
+      enabled: true,
+      status: 'error',
+      pairings: [{ decision: 'pending' }],
+    }),
+    'danger',
+  );
+  assert.equal(channelAccountStatusTone({ enabled: true, status: 'connecting' }), 'warning');
+  assert.equal(channelAccountStatusTone({ enabled: true, status: 'reconnecting' }), 'warning');
+  assert.equal(
+    channelAccountStatusTone({
+      enabled: true,
+      status: 'connected',
+      statusDetail: 'context_expired',
+    }),
+    'warning',
+  );
+  assert.equal(
+    channelAccountStatusTone({
+      enabled: true,
+      status: 'connected',
+      pairings: [{ decision: 'approved' }, { decision: 'pending' }],
+    }),
+    'warning',
+  );
+  assert.equal(
+    channelAccountStatusTone({
+      enabled: true,
+      status: 'connected',
+      pairings: [{ decision: 'approved' }, { decision: 'denied' }],
+    }),
+    'success',
+  );
+  assert.equal(channelAccountStatusTone({ enabled: true, status: 'awaiting_login' }), undefined);
+  assert.equal(channelAccountStatusTone({ enabled: true, status: 'awaiting_token' }), undefined);
+  assert.equal(channelAccountStatusTone({ enabled: true, status: 'stopped' }), undefined);
+  assert.equal(channelAccountStatusTone({ enabled: true, status: '' }), undefined);
+  assert.equal(channelAccountStatusTone({ enabled: true, status: 'unknown_future' }), undefined);
+  assert.equal(channelAccountStatusTone({ enabled: true, status: null }), undefined);
+});
+
+test('aggregateChannelStatuses applies danger > warning > success priority per provider package', () => {
+  assert.deepEqual(aggregateChannelStatuses(null), {});
+  assert.deepEqual(aggregateChannelStatuses(undefined), {});
+  assert.deepEqual(aggregateChannelStatuses([]), {});
+
+  const aggregated = aggregateChannelStatuses([
+    { providerPackage: 'maka.channel.alpha', enabled: true, status: 'connected' },
+    { providerPackage: 'maka.channel.alpha', enabled: true, status: 'connecting' },
+    { providerPackage: 'maka.channel.alpha', enabled: true, status: 'error' },
+    { providerPackage: 'maka.channel.beta', enabled: true, status: 'connected' },
+    {
+      providerPackage: 'maka.channel.beta',
+      enabled: true,
+      status: 'connected',
+      pairings: [{ decision: 'pending' }],
+    },
+    { providerPackage: 'maka.channel.beta', enabled: false, status: 'session_expired' },
+    { providerPackage: 'maka.channel.gamma', enabled: true, status: 'connected' },
+    { providerPackage: 'maka.channel.gamma', enabled: true, status: 'stopped' },
+    { providerPackage: 'maka.channel.delta', enabled: false, status: 'error' },
+    { providerPackage: 'maka.channel.delta', enabled: true, status: 'awaiting_token' },
+    { providerPackage: '   ', enabled: true, status: 'connected' },
+  ]);
+
+  assert.deepEqual(aggregated, {
+    'maka.channel.alpha': 'danger',
+    'maka.channel.beta': 'warning',
+    'maka.channel.gamma': 'success',
+  });
+});
+
+test('resolveChannelTabStatus resolves by contribution key first and falls back to provider package', () => {
+  const alpha = makeSettingsContribution({
+    key: 'channel-alpha:settings',
+    packageId: 'maka.channel.alpha',
+    title: 'Alpha',
+    section: 'channels',
+  });
+  const beta = makeSettingsContribution({
+    key: 'channel-beta:settings',
+    packageId: 'maka.channel.beta',
+    title: 'Beta',
+    section: 'channels',
+  });
+
+  assert.equal(resolveChannelTabStatus(alpha, undefined), undefined);
+  assert.equal(resolveChannelTabStatus(alpha, null), undefined);
+  assert.equal(resolveChannelTabStatus(alpha, { 'maka.channel.alpha': 'success' }), 'success');
+  assert.equal(
+    resolveChannelTabStatus(alpha, {
+      'maka.channel.alpha': 'success',
+      'channel-alpha:settings': 'danger',
+    }),
+    'danger',
+  );
+  assert.equal(resolveChannelTabStatus(beta, { 'maka.channel.alpha': 'success' }), undefined);
 });

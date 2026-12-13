@@ -360,6 +360,13 @@ export const titleTextStyle = {
   letterSpacing: -0.2,
   fontWeight: fontWeights.semibold,
 };
+/** A settings or top-level page heading. */
+export const pageTitleTextStyle = {
+  fontSize: fontSizes.heading,
+  lineHeight: platform.idiom === 'terminal' ? 16 : 28,
+  ...(platform.idiom === 'terminal' ? {} : { letterSpacing: -0.35 }),
+  fontWeight: fontWeights.semibold,
+};
 /** How long motion takes: `fast` for press and hover feedback, `base` for what appears or
  * moves in place, `slow` for what crosses the window. */
 export const durations = { fast: 150, base: 200, slow: 300 } as const;

@@ -21,8 +21,75 @@ import type {
   SettingsSearchItem,
   UiContributionRef,
 } from '../../../../packages/plugin-sdk/src/workbench.js';
+import type { SettingsTabStatusTone } from './settingsTabsCore';
 
 export const CHANNELS_SETTINGS_ID = 'channels' as const;
+
+export interface ChannelStatusAccount {
+  readonly providerPackage?: string | null | undefined;
+  readonly enabled?: boolean | undefined;
+  readonly status?: string | null | undefined;
+  readonly statusDetail?: string | null | undefined;
+  readonly pairings?:
+    | ReadonlyArray<{ readonly decision?: string | null | undefined }>
+    | null
+    | undefined;
+}
+
+const STATUS_PRIORITY: Record<SettingsTabStatusTone, number> = {
+  success: 1,
+  warning: 2,
+  danger: 3,
+};
+
+export function channelAccountStatusTone(
+  account: ChannelStatusAccount,
+): SettingsTabStatusTone | undefined {
+  if (!account.enabled) return undefined;
+  const status = typeof account.status === 'string' ? account.status.trim().toLowerCase() : '';
+  if (status === 'error' || status === 'session_expired' || status === 'failed') {
+    return 'danger';
+  }
+  const hasPendingPairing =
+    Array.isArray(account.pairings) &&
+    account.pairings.some((pairing) => pairing?.decision === 'pending');
+  if (
+    hasPendingPairing ||
+    status === 'connecting' ||
+    status === 'reconnecting' ||
+    (status === 'connected' && account.statusDetail === 'context_expired')
+  ) {
+    return 'warning';
+  }
+  if (status === 'connected') return 'success';
+  return undefined;
+}
+
+export function aggregateChannelStatuses(
+  accounts: readonly ChannelStatusAccount[] | null | undefined,
+): Record<string, SettingsTabStatusTone> {
+  const result: Record<string, SettingsTabStatusTone> = {};
+  if (!Array.isArray(accounts)) return result;
+  for (const account of accounts) {
+    const pkg = typeof account?.providerPackage === 'string' ? account.providerPackage.trim() : '';
+    if (!pkg) continue;
+    const tone = channelAccountStatusTone(account);
+    if (!tone) continue;
+    const prev = result[pkg];
+    if (!prev || STATUS_PRIORITY[tone] > STATUS_PRIORITY[prev]) {
+      result[pkg] = tone;
+    }
+  }
+  return result;
+}
+
+export function resolveChannelTabStatus(
+  channel: Pick<UiContributionRef, 'key' | 'instance'>,
+  statusByKey?: Readonly<Record<string, SettingsTabStatusTone>> | null,
+): SettingsTabStatusTone | undefined {
+  if (!statusByKey) return undefined;
+  return statusByKey[channel.key] ?? statusByKey[channel.instance.package.id];
+}
 
 export function isChannelSettingsContribution(
   item: Pick<UiContributionRef, 'declaration'>,
