@@ -47,7 +47,7 @@ pub mod public_catalog;
 pub mod remote_access;
 mod vault;
 
-use maka_event_log::{StoreError, connection::OwnedConnection, root::RootOwner};
+use maka_event_log::{StoreError, connection::SharedConnectionLease, root::RootOwner};
 use rusqlite::Connection;
 use std::sync::{
     Arc, Weak,
@@ -92,7 +92,7 @@ pub(crate) enum TransactionMode {
 }
 
 pub struct ConfigurationStore {
-    connection: OwnedConnection,
+    connection: SharedConnectionLease,
     owner: Weak<RootOwner>,
     change_revision: Arc<AtomicU64>,
     runtime_policy_revision: Arc<tokio::sync::watch::Sender<u64>>,
@@ -102,12 +102,14 @@ impl ConfigurationStore {
     pub async fn for_root(owner: Arc<RootOwner>) -> Result<Self> {
         owner.validate_current()?;
         let signal_owner = Arc::downgrade(&owner);
+        let change_revision = owner.configuration_change_revision();
         let runtime_policy_revision = owner.runtime_policy_revision();
-        let connection = database::open(owner).await?;
+        let slot = owner.configuration_connection_slot();
+        let connection = slot.acquire(|| database::open(owner)).await?;
         Ok(Self {
             connection,
             owner: signal_owner,
-            change_revision: Arc::new(AtomicU64::new(0)),
+            change_revision,
             runtime_policy_revision,
         })
     }

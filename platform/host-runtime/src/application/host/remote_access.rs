@@ -719,11 +719,9 @@ impl Host {
         mut observations: mpsc::Receiver<HandshakeObservation>,
         stop: CancellationToken,
     ) -> Result<()> {
-        // Keep advisory writes off the connection used for authentication and control.
         if stop.is_cancelled() {
             return Ok(());
         }
-        // Opening owns a SQLite writer: wait for it before honoring cancellation.
         let store = maka_config::ConfigurationStore::for_root(self.root.clone())
             .await
             .map_err(|error| error.to_string())?;
