@@ -799,6 +799,12 @@ impl Handler for ChannelRuntime {
                     super::channels::feedback_ack(&store, &source, &deployment, input, context)
                         .await
                 }
+                "channelMediaPut" => {
+                    super::channels::media_put(&store, &source, &deployment, input, context).await
+                }
+                "channelMediaGet" => {
+                    super::channels::media_get(&store, &source, &deployment, input, context).await
+                }
                 _ => Err("settings_method_unknown".into()),
             }
         };

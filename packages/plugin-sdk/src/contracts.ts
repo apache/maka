@@ -107197,6 +107197,14 @@ export const contracts: {
               },
               text: {
                 type: 'string',
+                default: '',
+              },
+              attachments: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/ChannelAttachmentRef',
+                },
+                default: [],
               },
               replyTarget: true,
             },
@@ -107207,9 +107215,39 @@ export const contracts: {
               'conversationId',
               'senderId',
               'externalMessageId',
-              'text',
               'replyTarget',
             ],
+            $defs: {
+              ChannelAttachmentRef: {
+                type: 'object',
+                properties: {
+                  mediaId: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  mimeType: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  kind: {
+                    $ref: '#/$defs/ChannelAttachmentKind',
+                  },
+                },
+                additionalProperties: false,
+                required: ['mediaId', 'name', 'mimeType', 'bytes', 'kind'],
+              },
+              ChannelAttachmentKind: {
+                type: 'string',
+                enum: ['image', 'audio', 'video', 'file'],
+              },
+            },
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
@@ -107297,6 +107335,216 @@ export const contracts: {
               ChannelFeedbackStage: {
                 type: 'string',
                 enum: ['accepted', 'typing', 'completed', 'failed'],
+              },
+            },
+          },
+          resources: {},
+        },
+        channelMediaGet: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ChannelMediaGet',
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                format: 'uuid',
+              },
+              generation: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              mediaId: {
+                type: 'string',
+                format: 'uuid',
+              },
+            },
+            additionalProperties: false,
+            required: ['id', 'generation', 'mediaId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ChannelMediaGetResponse',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'ready',
+                  },
+                  attachment: {
+                    $ref: '#/$defs/ChannelAttachmentRef',
+                  },
+                  dataBase64: {
+                    type: 'string',
+                  },
+                },
+                required: ['kind', 'attachment', 'dataBase64'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'not_found',
+                  },
+                },
+                required: ['kind'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'stale_generation',
+                  },
+                },
+                required: ['kind'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'revoked',
+                  },
+                },
+                required: ['kind'],
+              },
+            ],
+            $defs: {
+              ChannelAttachmentRef: {
+                type: 'object',
+                properties: {
+                  mediaId: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  mimeType: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  kind: {
+                    $ref: '#/$defs/ChannelAttachmentKind',
+                  },
+                },
+                additionalProperties: false,
+                required: ['mediaId', 'name', 'mimeType', 'bytes', 'kind'],
+              },
+              ChannelAttachmentKind: {
+                type: 'string',
+                enum: ['image', 'audio', 'video', 'file'],
+              },
+            },
+          },
+          resources: {},
+        },
+        channelMediaPut: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ChannelMediaPut',
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                format: 'uuid',
+              },
+              generation: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              name: {
+                type: 'string',
+              },
+              mimeType: {
+                type: 'string',
+              },
+              dataBase64: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['id', 'generation', 'name', 'mimeType', 'dataBase64'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ChannelMediaPutResult',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'stored',
+                  },
+                  attachment: {
+                    $ref: '#/$defs/ChannelAttachmentRef',
+                  },
+                },
+                required: ['kind', 'attachment'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'stale_generation',
+                  },
+                },
+                required: ['kind'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'revoked',
+                  },
+                },
+                required: ['kind'],
+              },
+            ],
+            $defs: {
+              ChannelAttachmentRef: {
+                type: 'object',
+                properties: {
+                  mediaId: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  mimeType: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  kind: {
+                    $ref: '#/$defs/ChannelAttachmentKind',
+                  },
+                },
+                additionalProperties: false,
+                required: ['mediaId', 'name', 'mimeType', 'bytes', 'kind'],
+              },
+              ChannelAttachmentKind: {
+                type: 'string',
+                enum: ['image', 'audio', 'video', 'file'],
               },
             },
           },
@@ -107517,6 +107765,12 @@ export const contracts: {
                   text: {
                     type: 'string',
                   },
+                  attachments: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/ChannelAttachmentRef',
+                    },
+                  },
                   attempts: {
                     type: 'integer',
                     format: 'uint32',
@@ -107545,6 +107799,35 @@ export const contracts: {
                   'attempts',
                   'updatedAt',
                 ],
+              },
+              ChannelAttachmentRef: {
+                type: 'object',
+                properties: {
+                  mediaId: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  mimeType: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  kind: {
+                    $ref: '#/$defs/ChannelAttachmentKind',
+                  },
+                },
+                additionalProperties: false,
+                required: ['mediaId', 'name', 'mimeType', 'bytes', 'kind'],
+              },
+              ChannelAttachmentKind: {
+                type: 'string',
+                enum: ['image', 'audio', 'video', 'file'],
               },
               ChannelFeedbackSnapshot: {
                 type: 'object',

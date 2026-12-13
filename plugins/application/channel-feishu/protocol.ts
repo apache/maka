@@ -24,8 +24,12 @@ import {
   type FeishuDomain,
 } from './contract.js';
 
+import { base64ToBytes, bytesToBase64 } from './pbbp2.js';
+
 export const DEFAULT_MAX_OUTBOUND_CODE_POINTS = 4_000;
 export const MAX_INBOUND_UTF8_BYTES = 64 * 1024;
+export const FEISHU_MAX_MEDIA_BYTES = 20 * 1024 * 1024;
+export const FEISHU_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_DIAGNOSTIC_UTF8_BYTES = 512;
 export const DEFAULT_PING_INTERVAL_SECONDS = 120;
 export const DEFAULT_TOKEN_REFRESH_MARGIN_MS = 300_000;
@@ -48,6 +52,9 @@ export interface HttpFetchRequest {
   method?: string;
   headers?: Record<string, string>;
   body?: string | null;
+  bodyBinary?: boolean;
+  responseBinary?: boolean;
+  maxResponseBytes?: number;
   timeoutMs?: number;
 }
 export interface HttpFetchResponse {
@@ -129,6 +136,16 @@ export interface FeishuMention {
   id?: { open_id?: string; union_id?: string; user_id?: string };
   name?: string;
 }
+export type FeishuMediaKind = 'image' | 'audio' | 'video' | 'file';
+
+export interface FeishuInboundMedia {
+  resourceType: 'image' | 'file';
+  fileKey: string;
+  name: string;
+  mimeType: string;
+  kind: FeishuMediaKind;
+}
+
 export interface ParsedFeishuInboundMessage {
   eventId: string;
   messageId: string;
@@ -136,6 +153,7 @@ export interface ParsedFeishuInboundMessage {
   chatType: 'p2p' | 'group';
   senderId: string;
   text: string;
+  media?: FeishuInboundMedia[];
   replyTarget: FeishuReplyTarget;
 }
 
@@ -367,13 +385,17 @@ async function feishuJsonRequest(
     method?: string;
     headers?: Record<string, string>;
     body?: unknown;
+    rawBody?: string;
+    bodyBinary?: boolean;
     timeoutMs?: number;
     authEndpoint?: boolean;
   },
 ): Promise<Record<string, unknown>> {
   const headers: Record<string, string> = { ...(opts.headers ?? {}) };
   let body: string | null = null;
-  if (opts.body !== undefined) {
+  if (opts.rawBody !== undefined) {
+    body = opts.rawBody;
+  } else if (opts.body !== undefined) {
     headers['Content-Type'] ??= 'application/json; charset=utf-8';
     body = JSON.stringify(opts.body);
   }
@@ -382,6 +404,7 @@ async function feishuJsonRequest(
     method: opts.method ?? 'GET',
     headers,
     body,
+    ...(opts.bodyBinary ? { bodyBinary: true } : {}),
     timeoutMs: opts.timeoutMs ?? 15_000,
   });
 
@@ -690,6 +713,244 @@ export async function sendFeishuTextMessage(
   );
 }
 
+function buildFeishuMultipartPayload(
+  fields: Record<string, string>,
+  file: { field: string; name: string; mimeType: string; bytes: Uint8Array },
+): { contentType: string; bodyBase64: string } {
+  const boundary = `----MakaFeishuBoundary${crypto.randomUUID().replace(/-/g, '')}`;
+  const parts: Uint8Array[] = [];
+  const pushStr = (s: string) => parts.push(textEncoder.encode(s));
+  for (const [key, value] of Object.entries(fields)) {
+    pushStr(`--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${value}\r\n`);
+  }
+  const safeName = file.name.replace(/["\r\n]/g, '_');
+  const safeMime = file.mimeType.replace(/[\r\n]/g, '');
+  pushStr(
+    `--${boundary}\r\nContent-Disposition: form-data; name="${file.field}"; filename="${safeName}"\r\nContent-Type: ${safeMime}\r\n\r\n`,
+  );
+  parts.push(file.bytes);
+  pushStr(`\r\n--${boundary}--\r\n`);
+  let total = 0;
+  for (const p of parts) total += p.byteLength;
+  const merged = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    merged.set(p, off);
+    off += p.byteLength;
+  }
+  return {
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    bodyBase64: bytesToBase64(merged),
+  };
+}
+
+export function selectFeishuUploadFileType(name: string, mimeType: string): string {
+  const lowerMime = mimeType.toLowerCase();
+  const ext = name.split('.').pop()?.toLowerCase() ?? '';
+  if (lowerMime === 'audio/opus' || lowerMime === 'audio/ogg' || ext === 'opus') return 'opus';
+  if (lowerMime === 'video/mp4' || ext === 'mp4') return 'mp4';
+  if (lowerMime === 'application/pdf' || ext === 'pdf') return 'pdf';
+  if (ext === 'doc' || ext === 'docx') return 'doc';
+  if (ext === 'xls' || ext === 'xlsx') return 'xls';
+  if (ext === 'ppt' || ext === 'pptx') return 'ppt';
+  return 'stream';
+}
+
+export async function downloadFeishuMessageResource(
+  http: HttpClient,
+  baseUrl: string,
+  tokenManager: TenantTokenManager,
+  messageId: string,
+  media: FeishuInboundMedia,
+  options?: { maxBytes?: number; timeoutMs?: number },
+): Promise<{ dataBase64: string; mimeType: string }> {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const maxBytes = options?.maxBytes ?? FEISHU_MAX_MEDIA_BYTES;
+  const url = `${cleanBase}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(media.fileKey)}?type=${encodeURIComponent(media.resourceType)}`;
+  return await tokenManager.withToken(async (token) => {
+    const res = await http.fetch({
+      url,
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+      responseBinary: true,
+      maxResponseBytes: maxBytes,
+      timeoutMs: options?.timeoutMs ?? 30_000,
+    });
+    let headerMime = '';
+    for (const [k, v] of Object.entries(res.headers)) {
+      if (k.toLowerCase() === 'content-type') {
+        headerMime = v.split(';')[0]?.trim().toLowerCase() ?? '';
+        break;
+      }
+    }
+    if (res.status === 401) {
+      throw new FeishuProtocolError('token_expired', 'im_message_resource: HTTP 401', {
+        code: 401,
+        retryable: true,
+      });
+    }
+    if (!res.ok) {
+      if (res.body && res.body.length <= 16_384 && headerMime.includes('json')) {
+        try {
+          const parsed = JSON.parse(textDecoder.decode(base64ToBytes(res.body)));
+          const code =
+            isRecord(parsed) && typeof parsed.code === 'number' ? parsed.code : undefined;
+          if (code !== undefined && TOKEN_INVALID_CODES.has(code)) {
+            throw new FeishuProtocolError(
+              'token_expired',
+              `im_message_resource: token invalid (code=${code})`,
+              { code, retryable: true },
+            );
+          }
+        } catch (err) {
+          if (err instanceof FeishuProtocolError) {
+            throw err;
+          }
+        }
+      }
+      throw new FeishuProtocolError('http_error', `im_message_resource: HTTP ${res.status}`, {
+        code: res.status,
+        retryable: res.status === 408 || res.status === 429 || res.status >= 500,
+      });
+    }
+    if (!res.body) {
+      throw new FeishuProtocolError('http_error', `im_message_resource: HTTP ${res.status}`, {
+        code: res.status,
+        retryable: false,
+      });
+    }
+    const mimeType =
+      headerMime &&
+      headerMime.includes('/') &&
+      headerMime !== 'application/octet-stream' &&
+      !headerMime.startsWith('text/html')
+        ? headerMime
+        : media.mimeType;
+    return { dataBase64: res.body, mimeType };
+  });
+}
+
+export async function sendFeishuMediaMessage(
+  http: HttpClient,
+  baseUrl: string,
+  tokenManager: TenantTokenManager,
+  target: FeishuReplyTarget,
+  media: { name: string; mimeType: string; kind: FeishuMediaKind; bytes: Uint8Array },
+  options?: { replyToMessageId?: string; uuid?: string; timeoutMs?: number },
+): Promise<{ messageId?: string }> {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const timeoutMs = Math.max(options?.timeoutMs ?? 15_000, 30_000);
+  const uuid =
+    options?.uuid && options.uuid.trim()
+      ? options.uuid.trim().slice(0, MAX_FEISHU_UUID_LENGTH)
+      : undefined;
+
+  const isImageUpload =
+    media.kind === 'image' &&
+    media.bytes.byteLength <= FEISHU_MAX_IMAGE_BYTES &&
+    media.mimeType.toLowerCase() !== 'image/svg+xml';
+
+  let msgType: 'image' | 'file';
+  let content: string;
+
+  if (isImageUpload) {
+    const payload = buildFeishuMultipartPayload(
+      { image_type: 'message' },
+      { field: 'image', name: media.name, mimeType: media.mimeType, bytes: media.bytes },
+    );
+    const uploaded = await tokenManager.withToken(async (token) => {
+      const json = await feishuJsonRequest(http, `${cleanBase}/open-apis/im/v1/images`, {
+        context: 'im_upload_image',
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': payload.contentType,
+        },
+        rawBody: payload.bodyBase64,
+        bodyBinary: true,
+        timeoutMs,
+      });
+      const data = isRecord(json.data) ? json.data : null;
+      const imageKey = typeof data?.image_key === 'string' ? data.image_key.trim() : '';
+      if (!imageKey) {
+        throw new FeishuProtocolError('protocol', 'im_upload_image missing image_key', {
+          retryable: true,
+        });
+      }
+      return imageKey;
+    });
+    msgType = 'image';
+    content = JSON.stringify({ image_key: uploaded });
+  } else {
+    const fileType = selectFeishuUploadFileType(media.name, media.mimeType);
+    const payload = buildFeishuMultipartPayload(
+      { file_type: fileType, file_name: media.name },
+      { field: 'file', name: media.name, mimeType: media.mimeType, bytes: media.bytes },
+    );
+    const uploaded = await tokenManager.withToken(async (token) => {
+      const json = await feishuJsonRequest(http, `${cleanBase}/open-apis/im/v1/files`, {
+        context: 'im_upload_file',
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': payload.contentType,
+        },
+        rawBody: payload.bodyBase64,
+        bodyBinary: true,
+        timeoutMs,
+      });
+      const data = isRecord(json.data) ? json.data : null;
+      const fileKey = typeof data?.file_key === 'string' ? data.file_key.trim() : '';
+      if (!fileKey) {
+        throw new FeishuProtocolError('protocol', 'im_upload_file missing file_key', {
+          retryable: true,
+        });
+      }
+      return fileKey;
+    });
+    msgType = 'file';
+    content = JSON.stringify({ file_key: uploaded });
+  }
+
+  const post = (url: string, body: Record<string, unknown>, context: string) =>
+    tokenManager.withToken(async (token) => {
+      const json = await feishuJsonRequest(http, url, {
+        context,
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body,
+        timeoutMs,
+      });
+      const data = isRecord(json.data) ? json.data : null;
+      return data && typeof data.message_id === 'string' ? { messageId: data.message_id } : {};
+    });
+
+  if (options?.replyToMessageId) {
+    try {
+      return await post(
+        `${cleanBase}/open-apis/im/v1/messages/${encodeURIComponent(options.replyToMessageId)}/reply`,
+        { msg_type: msgType, content, ...(uuid ? { uuid } : {}) },
+        'im_reply_message',
+      );
+    } catch (e) {
+      if (
+        !(
+          e instanceof FeishuProtocolError &&
+          e.code !== undefined &&
+          FALLBACK_REPLY_CODES.has(e.code)
+        )
+      ) {
+        throw e;
+      }
+    }
+  }
+  return await post(
+    `${cleanBase}/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(target.receiveIdType)}`,
+    { receive_id: target.chatId, msg_type: msgType, content, ...(uuid ? { uuid } : {}) },
+    'im_send_message',
+  );
+}
+
 /** Splits outbound text on Unicode code-point boundaries without bisecting surrogate pairs. */
 export function splitOutboundText(
   text: string,
@@ -821,6 +1082,160 @@ export function extractMessageText(
   return '';
 }
 
+function inferFeishuMimeFromName(name: string): string {
+  const ext = name.split('.').pop()?.toLowerCase() ?? '';
+  switch (ext) {
+    case 'png':
+      return 'image/png';
+    case 'jpg':
+    case 'jpeg':
+      return 'image/jpeg';
+    case 'webp':
+      return 'image/webp';
+    case 'gif':
+      return 'image/gif';
+    case 'pdf':
+      return 'application/pdf';
+    case 'mp3':
+      return 'audio/mpeg';
+    case 'wav':
+      return 'audio/wav';
+    case 'ogg':
+    case 'opus':
+      return 'audio/opus';
+    case 'mp4':
+      return 'video/mp4';
+    case 'mov':
+      return 'video/quicktime';
+    case 'txt':
+      return 'text/plain';
+    case 'json':
+      return 'application/json';
+    case 'csv':
+      return 'text/csv';
+    case 'md':
+      return 'text/markdown';
+    default:
+      return 'application/octet-stream';
+  }
+}
+
+function inferFeishuMediaKind(mimeType: string): FeishuMediaKind {
+  const lower = mimeType.toLowerCase();
+  if (lower.startsWith('image/')) return 'image';
+  if (lower.startsWith('audio/')) return 'audio';
+  if (lower.startsWith('video/')) return 'video';
+  return 'file';
+}
+
+function sanitizeFeishuFileName(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim().split(/[\\/]/).pop()?.trim();
+  if (!trimmed || trimmed.length > 200 || /[\x00-\x1f\x7f]/.test(trimmed)) return fallback;
+  return trimmed;
+}
+
+function extractMessageMedia(
+  messageType: string,
+  contentJson: string,
+  messageId: string,
+): FeishuInboundMedia[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(contentJson);
+  } catch {
+    return [];
+  }
+  if (!isRecord(parsed)) return [];
+  const shortId = messageId.slice(-12) || 'msg';
+
+  if (messageType === 'image') {
+    const key = typeof parsed.image_key === 'string' ? parsed.image_key.trim() : '';
+    if (!key) return [];
+    return [
+      {
+        resourceType: 'image',
+        fileKey: key,
+        name: `image_${shortId}.png`,
+        mimeType: 'image/png',
+        kind: 'image',
+      },
+    ];
+  }
+  if (messageType === 'audio') {
+    const key = typeof parsed.file_key === 'string' ? parsed.file_key.trim() : '';
+    if (!key) return [];
+    return [
+      {
+        resourceType: 'file',
+        fileKey: key,
+        name: `audio_${shortId}.opus`,
+        mimeType: 'audio/opus',
+        kind: 'audio',
+      },
+    ];
+  }
+  if (messageType === 'media') {
+    const key = typeof parsed.file_key === 'string' ? parsed.file_key.trim() : '';
+    if (!key) return [];
+    const name = sanitizeFeishuFileName(parsed.file_name, `video_${shortId}.mp4`);
+    return [
+      {
+        resourceType: 'file',
+        fileKey: key,
+        name,
+        mimeType: 'video/mp4',
+        kind: 'video',
+      },
+    ];
+  }
+  if (messageType === 'file') {
+    const key = typeof parsed.file_key === 'string' ? parsed.file_key.trim() : '';
+    if (!key) return [];
+    const name = sanitizeFeishuFileName(parsed.file_name, `file_${shortId}`);
+    const mimeType = inferFeishuMimeFromName(name);
+    return [
+      {
+        resourceType: 'file',
+        fileKey: key,
+        name,
+        mimeType,
+        kind: inferFeishuMediaKind(mimeType),
+      },
+    ];
+  }
+  if (messageType === 'post') {
+    const blocks =
+      Array.isArray(parsed.content) || typeof parsed.title === 'string'
+        ? [parsed]
+        : Object.values(parsed).filter((v): v is Record<string, unknown> => isRecord(v));
+    const media: FeishuInboundMedia[] = [];
+    const seen = new Set<string>();
+    for (const block of blocks) {
+      for (const para of Array.isArray(block.content) ? block.content : []) {
+        if (!Array.isArray(para)) continue;
+        for (const node of para) {
+          if (!isRecord(node) || node.tag !== 'img') continue;
+          const key = typeof node.image_key === 'string' ? node.image_key.trim() : '';
+          if (!key || seen.has(key)) continue;
+          seen.add(key);
+          media.push({
+            resourceType: 'image',
+            fileKey: key,
+            name: `image_${shortId}_${media.length + 1}.png`,
+            mimeType: 'image/png',
+            kind: 'image',
+          });
+          if (media.length >= 10) return media;
+        }
+      }
+      if (media.length > 0) break;
+    }
+    return media;
+  }
+  return [];
+}
+
 export const isBotMentioned = (
   mentions?: readonly FeishuMention[],
   botOpenId?: string | null,
@@ -875,13 +1290,10 @@ export function parseFeishuInboundEvent(
   ) {
     return null;
   }
-  const text = extractMessageText(
-    typeof msg.message_type === 'string' ? msg.message_type.trim() : '',
-    contentJson,
-    mentions,
-    botOpenId,
-  );
-  if (!text) return null;
+  const messageType = typeof msg.message_type === 'string' ? msg.message_type.trim() : '';
+  const text = extractMessageText(messageType, contentJson, mentions, botOpenId);
+  const media = extractMessageMedia(messageType, contentJson, messageId);
+  if (!text && media.length === 0) return null;
 
   const eventId =
     typeof header.event_id === 'string' && header.event_id.trim()
@@ -894,6 +1306,7 @@ export function parseFeishuInboundEvent(
     chatType,
     senderId,
     text,
+    ...(media.length > 0 ? { media } : {}),
     replyTarget: { chatId, receiveIdType: 'chat_id', messageId, chatType },
   };
 }

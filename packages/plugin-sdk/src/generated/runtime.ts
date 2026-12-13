@@ -5465,6 +5465,9 @@ export type HostRequest =
         [k: string]: string | undefined;
       };
       body?: string | null;
+      bodyBinary?: boolean;
+      responseBinary?: boolean;
+      maxResponseBytes?: number | null;
       timeoutMs?: number | null;
     }
   | {

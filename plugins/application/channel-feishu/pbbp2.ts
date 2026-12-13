@@ -243,16 +243,30 @@ const B64_INV = new Int16Array(128).fill(-1);
 for (let i = 0; i < 64; i += 1) B64_INV[B64.charCodeAt(i)] = i;
 
 export function bytesToBase64(bytes: Uint8Array): string {
-  let out = '';
-  for (let i = 0; i < bytes.length; i += 3) {
-    const n = (bytes[i]! << 16) | ((bytes[i + 1] ?? 0) << 8) | (bytes[i + 2] ?? 0);
-    out +=
-      B64[(n >>> 18) & 63]! +
-      B64[(n >>> 12) & 63]! +
-      (i + 1 < bytes.length ? B64[(n >>> 6) & 63]! : '=') +
-      (i + 2 < bytes.length ? B64[n & 63]! : '=');
+  if (bytes.length === 0) return '';
+  if (typeof btoa === 'function') {
+    const chunks: string[] = [];
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      chunks.push(String.fromCharCode(...bytes.subarray(i, i + 0x8000)));
+    }
+    return btoa(chunks.join(''));
   }
-  return out;
+  const chunks: string[] = [];
+  for (let i = 0; i < bytes.length; i += 0x7fff * 3) {
+    const end = Math.min(bytes.length, i + 0x7fff * 3);
+    const out: string[] = [];
+    for (let j = i; j < end; j += 3) {
+      const n = (bytes[j]! << 16) | ((bytes[j + 1] ?? 0) << 8) | (bytes[j + 2] ?? 0);
+      out.push(
+        B64[(n >>> 18) & 63]! +
+          B64[(n >>> 12) & 63]! +
+          (j + 1 < bytes.length ? B64[(n >>> 6) & 63]! : '=') +
+          (j + 2 < bytes.length ? B64[n & 63]! : '='),
+      );
+    }
+    chunks.push(out.join(''));
+  }
+  return chunks.join('');
 }
 
 export function base64ToBytes(encoded: string): Uint8Array {
