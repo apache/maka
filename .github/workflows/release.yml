@@ -59,6 +59,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       commit: ${{ steps.meta.outputs.commit }}
       build_date: ${{ steps.meta.outputs.build_date }}
+      update_public_key: ${{ steps.updater-key.outputs.public_key }}
       v8_linux_arm64_key: ${{ steps.v8.outputs.key }}
       v8_linux_arm64_pinned: ${{ steps.v8.outputs.pinned }}
     steps:
@@ -132,12 +133,14 @@ jobs:
           echo "commit=${commit}" >> "$GITHUB_OUTPUT"
           echo "build_date=${build_date}" >> "$GITHUB_OUTPUT"
 
-      - name: Verify updater signing keypair before building or publishing
+      - id: updater-key
+        name: Verify updater signing keypair before building or publishing
         env:
           MAKA_UPDATE_SIGNING_KEY: ${{ secrets.MAKA_UPDATE_SIGNING_KEY }}
           MAKA_UPDATE_PUBLIC_KEY: ${{ vars.MAKA_UPDATE_PUBLIC_KEY }}
         run: |
           node --input-type=module -e '
+            import { appendFileSync } from "node:fs";
             import { derivePublicKey } from "./scripts/rust/nightly-manifest.mjs";
             const secret = (process.env.MAKA_UPDATE_SIGNING_KEY ?? "").trim();
             const pub = (process.env.MAKA_UPDATE_PUBLIC_KEY ?? "").trim();
@@ -147,6 +150,7 @@ jobs:
             if (derivePublicKey(secret) !== pub) {
               throw new Error("MAKA_UPDATE_SIGNING_KEY does not match MAKA_UPDATE_PUBLIC_KEY");
             }
+            appendFileSync(process.env.GITHUB_OUTPUT, `public_key=${pub}\n`);
           '
 
       - id: v8
@@ -165,10 +169,9 @@ jobs:
       pack_npm: ${{ inputs.publish_npm }}
       version: ${{ needs.prepare.outputs.version }}
       commit: ${{ needs.prepare.outputs.commit }}
-      environment: release
+      update_public_key: ${{ needs.prepare.outputs.update_public_key }}
       v8_linux_arm64_key: ${{ needs.prepare.outputs.v8_linux_arm64_key }}
       v8_linux_arm64_pinned: ${{ needs.prepare.outputs.v8_linux_arm64_pinned }}
-    secrets: inherit
 
   publish-npm:
     needs: [prepare, artifacts]
