@@ -622,27 +622,9 @@ impl SyncStepError {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct SessionFingerprint {
-    revision: u64,
-    tail: Option<String>,
-    late_sequence: Option<u64>,
-    updated_at_ms: u64,
-}
-
-impl SessionFingerprint {
-    fn of(item: &CatalogSession) -> Self {
-        Self {
-            revision: item.revision,
-            tail: item.tail.clone(),
-            late_sequence: item.late_sequence,
-            updated_at_ms: item.session.updated_at_ms,
-        }
-    }
-}
-
 struct FailedSession {
-    fingerprint: SessionFingerprint,
+    item: CatalogSession,
+    approvals_revision: Option<u64>,
     attempts: u32,
     next_retry_at: Instant,
 }
@@ -867,19 +849,35 @@ impl Publisher<'_> {
                             now_ms,
                         )
                     {
+                        self.failed_sessions.remove(&item.session.session_id);
                         continue;
                     }
-                    let fingerprint = SessionFingerprint::of(&item);
+                    let session_id = item.session.session_id.clone();
+                    let current_approvals_revision = if item.session.activity
+                        == MirrorActivity::Waiting
+                        && self.failed_sessions.contains_key(&session_id)
+                    {
+                        InteractionsStore::new(source.data.clone())
+                            .pending(&session_id)
+                            .await
+                            .ok()
+                            .map(|page| page.revision)
+                    } else {
+                        None
+                    };
                     if self
                         .failed_sessions
-                        .get(&item.session.session_id)
+                        .get(&session_id)
                         .is_some_and(|failed| {
-                            failed.fingerprint == fingerprint && failed.next_retry_at > now
+                            failed.item == item
+                                && failed.next_retry_at > now
+                                && (item.session.activity != MirrorActivity::Waiting
+                                    || failed.approvals_revision == current_approvals_revision)
                         })
                     {
                         continue;
                     }
-                    let session_id = item.session.session_id.clone();
+                    let snapshot = item.clone();
                     match self.refresh_session(source, &mut agent_client, item).await {
                         Ok(()) => {
                             self.failed_sessions.remove(&session_id);
@@ -887,10 +885,23 @@ impl Publisher<'_> {
                         }
                         Err(SyncStepError::Transport(error)) => return Err(error),
                         Err(SyncStepError::Session(error)) => {
+                            let approvals_revision =
+                                if snapshot.session.activity == MirrorActivity::Waiting {
+                                    InteractionsStore::new(source.data.clone())
+                                        .pending(&session_id)
+                                        .await
+                                        .ok()
+                                        .map(|page| page.revision)
+                                } else {
+                                    None
+                                };
                             let attempts = self
                                 .failed_sessions
                                 .get(&session_id)
-                                .filter(|failed| failed.fingerprint == fingerprint)
+                                .filter(|failed| {
+                                    failed.item == snapshot
+                                        && failed.approvals_revision == approvals_revision
+                                })
                                 .map_or(1, |failed| failed.attempts.saturating_add(1));
                             let backoff = SESSION_RETRY_BASE
                                 .saturating_mul(1u32 << (attempts - 1).min(4))
@@ -902,7 +913,8 @@ impl Publisher<'_> {
                             self.failed_sessions.insert(
                                 session_id,
                                 FailedSession {
-                                    fingerprint,
+                                    item: snapshot,
+                                    approvals_revision,
                                     attempts,
                                     next_retry_at: Instant::now() + backoff,
                                 },

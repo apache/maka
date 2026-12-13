@@ -1075,7 +1075,7 @@ async fn failing_session_does_not_starve_healthy_sessions_or_stall_sync() {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             let updated = conn
                 .execute(
-                    "UPDATE agent_room_messages SET body_json = '{}' WHERE session = ?1",
+                    "UPDATE agent_room_messages SET body_json = '{}', edited_at = at WHERE session = ?1",
                     rusqlite::params![&bad_room],
                 )
                 .unwrap();
