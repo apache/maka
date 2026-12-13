@@ -97,6 +97,8 @@ fn check_marks(source: &str) {
         protocol: None,
         synchronized: false,
         sixel_geometry: Default::default(),
+        kitty_transport: Default::default(),
+        is_otty: false,
     };
     let frames = Rc::new(RefCell::new(Vec::<CandidateFrame>::new()));
     let received = frames.clone();

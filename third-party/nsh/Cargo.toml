@@ -587,6 +587,9 @@ objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
   "CAGradientLayer",
   "CAMediaTimingFunction",
   "CABase",
+  "CARenderer",
+  "objc2-metal",
+  "objc2-core-video",
 ] }
 dispatch2 = "0.3.1"
 # The macOS backend (AppKit).

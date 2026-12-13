@@ -107,17 +107,23 @@ fn restore_character_input(state: &mut super::input::Inbox) {
     }
 }
 
+struct KittyCommit {
+    ack_image: u32,
+    full_image: Option<u32>,
+    tiles_mask: nsh_terminal::kitty::TileMask,
+}
+
 enum Phase {
     Setup,
     Idle,
     Origin(input::Encoded),
     AwaitImage {
         offer: input::Offer,
-        image: u32,
+        commit: KittyCommit,
     },
     Publish {
         offer: input::Offer,
-        image: Option<u32>,
+        commit: Option<KittyCommit>,
     },
     Effect,
     Measure,
@@ -193,19 +199,19 @@ pub(super) fn run(
                         .flushed(at);
                     Phase::Origin(encoded)
                 }
-                Phase::Publish { offer, image } => {
+                Phase::Publish { offer, commit } => {
                     let mut state = presentation.state.lock().unwrap();
                     if let Some(trace) = &mut state.trace {
                         let sample =
                             trace.record(&offer.token, offer.geometry, "upload_flushed", at, at);
-                        sample.image = image;
+                        sample.image = commit.as_ref().map(|c| c.ack_image);
                     }
                     let inbox = state.pixels.as_mut().unwrap();
-                    if let Some(image) = image {
+                    if let Some(commit) = commit {
                         inbox.kitty.flushed(at);
-                        Phase::AwaitImage { offer, image }
+                        Phase::AwaitImage { offer, commit }
                     } else {
-                        inbox.written(offer, None);
+                        inbox.written(offer, None, nsh_terminal::kitty::TileMask::EMPTY);
                         Phase::Idle
                     }
                 }
@@ -251,7 +257,7 @@ pub(super) fn run(
                         phase = next;
                         submitted_cursor = cursor.or(submitted_cursor);
                     }
-                    Phase::AwaitImage { offer, image } => {
+                    Phase::AwaitImage { offer, commit } => {
                         presentation
                             .state
                             .lock()
@@ -259,7 +265,7 @@ pub(super) fn run(
                             .pixels
                             .as_mut()
                             .unwrap()
-                            .written(offer, Some(image));
+                            .written(offer, commit.full_image, commit.tiles_mask);
                     }
                     _ => unreachable!("only Kitty transfers wait for replies"),
                 }
@@ -340,12 +346,13 @@ pub(super) fn run(
                 if let Some(wake) = &inbox.wake {
                     wake.unpark();
                 }
-                let kitty = matches!(encoded.frame, input::WireFrame::Kitty(_));
-                if kitty {
+                let need_origin = inbox.capabilities.is_otty
+                    && matches!(&encoded.frame, input::WireFrame::Kitty(frame) if !frame.is_tiled());
+                if need_origin {
                     inbox.kitty.begin(kitty::Reply::Origin);
                 }
                 drop(state);
-                if kitty {
+                if need_origin {
                     output.submit([kitty::ORIGIN.to_vec()])?;
                     phase = Phase::Origin(encoded);
                 } else {
@@ -399,25 +406,33 @@ fn publish(
         geometry: encoded.geometry,
     };
     let previous = inbox.last_fully_written_image;
-    let image = if matches!(&encoded.frame, input::WireFrame::Kitty(_)) {
-        let image = if previous == Some(slots.first) {
-            slots.second
-        } else {
-            slots.first
-        };
-        Some(image)
+    let clear_tiles = inbox.active_kitty_tiles;
+    let next_full_slot = if previous == Some(slots.first) {
+        slots.second
     } else {
-        None
+        slots.first
     };
     let cursor = inbox.cursor;
     let nonce = inbox.text_input.ready_nonce();
     drop(state);
-    let bytes = match encoded.frame {
-        input::WireFrame::Kitty(frame) => frame
-            .into_wire(image.expect("Kitty image slot"), previous)
-            .map_err(|error| error.to_string())?,
+    let (bytes, commit, mut temp_files) = match encoded.frame {
+        input::WireFrame::Kitty(frame) => {
+            let tx = frame
+                .into_wire_transaction(next_full_slot, previous, slots.tile_base, clear_tiles)
+                .map_err(|error| error.to_string())?;
+            let commit = KittyCommit {
+                ack_image: tx.ack_image,
+                full_image: tx.full_image,
+                tiles_mask: tx.tiles_mask,
+            };
+            (tx.bytes, Some(commit), tx.temp_files)
+        }
         // Inline protocols have no image ACK; their whole flush publishes the draw.
-        input::WireFrame::Inline(frame) => frame.into_bytes(),
+        input::WireFrame::Inline(frame) => (
+            frame.into_bytes(),
+            None,
+            nsh_terminal::kitty::TempFiles::default(),
+        ),
     };
     let parts = cursor.frame_parts(bytes, nonce);
     let wire_bytes = parts.iter().map(Vec::len).sum();
@@ -434,18 +449,19 @@ fn publish(
         }
         return Ok((Phase::Idle, None));
     }
-    if let Some(image) = image {
-        inbox.kitty.begin(kitty::Reply::Image(image));
+    if let Some(commit) = &commit {
+        inbox.kitty.begin(kitty::Reply::Image(commit.ack_image));
     }
     // Submission is a nonblocking channel send. Commit it under the same lock
     // as resize/reload so a revoked waiting snapshot cannot start writing.
     output.submit(parts)?;
+    temp_files.disarm();
     if let (Some(at), Some(trace)) = (submitted, &mut state.trace) {
         let sample = trace.record(&offer.token, offer.geometry, "upload_submit_begin", at, at);
         sample.bytes = Some(wire_bytes);
-        sample.image = image;
+        sample.image = commit.as_ref().map(|c| c.ack_image);
     }
-    Ok((Phase::Publish { offer, image }, Some((cursor, nonce))))
+    Ok((Phase::Publish { offer, commit }, Some((cursor, nonce))))
 }
 
 pub(super) fn cleanup(presentation: &Presentation, failed: bool) -> Vec<u8> {
@@ -488,8 +504,13 @@ pub(super) fn cleanup(presentation: &Presentation, failed: bool) -> Vec<u8> {
         Some(probe::Protocol::Kitty) => {
             let slots = state.pixel_probe.slots;
             bytes.extend(
-                nsh_terminal::kitty::cleanup(slots.first, slots.second)
-                    .expect("distinct nonzero owned image slots"),
+                nsh_terminal::kitty::cleanup_all(
+                    slots.first,
+                    slots.second,
+                    slots.tile_base,
+                    inbox.active_kitty_tiles,
+                )
+                .expect("distinct nonzero owned image slots"),
             );
         }
         Some(probe::Protocol::Sixel | probe::Protocol::Iterm2) => {

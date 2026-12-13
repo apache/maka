@@ -17,9 +17,6 @@
  * under the License.
  */
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-mod submission;
-
 use super::super::Presentation;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use super::{
@@ -191,11 +188,7 @@ fn run(
                         None
                     };
                 }
-                admitted = inbox.prepared(super::input::Preparation {
-                    frame,
-                    geometry: drawn_geometry.get(),
-                    pump_started: timing.as_ref().map(|(start, ..)| *start),
-                });
+                admitted = inbox.prepared(frame, drawn_geometry.get());
             }
             if let Some((start, end, token, bytes, size)) = timing
                 && let Some(trace) = &mut state.trace
@@ -537,7 +530,6 @@ fn run(
             if let Some(started) = &pump_started {
                 started.set(None);
             }
-            worked |= submission::submit_pending(presentation, &background);
             if inputs_before_draw == 0 {
                 worked |= encode_pending(presentation, &background);
             }
@@ -603,7 +595,7 @@ fn encode_pending(presentation: &Presentation, background: &tokio::runtime::Hand
         }
         let tracing = state.trace.is_some();
         let inbox = state.pixels.as_mut().unwrap();
-        let Some(candidate) = inbox.take_candidate() else {
+        let Some((candidate, effective_damage)) = inbox.take_candidate() else {
             return false;
         };
         let same_viewport_flushed = inbox.last_fully_written_geometry == Some(candidate.geometry);
@@ -618,11 +610,17 @@ fn encode_pending(presentation: &Presentation, background: &tokio::runtime::Hand
                 at,
             );
         }
-        (candidate, same_viewport_flushed, capabilities, tracing)
+        (
+            candidate,
+            effective_damage,
+            same_viewport_flushed,
+            capabilities,
+            tracing,
+        )
     };
     let presentation = presentation.clone();
     background.spawn_blocking(move || {
-        let (candidate, same_viewport_flushed, caps, tracing) = work;
+        let (candidate, effective_damage, same_viewport_flushed, caps, tracing) = work;
         let token = candidate.frame.token();
         let geometry = candidate.geometry;
         let size = caps.size;
@@ -641,11 +639,16 @@ fn encode_pending(presentation: &Presentation, background: &tokio::runtime::Hand
             let frame = candidate.frame;
             started = tracing.then(Instant::now);
             let result = match caps.protocol.expect("negotiated pixel transport") {
-                Protocol::Kitty => {
-                    nsh_terminal::kitty::KittyFrame::encode(&frame, size.cols, size.rows)
-                        .map(WireFrame::Kitty)
-                }
-                protocol @ (Protocol::Sixel | Protocol::Iterm2) => InlineFrame::encode(
+                Protocol::Kitty => nsh_terminal::kitty::KittyFrame::encode_with_options(
+                    &frame,
+                    size.cols,
+                    size.rows,
+                    caps.kitty_transport,
+                    same_viewport_flushed,
+                    &effective_damage,
+                )
+                .map(WireFrame::Kitty),
+                protocol @ (Protocol::Sixel | Protocol::Iterm2) => InlineFrame::encode_with_damage(
                     &frame,
                     match protocol {
                         Protocol::Sixel => InlineProtocol::Sixel,
@@ -655,6 +658,7 @@ fn encode_pending(presentation: &Presentation, background: &tokio::runtime::Hand
                     size.rows,
                     caps.synchronized,
                     same_viewport_flushed,
+                    &effective_damage,
                 )
                 .map(WireFrame::Inline),
             }
