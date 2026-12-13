@@ -1429,7 +1429,12 @@ pub(super) async fn display(
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<RenderedExcerpt, String> {
     let row = &selected.row;
-    if view != wire::HistoryView::Text && row.chunk.role == wire::Role::Compaction {
+    if view != wire::HistoryView::Text
+        && matches!(
+            row.chunk.role,
+            wire::Role::Compaction | wire::Role::ToolCall | wire::Role::ToolResult
+        )
+    {
         return excerpt_ref(&Field::Text(TextBody::default()), None, position, limit);
     }
     if let Some(field) = display_field(row, view) {

@@ -18,13 +18,14 @@
  */
 
 use super::{Publisher, Source, SyncStepError, query_step};
-use maka_agent_api::contract::HistoryPage;
+use maka_agent_api::contract::{HistoryChunk, HistoryPage};
 use maka_agent_facts::{
     durable::RunOwner,
     history::HistoryRowAddress,
     room::{RoomAuthor, RoomPosition},
+    tool_call::ToolSettlement,
 };
-use maka_agent_ports::session::history::{Cursor, HistoryField, Position};
+use maka_agent_ports::session::history::{Cursor, HistoryField, Position, Role};
 use maka_agent_state::{
     room::RoomStore,
     session_history::{HistoryCut, SessionHistory},
@@ -44,7 +45,8 @@ const BODY_PART_BYTES: usize = 64 * 1024;
 const PUSH_PARTS: usize = 512;
 const PUSH_BODY_BYTES: usize = 1024 * 1024;
 const PUSH_WIRE_BUDGET_BYTES: usize = 3 * 1024 * 1024;
-const MIRROR_HISTORY_PROJECTION_VERSION: u32 = 1;
+const MIRROR_AGENT_PROJECTION_VERSION: u32 = 2;
+const MIRROR_ROOM_PROJECTION_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -428,7 +430,7 @@ impl Publisher<'_> {
                     "history",
                     json!({
                         "sessionId": id, "through": cut.through_sequence, "position": position,
-                        "view": "text", "includeThinking": false,
+                        "view": "conversation", "includeThinking": false,
                     }),
                 )
                 .await?;
@@ -441,7 +443,7 @@ impl Publisher<'_> {
                     .into_iter()
                     .filter(|chunk| chunk.field == HistoryField::Body)
                 {
-                    let message_id = match chunk.message_id {
+                    let message_id = match chunk.message_id.clone() {
                         Some(id) => id,
                         None => serde_json::to_string(&chunk.position)
                             .map_err(|error| SyncStepError::Session(error.into()))?,
@@ -452,15 +454,16 @@ impl Publisher<'_> {
                     };
                     let cursor = Cursor {
                         field: chunk.field,
-                        position: chunk.position,
+                        position: chunk.position.clone(),
                         offset: chunk.offset + chunk.text.len() as u64,
                     };
+                    let body_text = mirror_body_text(&chunk);
                     let part = MirrorMessagePart {
                         message: MirrorMessage {
                             message_id,
                             sequence: 0,
                             role: role(chunk.role).to_owned(),
-                            body_text: chunk.text,
+                            body_text,
                             created_at_ms: chunk.timestamp,
                         },
                         offset: chunk.offset,
@@ -676,18 +679,84 @@ impl Query for AgentSyncPlan {
     }
 }
 
-fn role(role: maka_agent_ports::session::history::Role) -> &'static str {
-    use maka_agent_ports::session::history::Role::*;
+fn mirror_body_text(chunk: &HistoryChunk) -> String {
+    if chunk.role == Role::Compaction {
+        return match chunk.compaction.as_ref() {
+            Some(compaction) if compaction.duration_ms > 0 => format!(
+                "Compacted conversation ({:.1}s)",
+                compaction.duration_ms as f64 / 1000.0
+            ),
+            _ => "Compacted conversation".to_owned(),
+        };
+    }
+    let tool = chunk.tool.as_ref();
+    let own_call = tool
+        .and_then(|tool| tool.call.as_ref())
+        .filter(|call| call.position == chunk.position);
+    let own_result = tool
+        .and_then(|tool| tool.result.as_ref())
+        .filter(|result| result.position == chunk.position);
+
+    if chunk.role == Role::ToolCall || (chunk.text.is_empty() && own_call.is_some()) {
+        if let Some(call) = own_call.or_else(|| tool.and_then(|tool| tool.call.as_ref())) {
+            if let Some(title) = call
+                .title
+                .as_deref()
+                .map(|title| title.fallback.trim())
+                .filter(|title| !title.is_empty())
+            {
+                return format!("{}: {title}", call.name);
+            }
+            return call.name.clone();
+        }
+        return "Tool call".to_owned();
+    }
+
+    if chunk.role == Role::ToolResult || (chunk.text.is_empty() && own_result.is_some()) {
+        let name = tool
+            .and_then(|tool| tool.call.as_ref())
+            .map(|call| call.name.as_str())
+            .filter(|name| !name.is_empty());
+        let Some(result) = own_result else {
+            return match name {
+                Some(name) => format!("{name} (in progress)"),
+                None => "Tool progress".to_owned(),
+            };
+        };
+        let outcome = if result.is_error {
+            match result.settlement {
+                Some(ToolSettlement::Rejected) => "rejected",
+                Some(ToolSettlement::Unknown) => "outcome unknown",
+                _ => "failed",
+            }
+        } else {
+            match result.settlement {
+                Some(ToolSettlement::Rejected) => "rejected",
+                Some(ToolSettlement::Unknown) => "outcome unknown",
+                Some(ToolSettlement::Failed) => "failed",
+                Some(ToolSettlement::Returned) | None => "completed",
+            }
+        };
+        return match name {
+            Some(name) => format!("{name} ({outcome})"),
+            None => format!("Tool result ({outcome})"),
+        };
+    }
+
+    chunk.text.clone()
+}
+
+fn role(role: Role) -> &'static str {
     match role {
-        System => "system",
-        Context => "context",
-        Tool => "tool",
-        Compaction => "compaction",
-        Failure => "failure",
-        User => "user",
-        Assistant => "assistant",
-        ToolCall => "tool_call",
-        ToolResult => "tool_result",
+        Role::System => "system",
+        Role::Context => "context",
+        Role::Tool => "tool",
+        Role::Compaction => "compaction",
+        Role::Failure => "failure",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::ToolCall => "tool_call",
+        Role::ToolResult => "tool_result",
     }
 }
 
@@ -704,7 +773,7 @@ fn agent_source_digest(session_id: &str, cut: &HistoryCut) -> Result<String, Hos
     let owner = serde_json::to_string(&cut.owner)?;
     let mut hasher = Sha256::new();
     hasher.update(b"agent ");
-    hasher.update(MIRROR_HISTORY_PROJECTION_VERSION.to_le_bytes());
+    hasher.update(MIRROR_AGENT_PROJECTION_VERSION.to_le_bytes());
     hasher.update((session_id.len() as u64).to_le_bytes());
     hasher.update(session_id.as_bytes());
     hasher.update((owner.len() as u64).to_le_bytes());
@@ -718,7 +787,7 @@ fn agent_source_digest(session_id: &str, cut: &HistoryCut) -> Result<String, Hos
 fn room_source_digest(session_id: &str, cut: &RoomCut) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"room ");
-    hasher.update(MIRROR_HISTORY_PROJECTION_VERSION.to_le_bytes());
+    hasher.update(MIRROR_ROOM_PROJECTION_VERSION.to_le_bytes());
     hasher.update((session_id.len() as u64).to_le_bytes());
     hasher.update(session_id.as_bytes());
     hasher.update(cut.through.to_le_bytes());
