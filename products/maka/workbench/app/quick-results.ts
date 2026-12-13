@@ -503,3 +503,20 @@ export function selectedRowIndex(rows: readonly { key: string }[], selection: Ro
   const current = rows.findIndex((row) => row.key === selection.key);
   return current >= 0 ? current : Math.min(selection.index, rows.length - 1);
 }
+
+/**
+ * Reconciles row selection immediately after an item action executes (for example deleting an item).
+ * Returns `undefined` when the previously selected item still exists so tracking stays unchanged.
+ */
+export function selectionAfterAction(
+  rows: readonly { key: string }[],
+  previousKey: string | undefined,
+  previousIndex: number,
+): RowSelection | undefined {
+  if (!rows.length) return null;
+  if (previousKey !== undefined && !rows.some((row) => row.key === previousKey)) {
+    const nextIndex = Math.min(Math.max(previousIndex, 0), rows.length - 1);
+    return { key: rows[nextIndex]!.key, index: nextIndex };
+  }
+  return undefined;
+}

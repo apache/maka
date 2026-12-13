@@ -4607,5 +4607,7 @@
   "composer.hint.makabot.notes": "帮我查看并整理一下个人笔记",
   "composer.hint.workspace.overview": "帮我概览一下当前工作区的目录结构",
   "composer.hint.workspace.changes": "检查一下当前未提交的改动并帮我总结",
-  "composer.hint.workspace.nextSteps": "看看最近的改动，帮我梳理接下来可以做什么"
+  "composer.hint.workspace.nextSteps": "看看最近的改动，帮我梳理接下来可以做什么",
+  "Send to Maka Bot": "发送到 Maka Bot",
+  "No clipboard history yet.": "暂无剪贴板历史。"
 }

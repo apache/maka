@@ -37,7 +37,7 @@ import {
   serializeFallbackPrefs,
   setFallbackEnabled,
 } from '../app/quick-fallbacks.ts';
-import { selectedRowIndex } from '../app/quick-results.ts';
+import { selectedRowIndex, selectionAfterAction } from '../app/quick-results.ts';
 
 test('collectFallbacks separates bar/row/mod+enter and keeps deterministic default tool order', () => {
   const seenQueries = [];
@@ -459,4 +459,80 @@ test('moveFallbackItem, reorderVisibleFallbackKeys, setFallbackEnabled, and rese
   assert.deepEqual(reset, { version: 1, order: [], disabled: ['c'] });
   assert.equal(sameFallbackPrefs(customized, reset), false);
   assert.equal(sameFallbackPrefs(reset, { version: 1, order: [], disabled: ['c'] }), true);
+});
+
+test('buildSearchSections groups titled sections inside tool scope and keeps flat results otherwise', () => {
+  const rows = [
+    { key: 'p1', section: 'Pinned' },
+    { key: 'p2', section: 'Pinned' },
+    { key: 'r1', section: 'Recent' },
+  ];
+
+  // Inside tool scope: partitions into Pinned and Recent with accurate start offsets.
+  const grouped = buildSearchSections({
+    results: rows,
+    fallbacks: [],
+    fallbackTitle: 'Unused',
+    grouped: true,
+  });
+  assert.deepEqual(
+    grouped.map((s) => ({
+      key: s.key,
+      title: s.title,
+      start: s.start,
+      keys: s.rows.map((r) => r.key),
+    })),
+    [
+      { key: 'section:Pinned', title: 'Pinned', start: 0, keys: ['p1', 'p2'] },
+      { key: 'section:Recent', title: 'Recent', start: 2, keys: ['r1'] },
+    ],
+  );
+
+  // Without sections on any row: stays a single untitled section.
+  const plain = buildSearchSections({
+    results: [{ key: 'r1' }, { key: 'r2' }],
+    fallbacks: [],
+    fallbackTitle: 'Unused',
+    grouped: true,
+  });
+  assert.deepEqual(
+    plain.map((s) => ({ key: s.key, title: s.title, start: s.start })),
+    [{ key: 'results', title: null, start: 0 }],
+  );
+
+  // On global search (grouped omitted/false): keeps results flat even if rows carry section metadata.
+  const ungrouped = buildSearchSections({
+    results: rows,
+    fallbacks: [],
+    fallbackTitle: 'Unused',
+  });
+  assert.deepEqual(
+    ungrouped.map((s) => ({ key: s.key, title: s.title, start: s.start })),
+    [{ key: 'results', title: null, start: 0 }],
+  );
+});
+
+test('selectionAfterAction clamps focus on single-item deletion and preserves tracking on pin/unpin', () => {
+  // Deleting middle row focuses the next item at the same index.
+  const afterMiddle = selectionAfterAction([{ key: 'a' }, { key: 'c' }], 'b', 1);
+  assert.deepEqual(afterMiddle, { key: 'c', index: 1 });
+  assert.equal(selectedRowIndex([{ key: 'a' }, { key: 'c' }], afterMiddle), 1);
+
+  // Deleting last row clamps to the new final row.
+  const afterLast = selectionAfterAction([{ key: 'a' }, { key: 'b' }], 'c', 2);
+  assert.deepEqual(afterLast, { key: 'b', index: 1 });
+  assert.equal(selectedRowIndex([{ key: 'a' }, { key: 'b' }], afterLast), 1);
+
+  // Deleting the sole remaining row clears selection to null (-1 index).
+  const afterEmpty = selectionAfterAction([], 'a', 0);
+  assert.equal(afterEmpty, null);
+  assert.equal(selectedRowIndex([], afterEmpty), -1);
+
+  // Pinning or unpinning keeps the acted-on row present so selection tracking stays intact.
+  const afterPin = selectionAfterAction([{ key: 'c' }, { key: 'a' }, { key: 'b' }], 'c', 2);
+  assert.equal(afterPin, undefined);
+  assert.equal(
+    selectedRowIndex([{ key: 'c' }, { key: 'a' }, { key: 'b' }], { key: 'c', index: 2 }),
+    0,
+  );
 });

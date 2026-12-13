@@ -21,10 +21,13 @@
 export const LIMITS = [20, 50, 100, 200] as const;
 export type Limit = (typeof LIMITS)[number];
 export const DEFAULT_LIMIT: Limit = 50;
+export const PINNED_STORAGE_KEY = 'maka.clipboard-history.pinned';
 
 export type HistoryEntry = {
+  id: string;
   change: number;
   copiedAt: number;
+  pinnedAt?: number | undefined;
   preview?: string | null;
   dimensions?: string | null;
   format: string;
@@ -33,7 +36,34 @@ export type HistoryEntry = {
   thumbnail?: string | null;
 };
 
+export const TEXT_FORMAT = 'public.utf8-plain-text';
+export const PDF_FORMAT = 'com.adobe.pdf';
 const MAX_HISTORY_BYTES = 64 * 1024 * 1024;
+
+const BINARY_MIME_FORMATS: Readonly<
+  Record<string, { readonly name: string; readonly mime: string }>
+> = {
+  [PDF_FORMAT]: { name: 'clipboard.pdf', mime: 'application/pdf' },
+  'public.png': { name: 'clipboard-image.png', mime: 'image/png' },
+  'public.jpeg': { name: 'clipboard-image.jpg', mime: 'image/jpeg' },
+  'com.compuserve.gif': { name: 'clipboard-image.gif', mime: 'image/gif' },
+  'org.webmproject.webp': { name: 'clipboard-image.webp', mime: 'image/webp' },
+  'public.heic': { name: 'clipboard-image.heic', mime: 'image/heic' },
+  'public.heif': { name: 'clipboard-image.heif', mime: 'image/heif' },
+  'com.microsoft.bmp': { name: 'clipboard-image.bmp', mime: 'image/bmp' },
+  'public.tiff': { name: 'clipboard-image.tiff', mime: 'image/tiff' },
+};
+
+let idCounter = 0;
+
+export function makeEntryId(copiedAt: number, change: number): string {
+  idCounter += 1;
+  return `${copiedAt}-${change}-${idCounter}`;
+}
+
+export function isPinned(entry: Pick<HistoryEntry, 'pinnedAt'>): boolean {
+  return typeof entry.pinnedAt === 'number' && Number.isFinite(entry.pinnedAt);
+}
 
 function sameEntry(a: HistoryEntry, b: HistoryEntry): boolean {
   return (
@@ -44,22 +74,248 @@ function sameEntry(a: HistoryEntry, b: HistoryEntry): boolean {
   );
 }
 
-/** The memory cap also bounds a series of large image copies. */
+function entryBytes(item: HistoryEntry): number {
+  return (
+    item.data.length * (item.format === TEXT_FORMAT ? 2 : 1) +
+    (item.thumbnail?.length ?? 0) +
+    (item.preview?.length ?? 0) +
+    item.paths.reduce((sum, path) => sum + 2 * path.length, 0)
+  );
+}
+
+function sortHistory(entries: readonly HistoryEntry[]): HistoryEntry[] {
+  return [...entries].sort((left, right) => {
+    const leftPinned = isPinned(left);
+    const rightPinned = isPinned(right);
+    if (leftPinned !== rightPinned) return leftPinned ? -1 : 1;
+    if (leftPinned && rightPinned) {
+      return (
+        right.pinnedAt! - left.pinnedAt! ||
+        right.copiedAt - left.copiedAt ||
+        right.change - left.change
+      );
+    }
+    return right.copiedAt - left.copiedAt || right.change - left.change;
+  });
+}
+
+/**
+ * Keeps every pinned entry unconditionally and bounds unpinned history by `limit`
+ * and `MAX_HISTORY_BYTES`, so automatic eviction never removes pinned items.
+ */
+export function trimHistory(
+  entries: readonly HistoryEntry[],
+  limit: Limit,
+  maxBytes = MAX_HISTORY_BYTES,
+): HistoryEntry[] {
+  const ordered = sortHistory(entries);
+  const pinned: HistoryEntry[] = [];
+  const unpinned: HistoryEntry[] = [];
+  let used = 0;
+  for (const item of ordered) {
+    if (isPinned(item)) {
+      pinned.push(item);
+      continue;
+    }
+    used += entryBytes(item);
+    if (used > maxBytes || unpinned.length === limit) break;
+    unpinned.push(item);
+  }
+  return [...pinned, ...unpinned];
+}
+
+/** Adds or refreshes an entry while preserving pin state across deduplicated copies. */
 export function remember(
   history: readonly HistoryEntry[],
   entry: HistoryEntry,
   limit: Limit,
+  maxBytes = MAX_HISTORY_BYTES,
 ): readonly HistoryEntry[] {
-  const result: HistoryEntry[] = [];
-  let used = 0;
-  for (const item of [entry, ...history.filter((older) => !sameEntry(older, entry))]) {
-    used +=
-      item.data.length * (item.format === 'public.utf8-plain-text' ? 2 : 1) +
-      (item.thumbnail?.length ?? 0) +
-      (item.preview?.length ?? 0) +
-      item.paths.reduce((sum, path) => sum + 2 * path.length, 0);
-    if (used > MAX_HISTORY_BYTES || result.length === limit) break;
-    result.push(item);
+  const existing = history.find((older) => sameEntry(older, entry));
+  const merged: HistoryEntry = existing
+    ? {
+        ...entry,
+        id: existing.id,
+        ...(isPinned(existing) ? { pinnedAt: existing.pinnedAt } : {}),
+        preview: entry.preview ?? existing.preview,
+        thumbnail: entry.thumbnail ?? existing.thumbnail,
+        dimensions: entry.dimensions ?? existing.dimensions,
+      }
+    : entry;
+  const remaining = history.filter((older) => !sameEntry(older, entry));
+  return trimHistory([merged, ...remaining], limit, maxBytes);
+}
+
+export function togglePin(
+  history: readonly HistoryEntry[],
+  id: string,
+  now: number,
+  limit: Limit,
+  maxBytes = MAX_HISTORY_BYTES,
+): readonly HistoryEntry[] {
+  let found = false;
+  const updated = history.map((entry) => {
+    if (entry.id !== id) return entry;
+    found = true;
+    if (isPinned(entry)) {
+      const { pinnedAt: _removed, ...rest } = entry;
+      return rest;
+    }
+    return { ...entry, pinnedAt: now };
+  });
+  return found ? trimHistory(updated, limit, maxBytes) : history;
+}
+
+export function deleteEntry(history: readonly HistoryEntry[], id: string): readonly HistoryEntry[] {
+  const next = history.filter((entry) => entry.id !== id);
+  return next.length === history.length ? history : next;
+}
+
+export function serializePinnedEntries(history: readonly HistoryEntry[]): string {
+  return JSON.stringify(sortHistory(history).filter(isPinned));
+}
+
+function optionalNullableString(value: unknown): string | null | undefined {
+  if (value === undefined || value === null || typeof value === 'string') return value;
+  return undefined;
+}
+
+/** Parses persisted pinned entries; damaged non-array storage throws so edits do not overwrite it silently. */
+export function parsePinnedEntries(stored: string | null): HistoryEntry[] {
+  if (stored === null || stored.trim() === '') return [];
+  const parsed: unknown = JSON.parse(stored);
+  if (!Array.isArray(parsed)) {
+    throw new Error('The saved pinned clipboard history is damaged.');
   }
-  return result;
+  const entries: HistoryEntry[] = [];
+  for (const raw of parsed) {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) continue;
+    const item = raw as Record<string, unknown>;
+    if (
+      typeof item.format !== 'string' ||
+      typeof item.data !== 'string' ||
+      !Array.isArray(item.paths) ||
+      !item.paths.every((p) => typeof p === 'string') ||
+      typeof item.copiedAt !== 'number' ||
+      !Number.isFinite(item.copiedAt) ||
+      typeof item.pinnedAt !== 'number' ||
+      !Number.isFinite(item.pinnedAt)
+    ) {
+      continue;
+    }
+    const change =
+      typeof item.change === 'number' && Number.isFinite(item.change) ? item.change : 0;
+    const id =
+      typeof item.id === 'string' && item.id.trim().length > 0
+        ? item.id
+        : makeEntryId(item.copiedAt, change);
+    const entry: HistoryEntry = {
+      id,
+      change,
+      copiedAt: item.copiedAt,
+      pinnedAt: item.pinnedAt,
+      format: item.format,
+      data: item.data,
+      paths: [...item.paths],
+      preview: optionalNullableString(item.preview),
+      dimensions: optionalNullableString(item.dimensions),
+      thumbnail: optionalNullableString(item.thumbnail),
+    };
+    if (!entries.some((seen) => sameEntry(seen, entry))) {
+      entries.push(entry);
+    }
+  }
+  return sortHistory(entries);
+}
+
+/**
+ * Merges asynchronously loaded pinned entries with live in-memory history while respecting
+ * entries deleted or unpinned before storage finished loading.
+ */
+export function mergePinnedEntries(
+  current: readonly HistoryEntry[],
+  loaded: readonly HistoryEntry[],
+  limit: Limit,
+  skippedIds: ReadonlySet<string> = new Set(),
+  maxBytes = MAX_HISTORY_BYTES,
+): readonly HistoryEntry[] {
+  if (loaded.length === 0) return current;
+  const next = [...current];
+  for (const item of loaded) {
+    if (skippedIds.has(item.id)) continue;
+    const matchIndex = next.findIndex((existing) => sameEntry(existing, item));
+    if (matchIndex >= 0) {
+      const existing = next[matchIndex]!;
+      if (!isPinned(existing) && !skippedIds.has(existing.id)) {
+        next[matchIndex] = { ...existing, pinnedAt: item.pinnedAt };
+      }
+      continue;
+    }
+    next.push(item);
+  }
+  return trimHistory(next, limit, maxBytes);
+}
+
+const BASE64_TABLE = new Int16Array(128).fill(-1);
+{
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  for (let i = 0; i < alphabet.length; i += 1) {
+    BASE64_TABLE[alphabet.charCodeAt(i)] = i;
+  }
+}
+
+export function decodeBase64(input: string): Uint8Array | null {
+  const cleaned = input.replace(/\s+/g, '');
+  if (cleaned.length === 0 || cleaned.length % 4 !== 0) return null;
+  let padding = 0;
+  if (cleaned.endsWith('==')) padding = 2;
+  else if (cleaned.endsWith('=')) padding = 1;
+  const outputLength = (cleaned.length / 4) * 3 - padding;
+  if (outputLength <= 0) return null;
+  const out = new Uint8Array(outputLength);
+  let outIndex = 0;
+  for (let i = 0; i < cleaned.length; i += 4) {
+    const c0 = cleaned.charCodeAt(i);
+    const c1 = cleaned.charCodeAt(i + 1);
+    const c2 = cleaned.charCodeAt(i + 2);
+    const c3 = cleaned.charCodeAt(i + 3);
+    const isLast = i + 4 === cleaned.length;
+    const v0 = c0 < 128 ? BASE64_TABLE[c0]! : -1;
+    const v1 = c1 < 128 ? BASE64_TABLE[c1]! : -1;
+    const v2 = c2 === 61 && isLast && padding === 2 ? 0 : c2 < 128 ? BASE64_TABLE[c2]! : -1;
+    const v3 = c3 === 61 && isLast && padding >= 1 ? 0 : c3 < 128 ? BASE64_TABLE[c3]! : -1;
+    if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return null;
+    const triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+    out[outIndex++] = (triple >> 16) & 0xff;
+    if (outIndex < outputLength) out[outIndex++] = (triple >> 8) & 0xff;
+    if (outIndex < outputLength) out[outIndex++] = triple & 0xff;
+  }
+  return out;
+}
+
+export type BotClipboardPayload =
+  | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'files'; readonly paths: readonly string[] }
+  | {
+      readonly kind: 'binary';
+      readonly name: string;
+      readonly mime: string;
+      readonly data: Uint8Array;
+    };
+
+export function botPayloadForEntry(entry: HistoryEntry): BotClipboardPayload | null {
+  if (entry.paths.length > 0) {
+    return { kind: 'files', paths: [...entry.paths] };
+  }
+  if (entry.format === TEXT_FORMAT) {
+    const trimmed = entry.data.trim();
+    return trimmed.length > 0 ? { kind: 'text', text: trimmed } : null;
+  }
+  const binaryFormat = Object.hasOwn(BINARY_MIME_FORMATS, entry.format)
+    ? BINARY_MIME_FORMATS[entry.format]
+    : undefined;
+  if (!binaryFormat) return null;
+  const data = decodeBase64(entry.data);
+  if (!data) return null;
+  return { kind: 'binary', name: binaryFormat.name, mime: binaryFormat.mime, data };
 }

@@ -4607,5 +4607,7 @@
   "composer.hint.makabot.notes": "Rivedi e organizza le mie note personali",
   "composer.hint.workspace.overview": "Dammi una rapida panoramica della struttura di questo spazio di lavoro",
   "composer.hint.workspace.changes": "Controlla le modifiche non ancora confermate e riassumile",
-  "composer.hint.workspace.nextSteps": "Esamina le modifiche recenti e suggerisci i prossimi passi"
+  "composer.hint.workspace.nextSteps": "Esamina le modifiche recenti e suggerisci i prossimi passi",
+  "Send to Maka Bot": "Invia a Maka Bot",
+  "No clipboard history yet.": "Nessuna cronologia degli appunti al momento."
 }

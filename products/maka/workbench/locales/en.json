@@ -4607,5 +4607,7 @@
   "composer.hint.makabot.notes": "Review and organize my personal notes",
   "composer.hint.workspace.overview": "Give me a quick overview of this workspace structure",
   "composer.hint.workspace.changes": "Check my uncommitted changes and summarize what changed",
-  "composer.hint.workspace.nextSteps": "Review recent changes here and suggest what to tackle next"
+  "composer.hint.workspace.nextSteps": "Review recent changes here and suggest what to tackle next",
+  "Send to Maka Bot": "Send to Maka Bot",
+  "No clipboard history yet.": "No clipboard history yet."
 }

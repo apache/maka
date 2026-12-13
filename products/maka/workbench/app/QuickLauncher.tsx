@@ -119,6 +119,7 @@ import {
   homeRecommendations,
   LEGACY_LIBRARY_ITEMS_KEY,
   selectedRowIndex,
+  selectionAfterAction,
   type RowSelection,
   isFrequent,
   migrateUsage,
@@ -259,7 +260,7 @@ function createUsageStore(prepare?: () => Promise<void>): UsageStore {
 }
 
 type Row = {
-  actions?: (() => Promise<readonly QuickAction[]>) | undefined;
+  actions?: readonly QuickAction[] | (() => Promise<readonly QuickAction[]>) | undefined;
   itemId?: string;
   privateQuery?: boolean | undefined;
   key: string;
@@ -270,6 +271,8 @@ type Row = {
   detail?: string | undefined;
   trailing?: string | undefined;
   badge?: string | undefined;
+  section?: string | undefined;
+  pinned?: boolean | undefined;
   unread?: boolean;
   action: string;
   /** The tool behind the row, whose settings the row opens. */
@@ -304,6 +307,7 @@ function LauncherRow(props: {
       badge={props.shortcut ?? props.row.badge}
       icon={props.row.icon}
       image={props.row.image?.()}
+      pinned={props.row.pinned === true}
       unread={props.row.unread === true}
       selected={props.selected}
       previewRow={props.select !== undefined}
@@ -591,6 +595,8 @@ export function Launcher(props: {
             pluginName,
             detail: item.detail,
             badge: item.badge,
+            section: item.section,
+            pinned: item.pinned === true,
             trailing: !item.source || item.source === pluginName ? undefined : item.source,
             action: item.action,
             tool: quick.configurable(tool) ? tool : undefined,
@@ -746,6 +752,7 @@ export function Launcher(props: {
           results: results(),
           fallbacks: rowFallbacks(),
           fallbackTitle: tr('Use "{query}" with…', { query: formatFallbackQuery(query()) }),
+          grouped: props.scope() !== null,
         }),
   );
   const rows = computed(() => sections().flatMap((section) => section.rows));
@@ -1000,8 +1007,12 @@ export function Launcher(props: {
           },
         ]
       : [];
+    if (Array.isArray(row.actions)) {
+      choices.set([first, ...row.actions, ...settings]);
+      return;
+    }
     choices.set([first, ...settings]);
-    if (row.actions)
+    if (typeof row.actions === 'function')
       void row.actions().then(
         (extra) => {
           if (ticket === menuRequest) choices.set([first, ...extra, ...settings]);
@@ -1009,12 +1020,37 @@ export function Launcher(props: {
         (reason) => failure.set(errorText(reason, 'Could not run {tool}.', { tool: row.title })),
       );
   };
+  const runAction = (action: QuickAction) => {
+    const previousIndex = selected();
+    const previousKey = rows()[previousIndex]?.key;
+    action.run();
+    const next = selectionAfterAction(rows(), previousKey, previousIndex);
+    if (next !== undefined) selection.set(next);
+  };
   const selectAction = (action: QuickAction | undefined) => {
     if (!action) return;
     setMenu(false);
     if (action.confirm) confirm.set(action);
-    else action.run();
+    else runAction(action);
   };
+  effect(() => {
+    if (props.page() || menuOpen() || confirm() || composing()) return;
+    const row = rows()[selected()];
+    if (!Array.isArray(row?.actions)) return;
+    for (const action of row.actions) {
+      if (!action.shortcut) continue;
+      cleanup(
+        keymap.bind(
+          action.shortcut,
+          () => {
+            cancelVoice();
+            selectAction(action);
+          },
+          { when: 'always' },
+        ),
+      );
+    }
+  });
   effect(() => {
     if (props.page() || menuOpen() || confirm() || composing()) return;
     const options = { when: 'notEditing', repeat: true } as const;
@@ -1433,7 +1469,7 @@ export function Launcher(props: {
                   onPress={() => {
                     const action = confirm();
                     confirm.set(null);
-                    action?.run();
+                    if (action) runAction(action);
                   }}
                 />
               </View>
@@ -1450,7 +1486,7 @@ export function Launcher(props: {
                 onOpenChange={({ open }) => {
                   if (!actionComposing()) setMenu(open);
                 }}
-                popupStyle={{ ...floatingStyle(), width: 224 }}
+                popupStyle={{ ...floatingStyle(), width: 256 }}
                 offset={-32}
                 margin={0}
                 placement="top"
@@ -1528,8 +1564,15 @@ export function Launcher(props: {
                 </If>
                 <Each of={visibleActions()} key={(item) => item.slot}>
                   {(item, index) => {
-                    const destructive = () => Boolean(item().action.confirm);
+                    const destructive = () =>
+                      Boolean(item().action.confirm || item().action.destructive);
                     const active = () => activeAction() === index();
+                    const actionKeycap = () =>
+                      shortcut(item().slot) ??
+                      (item().action.shortcut
+                        ? keymap.label(item().action.shortcut!)
+                        : undefined) ??
+                      (active() ? '↵' : undefined);
                     return (
                       <>
                         <If when={item().action.startsGroup}>
@@ -1569,8 +1612,8 @@ export function Launcher(props: {
                             {item().action.title}
                             {item().action.confirm ? '…' : ''}
                           </Text>
-                          <If when={active() || shortcut(item().slot) !== undefined}>
-                            <QuickKeycap label={shortcut(item().slot) ?? '↵'} />
+                          <If when={actionKeycap() !== undefined}>
+                            <QuickKeycap label={actionKeycap()!} />
                           </If>
                         </MenuItem>
                       </>

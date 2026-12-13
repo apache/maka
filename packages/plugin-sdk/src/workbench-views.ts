@@ -158,21 +158,34 @@ export interface QuickAction {
     | 'stop'
     | 'trash'
     | 'settings'
-    | 'command';
+    | 'command'
+    | 'pin'
+    | 'bot';
   startsGroup?: boolean;
+  /** Styles the action with a destructive tone without requiring a confirmation prompt. */
+  destructive?: boolean | undefined;
+  /** Optional keymap binding shown in the actions menu and active when provided synchronously. */
+  shortcut?: string | undefined;
   title: string;
   confirm?: string;
   run(): void;
 }
 /** A result the launcher ranks among every tool's results and draws itself. */
 export interface QuickItem {
-  /** Additional actions are resolved for the selected instance when the menu opens. */
-  actions?(): Promise<readonly QuickAction[]>;
+  /**
+   * Additional actions for the selected item: either a static array (available immediately
+   * for shortcuts and the menu) or an async resolver called when the menu opens.
+   */
+  readonly actions?: readonly QuickAction[] | (() => Promise<readonly QuickAction[]>) | undefined;
   /** Stable across runs when `remembered`, and unique within the tool. */
   readonly id: string;
   readonly title: string;
   readonly detail?: string | undefined;
   readonly badge?: string | undefined;
+  /** Optional section header when rendered inside an entered tool scope. */
+  readonly section?: string | undefined;
+  /** Draws a native pin indicator on the row. */
+  readonly pinned?: boolean | undefined;
   readonly icon: QuickIcon | 'maka';
   /** Replaces `icon` once it returns a picture. Read only for rows on screen, so it may load. */
   readonly image?: (() => string | undefined) | undefined;

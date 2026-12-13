@@ -4607,5 +4607,7 @@
   "composer.hint.makabot.notes": "Просмотри и приведи в порядок мои личные заметки",
   "composer.hint.workspace.overview": "Сделай краткий обзор структуры этого рабочего пространства",
   "composer.hint.workspace.changes": "Проверь незафиксированные изменения и кратко опиши их",
-  "composer.hint.workspace.nextSteps": "Посмотри недавние изменения и предложи следующие шаги"
+  "composer.hint.workspace.nextSteps": "Посмотри недавние изменения и предложи следующие шаги",
+  "Send to Maka Bot": "Отправить в Maka Bot",
+  "No clipboard history yet.": "История буфера обмена пока пуста."
 }

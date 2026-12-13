@@ -4607,5 +4607,7 @@
   "composer.hint.makabot.notes": "Passe en revue et organise mes notes personnelles",
   "composer.hint.workspace.overview": "Donne-moi un aperçu rapide de la structure de cet espace de travail",
   "composer.hint.workspace.changes": "Vérifie mes modifications non validées et résume les changements",
-  "composer.hint.workspace.nextSteps": "Examine les modifications récentes et propose la suite"
+  "composer.hint.workspace.nextSteps": "Examine les modifications récentes et propose la suite",
+  "Send to Maka Bot": "Envoyer à Maka Bot",
+  "No clipboard history yet.": "Aucun historique du presse-papiers pour l’instant."
 }

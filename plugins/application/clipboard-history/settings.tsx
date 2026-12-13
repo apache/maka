@@ -35,7 +35,10 @@ export type History = {
   entries: Signal<readonly HistoryEntry[]>;
   limit: Signal<Limit>;
   failure: Signal<unknown>;
+  rememberEntry(entry: HistoryEntry): void;
   setLimit(limit: Limit): void;
+  togglePin(id: string): void;
+  remove(id: string): void;
   clear(): void;
 };
 

@@ -4607,5 +4607,7 @@
   "composer.hint.makabot.notes": "個人メモを見直して整理して",
   "composer.hint.workspace.overview": "このワークスペースの構成をざっと教えて",
   "composer.hint.workspace.changes": "未コミットの変更を確認して要点をまとめて",
-  "composer.hint.workspace.nextSteps": "最近の変更を見て次に進めるべき作業を提案して"
+  "composer.hint.workspace.nextSteps": "最近の変更を見て次に進めるべき作業を提案して",
+  "Send to Maka Bot": "Maka Bot に送信",
+  "No clipboard history yet.": "クリップボード履歴はまだありません。"
 }
