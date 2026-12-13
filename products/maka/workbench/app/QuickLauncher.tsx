@@ -65,6 +65,7 @@ import type { UiContributionRef } from '../../../../packages/plugin-sdk/src/work
 import {
   quickPanelView,
   quickToolView,
+  type QuickBotDraftInput,
   type QuickFallback,
   type QuickIcon,
   type QuickInlineScope,
@@ -76,7 +77,10 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { matchOf } from '../../../../plugins/shared/quick-search';
 import { Icon } from './Icon';
-import { loadDraft, saveDraft } from './host';
+import { loadDraft, saveDraft, type Output } from './host';
+import { createNavigationGuard, stageBotDraft } from './quick-bot-draft';
+import { roomResult } from './roomMessage';
+import { getToastStore } from './toastStore';
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import {
   MakaMark,
@@ -119,6 +123,7 @@ import {
   homeRecommendations,
   LEGACY_LIBRARY_ITEMS_KEY,
   selectedRowIndex,
+  selectionAfterAction,
   type RowSelection,
   isFrequent,
   migrateUsage,
@@ -259,7 +264,7 @@ function createUsageStore(prepare?: () => Promise<void>): UsageStore {
 }
 
 type Row = {
-  actions?: (() => Promise<readonly QuickAction[]>) | undefined;
+  actions?: readonly QuickAction[] | (() => Promise<readonly QuickAction[]>) | undefined;
   itemId?: string;
   privateQuery?: boolean | undefined;
   key: string;
@@ -270,6 +275,8 @@ type Row = {
   detail?: string | undefined;
   trailing?: string | undefined;
   badge?: string | undefined;
+  section?: string | undefined;
+  pinned?: boolean | undefined;
   unread?: boolean;
   action: string;
   /** The tool behind the row, whose settings the row opens. */
@@ -304,6 +311,7 @@ function LauncherRow(props: {
       badge={props.shortcut ?? props.row.badge}
       icon={props.row.icon}
       image={props.row.image?.()}
+      pinned={props.row.pinned === true}
       unread={props.row.unread === true}
       selected={props.selected}
       previewRow={props.select !== undefined}
@@ -591,6 +599,8 @@ export function Launcher(props: {
             pluginName,
             detail: item.detail,
             badge: item.badge,
+            section: item.section,
+            pinned: item.pinned === true,
             trailing: !item.source || item.source === pluginName ? undefined : item.source,
             action: item.action,
             tool: quick.configurable(tool) ? tool : undefined,
@@ -746,6 +756,7 @@ export function Launcher(props: {
           results: results(),
           fallbacks: rowFallbacks(),
           fallbackTitle: tr('Use "{query}" with…', { query: formatFallbackQuery(query()) }),
+          grouped: props.scope() !== null,
         }),
   );
   const rows = computed(() => sections().flatMap((section) => section.rows));
@@ -1000,8 +1011,12 @@ export function Launcher(props: {
           },
         ]
       : [];
+    if (Array.isArray(row.actions)) {
+      choices.set([first, ...row.actions, ...settings]);
+      return;
+    }
     choices.set([first, ...settings]);
-    if (row.actions)
+    if (typeof row.actions === 'function')
       void row.actions().then(
         (extra) => {
           if (ticket === menuRequest) choices.set([first, ...extra, ...settings]);
@@ -1009,12 +1024,43 @@ export function Launcher(props: {
         (reason) => failure.set(errorText(reason, 'Could not run {tool}.', { tool: row.title })),
       );
   };
+  const runAction = (action: QuickAction) => {
+    const previousIndex = selected();
+    const previousKey = rows()[previousIndex]?.key;
+    action.run();
+    const next = selectionAfterAction(rows(), previousKey, previousIndex);
+    if (next !== undefined) selection.set(next);
+  };
   const selectAction = (action: QuickAction | undefined) => {
     if (!action) return;
     setMenu(false);
     if (action.confirm) confirm.set(action);
-    else action.run();
+    else runAction(action);
   };
+  effect(() => {
+    if (props.page() || confirm() || composing() || actionComposing()) return;
+    const inMenu = menuOpen();
+    const list = inMenu
+      ? choices()
+      : (() => {
+          const row = rows()[selected()];
+          return Array.isArray(row?.actions) ? row.actions : [];
+        })();
+    for (const action of list) {
+      // In the open menu, only bind modifier shortcuts so plain letters still filter Search actions.
+      if (!action.shortcut || (inMenu && !action.shortcut.includes('+'))) continue;
+      cleanup(
+        keymap.bind(
+          action.shortcut,
+          () => {
+            cancelVoice();
+            selectAction(action);
+          },
+          { when: 'always' },
+        ),
+      );
+    }
+  });
   effect(() => {
     if (props.page() || menuOpen() || confirm() || composing()) return;
     const options = { when: 'notEditing', repeat: true } as const;
@@ -1433,7 +1479,7 @@ export function Launcher(props: {
                   onPress={() => {
                     const action = confirm();
                     confirm.set(null);
-                    action?.run();
+                    if (action) runAction(action);
                   }}
                 />
               </View>
@@ -1450,7 +1496,7 @@ export function Launcher(props: {
                 onOpenChange={({ open }) => {
                   if (!actionComposing()) setMenu(open);
                 }}
-                popupStyle={{ ...floatingStyle(), width: 224 }}
+                popupStyle={{ ...floatingStyle(), width: 256 }}
                 offset={-32}
                 margin={0}
                 placement="top"
@@ -1528,8 +1574,15 @@ export function Launcher(props: {
                 </If>
                 <Each of={visibleActions()} key={(item) => item.slot}>
                   {(item, index) => {
-                    const destructive = () => Boolean(item().action.confirm);
+                    const destructive = () =>
+                      Boolean(item().action.confirm || item().action.destructive);
                     const active = () => activeAction() === index();
+                    const actionKeycap = () =>
+                      shortcut(item().slot) ??
+                      (item().action.shortcut
+                        ? keymap.label(item().action.shortcut!)
+                        : undefined) ??
+                      (active() ? '↵' : undefined);
                     return (
                       <>
                         <If when={item().action.startsGroup}>
@@ -1569,8 +1622,8 @@ export function Launcher(props: {
                             {item().action.title}
                             {item().action.confirm ? '…' : ''}
                           </Text>
-                          <If when={active() || shortcut(item().slot) !== undefined}>
-                            <QuickKeycap label={shortcut(item().slot) ?? '↵'} />
+                          <If when={actionKeycap() !== undefined}>
+                            <QuickKeycap label={actionKeycap()!} />
                           </If>
                         </MenuItem>
                       </>
@@ -1649,7 +1702,7 @@ export function QuickLauncher(
   const launcherOverlay = signal(false);
   const frontmostApp = signal<string | null>(null);
   const openAt = signal(Date.now());
-  let creating = false;
+  const navigation = createNavigationGuard();
   const inputs = signal<string[]>([]);
   const historyKey = 'maka.quick-launcher.search-history';
   let saves = Storage.getItem(historyKey)
@@ -1845,22 +1898,27 @@ export function QuickLauncher(
     options?: QuickOpenSessionOptions,
   ): Promise<boolean> => {
     const id = sessionId.trim();
-    if (creating || !id || !quick.enabled() || !hasActiveTool(target)) return false;
-    creating = true;
+    if (!id || !quick.enabled() || !hasActiveTool(target)) return false;
+    const lease = navigation.acquire();
+    if (!lease) return false;
+    const active = () =>
+      lease.isCurrent() &&
+      props.opened() &&
+      !props.conversing() &&
+      quick.enabled() &&
+      hasActiveTool(target);
     try {
       if (options?.target === 'main') {
         return await props.openMainSession(id);
       }
-      if (!props.opened() || props.conversing()) return false;
+      if (!active()) return false;
       if (!(await props.vacate(id))) return false;
-      if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
-        return false;
+      if (!active()) return false;
       let message = options?.initialMessage;
       if (message && options?.preserveDraft) {
         const session = host.session(id);
         const draft = await loadDraft(session);
-        if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
-          return false;
+        if (!active()) return false;
         // A saved draft is unfinished work and a slash command needs the composer: neither is sent.
         if (
           hasComposerContent(draft.text, draft.attachments, draft.quotes) ||
@@ -1874,8 +1932,7 @@ export function QuickLauncher(
           // The draft holds it now; a retry after refused navigation must not append it again.
           if (query().trim() === message) query.set('');
           message = undefined;
-          if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
-            return false;
+          if (!active()) return false;
         }
       }
       let opened = false;
@@ -1887,17 +1944,69 @@ export function QuickLauncher(
       });
       return opened;
     } finally {
-      creating = false;
+      lease.release();
+    }
+  };
+  const stageToolBotDraft = async (
+    target: UiContributionRef,
+    draft: QuickBotDraftInput,
+  ): Promise<boolean> => {
+    const canStart =
+      props.opened() && !props.conversing() && quick.enabled() && hasActiveTool(target);
+    if (!canStart) return false;
+    const lease = navigation.acquire();
+    if (!lease) return false;
+    const active = () =>
+      lease.isCurrent() &&
+      props.opened() &&
+      !props.conversing() &&
+      quick.enabled() &&
+      hasActiveTool(target);
+    try {
+      return await stageBotDraft(draft, {
+        isActive: active,
+        openBotSession: async () => {
+          const observed = (await host.control('openBot', {})) as { reply: unknown };
+          const result = roomResult<Output<'agent', 'openBot'>>(observed.reply);
+          if (result.kind !== 'opened') throw Error(result.reason);
+          return result.sessionId;
+        },
+        vacate: props.vacate,
+        loadDraft: (sessionId) => loadDraft(host.session(sessionId)),
+        saveDraft: (sessionId, revision, edit) =>
+          saveDraft(host.session(sessionId), revision, edit),
+        beginIntake: (sessionId, intake) => host.session(sessionId).beginIntake(intake),
+        open: (sessionId) => {
+          let opened = false;
+          batch(() => {
+            if (!props.open(sessionId, undefined)) return;
+            back();
+            page.set(null);
+            opened = true;
+          });
+          return opened;
+        },
+        onPartialFailure: (failed) => {
+          const files = failed.map((item) => item.name ?? item.error).join(', ');
+          getToastStore().show({
+            tone: 'warning',
+            message: tr('Could not attach: {files}', { files }),
+          });
+        },
+      });
+    } finally {
+      lease.release();
     }
   };
   const openToolStageUri = async (target: UiContributionRef, uri: string): Promise<boolean> => {
     const trimmed = uri.trim();
-    if (creating || !trimmed || !quick.enabled() || !hasActiveTool(target)) return false;
-    creating = true;
+    if (!trimmed || !quick.enabled() || !hasActiveTool(target)) return false;
+    const lease = navigation.acquire();
+    if (!lease) return false;
     try {
       return await props.openMainStageUri(trimmed);
     } finally {
-      creating = false;
+      lease.release();
     }
   };
   function renderPanel(current: Panel) {
@@ -1955,6 +2064,7 @@ export function QuickLauncher(
         openSettings: () => openToolSettings(tool),
         openPanel: (viewId, options) => openToolPanel(tool, viewId, options),
         openSession: (sessionId, options) => openToolSession(tool, sessionId, options),
+        stageBotDraft: (draft) => stageToolBotDraft(tool, draft),
         openStageUri: (uri) => openToolStageUri(tool, uri),
         currentSession: props.currentSession,
         visible: props.opened,
@@ -1977,6 +2087,7 @@ export function QuickLauncher(
     );
   };
   const show = (entered: ToolEntry | null, listen: VoiceRequest = null) => {
+    navigation.bump();
     if (!untracked(props.opened)) void frontmost.refresh();
     batch(() => {
       panelBlurred.set(false);
@@ -1995,7 +2106,11 @@ export function QuickLauncher(
     if (props.opened()) void props.close();
     else show(null, 'automatic');
   };
+  let wasVisible = false;
   effect(() => {
+    const isVisible = props.opened() && quick.enabled();
+    if (wasVisible && !isVisible) navigation.bump();
+    wasVisible = isVisible;
     frontmost.sync(props.opened(), quick.enabled());
   });
   /** A command's shortcut: runs it, or opens the launcher inside its tool. */
@@ -2137,6 +2252,7 @@ export function QuickLauncher(
         open={props.opened() && quick.enabled()}
         onOpenChange={({ open }) => {
           if (open) return;
+          navigation.bump();
           frontmost.clear();
           listenOnOpen.set(null);
           panelBlurred.set(true);

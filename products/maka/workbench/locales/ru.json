@@ -4611,5 +4611,12 @@
   "Copy expanded": "Скопировать раскрытый текст",
   "Copy raw template": "Скопировать исходный шаблон",
   "Placeholders": "Подстановки",
-  "Use {placeholders} to insert dynamic values when copied.": "Используйте {placeholders}, чтобы вставлять динамические значения при копировании."
+  "Use {placeholders} to insert dynamic values when copied.": "Используйте {placeholders}, чтобы вставлять динамические значения при копировании.",
+  "Send to Maka Bot": "Отправить в Maka Bot",
+  "No clipboard history yet.": "История буфера обмена пока пуста.",
+  "Unpinned history stays in memory until Maka quits. Pinned items are saved locally. Copies marked private are skipped.": "Незакреплённая история хранится в памяти до выхода из Maka. Закреплённые записи сохраняются локально. Копии с пометкой приватности пропускаются.",
+  "{count} pinned": "закреплено: {count}",
+  "Delete pinned clipboard item?": "Удалить закреплённую запись буфера обмена?",
+  "Pinned clipboard storage is full. Unpin an item first.": "Хранилище закреплённых записей заполнено. Сначала открепите одну из них.",
+  "Could not attach: {files}": "Не удалось прикрепить: {files}"
 }

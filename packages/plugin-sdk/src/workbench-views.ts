@@ -159,21 +159,34 @@ export interface QuickAction {
     | 'stop'
     | 'trash'
     | 'settings'
-    | 'command';
+    | 'command'
+    | 'pin'
+    | 'bot';
   startsGroup?: boolean;
+  /** Styles the action with a destructive tone without requiring a confirmation prompt. */
+  destructive?: boolean | undefined;
+  /** Optional keymap binding shown in the actions menu and active when provided synchronously. */
+  shortcut?: string | undefined;
   title: string;
   confirm?: string;
   run(): void;
 }
 /** A result the launcher ranks among every tool's results and draws itself. */
 export interface QuickItem {
-  /** Additional actions are resolved for the selected instance when the menu opens. */
-  actions?(): Promise<readonly QuickAction[]>;
+  /**
+   * Additional actions for the selected item: either a static array (available immediately
+   * for shortcuts and the menu) or an async resolver called when the menu opens.
+   */
+  readonly actions?: readonly QuickAction[] | (() => Promise<readonly QuickAction[]>) | undefined;
   /** Stable across runs when `remembered`, and unique within the tool. */
   readonly id: string;
   readonly title: string;
   readonly detail?: string | undefined;
   readonly badge?: string | undefined;
+  /** Optional section header when rendered inside an entered tool scope. */
+  readonly section?: string | undefined;
+  /** Draws a native pin indicator on the row. */
+  readonly pinned?: boolean | undefined;
   readonly icon: QuickIcon | 'maka';
   /** Replaces `icon` once it returns a picture. Read only for rows on screen, so it may load. */
   readonly image?: (() => string | undefined) | undefined;
@@ -287,6 +300,16 @@ export interface QuickOpenSessionOptions {
   readonly preserveDraft?: boolean | undefined;
 }
 
+export type QuickBotDraftInput =
+  | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'files'; readonly paths: readonly string[] }
+  | {
+      readonly kind: 'binary';
+      readonly name: string;
+      readonly mime: string;
+      readonly data: Uint8Array;
+    };
+
 export interface QuickPanelInput {
   readonly params?: unknown;
   back(): void;
@@ -309,6 +332,11 @@ export interface QuickToolInput {
   openPanel(viewId: string, options?: QuickPanelOptions): boolean | Promise<boolean> | void;
   /** Open a conversation session in the launcher or the main window. */
   openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
+  /**
+   * Stage text, files, or binary attachments into Maka Bot's composer draft and open
+   * Maka Bot in the launcher without auto-sending.
+   */
+  stageBotDraft?(draft: QuickBotDraftInput): Promise<boolean>;
   /** Dismiss the launcher and open a Stage URI (for example `note://...`) in the main window. */
   openStageUri(uri: string): Promise<boolean>;
   /** The conversation session currently active in the main window, if any. */

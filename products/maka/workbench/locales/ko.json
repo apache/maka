@@ -4611,5 +4611,12 @@
   "Copy expanded": "확장된 내용 복사",
   "Copy raw template": "원본 템플릿 복사",
   "Placeholders": "플레이스홀더",
-  "Use {placeholders} to insert dynamic values when copied.": "복사할 때 동적 값을 삽입하려면 {placeholders}을(를) 사용하세요."
+  "Use {placeholders} to insert dynamic values when copied.": "복사할 때 동적 값을 삽입하려면 {placeholders}을(를) 사용하세요.",
+  "Send to Maka Bot": "Maka Bot으로 보내기",
+  "No clipboard history yet.": "아직 클립보드 기록이 없습니다.",
+  "Unpinned history stays in memory until Maka quits. Pinned items are saved locally. Copies marked private are skipped.": "고정되지 않은 기록은 Maka를 종료할 때까지 메모리에만 유지됩니다. 고정한 항목은 로컬에 저장됩니다. 비공개로 표시된 복사 항목은 건너뜁니다.",
+  "{count} pinned": "{count}개 고정됨",
+  "Delete pinned clipboard item?": "고정된 클립보드 항목을 삭제할까요?",
+  "Pinned clipboard storage is full. Unpin an item first.": "고정된 클립보드 저장 공간이 가득 찼습니다. 먼저 다른 항목의 고정을 해제하세요.",
+  "Could not attach: {files}": "첨부할 수 없음: {files}"
 }

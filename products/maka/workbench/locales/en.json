@@ -4611,5 +4611,12 @@
   "Copy expanded": "Copy expanded",
   "Copy raw template": "Copy raw template",
   "Placeholders": "Placeholders",
-  "Use {placeholders} to insert dynamic values when copied.": "Use {placeholders} to insert dynamic values when copied."
+  "Use {placeholders} to insert dynamic values when copied.": "Use {placeholders} to insert dynamic values when copied.",
+  "Send to Maka Bot": "Send to Maka Bot",
+  "No clipboard history yet.": "No clipboard history yet.",
+  "Unpinned history stays in memory until Maka quits. Pinned items are saved locally. Copies marked private are skipped.": "Unpinned history stays in memory until Maka quits. Pinned items are saved locally. Copies marked private are skipped.",
+  "{count} pinned": "{count} pinned",
+  "Delete pinned clipboard item?": "Delete pinned clipboard item?",
+  "Pinned clipboard storage is full. Unpin an item first.": "Pinned clipboard storage is full. Unpin an item first.",
+  "Could not attach: {files}": "Could not attach: {files}"
 }

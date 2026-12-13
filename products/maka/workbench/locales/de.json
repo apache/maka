@@ -4611,5 +4611,12 @@
   "Copy expanded": "Erweiterten Text kopieren",
   "Copy raw template": "Rohvorlage kopieren",
   "Placeholders": "Platzhalter",
-  "Use {placeholders} to insert dynamic values when copied.": "Verwende {placeholders}, um beim Kopieren dynamische Werte einzufügen."
+  "Use {placeholders} to insert dynamic values when copied.": "Verwende {placeholders}, um beim Kopieren dynamische Werte einzufügen.",
+  "Send to Maka Bot": "An Maka Bot senden",
+  "No clipboard history yet.": "Noch kein Zwischenablageverlauf.",
+  "Unpinned history stays in memory until Maka quits. Pinned items are saved locally. Copies marked private are skipped.": "Nicht angepinnter Verlauf bleibt im Arbeitsspeicher, bis Maka beendet wird. Angepinnte Einträge werden lokal gespeichert. Als privat markierte Kopien werden übersprungen.",
+  "{count} pinned": "{count} angepinnt",
+  "Delete pinned clipboard item?": "Angepinnten Zwischenablage-Eintrag löschen?",
+  "Pinned clipboard storage is full. Unpin an item first.": "Der Speicher für angepinnte Zwischenablage-Einträge ist voll. Lösen Sie zuerst einen Eintrag.",
+  "Could not attach: {files}": "Konnte nicht angehängt werden: {files}"
 }

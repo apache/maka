@@ -4611,5 +4611,12 @@
   "Copy expanded": "Copiar expandido",
   "Copy raw template": "Copiar modelo bruto",
   "Placeholders": "Espaços reservados",
-  "Use {placeholders} to insert dynamic values when copied.": "Use {placeholders} para inserir valores dinâmicos ao copiar."
+  "Use {placeholders} to insert dynamic values when copied.": "Use {placeholders} para inserir valores dinâmicos ao copiar.",
+  "Send to Maka Bot": "Enviar para o Maka Bot",
+  "No clipboard history yet.": "Ainda não há histórico da área de transferência.",
+  "Unpinned history stays in memory until Maka quits. Pinned items are saved locally. Copies marked private are skipped.": "O histórico não fixado permanece na memória até o Maka ser encerrado. Itens fixados são salvos localmente. Cópias marcadas como privadas são ignoradas.",
+  "{count} pinned": "{count} fixados",
+  "Delete pinned clipboard item?": "Excluir item fixado da área de transferência?",
+  "Pinned clipboard storage is full. Unpin an item first.": "O armazenamento de itens fixados está cheio. Desafixe um item primeiro.",
+  "Could not attach: {files}": "Não foi possível anexar: {files}"
 }

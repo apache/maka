@@ -117,6 +117,7 @@ export function QuickRow(props: {
   icon: QuickIcon | 'maka';
   image?: string | undefined;
   previewRow?: boolean;
+  pinned?: boolean | undefined;
   unread: boolean;
   selected: boolean;
   onPress(): void;
@@ -204,6 +205,9 @@ export function QuickRow(props: {
       >
         {props.detail ?? ''}
       </Text>
+      <If when={props.pinned}>
+        <Icon name="pin" size={12} color={C.accentText} />
+      </If>
       <If when={props.unread}>
         <View
           style={{
