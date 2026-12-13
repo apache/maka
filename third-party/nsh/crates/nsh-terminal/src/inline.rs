@@ -517,10 +517,14 @@ mod tests {
         let mut next_id = 1usize;
 
         for step in 0..200u32 {
-            let x = (step % 40) * cell_w;
-            let y = ((step / 40) % 10) * cell_h;
-            let damage =
-                FrameDamage::Rects(vec![crate::PixelRect::new(x, y, cell_w * 3, cell_h * 2)]);
+            let dirty_col = (step % 40) as usize;
+            let dirty_row = ((step / 40) % 10) as usize;
+            let damage = FrameDamage::Rects(vec![crate::PixelRect::new(
+                dirty_col as u32 * cell_w,
+                dirty_row as u32 * cell_h,
+                cell_w * 3,
+                cell_h * 2,
+            )]);
             let iterm = InlineFrame::encode_with_damage(
                 &source,
                 InlineProtocol::Iterm2,
@@ -533,6 +537,7 @@ mod tests {
             .unwrap();
             let text = std::str::from_utf8(iterm.bytes()).unwrap();
             assert!(!text.contains("\x1b[2J"));
+            let step_start_id = next_id;
             for part in text.split("\x1b[").skip(2) {
                 let Some((pos, rest)) = part.split_once('H') else {
                     continue;
@@ -569,6 +574,14 @@ mod tests {
                     for c in col0..col0 + w {
                         grid[r * cols + c] = id;
                     }
+                }
+            }
+            for r in dirty_row..dirty_row + 2 {
+                for c in dirty_col..dirty_col + 3 {
+                    assert!(
+                        grid[r * cols + c] >= step_start_id,
+                        "dirty cell ({c}, {r}) missed update at step {step}"
+                    );
                 }
             }
         }
