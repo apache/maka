@@ -46,6 +46,8 @@ mod tail;
 pub mod terminal;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub use windows::cmd_shim;
 
 use maka_agent_facts::tools::ToolError;
 use maka_agent_facts::tools::ToolExecutor;

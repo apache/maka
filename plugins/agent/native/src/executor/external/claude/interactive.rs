@@ -377,7 +377,7 @@ async fn status_command(
             .map_err(|e| Error::Invalid(format!("Claude settings: {e}")))?;
     }
     #[cfg(windows)]
-    let capture = "powershell.exe -NoProfile -NonInteractive -Command '$p=$env:MAKA_CLAUDE_STATUS; $t=[IO.Path]::ChangeExtension($p,$PID); [IO.File]::WriteAllText($t,[Console]::In.ReadToEnd()); Move-Item -LiteralPath $t -Destination $p -Force'";
+    let capture = windows_status_line_command();
     #[cfg(not(windows))]
     let capture =
         r#"tmp="$MAKA_CLAUDE_STATUS.$$"; cat > "$tmp" && mv -f "$tmp" "$MAKA_CLAUDE_STATUS""#;
@@ -391,6 +391,26 @@ async fn status_command(
         .arg("--settings")
         .arg(Value::Object(settings).to_string());
     Ok(command)
+}
+
+/// Encodes the Windows `statusLine` PowerShell script as UTF-16LE Base64 for
+/// `-EncodedCommand` so it executes identically under `cmd.exe` and Git Bash
+/// without shell-quoting hazards, and reads/writes UTF-8 without a BOM.
+#[cfg(windows)]
+fn windows_status_line_command() -> String {
+    use base64::Engine;
+    const SCRIPT: &str = concat!(
+        "$u=[System.Text.UTF8Encoding]::new($false);",
+        "[Console]::InputEncoding=$u;",
+        "$p=$env:MAKA_CLAUDE_STATUS;",
+        "if([string]::IsNullOrEmpty($p)){exit 0};",
+        "$t=\"$p.$PID.tmp\";",
+        "[System.IO.File]::WriteAllText($t,[Console]::In.ReadToEnd(),$u);",
+        "Move-Item -LiteralPath $t -Destination $p -Force"
+    );
+    let utf16le: Vec<u8> = SCRIPT.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16le);
+    format!("powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}")
 }
 
 async fn context_usage(path: &Path, session: &str, row: &Value) -> Option<Output> {
@@ -1163,5 +1183,86 @@ impl LiveTurn<'_> {
             }));
         }
         Ok(None)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::io::Write;
+    use std::process::{Command as StdCommand, Stdio};
+
+    #[tokio::test]
+    async fn status_line_command_executes_under_cmd_and_writes_utf8_context_usage() {
+        let cmdline = windows_status_line_command();
+        assert!(!cmdline.contains(['\'', '"', '$', '%', ';']));
+
+        let dir = tempfile::tempdir().unwrap();
+        let status_path = dir.path().join("status [1].json");
+        let payload = serde_json::json!({
+            "session_id": "sess-中文-1",
+            "cwd": "C:\\Users\\测试\\项目",
+            "model": {"id": "claude-sonnet-4-6"},
+            "context_window": {
+                "context_window_size": 200_000,
+                "current_usage": {
+                    "input_tokens": 1200,
+                    "cache_read_input_tokens": 300,
+                    "cache_creation_input_tokens": 50
+                }
+            }
+        });
+
+        let mut child = StdCommand::new("cmd.exe")
+            .args(["/d", "/c", &cmdline])
+            .env("MAKA_CLAUDE_STATUS", &status_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "statusLine should produce no stdout"
+        );
+
+        let raw = std::fs::read(&status_path).unwrap();
+        assert!(
+            !raw.starts_with(b"\xEF\xBB\xBF"),
+            "must write UTF-8 without BOM"
+        );
+
+        let row = serde_json::json!({"type": "system"});
+        let usage = context_usage(&status_path, "sess-中文-1", &row)
+            .await
+            .expect("context_usage must parse written status file");
+        assert_eq!(
+            usage,
+            Output::ContextUsage(maka_agent_facts::executor::ContextUsage {
+                used: 1550,
+                window: std::num::NonZeroU64::new(200_000).unwrap(),
+                model: Some("claude-sonnet-4-6".to_owned()),
+            })
+        );
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("status [1].json")]);
     }
 }
