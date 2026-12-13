@@ -162,6 +162,8 @@ export const suites = {
           'plugins/agent/composer/ui/composerCompletionSyntax.ts',
           'products/maka/workbench/app/composerCommands.ts',
           'products/maka/workbench/app/history.ts',
+          'products/maka/workbench/app/promptHistory.ts',
+          'products/maka/workbench/app/promptTemplatesCore.ts',
           'products/maka/workbench/app/roomMessage.ts',
           'products/maka/workbench/app/scopedRoots.ts',
           'products/maka/workbench/app/skillMessageCore.ts',
