@@ -17,7 +17,14 @@
  * under the License.
  */
 
-use std::{fs::File, io, path::Path};
+use std::{
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+};
+
+const ACTIVE_LOG_NAME: &str = "host.stderr.log";
+const BACKUP_LOG_NAME: &str = "host.stderr.log.1";
 
 fn denied() -> io::Error {
     io::Error::new(
@@ -26,10 +33,59 @@ fn denied() -> io::Error {
     )
 }
 
-pub(super) fn capture(path: &Path) -> io::Result<File> {
+fn backup_path(path: &Path) -> io::Result<PathBuf> {
+    let parent = path.parent().ok_or_else(denied)?;
+    Ok(parent.join(BACKUP_LOG_NAME))
+}
+
+pub(super) fn capture_with_limit(path: &Path, max_bytes: u64) -> io::Result<File> {
     let parent = path.parent().ok_or_else(denied)?;
     maka_event_log::root::private_directory(parent)?;
+    if let Some(existing) = read(path)?
+        && existing.metadata()?.len() >= max_bytes
+    {
+        drop(existing);
+        rotate_existing(path)?;
+    }
     open(path, true)?.ok_or_else(denied)
+}
+
+pub(super) fn rotate_if_oversize(path: &Path, max_bytes: u64) -> io::Result<Option<File>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() >= max_bytes => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let Some(existing) = read(path)? else {
+        return Ok(None);
+    };
+    if existing.metadata()?.len() < max_bytes {
+        return Ok(None);
+    }
+    drop(existing);
+    rotate_existing(path)?;
+    open(path, true)?.ok_or_else(denied).map(Some)
+}
+
+pub(super) fn current_bytes(path: &Path) -> (u64, u64) {
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    for candidate in [Some(path.to_path_buf()), backup_path(path).ok()]
+        .into_iter()
+        .flatten()
+    {
+        if let Ok(meta) = fs::symlink_metadata(&candidate)
+            && meta.is_file()
+        {
+            let len = meta.len();
+            if len > 0 {
+                bytes = bytes.saturating_add(len);
+                files = files.saturating_add(1);
+            }
+        }
+    }
+    (bytes, files)
 }
 
 pub(super) fn read(path: &Path) -> io::Result<Option<File>> {
@@ -70,7 +126,13 @@ fn directory(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(unix)]
-fn open(path: &Path, create: bool) -> io::Result<Option<File>> {
+fn open_in_dir(
+    directory: &File,
+    parent: &Path,
+    basename: &str,
+    flags: libc::c_int,
+    missing_ok: bool,
+) -> io::Result<Option<File>> {
     use std::{
         ffi::CString,
         os::{
@@ -78,29 +140,14 @@ fn open(path: &Path, create: bool) -> io::Result<Option<File>> {
             unix::fs::MetadataExt,
         },
     };
-    let parent = path.parent().ok_or_else(denied)?;
-    let directory = match directory(parent) {
-        Ok(directory) => directory,
-        Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    // The basename is fixed by Source, never accepted from a wire request.
-    let name = CString::new("host.stderr.log").map_err(io::Error::other)?;
-    let flags = libc::O_NOFOLLOW
-        | libc::O_NONBLOCK
-        | libc::O_CLOEXEC
-        | if create {
-            libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT
-        } else {
-            libc::O_RDONLY
-        };
+    let name = CString::new(basename).map_err(io::Error::other)?;
     // SAFETY: owned directory FD and NUL-terminated fixed basename; mode is only
     // used for O_CREAT. Relative open pins the checked containing directory.
     let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags, 0o600) };
     if fd < 0 {
         let error = io::Error::last_os_error();
-        if !create && error.kind() == io::ErrorKind::NotFound {
-            stable_directory(&directory, parent)?;
+        if missing_ok && error.kind() == io::ErrorKind::NotFound {
+            stable_directory(directory, parent)?;
             return Ok(None);
         }
         return Err(error);
@@ -136,8 +183,96 @@ fn open(path: &Path, create: bool) -> io::Result<Option<File>> {
     if (metadata.dev(), metadata.ino()) != (named_device, named.st_ino) {
         return Err(denied());
     }
-    stable_directory(&directory, parent)?;
+    stable_directory(directory, parent)?;
     Ok(Some(file))
+}
+
+#[cfg(unix)]
+fn open(path: &Path, create: bool) -> io::Result<Option<File>> {
+    let parent = path.parent().ok_or_else(denied)?;
+    let directory = match directory(parent) {
+        Ok(directory) => directory,
+        Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let flags = libc::O_NOFOLLOW
+        | libc::O_NONBLOCK
+        | libc::O_CLOEXEC
+        | if create {
+            libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT
+        } else {
+            libc::O_RDONLY
+        };
+    open_in_dir(&directory, parent, ACTIVE_LOG_NAME, flags, !create)
+}
+
+#[cfg(unix)]
+fn rotate_existing(path: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::fd::AsRawFd};
+    let parent = path.parent().ok_or_else(denied)?;
+    let dir = directory(parent)?;
+    let write_flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_WRONLY;
+    // Truncate any existing backup before replacing it so an outer wrapper
+    // (such as macOS maka-host-shell) still holding the initial stderr FD does
+    // not pin an unlinked file's disk blocks until Host exit.
+    if let Some(backup) = open_in_dir(&dir, parent, BACKUP_LOG_NAME, write_flags, true)? {
+        let _ = backup.set_len(0);
+    }
+    let active = CString::new(ACTIVE_LOG_NAME).map_err(io::Error::other)?;
+    let backup = CString::new(BACKUP_LOG_NAME).map_err(io::Error::other)?;
+    // SAFETY: owned directory FD and NUL-terminated fixed basenames.
+    if unsafe {
+        libc::renameat(
+            dir.as_raw_fd(),
+            active.as_ptr(),
+            dir.as_raw_fd(),
+            backup.as_ptr(),
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    stable_directory(&dir, parent)
+}
+
+#[cfg(unix)]
+pub(super) fn clear(path: &Path) -> io::Result<(u64, u64)> {
+    use std::{ffi::CString, os::fd::AsRawFd};
+    let parent = path.parent().ok_or_else(denied)?;
+    let dir = match directory(parent) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(error) => return Err(error),
+    };
+    let write_flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_WRONLY;
+    let mut reclaimed = 0u64;
+    let mut removed = 0u64;
+    if let Some(backup) = open_in_dir(&dir, parent, BACKUP_LOG_NAME, write_flags, true)? {
+        let len = backup.metadata()?.len();
+        backup.set_len(0)?;
+        drop(backup);
+        let backup_name = CString::new(BACKUP_LOG_NAME).map_err(io::Error::other)?;
+        // SAFETY: owned directory FD and NUL-terminated fixed basename.
+        if unsafe { libc::unlinkat(dir.as_raw_fd(), backup_name.as_ptr(), 0) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err(error);
+            }
+        }
+        if len > 0 {
+            reclaimed = reclaimed.saturating_add(len);
+            removed = removed.saturating_add(1);
+        }
+    }
+    if let Some(active) = open_in_dir(&dir, parent, ACTIVE_LOG_NAME, write_flags, true)? {
+        let len = active.metadata()?.len();
+        if len > 0 {
+            active.set_len(0)?;
+            reclaimed = reclaimed.saturating_add(len);
+            removed = removed.saturating_add(1);
+        }
+    }
+    Ok((reclaimed, removed))
 }
 
 #[cfg(unix)]
@@ -199,6 +334,119 @@ fn open(path: &Path, create: bool) -> io::Result<Option<File>> {
 }
 
 #[cfg(windows)]
+fn open_existing_write(path: &Path) -> io::Result<Option<File>> {
+    use maka_event_log::root::windows::{file_identity, open_nofollow, validate_private};
+    use std::{
+        os::windows::{ffi::OsStrExt, io::FromRawHandle},
+        ptr,
+    };
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, OPEN_EXISTING,
+        },
+    };
+    let parent = path.parent().ok_or_else(denied)?;
+    let parent_handle = match directory(parent) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: NUL-terminated pathname remains live for CreateFileW.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::NotFound {
+            if identity(&parent_handle)? != identity(&directory(parent)?)? {
+                return Err(denied());
+            }
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    // SAFETY: successful CreateFileW transfers one owned handle.
+    let initial = unsafe { File::from_raw_handle(handle) };
+    let file = match maka_sandbox::windows::inspect_reparse_point(&initial)? {
+        maka_sandbox::windows::ReparsePointKind::None => initial,
+        maka_sandbox::windows::ReparsePointKind::Disallowed(_) => return Err(denied()),
+        maka_sandbox::windows::ReparsePointKind::Transparent(_) => {
+            reopen_existing_without_reparse_flag(&name, &initial, GENERIC_READ | GENERIC_WRITE)?
+        }
+    };
+    validate_private(&file)?;
+    let id = file_identity(&file)?;
+    if !file.metadata()?.is_file() || id.links != 1 {
+        return Err(denied());
+    }
+    let named = open_nofollow(path, false)?;
+    if identity(&file)? != identity(&named)?
+        || identity(&parent_handle)? != identity(&directory(parent)?)?
+    {
+        return Err(denied());
+    }
+    Ok(Some(file))
+}
+
+#[cfg(windows)]
+fn rotate_existing(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+    let backup = backup_path(path)?;
+    if let Some(existing_backup) = open_existing_write(&backup)? {
+        let _ = existing_backup.set_len(0);
+    }
+    let from: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = backup.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: both NUL-terminated pathnames remain live for MoveFileExW.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn clear(path: &Path) -> io::Result<(u64, u64)> {
+    let mut reclaimed = 0u64;
+    let mut removed = 0u64;
+    let backup = backup_path(path)?;
+    if let Some(existing_backup) = open_existing_write(&backup)? {
+        let len = existing_backup.metadata()?.len();
+        existing_backup.set_len(0)?;
+        drop(existing_backup);
+        if let Err(error) = fs::remove_file(&backup)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+        if len > 0 {
+            reclaimed = reclaimed.saturating_add(len);
+            removed = removed.saturating_add(1);
+        }
+    }
+    if let Some(active) = open_existing_write(path)? {
+        let len = active.metadata()?.len();
+        if len > 0 {
+            active.set_len(0)?;
+            reclaimed = reclaimed.saturating_add(len);
+            removed = removed.saturating_add(1);
+        }
+    }
+    Ok((reclaimed, removed))
+}
+
+#[cfg(windows)]
 fn append(path: &Path) -> io::Result<File> {
     use maka_event_log::root::windows::PrivateSecurity;
     use std::{
@@ -236,26 +484,29 @@ fn append(path: &Path) -> io::Result<File> {
         maka_sandbox::windows::ReparsePointKind::None => Ok(file),
         maka_sandbox::windows::ReparsePointKind::Disallowed(_) => Err(denied()),
         maka_sandbox::windows::ReparsePointKind::Transparent(_) => {
-            reopen_append_without_reparse_flag(&name, &file)
+            reopen_existing_without_reparse_flag(&name, &file, GENERIC_READ | FILE_APPEND_DATA)
         }
     }
 }
 
 #[cfg(windows)]
-fn reopen_append_without_reparse_flag(name: &[u16], initial: &File) -> io::Result<File> {
+fn reopen_existing_without_reparse_flag(
+    name: &[u16],
+    initial: &File,
+    desired_access: u32,
+) -> io::Result<File> {
     use std::{os::windows::io::FromRawHandle, ptr};
     use windows_sys::Win32::{
-        Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE},
+        Foundation::INVALID_HANDLE_VALUE,
         Storage::FileSystem::{
-            CreateFileW, FILE_APPEND_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            OPEN_EXISTING,
+            CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
         },
     };
     // SAFETY: NUL-terminated pathname remains live for CreateFileW.
     let reopened_handle = unsafe {
         CreateFileW(
             name.as_ptr(),
-            GENERIC_READ | FILE_APPEND_DATA,
+            desired_access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             ptr::null(),
             OPEN_EXISTING,
@@ -290,9 +541,11 @@ mod windows_tests {
         let private = dir.path().join("private");
         maka_event_log::root::private_directory(&private).unwrap();
         let log_path = private.join("host.stderr.log");
-        let initial_payload = "initial-host-log-line\n".repeat(512);
+        let initial_payload = "initial-host-log-line
+"
+        .repeat(512);
         {
-            let mut file = capture(&log_path).unwrap();
+            let mut file = capture_with_limit(&log_path, crate::logs::MAX_CAPTURE_BYTES).unwrap();
             file.write_all(initial_payload.as_bytes()).unwrap();
         }
 
@@ -304,13 +557,23 @@ mod windows_tests {
         assert!(compact.status.success(), "{compact:?}");
 
         {
-            let mut file = capture(&log_path).unwrap();
-            file.write_all(b"appended-tail\n").unwrap();
+            let mut file = capture_with_limit(&log_path, crate::logs::MAX_CAPTURE_BYTES).unwrap();
+            file.write_all(
+                b"appended-tail
+",
+            )
+            .unwrap();
         }
         let mut reader = read(&log_path).unwrap().unwrap();
         let mut content = String::new();
         reader.read_to_string(&mut content).unwrap();
-        assert_eq!(content, format!("{initial_payload}appended-tail\n"));
+        assert_eq!(
+            content,
+            format!(
+                "{initial_payload}appended-tail
+"
+            )
+        );
 
         let other = private.join("other.log");
         std::fs::write(&other, b"other").unwrap();
@@ -318,12 +581,28 @@ mod windows_tests {
         let log_wide: Vec<u16> = log_path.as_os_str().encode_wide().chain(Some(0)).collect();
         let other_wide: Vec<u16> = other.as_os_str().encode_wide().chain(Some(0)).collect();
 
-        let mut reopened = reopen_append_without_reparse_flag(&log_wide, &initial).unwrap();
-        reopened.write_all(b"reopened-tail\n").unwrap();
+        let mut reopened = reopen_existing_without_reparse_flag(
+            &log_wide,
+            &initial,
+            windows_sys::Win32::Foundation::GENERIC_READ
+                | windows_sys::Win32::Storage::FileSystem::FILE_APPEND_DATA,
+        )
+        .unwrap();
+        reopened
+            .write_all(
+                b"reopened-tail
+",
+            )
+            .unwrap();
         assert_eq!(
-            reopen_append_without_reparse_flag(&other_wide, &initial)
-                .unwrap_err()
-                .kind(),
+            reopen_existing_without_reparse_flag(
+                &other_wide,
+                &initial,
+                windows_sys::Win32::Foundation::GENERIC_READ
+                    | windows_sys::Win32::Storage::FileSystem::FILE_APPEND_DATA,
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::PermissionDenied
         );
     }

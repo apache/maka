@@ -4620,5 +4620,9 @@
   "Pinned clipboard storage is full. Unpin an item first.": "Хранилище закреплённых записей заполнено. Сначала открепите одну из них.",
   "Could not attach: {files}": "Не удалось прикрепить: {files}",
   "Fetching exchange rates…": "Загрузка курсов валют…",
-  "Exchange rates unavailable": "Курсы валют недоступны"
+  "Exchange rates unavailable": "Курсы валют недоступны",
+  "Diagnostic logs": "Диагностические журналы",
+  "Host logs": "Журналы хоста",
+  "No diagnostic logs": "Нет диагностических журналов",
+  "{count} stale host sessions": "Устаревших сеансов хоста: {count}"
 }

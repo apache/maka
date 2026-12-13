@@ -4620,5 +4620,9 @@
   "Pinned clipboard storage is full. Unpin an item first.": "Lo spazio per gli elementi fissati è pieno. Rimuovi prima un elemento fissato.",
   "Could not attach: {files}": "Impossibile allegare: {files}",
   "Fetching exchange rates…": "Recupero dei tassi di cambio…",
-  "Exchange rates unavailable": "Tassi di cambio non disponibili"
+  "Exchange rates unavailable": "Tassi di cambio non disponibili",
+  "Diagnostic logs": "Log di diagnostica",
+  "Host logs": "Log dell'host",
+  "No diagnostic logs": "Nessun log di diagnostica",
+  "{count} stale host sessions": "{count} sessioni host obsolete"
 }

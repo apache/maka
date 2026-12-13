@@ -421,8 +421,14 @@ async fn listen_with_routing(
         routing,
         router,
     );
+    let log_source = product
+        .store
+        .owned_root()
+        .ok()
+        .and_then(|owner| maka_host_runtime::logs::Source::from_owner(&owner).ok());
+    let log_maintenance = tokio::spawn(maintain_host_logs(log_source, cancellation.clone()));
     tokio::pin!(serving, managing);
-    tokio::select! {
+    let outcome = tokio::select! {
         result = &mut serving => {
             cancellation.cancel();
             result.map_err(HostError::from).and(managing.await)
@@ -430,6 +436,42 @@ async fn listen_with_routing(
         result = &mut managing => {
             cancellation.cancel();
             result.and(serving.await.map_err(Into::into))
+        }
+    };
+    let _ = log_maintenance.await;
+    outcome
+}
+
+const LOG_ROTATION_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn maintain_host_logs(
+    source: Option<maka_host_runtime::logs::Source>,
+    cancellation: CancellationToken,
+) {
+    let Some(source) = source else {
+        return;
+    };
+    let mut interval = tokio::time::interval(LOG_ROTATION_CHECK_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            _ = cancellation.cancelled() => return,
+            _ = interval.tick() => {}
+        }
+        let probe = source.clone();
+        match tokio::task::spawn_blocking(move || {
+            probe.rotate_if_oversize(maka_host_runtime::logs::MAX_CAPTURE_BYTES)
+        })
+        .await
+        {
+            Ok(Ok(Some(file))) => {
+                if let Err(error) = crate::logging::capture(file) {
+                    log::warn!("failed to rebind rotated Host log: {error}");
+                }
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(_)) | Err(_) => return,
         }
     }
 }

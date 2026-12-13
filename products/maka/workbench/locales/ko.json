@@ -4620,5 +4620,9 @@
   "Pinned clipboard storage is full. Unpin an item first.": "고정된 클립보드 저장 공간이 가득 찼습니다. 먼저 다른 항목의 고정을 해제하세요.",
   "Could not attach: {files}": "첨부할 수 없음: {files}",
   "Fetching exchange rates…": "환율 정보를 불러오는 중…",
-  "Exchange rates unavailable": "환율 정보를 불러올 수 없음"
+  "Exchange rates unavailable": "환율 정보를 불러올 수 없음",
+  "Diagnostic logs": "진단 로그",
+  "Host logs": "호스트 로그",
+  "No diagnostic logs": "진단 로그 없음",
+  "{count} stale host sessions": "오래된 호스트 세션 {count}개"
 }

@@ -4620,5 +4620,9 @@
   "Pinned clipboard storage is full. Unpin an item first.": "Der Speicher für angepinnte Zwischenablage-Einträge ist voll. Lösen Sie zuerst einen Eintrag.",
   "Could not attach: {files}": "Konnte nicht angehängt werden: {files}",
   "Fetching exchange rates…": "Wechselkurse werden abgerufen…",
-  "Exchange rates unavailable": "Wechselkurse nicht verfügbar"
+  "Exchange rates unavailable": "Wechselkurse nicht verfügbar",
+  "Diagnostic logs": "Diagnoseprotokolle",
+  "Host logs": "Host-Protokolle",
+  "No diagnostic logs": "Keine Diagnoseprotokolle",
+  "{count} stale host sessions": "{count} veraltete Host-Sitzungen"
 }

@@ -1411,6 +1411,31 @@ function SystemDetail(props: { owner: StorageSettingsOwner }) {
             </View>
           }
         />
+        <SettingsRow
+          label={tr('Host logs')}
+          description={
+            details().staleHostLogDirs > 0
+              ? tr('{count} stale host sessions', { count: details().staleHostLogDirs })
+              : details().hostLogsBytes > 0
+                ? tr('Diagnostic logs')
+                : tr('No diagnostic logs')
+          }
+          trailing={
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+              <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+                {formatStorageBytes(details().hostLogsBytes)}
+              </Text>
+              <SettingsButton
+                label={tr('Clear')}
+                disabled={
+                  owner.busy() ||
+                  (details().hostLogsBytes === 0 && details().staleHostLogDirs === 0)
+                }
+                onPress={owner.clearHostLogs}
+              />
+            </View>
+          }
+        />
       </SettingsSection>
 
       <SettingsSection title={tr('Protected data')}>
