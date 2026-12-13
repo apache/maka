@@ -43,10 +43,25 @@ test('browser mouse coordinates follow nested transforms and rendering emits no 
         setTimeout(()=>{ document.body.dataset.result=sent.length===2?'passed':'render emitted motion'; },50);
       } catch(e) { document.body.dataset.result='failed: '+e.message; }
     </script>`);
-    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+    const html = observed(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], "passed");
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+import { readFileSync as diagRead } from 'node:fs';
+function diag() {
+  const s = diagRead('/proc/self/stat','utf8').split(') ')[1].split(' ');
+  const pressure = Object.fromEntries(['io','cpu','memory'].map(k => [k,Number(diagRead('/proc/pressure/'+k, 'utf8').split('\n')[0].split('total=')[1])]));
+  return { now:performance.now(), major:Number(s[10]),minor:Number(s[8]),user:Number(s[13]),sys:Number(s[14]),
+    bytes:Number(diagRead('/proc/self/io','utf8').match(/^read_bytes: (\d+)/m)[1]),...pressure};
+}
+function observed(...args) {
+  const before=diag();
+  try {return execFileSync(...args)}
+  finally {
+    const after=diag();
+    console.log('BROWSER_COST',import.meta.url.split('/').pop(),Date.now(),JSON.stringify(Object.fromEntries(Object.keys(after).map(k=>[k,Math.round(after[k]-before[k])]))));
+  }
+}
