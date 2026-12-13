@@ -63,7 +63,6 @@ test('messageTimeCore formats same-day, cross-day, cross-year, divider, and full
   assert.equal(calendarDayKey(1e16, 'UTC'), '');
   assert.equal(formatMessageTime(Number.NaN, msg, en24), '');
   assert.deepEqual(formatDayDividerLabel(Number.NaN, msg, en24), { short: null, long: '' });
-  assert.equal(nextDayTickDelay(Number.NaN, 'UTC'), 60_000);
 });
 
 test('nextDayTickDelay locates the exact first civil-day boundary across regular, half-hour, DST, and 27h days', () => {

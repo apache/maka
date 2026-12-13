@@ -25,6 +25,7 @@ import {
   effect,
   Image,
   keymap,
+  lifecycle,
   host as shell,
   platform,
   Scroll,
@@ -1705,7 +1706,7 @@ export function QuickLauncher(
 ) {
   const { quick } = props;
   const { commands, handles } = quick;
-  useLocalDayClock(() => props.opened() && quick.enabled());
+  useLocalDayClock(() => props.opened() && quick.enabled() && lifecycle() !== 'background');
   const failure = signal<ReturnType<typeof errorText> | null>(null);
   const usage = createUsageStore(props.prepareUsage);
   const launcherOverlay = signal(false);

@@ -77,6 +77,21 @@ export function sameRoomAuthor(a: AgentRoomMessage, b: AgentRoomMessage): boolea
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
 
 /**
+ * True when `curr` continues `prev`'s message group assuming the caller already verified they fall
+ * on the same calendar day.
+ */
+export function isSameDayGroupContinuation(
+  prev: AgentRoomMessage | undefined,
+  curr: AgentRoomMessage,
+): boolean {
+  if (!prev) return false;
+  if (prev.deletedAt || curr.deletedAt) return false;
+  if (curr.replyTo) return false;
+  if (!sameRoomAuthor(prev, curr)) return false;
+  return curr.at >= prev.at && curr.at - prev.at < GROUP_WINDOW_MS;
+}
+
+/**
  * True when `curr` continues `prev`'s message group (same author, within 5 minutes, same day,
  * neither deleted, and `curr` is not starting a quoted reply).
  */
@@ -85,12 +100,10 @@ export function isGroupContinuation(
   curr: AgentRoomMessage,
   timeZone?: string,
 ): boolean {
-  if (!prev) return false;
-  if (prev.deletedAt || curr.deletedAt) return false;
-  if (curr.replyTo) return false;
-  if (!sameRoomAuthor(prev, curr)) return false;
-  if (curr.at < prev.at || curr.at - prev.at >= GROUP_WINDOW_MS) return false;
-  return roomDayKey(prev.at, timeZone) === roomDayKey(curr.at, timeZone);
+  return (
+    isSameDayGroupContinuation(prev, curr) &&
+    roomDayKey(prev!.at, timeZone) === roomDayKey(curr.at, timeZone)
+  );
 }
 
 /**

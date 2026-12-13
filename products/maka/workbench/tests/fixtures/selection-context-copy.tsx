@@ -218,8 +218,7 @@ mount(() => {
     attachments: [],
   });
 
-  const today = new Date();
-  const roomNow = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate(), 12, 0);
+  const roomNow = Date.now();
 
   const roomHumanMsg = (): AgentRoomMessage => ({
     id: 'r1',

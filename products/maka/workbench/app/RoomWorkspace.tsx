@@ -134,7 +134,7 @@ import {
   roomDayKey,
   applyRoomWatchUpdate,
   createSerialQueue,
-  isGroupContinuation,
+  isSameDayGroupContinuation,
   roomAuthorSession,
   roomMemberId,
   qualifiedRoomSession,
@@ -2253,10 +2253,12 @@ export function RoomTimeline(props: {
                 });
                 const showDate = () => !sameDayAsPrev();
                 const startsNew = () => firstUnreadId() === message().id;
-                const continuation = () =>
-                  !startsNew() &&
-                  sameDayAsPrev() &&
-                  isGroupContinuation(prev(), message(), currentTimeZone());
+                const continuation = computed(
+                  () =>
+                    !startsNew() &&
+                    sameDayAsPrev() &&
+                    isSameDayGroupContinuation(prev(), message()),
+                );
                 return (
                   <RoomMessageRow
                     sessionId={props.sessionId}
@@ -2310,6 +2312,15 @@ export function RoomTimeline(props: {
                 const outgoing = () =>
                   visibleSending() ?? sending()?.message ?? SENDING_PLACEHOLDER;
                 const prev = () => messages().at(-1);
+                const sameDayAsPrev = computed(() => {
+                  const p = prev();
+                  if (!p) return false;
+                  const tz = currentTimeZone();
+                  return roomDayKey(p.at, tz) === roomDayKey(outgoing().at, tz);
+                });
+                const continuation = computed(
+                  () => sameDayAsPrev() && isSameDayGroupContinuation(prev(), outgoing()),
+                );
                 return (
                   <RoomMessageRow
                     sending
@@ -2317,14 +2328,8 @@ export function RoomTimeline(props: {
                     through={throughSignal}
                     message={outgoing}
                     isFirst={() => messages().length === 0}
-                    isContinuation={() =>
-                      isGroupContinuation(prev(), outgoing(), currentTimeZone())
-                    }
-                    showDateDivider={() => {
-                      const p = prev();
-                      const tz = currentTimeZone();
-                      return !p || roomDayKey(p.at, tz) !== roomDayKey(outgoing().at, tz);
-                    }}
+                    isContinuation={continuation}
+                    showDateDivider={() => !sameDayAsPrev()}
                     dayLabel={() => dayLabelOf(outgoing().at)}
                     isLive={() => true}
                     isHighlighted={() => false}

@@ -155,14 +155,13 @@ export function calendarDayKey(at: number, timeZone?: string): string {
 }
 
 function referenceDayKey(now: number, timeZone?: string): string {
-  const reference = isValidTimestamp(now) ? now : Date.now();
   const key = zoneCacheKey(timeZone);
-  if (cachedRefAt === reference && cachedRefZone === key) {
+  if (cachedRefAt === now && cachedRefZone === key) {
     return cachedRefKey;
   }
-  cachedRefAt = reference;
+  cachedRefAt = now;
   cachedRefZone = key;
-  cachedRefKey = calendarDayKey(reference, timeZone);
+  cachedRefKey = calendarDayKey(now, timeZone);
   return cachedRefKey;
 }
 
@@ -172,7 +171,6 @@ function yearPrefix(dayKey: string): string {
 }
 
 export function nextDayTickDelay(now: number, timeZone?: string): number {
-  if (!isValidTimestamp(now)) return FALLBACK_TICK_DELAY_MS;
   const startKey = calendarDayKey(now, timeZone);
   const quarterMs = 15 * MS_PER_MINUTE;
   // Align to the next 15-minute UTC boundary (and +1m) so brief midnight DST windows

@@ -336,10 +336,12 @@ mod tests {
 
     fn start_selection_context_fixture(idiom: nsh_core::platform::Idiom) -> nsh_testing::Headless {
         use nsh_core::platform::{Environment, Os};
+        use std::time::{Duration, SystemTime};
+        let dec_12_1200z = SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_076_800);
         start_export_fixture(
             "selection-context-copy.tsx",
             (800.0, 900.0),
-            None,
+            Some(nsh_engine::Clock::manual(dec_12_1200z)),
             Environment {
                 os: Os::MacOs,
                 idiom,
@@ -1460,7 +1462,7 @@ mod tests {
             .unwrap();
         app.wait_for("text:00:30").unwrap();
         app.fast_forward(Duration::from_secs(2)).unwrap();
-        app.wait_for("text:/Dec 12.*00:30/").unwrap();
+        app.wait_for("text:/^Dec 12[^0-9]*00:30$/").unwrap();
 
         app.set_system_time(dec_12_0200z).unwrap();
         app.set_environment("wake same day", |e| {
@@ -1476,6 +1478,6 @@ mod tests {
         app.wait_for("text:00:30").unwrap();
         app.set_environment("resume active", |e| e.lifecycle = Lifecycle::Active)
             .unwrap();
-        app.wait_for("text:/Dec 12.*00:30/").unwrap();
+        app.wait_for("text:/^Dec 12[^0-9]*00:30$/").unwrap();
     }
 }

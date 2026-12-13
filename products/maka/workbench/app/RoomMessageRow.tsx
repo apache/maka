@@ -597,6 +597,14 @@ export function RoomMessageRow(props: {
                     onReact={(emoji) => props.onReact(props.message().id, emoji)}
                     onReply={() => props.onReply(props.message())}
                     align="right"
+                    timestampLabel={() =>
+                      !isHuman() && props.isContinuation() ? messageTime(props.message().at) : null
+                    }
+                    timestampTooltip={() =>
+                      !isHuman() && props.isContinuation()
+                        ? messageDateTime(props.message().at)
+                        : undefined
+                    }
                   />
                 </If>
 
@@ -712,13 +720,13 @@ export function RoomMessageRow(props: {
                           </If>
                         </View>
 
-                        <If when={props.isContinuation()}>
+                        <If
+                          when={
+                            props.isContinuation() &&
+                            (platform.idiom === 'terminal' || isTouchIdiom())
+                          }
+                        >
                           <View
-                            class={
-                              platform.idiom === 'terminal' || isTouchIdiom()
-                                ? undefined
-                                : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
-                            }
                             style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap' }}
                           >
                             <Text
