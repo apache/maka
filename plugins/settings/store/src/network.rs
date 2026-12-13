@@ -20,6 +20,7 @@
 use crate::{ConfigurationStore, Result, TransactionMode, policy, vault};
 use maka_agent_facts::configuration::CredentialLocator;
 use maka_agent_facts::configuration::CredentialStatus;
+use maka_agent_facts::configuration::CredentialVersionBasis;
 use maka_agent_facts::configuration::PasswordKind;
 use maka_agent_facts::configuration::policy::NetworkProxy;
 use rusqlite::{Connection, OptionalExtension};
@@ -55,13 +56,31 @@ impl NetworkSnapshot {
             credential,
         })
     }
+    pub fn password_basis(&self) -> Option<CredentialVersionBasis> {
+        vault::status_basis(&self.credential)
+    }
     pub fn changed(&self, tx: &Connection) -> Result<bool> {
-        if policy::read(tx)?.policy.network_proxy != self.configuration.proxy {
+        Self::changed_from(
+            &self.configuration.proxy,
+            self.password_basis().as_ref(),
+            tx,
+        )
+    }
+    pub fn changed_from(
+        proxy: &NetworkProxy,
+        password_basis: Option<&CredentialVersionBasis>,
+        tx: &Connection,
+    ) -> Result<bool> {
+        if policy::read(tx)?.policy.network_proxy != *proxy {
             return Ok(true);
         }
-        if self.configuration.proxy.enabled && self.configuration.proxy.auth_enabled {
-            let current = vault::status(tx, &self.credential.locator)?;
-            return Ok(vault::status_basis(&current) != vault::status_basis(&self.credential));
+        if proxy.enabled && proxy.auth_enabled {
+            let locator = CredentialLocator::NetworkProxy {
+                kind: PasswordKind::Password,
+            };
+            return Ok(
+                vault::status_basis(&vault::status(tx, &locator)?).as_ref() != password_basis
+            );
         }
         Ok(false)
     }

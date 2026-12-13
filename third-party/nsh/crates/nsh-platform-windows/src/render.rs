@@ -3051,6 +3051,33 @@ pub(crate) fn snapshot(
     )
 }
 
+#[cfg(feature = "terminal")]
+pub(crate) fn snapshot_into<'a>(
+    readback: &'a mut Readback,
+    surface: &Rc<Surface>,
+    scale: f32,
+) -> windows::core::Result<&'a Pixels> {
+    let gfx = gfx::get()?;
+    let (w, h) = surface.size();
+    let px = (
+        (w * scale).round().max(1.0) as u32,
+        (h * scale).round().max(1.0) as u32,
+    );
+    let target = readback.target(&gfx.dc, px, scale)?;
+    let drawn = draw_into(surface, &gfx, &target, scale, true, None, None, None)?;
+    drop(drawn);
+    readback.read(
+        &gfx.dc,
+        &target,
+        D2D_RECT_U {
+            left: 0,
+            top: 0,
+            right: px.0,
+            bottom: px.1,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use nsh_core::{BoxShadow, Edges, Effects, NodeId, TransformKind};

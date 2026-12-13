@@ -17,15 +17,14 @@
  * under the License.
  */
 
-/** The local calendar day of `at`; equal keys are the same day. Matches `roomDayKey`, which
- * this file cannot import because node tests load it directly. */
-export function dayKey(at: number): string {
-  const d = new Date(at);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+import { calendarDayKey } from './messageTimeCore.ts';
+
+export function dayKey(at: number, timeZone?: string): string {
+  return calendarDayKey(at, timeZone);
 }
 
 /** The first entry of a Turn and the Turn's time; `at` is absent until a row of the Turn has one. */
-export type TurnHead = { key: string; turn: string; at?: number };
+export type TurnHead = { key: string; turn: string; at?: number; day?: string };
 
 type EntryAccess<E> = {
   key(entry: E): string;
@@ -63,6 +62,7 @@ export function turnHeads<E>(
 export function dayMarks(
   sections: readonly (readonly TurnHead[])[],
   startLoaded: boolean,
+  timeZone?: string,
 ): Map<string, number> {
   const marks = new Map<string, number>();
   let last: string | null = null;
@@ -72,7 +72,7 @@ export function dayMarks(
       // A Turn split across sections keeps the head of its first part.
       if (head.at === undefined || head.turn === turn) continue;
       turn = head.turn;
-      const day = dayKey(head.at);
+      const day = head.day ?? dayKey(head.at, timeZone);
       if (last === null ? startLoaded : day !== last) marks.set(head.key, head.at);
       last = day;
     }

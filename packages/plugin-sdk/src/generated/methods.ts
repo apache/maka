@@ -233,9 +233,7 @@ export type AgentAutomaticMemoryOutput_MemoryResult =
       revision: number;
     }
   | {
-      kind: 'unresolved';
-      id: string;
-      revision: number;
+      kind: 'skipped_conflict';
     }
   | {
       kind: 'retryable';
@@ -269,6 +267,14 @@ export type AgentAutomaticMemoryOutput_MemoryResult =
   | {
       kind: 'invalid_state';
     };
+export type AgentBotOutboxOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
 export type AgentChangeMemoryInput_MemoryScope =
   | {
       kind: 'personal';
@@ -276,6 +282,11 @@ export type AgentChangeMemoryInput_MemoryScope =
   | {
       kind: 'project';
       sessionId: string;
+    }
+  | {
+      kind: 'registered_project';
+      projectId: string;
+      path: string;
     };
 export type AgentChangeMemoryInput_MemoryEdit =
   | {
@@ -287,6 +298,11 @@ export type AgentChangeMemoryInput_MemoryEdit =
     }
   | {
       kind: 'create';
+      body: string;
+      metadata?: AgentChangeMemoryInput_MemoryMetadata;
+    }
+  | {
+      kind: 'create_always';
       body: string;
       metadata?: AgentChangeMemoryInput_MemoryMetadata;
     }
@@ -894,6 +910,11 @@ export type AgentExtractMemoriesInput_MemoryScope =
   | {
       kind: 'project';
       sessionId: string;
+    }
+  | {
+      kind: 'registered_project';
+      projectId: string;
+      path: string;
     };
 export type AgentExtractMemoriesInput_MemoryExtractionIntent =
   | {
@@ -915,9 +936,7 @@ export type AgentExtractMemoriesOutput_MemoryResult =
       revision: number;
     }
   | {
-      kind: 'unresolved';
-      id: string;
-      revision: number;
+      kind: 'skipped_conflict';
     }
   | {
       kind: 'retryable';
@@ -1391,8 +1410,16 @@ export type AgentLoadedHistoryCheckpointToolImageInput_HistoryRowAddress =
     };
 export type AgentLoadedHistoryCheckpointToolImageInput_FactId = string;
 export type AgentLoadedHistoryCheckpointToolImageInput_RunId = string;
+export type AgentMarkBotReadOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
 export type AgentMemoriesOutput_MemoryMode = 'auto_recall' | 'user_recall' | 'user_always';
-export type AgentMemoriesOutput_MemoryState = 'active' | 'unresolved' | 'suppressed';
+export type AgentMemoriesOutput_MemoryState = 'active' | 'suppressed';
 export type AgentMemoriesOutput_MemoryKind = 'unspecified' | 'fact' | 'preference' | 'instruction';
 export type AgentMemoriesOutput_MemoryStatement =
   | 'unspecified'
@@ -1412,7 +1439,7 @@ export type AgentMemoriesOutput_MemoryTemporal =
       end?: number | null;
     };
 export type AgentMemoryOutput_MemoryMode = 'auto_recall' | 'user_recall' | 'user_always';
-export type AgentMemoryOutput_MemoryState = 'active' | 'unresolved' | 'suppressed';
+export type AgentMemoryOutput_MemoryState = 'active' | 'suppressed';
 export type AgentMemoryOutput_MemoryKind = 'unspecified' | 'fact' | 'preference' | 'instruction';
 export type AgentMemoryOutput_MemoryStatement =
   | 'unspecified'
@@ -1478,23 +1505,33 @@ export type AgentMemoryHistoryOutput_MemorySource =
       observedAt: number;
     };
 export type AgentMemoryHistoryOutput_MemoryGeneration = 'user_input' | 'extraction';
-export type AgentOpenBotOutput_AgentBotRejection =
-  | 'disabled'
-  | 'creation_rejected'
-  | 'no_workspace';
-export type AgentPendingMemoriesOutput_MemoryMode = 'auto_recall' | 'user_recall' | 'user_always';
-export type AgentPendingMemoriesOutput_MemoryState = 'active' | 'unresolved' | 'suppressed';
-export type AgentPendingMemoriesOutput_MemoryKind =
+export type AgentMemorySectionInput_MemoryScope =
+  | {
+      kind: 'personal';
+    }
+  | {
+      kind: 'project';
+      sessionId: string;
+    }
+  | {
+      kind: 'registered_project';
+      projectId: string;
+      path: string;
+    };
+export type AgentMemorySectionInput_MemorySection = 'always' | 'automatic';
+export type AgentMemorySectionOutput_MemoryMode = 'auto_recall' | 'user_recall' | 'user_always';
+export type AgentMemorySectionOutput_MemoryState = 'active' | 'suppressed';
+export type AgentMemorySectionOutput_MemoryKind =
   | 'unspecified'
   | 'fact'
   | 'preference'
   | 'instruction';
-export type AgentPendingMemoriesOutput_MemoryStatement =
+export type AgentMemorySectionOutput_MemoryStatement =
   | 'unspecified'
   | 'assertion'
   | 'preference'
   | 'intention';
-export type AgentPendingMemoriesOutput_MemoryTemporal =
+export type AgentMemorySectionOutput_MemoryTemporal =
   | {
       kind: 'unspecified';
     }
@@ -1506,6 +1543,10 @@ export type AgentPendingMemoriesOutput_MemoryTemporal =
       start: number;
       end?: number | null;
     };
+export type AgentOpenBotOutput_AgentBotRejection =
+  | 'disabled'
+  | 'creation_rejected'
+  | 'no_workspace';
 export type AgentPredictNextMessageInput_AgentPredictionTrigger = 'live' | 'catch_up';
 export type AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceConsistency =
   | 'caller_confirmed_quiescent'
@@ -2006,6 +2047,11 @@ export type AgentReconcileMemoriesInput_MemoryScope =
   | {
       kind: 'project';
       sessionId: string;
+    }
+  | {
+      kind: 'registered_project';
+      projectId: string;
+      path: string;
     };
 export type AgentReconcileMemoriesInput_MemoryEdit =
   | {
@@ -2017,6 +2063,11 @@ export type AgentReconcileMemoriesInput_MemoryEdit =
     }
   | {
       kind: 'create';
+      body: string;
+      metadata?: AgentReconcileMemoriesInput_MemoryMetadata;
+    }
+  | {
+      kind: 'create_always';
       body: string;
       metadata?: AgentReconcileMemoriesInput_MemoryMetadata;
     }
@@ -2079,9 +2130,7 @@ export type AgentReconcileMemoriesOutput_MemoryResult =
       revision: number;
     }
   | {
-      kind: 'unresolved';
-      id: string;
-      revision: number;
+      kind: 'skipped_conflict';
     }
   | {
       kind: 'retryable';
@@ -2129,9 +2178,7 @@ export type AgentRememberConversationOutput_MemoryResult =
       revision: number;
     }
   | {
-      kind: 'unresolved';
-      id: string;
-      revision: number;
+      kind: 'skipped_conflict';
     }
   | {
       kind: 'retryable';
@@ -3487,6 +3534,14 @@ export type AgentSessionReadOutput_AgentWorkspaceAccess =
   | 'workspace_write'
   | 'danger_full_access';
 export type AgentSessionReadOutput_RunId = string;
+export type AgentSessionReadOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
 export type AgentSessionReadOutput_InteractionRequest =
   | {
       kind: 'session_approval';
@@ -3822,14 +3877,6 @@ export type AgentSessionReadOutput_AgentRoomAuthor =
       rootId: string;
       sessionId: string;
     };
-export type AgentSessionReadOutput_AttachmentKind =
-  | 'image'
-  | 'audio'
-  | 'video'
-  | 'pdf'
-  | 'doc'
-  | 'code'
-  | 'other';
 export type AgentSessionReadOutput_RoomDelivery =
   | {
       kind: 'accepted';
@@ -3976,9 +4023,7 @@ export type AgentSetAutomaticMemoryOutput_MemoryResult =
       revision: number;
     }
   | {
-      kind: 'unresolved';
-      id: string;
-      revision: number;
+      kind: 'skipped_conflict';
     }
   | {
       kind: 'retryable';
@@ -4039,6 +4084,14 @@ export type AgentSystemPermissionStatusOutput_ClosureReason =
 export type AgentSystemPermissionStatusOutput_SystemPermissionGrant =
   | 'accessibility'
   | 'screen_recording';
+export type AgentWatchBotOutboxOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
 /**
  * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
  */
@@ -4510,15 +4563,35 @@ export type SettingsWatchAssistantPreferencesOutput_ImageGenerationPolicy =
       connectionId: string;
       modelId: string;
     };
+export type ChannelRuntimeChannelInboundSubmitInput_ChannelAttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'file';
 export type ChannelRuntimeChannelInboundSubmitOutput_ChannelFeedbackStage =
   | 'accepted'
   | 'typing'
   | 'completed'
   | 'failed';
+export type ChannelRuntimeChannelMediaGetOutput_ChannelAttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'file';
+export type ChannelRuntimeChannelMediaPutOutput_ChannelAttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'file';
 export type ChannelRuntimeChannelOutboxAckInput_ChannelOutboxAckOutcome =
   | 'delivered'
   | 'retryable_failure'
   | 'terminal_failure';
+export type ChannelRuntimeChannelOutboxPullOutput_ChannelAttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'file';
 export type ChannelRuntimeChannelOutboxPullOutput_ChannelFeedbackStage =
   | 'accepted'
   | 'typing'
@@ -4771,9 +4844,7 @@ export interface ServiceMethods {
             revision: number;
           }
         | {
-            kind: 'unresolved';
-            id: string;
-            revision: number;
+            kind: 'skipped_conflict';
           }
         | {
             kind: 'retryable';
@@ -5789,6 +5860,19 @@ export interface ServiceMethods {
         next?: number | null;
       };
     };
+    memorySection: {
+      mode: 'query';
+      input: {
+        scope: AgentMemorySectionInput_MemoryScope;
+        section: AgentMemorySectionInput_MemorySection;
+        after?: string | null;
+        limit: number;
+      };
+      output: {
+        records: AgentMemorySectionOutput_MemoryRecord[];
+        next?: string | null;
+      };
+    };
     memorySource: {
       mode: 'query';
       input: {
@@ -5861,18 +5945,6 @@ export interface ServiceMethods {
       mode: 'query';
       input: Runtime.AgentSessionRead;
       output: Runtime.AgentPendingInteractions;
-    };
-    pendingMemories: {
-      mode: 'query';
-      input: {
-        scope: Runtime.MemoryScope;
-        after?: string | null;
-        limit: number;
-      };
-      output: {
-        records: AgentPendingMemoriesOutput_MemoryRecord[];
-        next?: string | null;
-      };
     };
     predictNextMessage: {
       mode: 'mutation';
@@ -6253,6 +6325,11 @@ export interface ServiceMethods {
           }
         | {
             kind: 'image';
+            mimeType: string;
+            data: string;
+          }
+        | {
+            kind: 'audio';
             mimeType: string;
             data: string;
           };
@@ -7874,7 +7951,8 @@ export interface ServiceMethods {
         conversationId: string;
         senderId: string;
         externalMessageId: string;
-        text: string;
+        text?: string;
+        attachments?: ChannelRuntimeChannelInboundSubmitInput_ChannelAttachmentRef[];
         replyTarget: unknown;
       };
       output:
@@ -7906,6 +7984,57 @@ export interface ServiceMethods {
           }
         | {
             outcome: 'stale_generation';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelMediaGet: {
+      mode: 'query';
+      input: {
+        id: string;
+        generation: number;
+        mediaId: string;
+      };
+      output:
+        | {
+            kind: 'ready';
+            attachment: ChannelRuntimeChannelMediaGetOutput_ChannelAttachmentRef;
+            dataBase64: string;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'not_found';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'stale_generation';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'revoked';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelMediaPut: {
+      mode: 'query';
+      input: {
+        id: string;
+        generation: number;
+        name: string;
+        mimeType: string;
+        dataBase64: string;
+      };
+      output:
+        | {
+            kind: 'stored';
+            attachment: ChannelRuntimeChannelMediaPutOutput_ChannelAttachmentRef;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'stale_generation';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'revoked';
             [k: string]: unknown | undefined;
           };
     };
@@ -8914,6 +9043,10 @@ export interface AgentBotOutboxOutput_AgentBotMessage {
   index: number;
   text: string;
   /**
+   * Optional attachments delivered alongside or instead of text.
+   */
+  attachments?: AgentBotOutboxOutput_AgentBotAttachment[];
+  /**
    * Milliseconds since the Unix epoch when the message was recorded.
    */
   at: number;
@@ -8922,6 +9055,17 @@ export interface AgentBotOutboxOutput_AgentBotMessage {
    * Turn's reply.
    */
   turnId?: string | null;
+}
+/**
+ * One attachment delivered by the Bot inside a `SendUser` message.
+ * Always owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).
+ */
+export interface AgentBotOutboxOutput_AgentBotAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: AgentBotOutboxOutput_AttachmentKind;
 }
 export interface AgentChangeMemoryInput_MemoryEvidenceReference {
   sessionId: string;
@@ -8942,7 +9086,7 @@ export interface AgentChangeMemoryInput_MemoryMetadata {
   temporal: AgentChangeMemoryInput_MemoryTemporal;
 }
 export interface AgentChangeMemoryInput_MemoryResolution {
-  sessionId: string;
+  sessionId?: string | null;
   model: AgentChangeMemoryInput_ModelSelection;
 }
 /**
@@ -9873,6 +10017,10 @@ export interface AgentMarkBotReadOutput_AgentBotMessage {
   index: number;
   text: string;
   /**
+   * Optional attachments delivered alongside or instead of text.
+   */
+  attachments?: AgentMarkBotReadOutput_AgentBotAttachment[];
+  /**
    * Milliseconds since the Unix epoch when the message was recorded.
    */
   at: number;
@@ -9881,6 +10029,17 @@ export interface AgentMarkBotReadOutput_AgentBotMessage {
    * Turn's reply.
    */
   turnId?: string | null;
+}
+/**
+ * One attachment delivered by the Bot inside a `SendUser` message.
+ * Always owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).
+ */
+export interface AgentMarkBotReadOutput_AgentBotAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: AgentMarkBotReadOutput_AttachmentKind;
 }
 export interface AgentMemoriesOutput_MemoryRecord {
   assertion: number;
@@ -9957,21 +10116,21 @@ export interface AgentMemoryHistoryOutput_MemoryEvidenceReference {
   end: number;
   quote: string;
 }
-export interface AgentPendingMemoriesOutput_MemoryRecord {
+export interface AgentMemorySectionOutput_MemoryRecord {
   assertion: number;
   id: string;
   revision: number;
-  mode: AgentPendingMemoriesOutput_MemoryMode;
-  state: AgentPendingMemoriesOutput_MemoryState;
+  mode: AgentMemorySectionOutput_MemoryMode;
+  state: AgentMemorySectionOutput_MemoryState;
   body: string;
-  metadata: AgentPendingMemoriesOutput_MemoryMetadata;
+  metadata: AgentMemorySectionOutput_MemoryMetadata;
   createdAt: number;
   modifiedAt: number;
 }
-export interface AgentPendingMemoriesOutput_MemoryMetadata {
-  kind: AgentPendingMemoriesOutput_MemoryKind;
-  statement: AgentPendingMemoriesOutput_MemoryStatement;
-  temporal: AgentPendingMemoriesOutput_MemoryTemporal;
+export interface AgentMemorySectionOutput_MemoryMetadata {
+  kind: AgentMemorySectionOutput_MemoryKind;
+  statement: AgentMemorySectionOutput_MemoryStatement;
+  temporal: AgentMemorySectionOutput_MemoryTemporal;
 }
 export interface AgentPrepareCheckpointOutput_AgentHistoryCheckpointHead {
   revision: string;
@@ -10185,7 +10344,7 @@ export interface AgentReconcileMemoriesInput_MemoryMetadata {
   temporal: AgentReconcileMemoriesInput_MemoryTemporal;
 }
 export interface AgentReconcileMemoriesInput_MemoryResolution {
-  sessionId: string;
+  sessionId?: string | null;
   model: AgentReconcileMemoriesInput_ModelSelection;
 }
 /**
@@ -10811,6 +10970,20 @@ export interface AgentSessionReadOutput_AgentSessionRunOverview {
    */
   replyPreview?: string | null;
   blockers?: string[];
+  /**
+   * Artifacts produced by tools or cells during this Run (with canonical maka:// URIs).
+   */
+  artifacts?: AgentSessionReadOutput_AgentSessionAttachmentEntry[];
+}
+export interface AgentSessionReadOutput_AgentSessionAttachmentEntry {
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: AgentSessionReadOutput_AttachmentKind;
+  /**
+   * Pass directly to Read({ path }), VideoView({ path }), or SessionSend({ attachments }).
+   */
+  resourcePath?: string | null;
 }
 export interface AgentSessionReadOutput_InteractionRecord {
   execution: AgentSessionReadOutput_ExecutionIdentity;
@@ -10958,6 +11131,7 @@ export interface AgentSessionReadOutput_AgentTranscriptEntry {
   offset?: number | null;
   totalBytes?: number | null;
   sourceCitation?: boolean;
+  attachments?: AgentSessionReadOutput_AgentSessionAttachmentEntry[];
   text: string;
 }
 export interface AgentSessionReadOutput_AgentRoomPostEntry {
@@ -11093,6 +11267,10 @@ export interface AgentWatchBotOutboxOutput_AgentBotMessage {
   index: number;
   text: string;
   /**
+   * Optional attachments delivered alongside or instead of text.
+   */
+  attachments?: AgentWatchBotOutboxOutput_AgentBotAttachment[];
+  /**
    * Milliseconds since the Unix epoch when the message was recorded.
    */
   at: number;
@@ -11101,6 +11279,17 @@ export interface AgentWatchBotOutboxOutput_AgentBotMessage {
    * Turn's reply.
    */
   turnId?: string | null;
+}
+/**
+ * One attachment delivered by the Bot inside a `SendUser` message.
+ * Always owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).
+ */
+export interface AgentWatchBotOutboxOutput_AgentBotAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: AgentWatchBotOutboxOutput_AttachmentKind;
 }
 export interface AgentWatchRolesOutput_RoleSummary {
   slug: AgentWatchRolesOutput_RoleSlug;
@@ -11710,6 +11899,27 @@ export interface SettingsWatchAssistantPreferencesOutput_StorageLifecyclePolicy 
   archiveExplicitlyArchived: boolean;
   pruneStaleTracesAfterDays: number | null;
 }
+export interface ChannelRuntimeChannelInboundSubmitInput_ChannelAttachmentRef {
+  mediaId: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: ChannelRuntimeChannelInboundSubmitInput_ChannelAttachmentKind;
+}
+export interface ChannelRuntimeChannelMediaGetOutput_ChannelAttachmentRef {
+  mediaId: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: ChannelRuntimeChannelMediaGetOutput_ChannelAttachmentKind;
+}
+export interface ChannelRuntimeChannelMediaPutOutput_ChannelAttachmentRef {
+  mediaId: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: ChannelRuntimeChannelMediaPutOutput_ChannelAttachmentKind;
+}
 export interface ChannelRuntimeChannelOutboxPullOutput_ChannelOutboxItem {
   id: number;
   accountId: string;
@@ -11721,9 +11931,17 @@ export interface ChannelRuntimeChannelOutboxPullOutput_ChannelOutboxItem {
   senderId: string;
   replyTarget: unknown;
   text: string;
+  attachments?: ChannelRuntimeChannelOutboxPullOutput_ChannelAttachmentRef[];
   attempts: number;
   lastError?: string | null;
   updatedAt: number;
+}
+export interface ChannelRuntimeChannelOutboxPullOutput_ChannelAttachmentRef {
+  mediaId: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: ChannelRuntimeChannelOutboxPullOutput_ChannelAttachmentKind;
 }
 export interface ChannelRuntimeChannelOutboxPullOutput_ChannelFeedbackSnapshot {
   sequence: number;

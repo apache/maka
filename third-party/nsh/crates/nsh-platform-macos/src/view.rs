@@ -4234,7 +4234,11 @@ impl NshView {
         } else if parent.is_leaf_layer()
             && let Some(grand) = parent.parent_view()
         {
-            // A leaf has no children: one getting a child becomes a view.
+            // An inline attachment needs the text and its enclosing box in
+            // the view hierarchy, not a child view of a layer-only box.
+            if grand.is_cell_leaf() {
+                grand.materialize_cell();
+            }
             grand.materialize_leaves();
         }
         let is_view = self.kind() == ViewKind::View;

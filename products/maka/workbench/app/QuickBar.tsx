@@ -117,6 +117,7 @@ export function QuickRow(props: {
   icon: QuickIcon | 'maka';
   image?: string | undefined;
   previewRow?: boolean;
+  pinned?: boolean | undefined;
   unread: boolean;
   selected: boolean;
   onPress(): void;
@@ -204,6 +205,9 @@ export function QuickRow(props: {
       >
         {props.detail ?? ''}
       </Text>
+      <If when={props.pinned}>
+        <Icon name="pin" size={12} color={C.accentText} />
+      </If>
       <If when={props.unread}>
         <View
           style={{
@@ -254,36 +258,38 @@ export function QuickFooter(props: {
       <Text style={{ ...hint(), flex: 1, minWidth: 0, numberOfLines: 1, textOverflow: 'ellipsis' }}>
         {props.title === props.action ? '' : props.title}
       </Text>
-      <If
-        when={props.onAction}
-        else={
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-            <Text style={hint()}>{props.action}</Text>
-            <QuickKeycap label="↵" />
-          </View>
-        }
-      >
-        <Button
-          accessibilityLabel={props.action}
-          onPress={() => props.onAction?.()}
-          style={{
-            height: 28,
-            paddingHorizontal: 8,
-            borderRadius: radius(PILL),
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 4,
-          }}
-          focusStyle={quietFocusStyle()}
+      <If when={props.action !== ''}>
+        <If
+          when={props.onAction}
+          else={
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+              <Text style={hint()}>{props.action}</Text>
+              <QuickKeycap label="↵" />
+            </View>
+          }
         >
-          <Text style={{ ...hint(), fontWeight: fontWeights.medium, color: C.secondary }}>
-            {props.action}
-          </Text>
-          <QuickKeycap label="↵" />
-        </Button>
-      </If>
-      <If when={Boolean(props.menu)}>
-        <View style={{ width: 1, height: 12, backgroundColor: C.lineSoft }} />
+          <Button
+            accessibilityLabel={props.action}
+            onPress={() => props.onAction?.()}
+            style={{
+              height: 28,
+              paddingHorizontal: 8,
+              borderRadius: radius(PILL),
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 4,
+            }}
+            focusStyle={quietFocusStyle()}
+          >
+            <Text style={{ ...hint(), fontWeight: fontWeights.medium, color: C.secondary }}>
+              {props.action}
+            </Text>
+            <QuickKeycap label="↵" />
+          </Button>
+        </If>
+        <If when={Boolean(props.menu)}>
+          <View style={{ width: 1, height: 12, backgroundColor: C.lineSoft }} />
+        </If>
       </If>
       {props.menu}
     </View>

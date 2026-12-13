@@ -30,7 +30,9 @@ pub(crate) struct Settings {
     pub catalog: Arc<maka_providers::catalog::Catalog>,
     pub configuration: Arc<maka_config::ConfigurationStore>,
     pub log: Arc<maka_event_log::root_store::RootStore>,
-    pub channel_deployment: Arc<super::channels::DeploymentCache>,
+    pub channel_deployment: Arc<super::channels::DeploymentIndex>,
+    pub usage_limits_cache:
+        Arc<super::usage_cache::UsageLimitsCache<super::usage_cache::UsageLimitsKey>>,
     pub configured_locale: maka_agent_facts::language::LanguagePreference,
     pub native_language: maka_agent_facts::language::Language,
 }
@@ -289,32 +291,19 @@ impl Handler for Settings {
         let public_catalog = self.catalog.clone();
         let log = self.log.clone();
         let channel_deployment = self.channel_deployment.clone();
+        let usage_limits_cache = self.usage_limits_cache.clone();
         let configured_locale = self.configured_locale.clone();
         let native_language = self.native_language;
         let source = self.source.clone();
         let result = async move {
             match method.as_str() {
                 "channelQuery" => {
-                    super::channels::read(
-                        &store,
-                        &log,
-                        &source,
-                        &channel_deployment,
-                        input,
-                        context,
-                    )
-                    .await
+                    super::channels::read(&store, &source, &channel_deployment, input, context)
+                        .await
                 }
                 "channelSave" => {
-                    super::channels::save(
-                        &store,
-                        &log,
-                        &source,
-                        &channel_deployment,
-                        input,
-                        context,
-                    )
-                    .await
+                    super::channels::save(&store, &source, &channel_deployment, input, context)
+                        .await
                 }
                 "channelRemove" => super::channels::remove(&store, &source, input, context).await,
                 "channelPair" => super::channels::pair(&store, &source, input, context).await,
@@ -407,6 +396,7 @@ impl Handler for Settings {
                         .clone();
                     super::connections::usage_limits(
                         &store,
+                        &usage_limits_cache,
                         input,
                         snapshot,
                         context.scope().cancellation.clone(),
@@ -779,84 +769,45 @@ impl Handler for ChannelRuntime {
         context: Context,
     ) -> BoxFuture<'static, HandlerResult> {
         let store = self.0.configuration.clone();
-        let log = self.0.log.clone();
         let source = self.0.source.clone();
         let deployment = self.0.channel_deployment.clone();
         let result = async move {
             match method.as_str() {
                 "channelWorkerAccounts" => {
-                    super::channels::worker_accounts(
-                        &store,
-                        &log,
-                        &source,
-                        &deployment,
-                        input,
-                        context,
-                    )
-                    .await
+                    super::channels::worker_accounts(&store, &source, &deployment, input, context)
+                        .await
                 }
                 "channelCredentialRead" => {
-                    super::channels::credential_read(
-                        &store,
-                        &log,
-                        &source,
-                        &deployment,
-                        input,
-                        context,
-                    )
-                    .await
+                    super::channels::credential_read(&store, &source, &deployment, input, context)
+                        .await
                 }
                 "channelCredentialWrite" => {
-                    super::channels::credential_write(
-                        &store,
-                        &log,
-                        &source,
-                        &deployment,
-                        input,
-                        context,
-                    )
-                    .await
+                    super::channels::credential_write(&store, &source, &deployment, input, context)
+                        .await
                 }
                 "channelStatusReport" => {
-                    super::channels::status_report(
-                        &store,
-                        &log,
-                        &source,
-                        &deployment,
-                        input,
-                        context,
-                    )
-                    .await
+                    super::channels::status_report(&store, &source, &deployment, input, context)
+                        .await
                 }
                 "channelInboundSubmit" => {
-                    super::channels::inbound_submit(
-                        &store,
-                        &log,
-                        &source,
-                        &deployment,
-                        input,
-                        context,
-                    )
-                    .await
+                    super::channels::inbound_submit(&store, &source, &deployment, input, context)
+                        .await
                 }
                 "channelOutboxPull" => {
-                    super::channels::outbox_pull(&store, &log, &source, &deployment, input, context)
-                        .await
+                    super::channels::outbox_pull(&store, &source, &deployment, input, context).await
                 }
                 "channelOutboxAck" => {
-                    super::channels::outbox_ack(&store, &log, &source, &deployment, input, context)
-                        .await
+                    super::channels::outbox_ack(&store, &source, &deployment, input, context).await
                 }
                 "channelFeedbackAck" => {
-                    super::channels::feedback_ack(
-                        &store,
-                        &log,
-                        &source,
-                        &deployment,
-                        input,
-                        context,
-                    )
-                    .await
+                    super::channels::feedback_ack(&store, &source, &deployment, input, context)
+                        .await
+                }
+                "channelMediaPut" => {
+                    super::channels::media_put(&store, &source, &deployment, input, context).await
+                }
+                "channelMediaGet" => {
+                    super::channels::media_get(&store, &source, &deployment, input, context).await
                 }
                 _ => Err("settings_method_unknown".into()),
             }
@@ -876,11 +827,14 @@ impl NativeOwner for Settings {
     }
     fn close(&self) -> BoxFuture<'static, Result<(), String>> {
         let store = self.configuration.clone();
+        let usage_limits_cache = self.usage_limits_cache.clone();
         Box::pin(async move {
-            store
+            let cache_closed = usage_limits_cache.close().await;
+            let store_closed = store
                 .shutdown()
                 .await
-                .map_err(|_| "settings_cleanup_unconfirmed".into())
+                .map_err(|_| "settings_cleanup_unconfirmed".to_owned());
+            cache_closed.and(store_closed)
         })
     }
 }

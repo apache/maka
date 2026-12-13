@@ -427,7 +427,7 @@ function Movie(props: { url: string; mime: string; name: string }) {
   });
   return (
     <If
-      when={!failed() && path()}
+      when={failed() ? null : path()}
       else={
         <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
           <Text style={{ ...type.body, color: token('image-viewer-foreground') }}>

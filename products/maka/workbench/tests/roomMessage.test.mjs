@@ -24,6 +24,7 @@ import {
   extractInlineRoleMentions,
   formatInlineMention,
   formatInlineRoleMention,
+  isGroupContinuation,
   roomInlineSegments,
 } from '../app/roomMessage.ts';
 
@@ -101,4 +102,11 @@ test('extractInlineMentionIds and extractInlineRoleMentions match shared inline 
 
   assert.deepEqual(extractInlineMentionIds(body), ['s1', REMOTE_SESSION]);
   assert.deepEqual(extractInlineRoleMentions(body), ['code-reviewer']);
+});
+
+test('isGroupContinuation respects explicit timeZone across UTC midnight', () => {
+  const prev = { id: 'm1', at: Date.UTC(2026, 11, 11, 23, 58), author: { kind: 'human' } };
+  const curr = { id: 'm2', at: Date.UTC(2026, 11, 12, 0, 1), author: { kind: 'human' } };
+  assert.equal(isGroupContinuation(prev, curr, 'UTC'), false);
+  assert.equal(isGroupContinuation(prev, curr, 'America/New_York'), true);
 });

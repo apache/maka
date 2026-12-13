@@ -157,6 +157,7 @@ import { ChatSheet } from './ChatSheet';
 import { ChatContextLabel, GoalContinuation, GoalSheet } from './GoalSheet';
 import { createDictation, DictationStatus } from './Dictation';
 import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
+import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
 import { watchRelatedSessions } from '../../state/sessions';
@@ -374,7 +375,13 @@ function CollapsibleActivity(props: {
   renderBody?: (entry: Accessor<ActivityBody>) => JSX.Element;
 }) {
   const localExpanded = signal(false);
-  const expanded = () => props.history?.expanded ?? localExpanded();
+  const canExpand = () => !!props.history || props.activity.length > 0;
+  const expanded = () => props.history?.expanded ?? (canExpand() && localExpanded());
+  const toggle = () => {
+    hapticSelection();
+    if (props.history) props.history.onToggle();
+    else localExpanded.update((value) => !value);
+  };
   const summary = computed(() =>
     props.history ? props.history.summary : summarizeActivity(props.activity),
   );
@@ -404,14 +411,11 @@ function CollapsibleActivity(props: {
     <If when={props.live || summary()}>
       <View style={{ marginBottom: 8 }}>
         <View
-          role="button"
+          role={canExpand() ? 'button' : undefined}
           accessibilityLabel={summaryText()}
-          onPress={() => {
-            hapticSelection();
-            if (props.history) props.history.onToggle();
-            else localExpanded.update((value) => !value);
-          }}
-          class="active:opacity-70"
+          accessibilityState={canExpand() ? { expanded: expanded() } : undefined}
+          onPress={canExpand() ? toggle : undefined}
+          class={canExpand() ? 'active:opacity-70' : ''}
           style={{
             alignSelf: 'flex-start',
             minHeight: 32,
@@ -436,11 +440,13 @@ function CollapsibleActivity(props: {
             <ThinkingMark size={14} />
             <ShimmerText text={summaryText()} style={type.footnote} surface="inline-card" />
           </If>
-          <Icon
-            name={expanded() ? 'chevronDown' : 'chevronRight'}
-            color={token('tertiary-foreground')}
-            size={13}
-          />
+          <If when={canExpand()}>
+            <Icon
+              name={expanded() ? 'chevronDown' : 'chevronRight'}
+              color={token('tertiary-foreground')}
+              size={13}
+            />
+          </If>
         </View>
 
         <If when={expanded()}>
@@ -810,6 +816,13 @@ export function ChatScreen(
   const composing = signal(false);
   const hasContent = () => ctrl.hasDraftEdits() || composing();
   const generation = computed(() => activeHostInfo(rootId)?.generation);
+  const moving = signal<number | null>(null);
+  const canMove = () => !pending && canMoveToGroup(ctrl.nonBotSession());
+  effect(() => {
+    const target = moving();
+    if (target !== null && (!props.active() || target !== generation() || !canMove()))
+      moving.set(null);
+  });
   const dictation = createDictation(
     () =>
       props.active() && !sideDraft && !ctrl.isRoom() && !ctrl.sending() ? generation() : undefined,
@@ -1232,19 +1245,21 @@ export function ChatScreen(
   const composerInputHeight = () => Math.max(30, type.body.lineHeight * fontScale() + 8);
   // Three lines on a short screen leave the attachment strip and the last reply visible.
   const inputLimit = () => Math.max(composerInputHeight(), availableHeight() < 320 ? 72 : 116);
-  // Leave room for the input at full height, context and at least two lines of transcript.
-  // On short pages the secondary controls move into a menu, not on top of the reader.
+  const transcriptReserve = () => 112 + (hasLivePreview() ? 44 : 0);
+  const dockReserve = () =>
+    sideDraft
+      ? 0
+      : (hasQueueDock() ? pendingDockLimits.queue : 0) +
+        (hasDeliveryDock() ? pendingDockLimits.delivery : 0);
+  // Decide which controls fit independently of the draft and the dock's expanded state.
   const compact = computed(
     () =>
       availableHeight() <
       inputLimit() +
-        112 +
+        transcriptReserve() +
+        dockReserve() +
         (attachmentCount() ? attachmentStripReserve() : 0) +
-        (hasReferences() ? (canAskFromTray() ? 148 : 104) : 0) +
-        // Reserve the expanded dock too, so opening it cannot change the mode.
-        (hasQueueDock() && !sideDraft ? pendingDockLimits.queue : 0) +
-        (hasDeliveryDock() && !sideDraft ? pendingDockLimits.delivery : 0) +
-        (hasLivePreview() ? 44 : 0),
+        (hasReferences() ? (canAskFromTray() ? 148 : 104) : 0),
   );
 
   const backend = ctrl.selectedBackend;
@@ -1815,6 +1830,7 @@ export function ChatScreen(
               },
             ]
           : []),
+        ...(canMove() ? [{ id: 'move-group', label: tr('Move to group'), icon: 'folder' }] : []),
         ...(ctrl.goal.showEntry()
           ? [
               {
@@ -1878,6 +1894,12 @@ export function ChatScreen(
         return openThinking();
       case 'usage':
         return openDetails();
+      case 'move-group':
+        if (canMove()) {
+          inputRef?.blur();
+          moving.set(generation() ?? null);
+        }
+        return;
       case 'goal':
         if (ctrl.goal.showEntry()) {
           hapticSelection();
@@ -2053,6 +2075,12 @@ export function ChatScreen(
       </Button>
     );
     const inlineDock = () => composerSheet() !== 'pending' && (!compact() || !!queueEditor());
+    const inputMaxHeight = () => {
+      if (!compact()) return inputLimit();
+      const remaining =
+        availableHeight() - transcriptReserve() - (inlineDock() ? dockReserve() : 0);
+      return Math.max(composerInputHeight(), Math.min(inputLimit(), remaining));
+    };
     effect(() => {
       // A keyboard-only resize must not reparent the focused editor.
       // An actual rotation to a short page may move it to the sheet.
@@ -2686,7 +2714,7 @@ export function ChatScreen(
           ios={{
             scrollEdgeElement: transcriptRef()
               ? { scrollView: transcriptRef()!, edge: 'bottom' }
-              : null,
+              : undefined,
           }}
           onLayout={({ bounds }) =>
             composerLayout.set({ compact: compact(), height: Math.ceil(bounds.size.height) })
@@ -2863,7 +2891,7 @@ export function ChatScreen(
                     flex: 1,
                     minWidth: 0,
                     alignSelf: 'center',
-                    maxHeight: compact() ? composerInputHeight() : inputLimit(),
+                    maxHeight: inputMaxHeight(),
                   }}
                 />
                 <If when={composerMenu().length > 0}>
@@ -3070,6 +3098,16 @@ export function ChatScreen(
           </InputAccessoryView>
         </If>
 
+        <If when={moving() !== null}>
+          <MoveToGroupSheet
+            rootId={rootId}
+            hostName={hostName()}
+            sessionId={sessionId}
+            generation={moving()!}
+            eligible={canMove}
+            onClose={() => moving.set(null)}
+          />
+        </If>
         <If when={familyOpen() && familyEnabled()}>
           <ChatFamily
             rootId={rootId}

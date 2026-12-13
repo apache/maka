@@ -47,7 +47,7 @@ pub async fn project_cell_notification(
     scope: &ArtifactScope,
     notification: &PendingNotification,
     language: Language,
-    modalities: maka_agent_facts::configuration::InputModalities,
+    media_projection: super::MediaProjection,
     resources: &ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<(Message, Vec<ContentRef>), RunError> {
@@ -56,7 +56,7 @@ pub async fn project_cell_notification(
         scope,
         notification,
         language,
-        modalities,
+        media_projection,
         resources,
         cancellation,
     )
@@ -73,7 +73,7 @@ pub async fn project_cell_notification_from(
     scope: &ArtifactScope,
     notification: &PendingNotification,
     language: Language,
-    modalities: maka_agent_facts::configuration::InputModalities,
+    media_projection: super::MediaProjection,
     resources: &ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<(Message, Vec<ContentRef>), RunError> {
@@ -130,7 +130,7 @@ pub async fn project_cell_notification_from(
         scope,
         observation,
         language,
-        modalities,
+        media_projection,
         cancellation,
     )
     .await
@@ -146,7 +146,7 @@ pub async fn project_cell_final(
     cell: CellId,
     evidence: &CellFinalEvidence,
     language: Language,
-    modalities: maka_agent_facts::configuration::InputModalities,
+    media_projection: super::MediaProjection,
     resources: &ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<(Message, Vec<ContentRef>), RunError> {
@@ -158,7 +158,7 @@ pub async fn project_cell_final(
         scope,
         observation,
         language,
-        modalities,
+        media_projection,
         cancellation,
     )
     .await
@@ -279,9 +279,10 @@ async fn render(
     scope: &ArtifactScope,
     observation: CellReport,
     language: Language,
-    modalities: maka_agent_facts::configuration::InputModalities,
+    media_projection: super::MediaProjection,
     cancellation: &CancellationToken,
 ) -> Result<(Message, Vec<ContentRef>), RunError> {
+    let modalities = media_projection.modalities;
     let label = maka_agent_facts::i18n::history::cell_async_notification_label(language);
     let mut remaining_text_budget = maka_agent_facts::archive::DEFAULT_CELL_DISPLAY_CHARS;
     let report = match observation.body {
@@ -390,7 +391,7 @@ async fn render(
                             None,
                             None,
                             None,
-                            modalities.image,
+                            media_projection.video_view_available,
                         ),
                     ));
                     continue;
@@ -414,7 +415,7 @@ async fn render(
                             None,
                             None,
                             video.reference.resource_ref().as_deref(),
-                            modalities.image,
+                            media_projection.video_view_available,
                         ),
                     ));
                     continue;
@@ -432,7 +433,7 @@ async fn render(
                 content: media,
                 detail,
             } => {
-                project_media(media, detail, language, modalities, &mut content)?;
+                project_media(media, detail, language, media_projection, &mut content)?;
             }
         }
     }
@@ -511,9 +512,10 @@ fn project_media(
     media: ContentBlock,
     detail: Option<ImageDetail>,
     language: Language,
-    modalities: maka_agent_facts::configuration::InputModalities,
+    media_projection: super::MediaProjection,
     content: &mut Vec<ContentPart>,
 ) -> Result<(), RunError> {
+    let modalities = media_projection.modalities;
     match media {
         ContentBlock::Text { text } => content.push(ContentPart::text(text)),
         ContentBlock::Image { data, mime_type } => {
@@ -541,7 +543,7 @@ fn project_media(
                     None,
                     None,
                     None,
-                    modalities.image,
+                    media_projection.video_view_available,
                 ))
             });
         }
@@ -567,7 +569,7 @@ fn project_media(
                             None,
                             None,
                             Some(&uri),
-                            modalities.image,
+                            media_projection.video_view_available,
                         )),
                     ),
                     Some(mime) => content.push(file(blob, mime, detail)),

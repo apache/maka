@@ -125,6 +125,22 @@ function createHostChannelRuntimeClient(host: HostInstanceContext): ChannelRunti
       ),
     ackFeedback: (id, generation, throughSequence) =>
       mutate<FenceResult>('channelFeedbackAck', { id, generation, throughSequence }),
+    async putMedia(input) {
+      return (await host.invoke({
+        operation: 'call',
+        import: 'channelRuntime',
+        method: 'channelMediaPut',
+        input,
+      })) as Awaited<ReturnType<NonNullable<ChannelRuntimeClient['putMedia']>>>;
+    },
+    async getMedia(id, generation, mediaId) {
+      return (await host.invoke({
+        operation: 'call',
+        import: 'channelRuntime',
+        method: 'channelMediaGet',
+        input: { id, generation, mediaId },
+      })) as Awaited<ReturnType<NonNullable<ChannelRuntimeClient['getMedia']>>>;
+    },
   };
 }
 
@@ -136,6 +152,9 @@ const createHostHttpClient = (host: RequestContext): HttpClient => ({
       method: req.method ?? 'GET',
       headers: req.headers ?? {},
       body: req.body ?? null,
+      ...(req.bodyBinary ? { bodyBinary: true } : {}),
+      ...(req.responseBinary ? { responseBinary: true } : {}),
+      ...(req.maxResponseBytes !== undefined ? { maxResponseBytes: req.maxResponseBytes } : {}),
       timeoutMs: req.timeoutMs,
     }),
 });
