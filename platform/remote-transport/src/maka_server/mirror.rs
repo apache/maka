@@ -2084,27 +2084,40 @@ PRAGMA user_version = 2;
         assert_eq!(all_messages.last().unwrap().message_id, "m-after");
         assert_eq!(all_messages.last().unwrap().body_text, "after");
 
-        // A final 2-part message that fits without a cursor must succeed even when part1 + cursor would exceed byte_limit.
+        // A final 3-part message that fits without a cursor must succeed even when part1/part1+2 + cursor exceed byte_limit.
         push(
             &mut db,
             MirrorDelta {
-                sessions: vec![MirrorSession {
-                    session_id: "sess-tight-final".into(),
-                    project_id: None,
-                    title: "Tight".into(),
-                    kind: MirrorSessionKind::Agent,
-                    activity: MirrorActivity::Idle,
-                    archived: false,
-                    pending_approvals_count: 0,
-                    updated_at_ms: 1_000,
-                }],
+                sessions: vec![
+                    MirrorSession {
+                        session_id: "sess-tight-final".into(),
+                        project_id: None,
+                        title: "Tight".into(),
+                        kind: MirrorSessionKind::Agent,
+                        activity: MirrorActivity::Idle,
+                        archived: false,
+                        pending_approvals_count: 0,
+                        updated_at_ms: 1_000,
+                    },
+                    MirrorSession {
+                        session_id: "sess-tight-rollback".into(),
+                        project_id: None,
+                        title: "Rollback".into(),
+                        kind: MirrorSessionKind::Agent,
+                        activity: MirrorActivity::Idle,
+                        archived: false,
+                        pending_approvals_count: 0,
+                        updated_at_ms: 1_000,
+                    },
+                ],
                 history: Some(MirrorHistory {
                     session_id: "sess-tight-final".into(),
                     messages: vec![
                         part("m-tight", 1, 0, "a".repeat(300)),
                         part("m-tight", 2, 300, "b".into()),
+                        part("m-tight", 3, 301, "c".into()),
                     ],
-                    truncate_after: Some(2),
+                    truncate_after: Some(3),
                     source_digest: Some("d3".into()),
                 }),
                 ..Default::default()
@@ -2131,12 +2144,66 @@ PRAGMA user_version = 2;
             true,
             None,
             None,
-            tight_limits,
+            tight_limits.clone(),
         )
         .unwrap();
         assert_eq!(tight_page.messages.len(), 1);
-        assert_eq!(tight_page.messages[0].body_text.len(), 301);
+        assert_eq!(tight_page.messages[0].body_text.len(), 302);
         assert!(tight_page.next_cursor.is_none());
+
+        // When a 2-part message enters the cursor margin and another message follows, it rolls back to part 1 + cursor.
+        push(
+            &mut db,
+            MirrorDelta {
+                history: Some(MirrorHistory {
+                    session_id: "sess-tight-rollback".into(),
+                    messages: vec![
+                        part("m-rb", 1, 0, "p".repeat(150)),
+                        part("m-rb", 2, 150, "q".repeat(150)),
+                        part("m-tail", 3, 0, "tail".into()),
+                    ],
+                    truncate_after: Some(3),
+                    source_digest: Some("d4".into()),
+                }),
+                ..Default::default()
+            },
+        );
+        let rb_page1 = transcript::get_session_transcript(
+            &db,
+            root_id.clone(),
+            "sess-tight-rollback",
+            true,
+            None,
+            None,
+            tight_limits.clone(),
+        )
+        .unwrap();
+        assert!(
+            serde_json::to_vec(&rb_page1).unwrap().len()
+                <= tight_limits.mirror_transcript_bytes.get()
+        );
+        assert_eq!(rb_page1.messages.len(), 1);
+        assert_eq!(rb_page1.messages[0].message_id, "m-rb");
+        assert_eq!(rb_page1.messages[0].body_text.len(), 150);
+        let rb_cursor = rb_page1
+            .next_cursor
+            .clone()
+            .expect("rollback page must have cursor");
+        let rb_page2 = transcript::get_session_transcript(
+            &db,
+            root_id.clone(),
+            "sess-tight-rollback",
+            true,
+            Some(rb_cursor),
+            None,
+            tight_limits,
+        )
+        .unwrap();
+        assert_eq!(rb_page2.messages.len(), 2);
+        assert_eq!(rb_page2.messages[0].message_id, "m-rb#150");
+        assert_eq!(rb_page2.messages[0].body_text.len(), 150);
+        assert_eq!(rb_page2.messages[1].message_id, "m-tail");
+        assert!(rb_page2.next_cursor.is_none());
 
         // A single part that cannot fit on an empty page still returns TooLarge (HTTP 413).
         let err = transcript::get_session_transcript(

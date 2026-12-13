@@ -141,6 +141,10 @@ pub(in crate::maka_server) fn get_session_transcript(
         if page_bytes + comma + message_bytes > byte_limit {
             break 'page;
         }
+        let mut safe_split =
+            (page_bytes + comma + message_bytes + cursor_extra_bytes(revision, sequence)?
+                <= byte_limit)
+                .then_some((message.body_text.len(), sequence));
 
         let mut split_mid_message = false;
         while let Some(part) = peek_part(&mut buffered, &mut block_rows, after_u64)? {
@@ -160,19 +164,7 @@ pub(in crate::maka_server) fn get_session_transcript(
             }
             let added_bytes = json_str_content_len(part.body_text())?;
             let candidate_bytes = message_bytes + added_bytes;
-            let candidate_seq = part.sequence();
-            let conservative_cursor = cursor_extra_bytes(revision, candidate_seq)?;
-            let fits = if page_bytes + comma + candidate_bytes + conservative_cursor <= byte_limit {
-                true
-            } else if page_bytes + comma + candidate_bytes <= byte_limit {
-                let candidate = buffered.pop_front().expect("peeked part present");
-                let has_more = peek_part(&mut buffered, &mut block_rows, after_u64)?.is_some();
-                buffered.push_front(candidate);
-                !has_more
-            } else {
-                false
-            };
-            if !fits {
+            if page_bytes + comma + candidate_bytes > byte_limit {
                 if !transcript.messages.is_empty() {
                     break 'page;
                 }
@@ -182,26 +174,45 @@ pub(in crate::maka_server) fn get_session_transcript(
             let part = buffered.pop_front().expect("peeked part present");
             message.body_text.push_str(part.body_text());
             message_bytes = candidate_bytes;
-            sequence = candidate_seq;
+            sequence = part.sequence();
             remaining_rows -= 1;
+            if page_bytes + comma + message_bytes + cursor_extra_bytes(revision, sequence)?
+                <= byte_limit
+            {
+                safe_split = Some((message.body_text.len(), sequence));
+            }
         }
 
         let has_more = peek_part(&mut buffered, &mut block_rows, after_u64)?.is_some();
-        let cursor_bytes = if has_more {
-            cursor_extra_bytes(revision, sequence)?
-        } else {
-            0
+        if !has_more {
+            transcript.messages.push(message);
+            transcript.next_cursor = None;
+            break 'page;
+        }
+        if page_bytes + comma + message_bytes + cursor_extra_bytes(revision, sequence)?
+            <= byte_limit
+        {
+            page_bytes += comma + message_bytes;
+            transcript.messages.push(message);
+            transcript.next_cursor = Some(MirrorTranscriptCursor { revision, sequence });
+            if split_mid_message {
+                break 'page;
+            }
+            continue;
+        }
+        if !transcript.messages.is_empty() {
+            break 'page;
+        }
+        let Some((safe_len, safe_seq)) = safe_split else {
+            break 'page;
         };
-        if page_bytes + comma + message_bytes + cursor_bytes > byte_limit {
-            break 'page;
-        }
-        let next_cursor = has_more.then_some(MirrorTranscriptCursor { revision, sequence });
-        page_bytes += comma + message_bytes;
+        message.body_text.truncate(safe_len);
         transcript.messages.push(message);
-        transcript.next_cursor = next_cursor;
-        if split_mid_message {
-            break 'page;
-        }
+        transcript.next_cursor = Some(MirrorTranscriptCursor {
+            revision,
+            sequence: safe_seq,
+        });
+        break 'page;
     }
 
     if has_messages && transcript.messages.is_empty() {
