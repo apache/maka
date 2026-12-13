@@ -18,84 +18,11 @@
  */
 
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { registerHooks } from 'node:module';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-
-const cleanupHandlers = [];
-globalThis.__makaTestNsh = {
-  signal(initial) {
-    let value = initial;
-    const read = () => value;
-    read.set = (next) => {
-      value = next;
-    };
-    read.update = (fn) => {
-      value = fn(value);
-    };
-    return read;
-  },
-  batch(fn) {
-    return fn();
-  },
-  cleanup(fn) {
-    cleanupHandlers.push(fn);
-  },
-  effect(fn) {
-    fn();
-  },
-  untracked(fn) {
-    return fn();
-  },
-  openUrl() {
-    return Promise.resolve();
-  },
-};
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === 'nsh') return { url: 'maka-test:///nsh', shortCircuit: true };
-    if (specifier === 'maka/host') return { url: 'maka-test:///maka-host', shortCircuit: true };
-    if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL) {
-      try {
-        return nextResolve(specifier, context);
-      } catch {
-        const base = new URL(specifier, context.parentURL);
-        const tsPath = specifier.endsWith('.js')
-          ? fileURLToPath(base).replace(/\.js$/, '.ts')
-          : `${fileURLToPath(base)}.ts`;
-        if (existsSync(tsPath)) return { url: pathToFileURL(tsPath).href, shortCircuit: true };
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-  load(url, context, nextLoad) {
-    if (url === 'maka-test:///nsh') {
-      return {
-        format: 'module',
-        shortCircuit: true,
-        source:
-          'const api = globalThis.__makaTestNsh; export const { signal, batch, cleanup, effect, untracked, openUrl } = api;',
-      };
-    }
-    if (url === 'maka-test:///maka-host') {
-      return {
-        format: 'module',
-        shortCircuit: true,
-        source: 'export const host = { systemLocale: "en" };',
-      };
-    }
-    return nextLoad(url, context);
-  },
-});
+import { drainCleanups } from './settingsTestHost.mjs';
 
 const { createGeneralSettings } = await import('../app/generalSettingsState.ts');
 const { createDecisionModelSettings } = await import('../app/decisionModelSettingsState.ts');
-
-function drainCleanups() {
-  while (cleanupHandlers.length > 0) cleanupHandlers.pop()();
-}
 
 function resetGlobals() {
   const localeState = globalThis[Symbol.for('maka.workbench.i18n')];

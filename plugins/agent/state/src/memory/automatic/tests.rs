@@ -95,7 +95,7 @@ fn admit_message(db: &Connection, initially_enabled: bool) -> (RunId, RunSpec) {
         owner: owner.clone(),
         session: session.into(),
         master_epoch: 0,
-        grant: Some(("project".into(), basis)),
+        selection: Selection::Enable("project".into(), basis),
         authority: std::sync::Arc::new(()),
     };
     let epoch = initially_enabled.then(|| grant.execute(db).unwrap().value.epoch);
@@ -186,7 +186,7 @@ fn claim(db: &Connection, owner: &RunOwner) -> Work {
     plan.execute(db).unwrap().value.unwrap()
 }
 
-fn read_messages(db: &Connection, work: &Work) -> Result<Vec<String>, StoreError> {
+fn indexed_guard(db: &Connection, work: &Work) -> Result<Guard, StoreError> {
     let cut = &work.cut;
     let tx = db.unchecked_transaction()?;
     crate::recall::index::catch_up_session_step(
@@ -197,14 +197,17 @@ fn read_messages(db: &Connection, work: &Work) -> Result<Vec<String>, StoreError
         Some(cut.through_sequence),
     )?;
     tx.commit()?;
-    let guard = Guard {
+    Ok(Guard {
         cut: cut.clone(),
         after: work.after,
         automatic: Some(work.source()),
         background_steering_basis: Some(work.permission_basis),
-    };
+    })
+}
+
+fn read_messages(db: &Connection, work: &Work) -> Result<Vec<String>, StoreError> {
     Ok(Page {
-        guard,
+        guard: indexed_guard(db, work)?,
         before: None,
         max_text_bytes: 4096,
     }
@@ -501,6 +504,211 @@ fn check_reopened_coverage(warm: bool) {
 }
 
 #[test]
+fn disabling_without_an_inheritable_session_is_idempotent() {
+    let db = open_database(std::path::Path::new(":memory:"));
+    let (_, spec) = admit_message(&db, false);
+    let disable = |initial| Set {
+        owner: spec.owner.clone(),
+        session: spec.session_id.clone(),
+        master_epoch: 1,
+        selection: Selection::Disable(initial),
+        authority: std::sync::Arc::new(()),
+    };
+    let excluded = disable(None).execute(&db).unwrap();
+    assert!(!excluded.value.enabled && !excluded.changed);
+    for patch in [
+        json!({"tools":[]}),
+        json!({"tools":null,"backend":{"kind":"executor"}}),
+        json!({"backend":{"kind":"model"},"incognito":true}),
+    ] {
+        db.execute(
+            "UPDATE session_control SET configuration=json_patch(configuration,?1) WHERE id=?2",
+            params![patch.to_string(), spec.session_id],
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let result = disable(Some(spec.permission_basis)).execute(&db).unwrap();
+            assert!(!result.value.enabled && !result.changed);
+            assert_eq!(result.value.epoch, 0);
+        }
+    }
+}
+
+#[test]
+fn global_grants_fence_old_history_and_a_concurrent_session_opt_out() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = open_database(&temp.path().join("state.sqlite"));
+    let (_, spec) = admit_message(&db, false);
+    let history =
+        crate::session_history::capture_at(&db, &spec.owner, &spec.session_id, None).unwrap();
+    let change = |master_epoch, selection| Set {
+        owner: spec.owner.clone(),
+        session: spec.session_id.clone(),
+        master_epoch,
+        selection,
+        authority: std::sync::Arc::new(()),
+    };
+    let inherit = || Selection::Inherit("project".into(), spec.permission_basis);
+    let in_flight = change(1, inherit());
+    let disabled = change(1, Selection::Disable(Some(spec.permission_basis)))
+        .execute(&db)
+        .unwrap()
+        .value;
+    assert!(!disabled.enabled);
+    drop(db);
+    let db = open_database(&temp.path().join("state.sqlite"));
+    let repeated = change(1, Selection::Disable(Some(spec.permission_basis)))
+        .execute(&db)
+        .unwrap();
+    assert!(!repeated.changed && !repeated.value.enabled);
+    assert_eq!(repeated.value.epoch, disabled.epoch);
+    let stale = in_flight.execute(&db).unwrap();
+    assert!(!stale.changed && !stale.value.enabled);
+    assert_eq!(stale.value.epoch, disabled.epoch);
+
+    let resumed = change(3, inherit()).execute(&db).unwrap().value;
+    assert!(resumed.enabled);
+    assert!(resumed.epoch > disabled.epoch);
+    assert_eq!(resumed.settled_through, history.through_sequence);
+    assert_eq!(resumed.receipts.len(), 1);
+    assert!(matches!(
+        resumed.receipts[0].outcome,
+        AutomaticMemoryOutcome::Skipped { .. }
+    ));
+    assert!(in_flight.execute(&db).is_err());
+    let duplicate = change(3, inherit()).execute(&db).unwrap();
+    assert!(!duplicate.changed);
+    assert_eq!(duplicate.value.epoch, resumed.epoch);
+}
+
+#[test]
+fn inherited_memory_resumes_after_a_temporary_executor_without_replaying_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("state.sqlite");
+    let db = open_database(&path);
+    let (_, spec) = admit_message(&db, false);
+    db.execute(
+        "UPDATE session_control SET configuration=json_remove(configuration,'$.backend') WHERE id=?1",
+        [&spec.session_id],
+    ).unwrap();
+    let change = |selection| Set {
+        owner: spec.owner.clone(),
+        session: spec.session_id.clone(),
+        master_epoch: 1,
+        selection,
+        authority: std::sync::Arc::new(()),
+    };
+    let inherit = || change(Selection::Inherit("project".into(), spec.permission_basis));
+    let initial = inherit().execute(&db).unwrap().value;
+    assert!(initial.enabled);
+
+    let (_, input) = message(
+        "external",
+        "Only for this executor.",
+        MessageDisposition::TurnStarted,
+    );
+    let mut external = spec.clone();
+    external.turn_id = "external".into();
+    external.trigger = Trigger::Message {
+        message_id: "external".into(),
+    };
+    external.input = input.reference().clone();
+    external.memory_admission = maka_agent_facts::memory::MemoryAdmission::Excluded;
+    external.backend = BackendSpec::Executor {
+        selection: maka_agent_facts::executor::Selection {
+            executor: "external".into(),
+            settings: Default::default(),
+        },
+        descriptor: spec.system_prompt.clone(),
+    };
+    crate::sql::admit(&db, Admission::new(external, UnixMillis(2), vec![input])).unwrap();
+    drop(db);
+    let db = open_database(&path);
+    let state = || {
+        SendState {
+            owner: spec.owner.clone(),
+            session: spec.session_id.clone(),
+        }
+        .execute(&db)
+        .unwrap()
+        .1
+        .unwrap()
+    };
+    let revoked = state();
+    assert!(!revoked.enabled && revoked.master_epoch != 1);
+    assert!(revoked.epoch > initial.epoch);
+    let cut = crate::session_history::capture_at(&db, &spec.owner, &spec.session_id, None).unwrap();
+    assert!(cut.through_sequence > initial.settled_through);
+    assert!(
+        change(Selection::Enable("project".into(), spec.permission_basis))
+            .execute(&db)
+            .is_err()
+    );
+    let resumed = inherit().execute(&db).unwrap().value;
+    assert!(resumed.enabled && resumed.epoch > revoked.epoch);
+    assert_eq!(resumed.settled_through, cut.through_sequence);
+    assert_eq!(resumed.receipts[0].through_sequence, cut.through_sequence);
+    assert!(matches!(
+        resumed.receipts[0].outcome,
+        AutomaticMemoryOutcome::Skipped { .. }
+    ));
+
+    let (original, input) = message(
+        "back",
+        "Keep comments brief.",
+        MessageDisposition::TurnStarted,
+    );
+    let mut local = spec.clone();
+    local.turn_id = "back".into();
+    local.trigger = Trigger::Message {
+        message_id: "back".into(),
+    };
+    local.input = input.reference().clone();
+    local.automatic_memory_epoch = Some(resumed.epoch);
+    let request = submit(
+        &db,
+        &local,
+        "back",
+        original,
+        input,
+        queue::Placement::Followup,
+    );
+    let admission = Admission::new(local, UnixMillis(3), vec![]).with_queue(queue::Consume {
+        session: spec.session_id.clone(),
+        requests: vec![request],
+        expected_revision: 3,
+    });
+    let run = admission.run();
+    crate::sql::admit(&db, admission).unwrap();
+    let mark = Mark {
+        run,
+        project: "project".into(),
+        master_epoch: 1,
+        authority: std::sync::Arc::new(()),
+    };
+    assert!(mark.execute(&db).unwrap().value);
+    db.execute(
+        "UPDATE workspace_bindings SET permission_epoch=permission_epoch+1 WHERE id=?1",
+        [spec.permission_basis.binding.id.to_string()],
+    )
+    .unwrap();
+    assert!(inherit().execute(&db).is_err());
+    let basis = current_basis(&db, &spec.session_id).unwrap().unwrap();
+    let rebound = || change(Selection::Inherit("project".into(), basis));
+    let fresh = rebound().execute(&db).unwrap().value;
+    let tail =
+        crate::session_history::capture_at(&db, &spec.owner, &spec.session_id, None).unwrap();
+    assert!(fresh.enabled && fresh.epoch > resumed.epoch);
+    assert_eq!(fresh.settled_through, tail.through_sequence);
+    assert!(!mark.execute(&db).unwrap().value);
+
+    let disabled = change(Selection::Disable(None)).execute(&db).unwrap().value;
+    assert!(!disabled.enabled);
+    assert_eq!(state().master_epoch, 1);
+    assert!(!rebound().execute(&db).unwrap().value.enabled);
+}
+
+#[test]
 fn checkpoint_uses_steering_granted_after_its_host_run_opened() {
     for initially_enabled in [false, true] {
         check_steering_after_grant_change(initially_enabled);
@@ -518,7 +726,7 @@ fn check_steering_after_grant_change(initially_enabled: bool) {
         owner: owner.clone(),
         session: session.clone(),
         master_epoch: 2,
-        grant: Some(("project".into(), host.permission_basis)),
+        selection: Selection::Enable("project".into(), host.permission_basis),
         authority: std::sync::Arc::new(()),
     };
     let epoch = next_policy.execute(&db).unwrap().value.epoch;
@@ -606,4 +814,392 @@ fn check_steering_after_grant_change(initially_enabled: bool) {
         read_messages(&db, &work).unwrap(),
         ["Keep diagrams editable."]
     );
+}
+
+#[test]
+fn legacy_memory_conflicts_are_removed_without_losing_other_extraction_results() {
+    use maka_event_log::migration;
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+        .iter()
+        .chain(crate::MIGRATIONS)
+        .copied()
+        .collect();
+    let old: Vec<_> = migrations
+        .iter()
+        .copied()
+        .filter(|m| m.version < 98)
+        .collect();
+    migration::run(&db, &old).unwrap();
+    let (_, spec) = admit_message(&db, true);
+    let active = Uuid::new_v4();
+    let pending = Uuid::new_v4();
+    let owner = serde_json::to_string(&spec.owner).unwrap();
+    let requested = Uuid::new_v4();
+    for (id, mode, state, body) in [
+        (active, "auto_recall", "active", "Original preference"),
+        (pending, "auto_recall", "unresolved", "Discarded suggestion"),
+        (requested, "user_recall", "unresolved", "Discarded request"),
+    ] {
+        let id = id.to_string();
+        db.execute(
+            "INSERT INTO agent_memories VALUES(?1,'personal',?2,1,1,?3,?4,1,1)",
+            params![owner, id, mode, state],
+        )
+        .unwrap();
+        db.execute("INSERT INTO agent_memory_versions(namespace,scope,id,revision,body,source,digest,disposition)
+            VALUES(?1,'personal',?2,1,?3,'{}',?3,'current')",params![owner,id,body]).unwrap();
+        db.execute(
+            "INSERT INTO agent_memory_evidence(namespace,scope,id,assertion,source,source_key)
+            VALUES(?1,'personal',?2,1,'{}','source')",
+            params![owner, id],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "INSERT INTO agent_memory_relations VALUES(?1,'personal',?2,1,?3,1,'conflict')",
+        params![owner, pending.to_string(), active.to_string()],
+    )
+    .unwrap();
+    let conflict = json!({"kind":"unresolved","id":pending,"revision":1});
+    let created = json!({"kind":"created","id":active,"revision":1});
+    let retired = json!({"kind":"evidence_added","id":requested,"revision":2});
+    let preserved = json!({"kind":"evidence_added","id":active,"revision":2});
+    for (after, results) in [
+        (0, json!([conflict])),
+        (1, json!([conflict, created])),
+        (2, json!([retired])),
+        (3, json!([conflict, preserved, retired])),
+    ] {
+        let result = json!({"kind":"committed","results":results});
+        db.execute("INSERT INTO agent_memory_automatic_receipts(owner,session,after_sequence,through_sequence,outcome,attempts,result)
+            VALUES(?1,?2,?3,?3+1,'saved',1,?4)",params![owner,spec.session_id,after,result.to_string()]).unwrap();
+    }
+    migration::run(&db, &migrations).unwrap();
+    let receipts = Status {
+        owner: spec.owner,
+        session: spec.session_id,
+        master_epoch: 0,
+        before_sequence: None,
+    }
+    .execute(&db)
+    .unwrap()
+    .0
+    .receipts;
+    assert_eq!(receipts.len(), 4);
+    assert!(matches!(receipts[0].outcome, AutomaticMemoryOutcome::Saved));
+    assert!(matches!(receipts[1].outcome, AutomaticMemoryOutcome::Empty));
+    assert!(matches!(receipts[2].outcome, AutomaticMemoryOutcome::Saved));
+    assert!(matches!(receipts[3].outcome, AutomaticMemoryOutcome::Empty));
+    let skipped = json!({"kind":"skipped_conflict"});
+    assert_eq!(
+        json!(receipts[0].result)["results"],
+        json!([skipped, preserved, skipped])
+    );
+    assert_eq!(json!(receipts[1].result)["results"], json!([skipped]));
+    assert_eq!(
+        json!(receipts[2].result)["results"],
+        json!([skipped, created])
+    );
+    assert_eq!(json!(receipts[3].result)["results"], json!([skipped]));
+    for table in [
+        "agent_memories",
+        "agent_memory_versions",
+        "agent_memory_evidence",
+        "agent_memory_matches",
+        "agent_memory_recall_keys",
+    ] {
+        let ids: Vec<String> = db
+            .prepare(&format!("SELECT id FROM {table}"))
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(ids, [active.to_string()], "{table}");
+    }
+    let count = |sql| db.query_row::<i64, _, _>(sql, [], |r| r.get(0)).unwrap();
+    assert_eq!(count("SELECT count(*) FROM agent_memory_relations"), 0);
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM agent_memory_search WHERE agent_memory_search MATCH 'Discarded'"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM agent_memory_recall_terms WHERE agent_memory_recall_terms MATCH 'Original'"
+        ),
+        1
+    );
+}
+
+#[test]
+fn skipped_manual_conflicts_can_be_retried_after_deleting_the_original() {
+    use crate::memory::{
+        Scope, ScopeBinding,
+        resolution::{Commit, Inspect, Judgment, Relation, SingleCommit},
+    };
+    use maka_agent_facts::memory::{MemoryEdit, MemoryWrite};
+
+    let db = open_database(std::path::Path::new(":memory:"));
+    let scope = Scope {
+        namespace: "settings".into(),
+        location: "personal".into(),
+        binding: ScopeBinding::Personal,
+    };
+    let change = |edit, relation: Relation| {
+        let writes = vec![MemoryWrite {
+            edit,
+            evidence: None,
+        }];
+        let snapshot = Inspect {
+            scope: scope.clone(),
+            writes: writes.clone(),
+        }
+        .execute(&db)
+        .unwrap();
+        let decisions = snapshot.deterministic(&writes).unwrap_or_else(|| {
+            vec![vec![
+                Judgment {
+                    relation,
+                    replacement_quote: None
+                };
+                snapshot.candidates.len()
+            ]]
+        });
+        SingleCommit(Commit {
+            scope: scope.clone(),
+            source_scopes: vec![],
+            writes,
+            snapshot,
+            decisions,
+            operation: Uuid::new_v4(),
+            at: 1,
+        })
+        .execute(&db)
+        .unwrap()
+        .value
+    };
+    let pin = |body: &str| MemoryEdit::CreateAlways {
+        body: body.into(),
+        metadata: Default::default(),
+    };
+    let original = "Use short review notes.";
+    let replacement = "Use detailed review notes.";
+    let MemoryResult::Saved { id, revision } = change(pin(original), Relation::Independent) else {
+        panic!()
+    };
+    for _ in 0..2 {
+        assert!(matches!(
+            change(pin(replacement), Relation::Conflict),
+            MemoryResult::SkippedConflict
+        ));
+    }
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM agent_memories", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert!(matches!(
+        change(
+            MemoryEdit::Delete {
+                id,
+                expected_revision: revision
+            },
+            Relation::Independent
+        ),
+        MemoryResult::Deleted { .. }
+    ));
+    assert!(matches!(
+        change(pin(replacement), Relation::Independent),
+        MemoryResult::Saved { .. }
+    ));
+    assert!(matches!(
+        change(pin(original), Relation::Independent),
+        MemoryResult::Suppressed
+    ));
+}
+
+#[test]
+fn automatic_conflicts_advance_coverage_without_becoming_candidates() {
+    use crate::memory::{
+        Scope, ScopeBinding,
+        resolution::{Commit, ExtractionGuard, Inspect, Judgment, Relation},
+    };
+    use maka_agent_facts::memory::{MemoryEdit, MemoryWrite};
+    for (followup, relation, saved) in [
+        (None, Relation::Independent, false),
+        (
+            Some("Use short review notes."),
+            Relation::Independent,
+            false,
+        ),
+        (
+            Some("Prefer concise review notes."),
+            Relation::Equivalent,
+            false,
+        ),
+        (
+            Some("Document reviews in notes."),
+            Relation::Supplement,
+            true,
+        ),
+        (Some("Keep full notes."), Relation::Conflict, true),
+    ] {
+        let db = open_database(std::path::Path::new(":memory:"));
+        let (run, spec) = admit_message(&db, true);
+        let cut =
+            crate::session_history::capture_at(&db, &spec.owner, &spec.session_id, None).unwrap();
+        let marker = index_checkpoint(&db, run, &spec, 2, &cut);
+        assert!(checkpoint(&db, run, &spec, run, marker, 0, UnixMillis(5)).unwrap());
+        let work = claim(&db, &spec.owner);
+        let scope = Scope {
+            namespace: serde_json::to_string(&spec.owner).unwrap(),
+            location: work.project.clone(),
+            binding: ScopeBinding::Session {
+                id: spec.session_id.clone(),
+                basis: work.permission_basis,
+            },
+        };
+        let inspect = |writes: &Vec<MemoryWrite>| {
+            Inspect {
+                scope: scope.clone(),
+                writes: writes.clone(),
+            }
+            .execute(&db)
+            .unwrap()
+        };
+        let pin = vec![MemoryWrite {
+            edit: MemoryEdit::CreateAlways {
+                body: "Use detailed review notes.".into(),
+                metadata: Default::default(),
+            },
+            evidence: None,
+        }];
+        let snapshot = inspect(&pin);
+        Commit {
+            scope: scope.clone(),
+            source_scopes: vec![],
+            decisions: snapshot.deterministic(&pin).unwrap(),
+            snapshot,
+            writes: pin,
+            operation: Uuid::new_v4(),
+            at: 1,
+        }
+        .execute(&db)
+        .unwrap();
+        let history = indexed_guard(&db, &work).unwrap();
+        let sources = Page {
+            guard: history.clone(),
+            before: None,
+            max_text_bytes: 4096,
+        }
+        .execute(&db)
+        .unwrap()
+        .sources;
+        let propose = |body: &str| MemoryWrite {
+            edit: MemoryEdit::Create {
+                body: body.into(),
+                metadata: Default::default(),
+            },
+            evidence: Some(
+                sources[0]
+                    .reference(&spec.session_id, "Use short review notes.")
+                    .unwrap(),
+            ),
+        };
+        let mut writes = vec![propose("Use short review notes.")];
+        if let Some(body) = followup {
+            writes.push(propose(body));
+        }
+        let snapshot = inspect(&writes);
+        assert_eq!(snapshot.candidates.len(), 1);
+        let revision = snapshot.revision;
+        let comparisons = snapshot.comparisons(&writes);
+        let judgments = comparisons
+            .unresolved()
+            .into_iter()
+            .map(|(i, j)| Judgment {
+                relation: match (i, j) {
+                    (0, 0) => Relation::Conflict,
+                    (1, 0) => Relation::Independent,
+                    (1, 1) => relation.clone(),
+                    _ => unreachable!(),
+                },
+                replacement_quote: None,
+            })
+            .collect();
+        let extraction = ExtractionCommit {
+            guard: ExtractionGuard {
+                history,
+                source: scope.clone(),
+                destination: scope.clone(),
+                destination_revision: Some(revision),
+            },
+            verify_project: Box::new(|| Ok(())),
+            cancellation: CancellationToken::new(),
+            grants: vec![ExtractionGrant::Incidental; writes.len()],
+            plan: Some(Commit {
+                scope: scope.clone(),
+                source_scopes: vec![],
+                writes: writes.clone(),
+                snapshot,
+                decisions: comparisons.complete(judgments).unwrap(),
+                operation: work.operation,
+                at: 6,
+            }),
+        };
+        let commit = WorkCommit {
+            work,
+            extraction,
+            authority: std::sync::Arc::new(()),
+        };
+        let result = commit.execute(&db).unwrap().value;
+        let replay = commit.execute(&db).unwrap();
+        assert!(!replay.changed);
+        assert_eq!(json!(replay.value), json!(result));
+        assert_eq!(
+            json!(result)["results"][0],
+            json!({"kind":"skipped_conflict"})
+        );
+        if followup.is_some() {
+            assert_eq!(
+                json!(result)["results"][1]["kind"],
+                if saved { "created" } else { "skipped_conflict" }
+            );
+        }
+        let after = inspect(&writes);
+        assert_eq!(after.revision, revision + u64::from(saved));
+        assert_eq!(after.candidates.len(), 1 + usize::from(saved));
+        assert!(
+            after
+                .candidates
+                .iter()
+                .all(|r| r.body != "Use short review notes.")
+        );
+        assert!(
+            after
+                .candidates
+                .iter()
+                .any(|r| r.body == "Use detailed review notes.")
+        );
+        let status = Status {
+            owner: spec.owner,
+            session: spec.session_id,
+            master_epoch: 0,
+            before_sequence: None,
+        }
+        .execute(&db)
+        .unwrap()
+        .0;
+        assert_eq!(status.settled_through, cut.through_sequence);
+        assert_eq!(status.receipts.len(), 1);
+        assert!(matches!(
+            (saved, &status.receipts[0].outcome),
+            (true, AutomaticMemoryOutcome::Saved) | (false, AutomaticMemoryOutcome::Empty)
+        ));
+    }
 }

@@ -102,6 +102,7 @@ import {
 const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> = {
   general: 'settings',
   connections: 'cpu',
+  memory: 'thinking',
   roles: 'bot',
   skills: 'book',
   mcp: 'link',

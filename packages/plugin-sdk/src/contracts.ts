@@ -2793,20 +2793,11 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'unresolved',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
+                        const: 'skipped_conflict',
                       },
                     },
+                    required: ['kind'],
                     additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
                   },
                   {
                     type: 'object',
@@ -4526,6 +4517,25 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'registered_project',
+                      },
+                      projectId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'projectId', 'path'],
+                  },
                 ],
               },
               MemoryEdit: {
@@ -4564,6 +4574,30 @@ export const contracts: {
                       kind: {
                         type: 'string',
                         const: 'create',
+                      },
+                      body: {
+                        type: 'string',
+                      },
+                      metadata: {
+                        $ref: '#/$defs/MemoryMetadata',
+                        default: {
+                          kind: 'unspecified',
+                          statement: 'unspecified',
+                          temporal: {
+                            kind: 'unspecified',
+                          },
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'body'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'create_always',
                       },
                       body: {
                         type: 'string',
@@ -4818,14 +4852,14 @@ export const contracts: {
                 type: 'object',
                 properties: {
                   sessionId: {
-                    type: 'string',
+                    type: ['string', 'null'],
                   },
                   model: {
                     $ref: '#/$defs/ModelSelection',
                   },
                 },
                 additionalProperties: false,
-                required: ['sessionId', 'model'],
+                required: ['model'],
               },
               ModelSelection: {
                 description:
@@ -4897,20 +4931,11 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
-                    const: 'unresolved',
-                  },
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
+                    const: 'skipped_conflict',
                   },
                 },
+                required: ['kind'],
                 additionalProperties: false,
-                required: ['kind', 'id', 'revision'],
               },
               {
                 type: 'object',
@@ -15271,6 +15296,25 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'registered_project',
+                      },
+                      projectId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'projectId', 'path'],
+                  },
                 ],
               },
               MemoryExtractionRange: {
@@ -15408,20 +15452,11 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'unresolved',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
+                        const: 'skipped_conflict',
                       },
                     },
+                    required: ['kind'],
                     additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
                   },
                   {
                     type: 'object',
@@ -36111,6 +36146,25 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'registered_project',
+                      },
+                      projectId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'projectId', 'path'],
+                  },
                 ],
               },
             },
@@ -36191,7 +36245,7 @@ export const contracts: {
               },
               MemoryState: {
                 type: 'string',
-                enum: ['active', 'unresolved', 'suppressed'],
+                enum: ['active', 'suppressed'],
               },
               MemoryMetadata: {
                 type: 'object',
@@ -36313,6 +36367,25 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'registered_project',
+                      },
+                      projectId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'projectId', 'path'],
+                  },
                 ],
               },
             },
@@ -36386,7 +36459,7 @@ export const contracts: {
               },
               MemoryState: {
                 type: 'string',
-                enum: ['active', 'unresolved', 'suppressed'],
+                enum: ['active', 'suppressed'],
               },
               MemoryMetadata: {
                 type: 'object',
@@ -36522,6 +36595,25 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'registered_project',
+                      },
+                      projectId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'projectId', 'path'],
                   },
                 ],
               },
@@ -36715,6 +36807,25 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'registered_project',
+                      },
+                      projectId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'projectId', 'path'],
                   },
                 ],
               },
@@ -36938,6 +37049,239 @@ export const contracts: {
               MemoryGeneration: {
                 type: 'string',
                 enum: ['user_input', 'extraction'],
+              },
+            },
+          },
+          resources: {},
+        },
+        memorySection: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'MemorySectionRead',
+            type: 'object',
+            properties: {
+              scope: {
+                $ref: '#/$defs/MemoryScope',
+              },
+              section: {
+                $ref: '#/$defs/MemorySection',
+              },
+              after: {
+                type: ['string', 'null'],
+                format: 'uuid',
+              },
+              limit: {
+                type: 'integer',
+                format: 'uint32',
+                minimum: 0,
+              },
+            },
+            additionalProperties: false,
+            required: ['scope', 'section', 'limit'],
+            $defs: {
+              MemoryScope: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'personal',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'project',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'registered_project',
+                      },
+                      projectId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'projectId', 'path'],
+                  },
+                ],
+              },
+              MemorySection: {
+                type: 'string',
+                enum: ['always', 'automatic'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'MemoryPage',
+            type: 'object',
+            properties: {
+              records: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/MemoryRecord',
+                },
+              },
+              next: {
+                type: ['string', 'null'],
+                format: 'uuid',
+              },
+            },
+            additionalProperties: false,
+            required: ['records'],
+            $defs: {
+              MemoryRecord: {
+                type: 'object',
+                properties: {
+                  assertion: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  id: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  mode: {
+                    $ref: '#/$defs/MemoryMode',
+                  },
+                  state: {
+                    $ref: '#/$defs/MemoryState',
+                  },
+                  body: {
+                    type: 'string',
+                  },
+                  metadata: {
+                    $ref: '#/$defs/MemoryMetadata',
+                  },
+                  createdAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  modifiedAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'assertion',
+                  'id',
+                  'revision',
+                  'mode',
+                  'state',
+                  'body',
+                  'metadata',
+                  'createdAt',
+                  'modifiedAt',
+                ],
+              },
+              MemoryMode: {
+                type: 'string',
+                enum: ['auto_recall', 'user_recall', 'user_always'],
+              },
+              MemoryState: {
+                type: 'string',
+                enum: ['active', 'suppressed'],
+              },
+              MemoryMetadata: {
+                type: 'object',
+                properties: {
+                  kind: {
+                    $ref: '#/$defs/MemoryKind',
+                  },
+                  statement: {
+                    $ref: '#/$defs/MemoryStatement',
+                  },
+                  temporal: {
+                    $ref: '#/$defs/MemoryTemporal',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'statement', 'temporal'],
+              },
+              MemoryKind: {
+                type: 'string',
+                enum: ['unspecified', 'fact', 'preference', 'instruction'],
+              },
+              MemoryStatement: {
+                type: 'string',
+                enum: ['unspecified', 'assertion', 'preference', 'intention'],
+              },
+              MemoryTemporal: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'unspecified',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'timeless',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    description:
+                      'Half-open validity interval in Unix milliseconds; no end means unbounded.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'interval',
+                      },
+                      start: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                      end: {
+                        type: ['integer', 'null'],
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'start'],
+                  },
+                ],
               },
             },
           },
@@ -39685,213 +40029,6 @@ export const contracts: {
                   'client_capability',
                   'computer_app',
                   'system_permission',
-                ],
-              },
-            },
-          },
-          resources: {},
-        },
-        pendingMemories: {
-          mode: 'query',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'MemoriesRead',
-            type: 'object',
-            properties: {
-              scope: {
-                $ref: '#/$defs/MemoryScope',
-              },
-              after: {
-                type: ['string', 'null'],
-                format: 'uuid',
-              },
-              limit: {
-                type: 'integer',
-                format: 'uint32',
-                minimum: 0,
-              },
-            },
-            additionalProperties: false,
-            required: ['scope', 'limit'],
-            $defs: {
-              MemoryScope: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'personal',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'project',
-                      },
-                      sessionId: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'sessionId'],
-                  },
-                ],
-              },
-            },
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'MemoryPage',
-            type: 'object',
-            properties: {
-              records: {
-                type: 'array',
-                items: {
-                  $ref: '#/$defs/MemoryRecord',
-                },
-              },
-              next: {
-                type: ['string', 'null'],
-                format: 'uuid',
-              },
-            },
-            additionalProperties: false,
-            required: ['records'],
-            $defs: {
-              MemoryRecord: {
-                type: 'object',
-                properties: {
-                  assertion: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  mode: {
-                    $ref: '#/$defs/MemoryMode',
-                  },
-                  state: {
-                    $ref: '#/$defs/MemoryState',
-                  },
-                  body: {
-                    type: 'string',
-                  },
-                  metadata: {
-                    $ref: '#/$defs/MemoryMetadata',
-                  },
-                  createdAt: {
-                    type: 'integer',
-                    format: 'int64',
-                  },
-                  modifiedAt: {
-                    type: 'integer',
-                    format: 'int64',
-                  },
-                },
-                additionalProperties: false,
-                required: [
-                  'assertion',
-                  'id',
-                  'revision',
-                  'mode',
-                  'state',
-                  'body',
-                  'metadata',
-                  'createdAt',
-                  'modifiedAt',
-                ],
-              },
-              MemoryMode: {
-                type: 'string',
-                enum: ['auto_recall', 'user_recall', 'user_always'],
-              },
-              MemoryState: {
-                type: 'string',
-                enum: ['active', 'unresolved', 'suppressed'],
-              },
-              MemoryMetadata: {
-                type: 'object',
-                properties: {
-                  kind: {
-                    $ref: '#/$defs/MemoryKind',
-                  },
-                  statement: {
-                    $ref: '#/$defs/MemoryStatement',
-                  },
-                  temporal: {
-                    $ref: '#/$defs/MemoryTemporal',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'statement', 'temporal'],
-              },
-              MemoryKind: {
-                type: 'string',
-                enum: ['unspecified', 'fact', 'preference', 'instruction'],
-              },
-              MemoryStatement: {
-                type: 'string',
-                enum: ['unspecified', 'assertion', 'preference', 'intention'],
-              },
-              MemoryTemporal: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'unspecified',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'timeless',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    description:
-                      'Half-open validity interval in Unix milliseconds; no end means unbounded.',
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'interval',
-                      },
-                      start: {
-                        type: 'integer',
-                        format: 'int64',
-                      },
-                      end: {
-                        type: ['integer', 'null'],
-                        format: 'int64',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'start'],
-                  },
                 ],
               },
             },
@@ -44656,6 +44793,25 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'registered_project',
+                      },
+                      projectId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'projectId', 'path'],
+                  },
                 ],
               },
               RecallFactSource: {
@@ -45538,6 +45694,25 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'registered_project',
+                      },
+                      projectId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'projectId', 'path'],
+                  },
                 ],
               },
               MemoryWrite: {
@@ -45598,6 +45773,30 @@ export const contracts: {
                       kind: {
                         type: 'string',
                         const: 'create',
+                      },
+                      body: {
+                        type: 'string',
+                      },
+                      metadata: {
+                        $ref: '#/$defs/MemoryMetadata',
+                        default: {
+                          kind: 'unspecified',
+                          statement: 'unspecified',
+                          temporal: {
+                            kind: 'unspecified',
+                          },
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'body'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'create_always',
                       },
                       body: {
                         type: 'string',
@@ -45852,14 +46051,14 @@ export const contracts: {
                 type: 'object',
                 properties: {
                   sessionId: {
-                    type: 'string',
+                    type: ['string', 'null'],
                   },
                   model: {
                     $ref: '#/$defs/ModelSelection',
                   },
                 },
                 additionalProperties: false,
-                required: ['sessionId', 'model'],
+                required: ['model'],
               },
               ModelSelection: {
                 description:
@@ -45966,20 +46165,11 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'unresolved',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
+                        const: 'skipped_conflict',
                       },
                     },
+                    required: ['kind'],
                     additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
                   },
                   {
                     type: 'object',
@@ -46224,20 +46414,11 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'unresolved',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
+                        const: 'skipped_conflict',
                       },
                     },
+                    required: ['kind'],
                     additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
                   },
                   {
                     type: 'object',
@@ -65080,20 +65261,11 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'unresolved',
-                      },
-                      id: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
+                        const: 'skipped_conflict',
                       },
                     },
+                    required: ['kind'],
                     additionalProperties: false,
-                    required: ['kind', 'id', 'revision'],
                   },
                   {
                     type: 'object',

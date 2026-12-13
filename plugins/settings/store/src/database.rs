@@ -97,6 +97,11 @@ static MIGRATIONS: &[Migration] = &[
         "channel proactive routing",
         include_str!("../migrations/0011_channel_proactive_routing.sql"),
     ),
+    Migration::sql(
+        12,
+        "require consent for global memory extraction",
+        include_str!("../migrations/0012_global_memory_extraction.sql"),
+    ),
 ];
 
 pub(crate) fn unsigned(value: i64) -> Result<u64> {

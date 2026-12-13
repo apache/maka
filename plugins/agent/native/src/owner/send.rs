@@ -265,10 +265,11 @@ impl Owner {
             .runtime_policy_with_memory_epoch()
             .await
             .map_err(|_| "agent_preferences_unavailable")?;
-        let (room, automatic_grant) = if matches!(pins, PinCapture::NewRun | PinCapture::Queued)
+        let capture_automatic = matches!(pins, PinCapture::NewRun | PinCapture::Queued)
             && snapshot.policy.memory.enabled
-            && self.store.checkpoint_execution().is_none()
-        {
+            && snapshot.policy.memory.agent_read_enabled
+            && self.store.checkpoint_execution().is_none();
+        let (room, automatic_grant) = if capture_automatic {
             self.store
                 .data_writer()
                 .map_err(|e| e.to_string())?
@@ -409,12 +410,13 @@ impl Owner {
         } else {
             None
         };
-        let automatic_memory_epoch = if automatic_grant.is_some()
-            && matches!(
-                memory_admission,
-                maka_agent_facts::memory::MemoryAdmission::Enabled
-                    | maka_agent_facts::memory::MemoryAdmission::Disabled
-            ) {
+        let automatic_memory_epoch = if capture_automatic
+            && (!is_bot
+                || automatic_grant
+                    .as_ref()
+                    .is_some_and(|grant| grant.enabled && grant.master_epoch == master_epoch))
+            && memory_admission == maka_agent_facts::memory::MemoryAdmission::Enabled
+        {
             match self
                 .capture_automatic_memory_epoch(
                     id,
