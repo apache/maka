@@ -72,6 +72,8 @@ pub fn provide_with_pricing(
 /// imported Session state or model arguments.
 #[derive(Clone, Default)]
 pub struct Resources {
+    #[cfg(test)]
+    pub(crate) fixture_owner: Option<tokio::sync::watch::Sender<std::sync::Weak<owner::Owner>>>,
     pub configuration_root: Option<Arc<maka_event_log::root::RootOwner>>,
     /// Host-owned directories that managed tools must never read or write.
     pub private_paths: Vec<std::path::PathBuf>,
@@ -103,12 +105,18 @@ fn provide_inner(
             let catalog = catalog.clone();
             let state = state.clone();
             let helper = helper.clone();
+            #[cfg(test)]
+            let fixture_owner = resources.fixture_owner.clone();
             let resources = resources.clone();
             Box::pin(async move {
                 match owner::Owner::open(context, configuration, catalog, state, helper, resources)
                     .await
                 {
                     Ok(owner) => {
+                        #[cfg(test)]
+                        if let Some(fixture) = fixture_owner {
+                            fixture.send_replace(Arc::downgrade(&owner));
+                        }
                         let service = Arc::new(service::Agent(owner));
                         NativeActivation {
                             exports: Ok(std::collections::BTreeMap::from([(

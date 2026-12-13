@@ -255,7 +255,7 @@ fn service_tool(name: &str, method: &str) -> Value {
 pub(crate) struct Boundary {
     services: NativeServices,
     host: Arc<Host>,
-    pub(super) state: AgentStore,
+    pub(super) owner: std::sync::Weak<super::Owner>,
     pub(crate) root: Arc<RootOwner>,
     revision: u64,
     access: String,
@@ -422,12 +422,12 @@ impl Boundary {
         ));
 
         let deployment = Uuid::new_v4();
-        let (host, services, state) =
+        let (host, services, owner) =
             Self::activate(root.clone(), deployment, 0, access, bot, external).await;
         Self {
             services,
             host,
-            state,
+            owner,
             root,
             revision: 1,
             access: access.into(),
@@ -448,7 +448,7 @@ impl Boundary {
         access: &str,
         bot: bool,
         external: Option<Value>,
-    ) -> (Arc<Host>, NativeServices, AgentStore) {
+    ) -> (Arc<Host>, NativeServices, std::sync::Weak<super::Owner>) {
         let mut migrations = ROOT_MIGRATIONS.to_vec();
         migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
         let store = Arc::new(
@@ -466,13 +466,18 @@ impl Boundary {
         let (tx, rx) = oneshot::channel::<NativeServices>();
         let tx = Arc::new(AsyncMutex::new(Some(tx)));
         let mut native = NativeRegistry::default();
-        crate::provide(
+        let (fixture, owner) = tokio::sync::watch::channel(std::sync::Weak::new());
+        crate::provide_with_resources(
             &mut native,
             Arc::new(maka_providers::catalog::Catalog::new(
                 maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
             )),
-            state.clone(),
+            state,
             std::env::current_exe().expect("current exe"),
+            crate::Resources {
+                fixture_owner: Some(fixture),
+                ..Default::default()
+            },
         )
         .expect("provide agent");
         native
@@ -613,12 +618,16 @@ impl Boundary {
         )
         .await
         .expect("open host");
-        (host, rx.await.expect("gateway services"), state)
+        (
+            host,
+            rx.await.expect("gateway services"),
+            owner.borrow().clone(),
+        )
     }
 
     pub(crate) async fn reactivate_external(&mut self, external: Option<Value>) {
         self.host.shutdown().await.expect("shutdown prior host");
-        let (host, services, state) = Self::activate(
+        let (host, services, owner) = Self::activate(
             self.root.clone(),
             self.deployment,
             self.revision,
@@ -630,7 +639,7 @@ impl Boundary {
         self.revision += 1;
         self.host = host;
         self.services = services;
-        self.state = state;
+        self.owner = owner;
     }
 
     pub(crate) fn request(&self) -> NativeRequest {

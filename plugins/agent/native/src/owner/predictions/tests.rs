@@ -245,8 +245,6 @@ async fn commit_executor_run_with_task(
     run_terminal: Terminal,
     task_plan: Option<ExecutorTaskPlan>,
 ) -> String {
-    // The live queue must see our driver claim while the executor history is incomplete.
-    let store = &fx.state;
     let owner: RunOwner =
         serde_json::from_value(json!({ "deployment": fx.deployment, "namespace": [AGENT_KEY] }))
             .expect("run owner");
@@ -326,6 +324,11 @@ async fn commit_executor_run_with_task(
     };
     let run = RunId::new();
     let now = UnixMillis(1_700_000_000_000);
+    let agent = fx.owner.upgrade().expect("active agent");
+    let store = &agent.durable;
+    // wake_run probes this registry before reserving a driver. Fence only
+    // the gap between making the Run visible and installing its claim.
+    let admission = agent.runs.state().await;
     let mut head = store
         .admit(Admission::with_identity(
             run,
@@ -337,6 +340,7 @@ async fn commit_executor_run_with_task(
         .expect("admit")
         .head;
     let claim = store.claim(run).await.expect("claim");
+    drop(admission);
     if let Some(plan) = task_plan {
         let task = ExternalTaskId::new();
         head = store
