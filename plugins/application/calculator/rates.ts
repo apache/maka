@@ -41,7 +41,7 @@ export interface ExchangeRatesState {
 
 export interface ExchangeRatesStoreOptions {
   readonly storage: ExchangeRatesStorage;
-  readonly fetcher: () => Promise<unknown>;
+  readonly fetcher: () => Promise<ExchangeRatesSnapshot>;
   readonly now?: () => number;
   readonly ttlMs?: number;
   readonly failureCooldownMs?: number;
@@ -55,62 +55,57 @@ export interface ExchangeRatesStore {
   retry(): Promise<ExchangeRatesSnapshot | null>;
 }
 
-/** Validates and normalizes an exchange-rates object from storage or the native host binding. */
-function normalizeExchangeRatesSnapshot(raw: unknown): ExchangeRatesSnapshot | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const candidate = raw as Record<string, unknown>;
-  if (candidate.base !== 'USD') return null;
-  if (typeof candidate.date !== 'string' || !ISO_DATE_PATTERN.test(candidate.date)) return null;
-  if (
-    typeof candidate.fetchedAt !== 'number' ||
-    !Number.isFinite(candidate.fetchedAt) ||
-    candidate.fetchedAt < 0
-  ) {
+/** Parses and validates persisted JSON from storage, warning and returning null when corrupted. */
+export function parseStoredExchangeRates(
+  raw: string | null,
+  warn: (message: string, detail?: unknown) => void = (msg, detail) => console.warn(msg, detail),
+): ExchangeRatesSnapshot | null {
+  if (raw === null || raw.trim() === '') return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    warn('calculator: ignoring corrupted cached exchange rates JSON', error);
     return null;
   }
-  const rawRates = candidate.rates;
-  if (!rawRates || typeof rawRates !== 'object' || Array.isArray(rawRates)) return null;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    warn('calculator: ignoring invalid cached exchange rates payload');
+    return null;
+  }
+  const candidate = parsed as Record<string, unknown>;
+  if (
+    candidate.base !== 'USD' ||
+    typeof candidate.date !== 'string' ||
+    !ISO_DATE_PATTERN.test(candidate.date) ||
+    typeof candidate.fetchedAt !== 'number' ||
+    !Number.isFinite(candidate.fetchedAt) ||
+    candidate.fetchedAt < 0 ||
+    !candidate.rates ||
+    typeof candidate.rates !== 'object' ||
+    Array.isArray(candidate.rates)
+  ) {
+    warn('calculator: ignoring invalid cached exchange rates payload');
+    return null;
+  }
 
   const cleanRates: Record<string, number> = Object.create(null);
-  let count = 0;
-  for (const [code, value] of Object.entries(rawRates as Record<string, unknown>)) {
+  for (const [code, value] of Object.entries(candidate.rates as Record<string, unknown>)) {
     const normalized = code.trim().toUpperCase();
     if (!CURRENCY_CODE_PATTERN.test(normalized)) continue;
     if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) continue;
     cleanRates[normalized] = value;
-    count++;
   }
   cleanRates.USD = 1;
-  // Require at least one non-USD currency rate so an empty/broken snapshot is rejected.
-  const nonUsdCount = Object.keys(cleanRates).length - 1;
-  if (count === 0 || nonUsdCount < 1) return null;
-
+  if (Object.keys(cleanRates).length <= 1) {
+    warn('calculator: ignoring invalid cached exchange rates payload');
+    return null;
+  }
   return {
     base: 'USD',
     date: candidate.date,
     fetchedAt: Math.trunc(candidate.fetchedAt),
     rates: cleanRates,
   };
-}
-
-/** Parses persisted JSON from storage, logging a warning and returning null when corrupted. */
-export function parseStoredExchangeRates(
-  raw: string | null,
-  warn: (message: string, detail?: unknown) => void = (msg, detail) => console.warn(msg, detail),
-): ExchangeRatesSnapshot | null {
-  if (raw === null || raw.trim() === '') return null;
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    const snapshot = normalizeExchangeRatesSnapshot(parsed);
-    if (!snapshot) {
-      warn('calculator: ignoring invalid cached exchange rates payload');
-      return null;
-    }
-    return snapshot;
-  } catch (error) {
-    warn('calculator: ignoring corrupted cached exchange rates JSON', error);
-    return null;
-  }
 }
 
 function errorMessage(reason: unknown): string {
@@ -164,35 +159,26 @@ export function createExchangeRatesStore(options: ExchangeRatesStoreOptions): Ex
     if (state.snapshot === null && state.status !== 'loading') {
       setState({ status: 'loading', snapshot: null, error: null });
     }
-    let settled = false;
-    let task: Promise<ExchangeRatesSnapshot | null> | null = null;
-    const clearHydrating = () => {
-      settled = true;
-      if (task !== null && hydrating === task) {
-        hydrating = null;
-      }
-    };
-    task = (async () => {
-      try {
-        const raw = await storage.getItem(EXCHANGE_RATES_STORAGE_KEY);
-        const cached = parseStoredExchangeRates(raw, warn);
-        hydrated = true;
-        clearHydrating();
-        if (cached && state.snapshot === null) {
-          setState({ status: 'ready', snapshot: cached, error: null });
-        }
-        return state.snapshot;
-      } catch (error) {
-        warn('calculator: failed to read cached exchange rates from storage', error);
-        hydrated = true;
-        clearHydrating();
-        return state.snapshot;
-      }
-    })();
-    if (!settled) {
-      hydrating = task;
-    }
-    return task;
+    hydrating = Promise.resolve()
+      .then(() => storage.getItem(EXCHANGE_RATES_STORAGE_KEY))
+      .then(
+        (raw) => {
+          const cached = parseStoredExchangeRates(raw, warn);
+          hydrated = true;
+          hydrating = null;
+          if (cached && state.snapshot === null) {
+            setState({ status: 'ready', snapshot: cached, error: null });
+          }
+          return state.snapshot;
+        },
+        (error) => {
+          warn('calculator: failed to read cached exchange rates from storage', error);
+          hydrated = true;
+          hydrating = null;
+          return state.snapshot;
+        },
+      );
+    return hydrating;
   };
 
   const refresh = (background: boolean): Promise<ExchangeRatesSnapshot | null> => {
@@ -200,46 +186,32 @@ export function createExchangeRatesStore(options: ExchangeRatesStoreOptions): Ex
     if (!background && state.snapshot === null) {
       setState({ status: 'loading', snapshot: null, error: null });
     }
-    let settled = false;
-    let task: Promise<ExchangeRatesSnapshot | null> | null = null;
-    const clearRefreshing = () => {
-      settled = true;
-      if (task !== null && refreshing === task) {
-        refreshing = null;
-      }
-    };
-    task = (async () => {
-      try {
-        const raw = await fetcher();
-        const fresh = normalizeExchangeRatesSnapshot(raw);
-        if (!fresh) {
-          throw new Error('Invalid exchange rates payload returned by host');
-        }
-        lastFailureAt = null;
-        // Clear in-flight handle before notifying listeners so synchronous retries start fresh.
-        clearRefreshing();
-        setState({ status: 'ready', snapshot: fresh, error: null });
-        void storage
-          .setItem(EXCHANGE_RATES_STORAGE_KEY, JSON.stringify(fresh))
-          .catch((error) => warn('calculator: failed to persist exchange rates cache', error));
-        return fresh;
-      } catch (reason) {
-        lastFailureAt = now();
-        const message = errorMessage(reason);
-        clearRefreshing();
-        // Never discard a valid cached snapshot when a background refresh fails.
-        if (state.snapshot !== null) {
-          setState({ status: 'ready', snapshot: state.snapshot, error: message });
-          return state.snapshot;
-        }
-        setState({ status: 'error', snapshot: null, error: message });
-        return null;
-      }
-    })();
-    if (!settled) {
-      refreshing = task;
-    }
-    return task;
+    refreshing = Promise.resolve()
+      .then(() => fetcher())
+      .then(
+        (fresh) => {
+          lastFailureAt = null;
+          refreshing = null;
+          setState({ status: 'ready', snapshot: fresh, error: null });
+          void storage
+            .setItem(EXCHANGE_RATES_STORAGE_KEY, JSON.stringify(fresh))
+            .catch((error) => warn('calculator: failed to persist exchange rates cache', error));
+          return fresh;
+        },
+        (reason) => {
+          lastFailureAt = now();
+          refreshing = null;
+          const message = errorMessage(reason);
+          // Never discard a valid cached snapshot when a background refresh fails.
+          if (state.snapshot !== null) {
+            setState({ status: 'ready', snapshot: state.snapshot, error: message });
+            return state.snapshot;
+          }
+          setState({ status: 'error', snapshot: null, error: message });
+          return null;
+        },
+      );
+    return refreshing;
   };
 
   const ensureLoaded = async (): Promise<ExchangeRatesSnapshot | null> => {
@@ -257,9 +229,6 @@ export function createExchangeRatesStore(options: ExchangeRatesStoreOptions): Ex
       return state.snapshot;
     }
     if (isCoolingDown()) {
-      if (state.status !== 'error') {
-        setState({ status: 'error', snapshot: null, error: state.error });
-      }
       return null;
     }
     return refresh(false);

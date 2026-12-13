@@ -4620,6 +4620,5 @@
   "Pinned clipboard storage is full. Unpin an item first.": "Хранилище закреплённых записей заполнено. Сначала открепите одну из них.",
   "Could not attach: {files}": "Не удалось прикрепить: {files}",
   "Fetching exchange rates…": "Загрузка курсов валют…",
-  "Exchange rates unavailable": "Курсы валют недоступны",
-  "Press Enter to retry": "Нажмите Enter, чтобы повторить"
+  "Exchange rates unavailable": "Курсы валют недоступны"
 }

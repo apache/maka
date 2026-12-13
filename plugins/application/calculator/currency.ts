@@ -222,7 +222,7 @@ const PREFIX_SYMBOLS: Readonly<Record<string, string>> = {
 };
 
 export interface ExchangeRatesSnapshot {
-  readonly base: 'USD';
+  readonly base: string;
   readonly date: string;
   readonly fetchedAt: number;
   readonly rates: Readonly<Record<string, number>>;
@@ -356,19 +356,7 @@ export function convertCurrency(
   if (!Object.hasOwn(snapshot.rates, query.from) || !Object.hasOwn(snapshot.rates, query.to)) {
     return null;
   }
-  const fromRate = snapshot.rates[query.from];
-  const toRate = snapshot.rates[query.to];
-  if (
-    typeof fromRate !== 'number' ||
-    typeof toRate !== 'number' ||
-    !Number.isFinite(fromRate) ||
-    !Number.isFinite(toRate) ||
-    fromRate <= 0 ||
-    toRate <= 0
-  ) {
-    return null;
-  }
-  const converted = (query.amount / fromRate) * toRate;
+  const converted = (query.amount / snapshot.rates[query.from]!) * snapshot.rates[query.to]!;
   if (!Number.isFinite(converted)) return null;
   const amount = normalizeZero(converted);
   return {

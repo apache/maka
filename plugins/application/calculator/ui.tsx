@@ -114,7 +114,7 @@ function Calculator(props: { input: QuickToolInput; rates: ExchangeRatesStore })
           {
             id: 'currency-error',
             title: tr('Exchange rates unavailable'),
-            detail: tr('Press Enter to retry'),
+            detail: formatCurrencyDetail(query),
             icon: 'calculator',
             source: tr('Calculator'),
             action: tr('Retry'),
@@ -131,9 +131,7 @@ function Calculator(props: { input: QuickToolInput; rates: ExchangeRatesStore })
           detail: formatCurrencyDetail(query),
           icon: 'calculator',
           source: tr('Calculator'),
-          action: tr('Refresh'),
           match: 0,
-          run: () => void rates.ensureLoaded(),
         },
       ];
     },

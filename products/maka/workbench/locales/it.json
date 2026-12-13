@@ -4620,6 +4620,5 @@
   "Pinned clipboard storage is full. Unpin an item first.": "Lo spazio per gli elementi fissati è pieno. Rimuovi prima un elemento fissato.",
   "Could not attach: {files}": "Impossibile allegare: {files}",
   "Fetching exchange rates…": "Recupero dei tassi di cambio…",
-  "Exchange rates unavailable": "Tassi di cambio non disponibili",
-  "Press Enter to retry": "Premi Invio per riprovare"
+  "Exchange rates unavailable": "Tassi di cambio non disponibili"
 }

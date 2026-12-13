@@ -4620,6 +4620,5 @@
   "Pinned clipboard storage is full. Unpin an item first.": "Der Speicher für angepinnte Zwischenablage-Einträge ist voll. Lösen Sie zuerst einen Eintrag.",
   "Could not attach: {files}": "Konnte nicht angehängt werden: {files}",
   "Fetching exchange rates…": "Wechselkurse werden abgerufen…",
-  "Exchange rates unavailable": "Wechselkurse nicht verfügbar",
-  "Press Enter to retry": "Eingabetaste drücken, um es erneut zu versuchen"
+  "Exchange rates unavailable": "Wechselkurse nicht verfügbar"
 }

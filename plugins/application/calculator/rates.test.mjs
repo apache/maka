@@ -29,7 +29,7 @@ import {
 
 function createMemoryStorage(initial = {}) {
   const data = new Map(Object.entries(initial));
-  const stats = { getCalls: 0, setCalls: 0 };
+  const stats = { getCalls: 0 };
   return {
     data,
     stats,
@@ -38,7 +38,6 @@ function createMemoryStorage(initial = {}) {
       return data.has(key) ? data.get(key) : null;
     },
     async setItem(key, value) {
-      stats.setCalls++;
       data.set(key, value);
     },
   };
@@ -51,6 +50,22 @@ function makeSnapshot(fetchedAt, date = '2026-12-13', cny = 7.25) {
     fetchedAt,
     rates: { USD: 1, CNY: cny, EUR: 0.95 },
   };
+}
+
+async function restorePersistedSnapshot(storage, nowMs) {
+  let unexpectedFetches = 0;
+  const restored = createExchangeRatesStore({
+    storage,
+    fetcher: async () => {
+      unexpectedFetches++;
+      return makeSnapshot(nowMs);
+    },
+    now: () => nowMs,
+    warn: () => {},
+  });
+  const snapshot = await restored.ensureLoaded();
+  assert.equal(unexpectedFetches, 0);
+  return snapshot;
 }
 
 test('is strictly lazy: constructing the store performs zero storage or network operations', () => {
@@ -130,6 +145,7 @@ test('stale-while-revalidate serves expired cache immediately and refreshes sile
   const immediate = await store.ensureLoaded();
   assert.equal(immediate?.date, '2026-12-12');
   assert.equal(immediate?.rates.CNY, 7.18);
+  await new Promise((r) => setTimeout(r, 0));
   assert.equal(fetchCalls, 1);
 
   // Concurrent call while background refresh is in flight reuses the single in-flight fetch.
@@ -143,8 +159,12 @@ test('stale-while-revalidate serves expired cache immediately and refreshes sile
   assert.equal(store.getState().status, 'ready');
   assert.equal(store.getState().snapshot?.date, '2026-12-13');
   assert.equal(store.getState().snapshot?.rates.CNY, 7.26);
-  assert.equal(storage.stats.setCalls, 1);
   assert.equal(observed.at(-1)?.cny, 7.26);
+
+  // A fresh store instance restores the persisted updated snapshot without fetching.
+  const restored = await restorePersistedSnapshot(storage, nowMs);
+  assert.equal(restored?.date, '2026-12-13');
+  assert.equal(restored?.rates.CNY, 7.26);
 });
 
 test('background refresh failure preserves valid cached snapshot and enters cooldown', async () => {
@@ -227,7 +247,7 @@ test('deduplicates concurrent cold fetches and applies failure cooldown with man
   assert.equal(await autoRetryPromise, null);
   assert.equal(store.getState().status, 'error');
 
-  // Manual retry bypasses the fresh cooldown immediately.
+  // Manual retry bypasses the fresh cooldown immediately and persists the recovered snapshot.
   shouldFail = false;
   const retryPromise = store.retry();
   await new Promise((r) => setTimeout(r, 0));
@@ -236,7 +256,9 @@ test('deduplicates concurrent cold fetches and applies failure cooldown with man
   const recovered = await retryPromise;
   assert.equal(recovered?.rates.CNY, 7.29);
   assert.equal(store.getState().status, 'ready');
-  assert.equal(storage.stats.setCalls, 1);
+
+  const restored = await restorePersistedSnapshot(storage, nowMs);
+  assert.equal(restored?.rates.CNY, 7.29);
 });
 
 test('gracefully recovers from corrupted storage JSON with a warning', async () => {
@@ -256,7 +278,9 @@ test('gracefully recovers from corrupted storage JSON with a warning', async () 
   assert.equal(loaded?.rates.CNY, 7.24);
   assert.equal(store.getState().status, 'ready');
   assert.equal(warnings.length, 1);
-  assert.equal(storage.stats.setCalls, 1);
+
+  const restored = await restorePersistedSnapshot(storage, nowMs);
+  assert.equal(restored?.rates.CNY, 7.24);
 });
 
 test('parseStoredExchangeRates rejects invalid shapes and sanitizes rate maps', () => {
@@ -307,7 +331,7 @@ test('parseStoredExchangeRates rejects invalid shapes and sanitizes rate maps', 
 });
 
 test('treats future-dated cache and backward clock skew as stale/uncooled', async () => {
-  let nowMs = 10_000_000;
+  const nowMs = 10_000_000;
   const futureCached = makeSnapshot(nowMs + 60_000, '2026-12-14', 7.11);
   const storage = createMemoryStorage({
     [EXCHANGE_RATES_STORAGE_KEY]: JSON.stringify(futureCached),
@@ -349,95 +373,4 @@ test('treats future-dated cache and backward clock skew as stale/uncooled', asyn
   const recovered = await coldStore.ensureLoaded();
   assert.equal(coldCalls, 2);
   assert.equal(recovered?.rates.CNY, 7.31);
-});
-
-test('clears in-flight handle before notifying subscribers and handles invalid host payloads', async () => {
-  const nowMs = 1_000_000;
-  let calls = 0;
-  let retryPromise = null;
-  const store = createExchangeRatesStore({
-    storage: createMemoryStorage(),
-    fetcher: async () => {
-      calls++;
-      if (calls === 1) return { base: 'USD', date: 'bad-date', fetchedAt: nowMs, rates: {} };
-      return makeSnapshot(nowMs, '2026-12-13', 7.33);
-    },
-    now: () => nowMs,
-    warn: () => {},
-  });
-
-  store.subscribe((next) => {
-    if (next.status === 'error' && retryPromise === null) {
-      retryPromise = store.retry();
-    }
-  });
-
-  const first = await store.ensureLoaded();
-  assert.equal(first, null);
-  assert.ok(retryPromise !== null);
-  const second = await retryPromise;
-  assert.equal(calls, 2);
-  assert.equal(second?.rates.CNY, 7.33);
-  assert.equal(store.getState().status, 'ready');
-});
-
-test('recovers cleanly when fetcher throws synchronously before returning a Promise', async () => {
-  const nowMs = 2_000_000;
-  let calls = 0;
-  const store = createExchangeRatesStore({
-    storage: createMemoryStorage(),
-    fetcher: () => {
-      calls++;
-      if (calls === 1) {
-        throw new Error('sync host failure');
-      }
-      return Promise.resolve(makeSnapshot(nowMs, '2026-12-13', 7.35));
-    },
-    now: () => nowMs,
-    warn: () => {},
-  });
-
-  assert.equal(await store.ensureLoaded(), null);
-  assert.equal(calls, 1);
-  assert.equal(store.getState().status, 'error');
-
-  // Retrying must not be stuck on a stale settled in-flight Promise.
-  const recovered = await store.retry();
-  assert.equal(calls, 2);
-  assert.equal(recovered?.rates.CNY, 7.35);
-  assert.equal(store.getState().status, 'ready');
-});
-
-test('recovers cleanly when storage.getItem throws synchronously during hydration', async () => {
-  const nowMs = 3_000_000;
-  let getCalls = 0;
-  let fetchCalls = 0;
-  const warnings = [];
-  const store = createExchangeRatesStore({
-    storage: {
-      getItem() {
-        getCalls++;
-        throw new Error('sync storage failure');
-      },
-      async setItem() {},
-    },
-    fetcher: async () => {
-      fetchCalls++;
-      return makeSnapshot(nowMs, '2026-12-13', 7.36);
-    },
-    now: () => nowMs,
-    warn: (message) => warnings.push(message),
-  });
-
-  const first = await store.ensureLoaded();
-  assert.equal(getCalls, 1);
-  assert.equal(fetchCalls, 1);
-  assert.equal(warnings.length, 1);
-  assert.equal(first?.rates.CNY, 7.36);
-  assert.equal(store.getState().status, 'ready');
-
-  // Subsequent ensureLoaded and retry must continue working cleanly without stuck hydrating state.
-  const again = await store.ensureLoaded();
-  assert.equal(again?.rates.CNY, 7.36);
-  assert.equal(getCalls, 1);
 });

@@ -4620,6 +4620,5 @@
   "Pinned clipboard storage is full. Unpin an item first.": "Pinned clipboard storage is full. Unpin an item first.",
   "Could not attach: {files}": "Could not attach: {files}",
   "Fetching exchange rates…": "Fetching exchange rates…",
-  "Exchange rates unavailable": "Exchange rates unavailable",
-  "Press Enter to retry": "Press Enter to retry"
+  "Exchange rates unavailable": "Exchange rates unavailable"
 }

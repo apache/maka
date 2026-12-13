@@ -4620,6 +4620,5 @@
   "Pinned clipboard storage is full. Unpin an item first.": "Le stockage des éléments épinglés est plein. Désépinglez d’abord un élément.",
   "Could not attach: {files}": "Impossible de joindre : {files}",
   "Fetching exchange rates…": "Récupération des taux de change…",
-  "Exchange rates unavailable": "Taux de change indisponibles",
-  "Press Enter to retry": "Appuyez sur Entrée pour réessayer"
+  "Exchange rates unavailable": "Taux de change indisponibles"
 }

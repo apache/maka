@@ -4620,6 +4620,5 @@
   "Pinned clipboard storage is full. Unpin an item first.": "已釘選剪貼簿儲存空間已滿，請先取消釘選其他項目。",
   "Could not attach: {files}": "以下附件無法加入：{files}",
   "Fetching exchange rates…": "正在取得匯率…",
-  "Exchange rates unavailable": "無法取得匯率",
-  "Press Enter to retry": "按 Enter 重試"
+  "Exchange rates unavailable": "無法取得匯率"
 }

@@ -192,8 +192,8 @@ export interface QuickItem {
   readonly image?: (() => string | undefined) | undefined;
   /** The kind of result, shown beside it. */
   readonly source: string;
-  /** What Return does, named in the launcher's footer. */
-  readonly action: string;
+  /** What Return does, named in the launcher's footer. Omit for non-actionable status rows. */
+  readonly action?: string | undefined;
   /** How well it matches the query, lower being better. */
   readonly match: number;
   /** A fresh result to put ahead of usage-based recommendations, newest first. */
@@ -202,7 +202,7 @@ export interface QuickItem {
   readonly remembered?: boolean | undefined;
   /** Omit the submitted query from launcher input history. */
   readonly privateQuery?: boolean | undefined;
-  run(): void;
+  run?(): void;
 }
 
 /** A tool's own line on the launcher's home page. */

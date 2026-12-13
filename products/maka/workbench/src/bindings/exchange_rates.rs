@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PRIMARY_URL: &str = "https://open.er-api.com/v6/latest/USD";
-const FALLBACK_URL: &str = "https://api.frankfurter.dev/v1/latest?base=USD";
+const FALLBACK_URL: &str = "https://api.frankfurter.dev/v2/rates?base=USD";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const BASE_CURRENCY: &str = "USD";
@@ -59,9 +59,7 @@ impl JsValue for CurrencyRates {
     fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
         let object = JsOwned::new(host, host.new_object()?);
         for (code, rate) in &self.0 {
-            if rate.is_finite() && *rate > 0.0 {
-                host.set_field(object.get().raw(), code, host.new_number(*rate))?;
-            }
+            host.set_field(object.get().raw(), code, host.new_number(*rate))?;
         }
         Ok(object)
     }
@@ -86,17 +84,13 @@ struct OpenErApiResponse {
 }
 
 #[derive(Deserialize)]
-struct FrankfurterResponse {
-    amount: Option<f64>,
-    base: Option<String>,
+struct FrankfurterV2Entry {
     date: Option<String>,
-    rates: Option<serde_json::Map<String, Value>>,
+    base: Option<String>,
+    quote: Option<String>,
+    rate: Option<Value>,
 }
 
-/// Builds a fresh client per refresh (at most once per 6h TTL / 60s cooldown) so
-/// proxy environment changes take effect without restarting and redirects are strictly blocked.
-/// Like `community.rs`, `maka-workbench` runs in the UI process without `maka-network`
-/// Host proxy credentials and therefore relies on `reqwest`'s environment/system proxy handling.
 fn build_client(disable_proxy: bool) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
@@ -106,6 +100,17 @@ fn build_client(disable_proxy: bool) -> Result<reqwest::Client, String> {
         builder = builder.no_proxy();
     }
     builder.build().map_err(|e| e.to_string())
+}
+
+async fn shared_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: tokio::sync::OnceCell<reqwest::Client> = tokio::sync::OnceCell::const_new();
+    CLIENT
+        .get_or_try_init(|| async {
+            tokio::task::spawn_blocking(|| build_client(false))
+                .await
+                .map_err(|e| e.to_string())?
+        })
+        .await
 }
 
 fn now_unix_millis() -> u64 {
@@ -124,38 +129,28 @@ fn normalize_currency_code(code: &str) -> Option<String> {
     }
 }
 
-fn sanitize_rates(raw: HashMap<String, f64>, scale: f64) -> HashMap<String, f64> {
+fn sanitize_rates(raw: HashMap<String, f64>) -> HashMap<String, f64> {
     let mut clean = HashMap::with_capacity(raw.len() + 1);
-    if !scale.is_finite() || scale <= 0.0 {
-        return clean;
-    }
     for (code, rate) in raw {
         if !rate.is_finite() || rate <= 0.0 {
             continue;
         }
-        let normalized_rate = rate / scale;
-        if !normalized_rate.is_finite() || normalized_rate <= 0.0 {
-            continue;
-        }
         if let Some(normalized_code) = normalize_currency_code(&code) {
-            clean.insert(normalized_code, normalized_rate);
+            clean.insert(normalized_code, rate);
         }
     }
     clean.insert(BASE_CURRENCY.to_string(), 1.0);
     clean
 }
 
-fn extract_rates_from_json(
-    map: serde_json::Map<String, Value>,
-    scale: f64,
-) -> HashMap<String, f64> {
+fn extract_rates_from_json(map: serde_json::Map<String, Value>) -> HashMap<String, f64> {
     let mut raw = HashMap::with_capacity(map.len());
     for (code, value) in map {
         if let Some(rate) = value.as_f64() {
             raw.insert(code, rate);
         }
     }
-    sanitize_rates(raw, scale)
+    sanitize_rates(raw)
 }
 
 /// Converts a UTC Unix timestamp in seconds to an ISO 8601 `YYYY-MM-DD` date string.
@@ -262,7 +257,7 @@ fn parse_open_er_api(body: &[u8], fetched_at: u64) -> Result<ExchangeRates, Stri
     let rates_map = payload
         .rates
         .ok_or_else(|| "open.er-api response missing rates".to_string())?;
-    let rates = extract_rates_from_json(rates_map, 1.0);
+    let rates = extract_rates_from_json(rates_map);
     if rates.len() <= 1 {
         return Err("open.er-api response contained no usable exchange rates".into());
     }
@@ -285,29 +280,46 @@ fn parse_open_er_api(body: &[u8], fetched_at: u64) -> Result<ExchangeRates, Stri
     })
 }
 
-fn parse_frankfurter(body: &[u8], fetched_at: u64) -> Result<ExchangeRates, String> {
-    let payload: FrankfurterResponse =
-        serde_json::from_slice(body).map_err(|e| format!("Invalid frankfurter JSON: {e}"))?;
-    match payload.base.as_deref() {
-        Some(base) if base.eq_ignore_ascii_case(BASE_CURRENCY) => {}
-        Some(base) => return Err(format!("Unexpected frankfurter base currency: {base}")),
-        None => return Err("frankfurter response missing base".into()),
+fn parse_frankfurter_v2(body: &[u8], fetched_at: u64) -> Result<ExchangeRates, String> {
+    let entries: Vec<FrankfurterV2Entry> =
+        serde_json::from_slice(body).map_err(|e| format!("Invalid frankfurter v2 JSON: {e}"))?;
+    let mut raw = HashMap::with_capacity(entries.len());
+    let mut latest_date: Option<String> = None;
+
+    for entry in entries {
+        match entry.base.as_deref() {
+            Some(base) if base.eq_ignore_ascii_case(BASE_CURRENCY) => {}
+            Some(base) => return Err(format!("Unexpected frankfurter base currency: {base}")),
+            None => return Err("frankfurter response entry missing base".into()),
+        }
+        let Some(quote) = entry.quote.as_deref().and_then(normalize_currency_code) else {
+            continue;
+        };
+        let Some(rate) = entry.rate.and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        if !rate.is_finite() || rate <= 0.0 {
+            continue;
+        }
+        let Some(date) = entry.date.filter(|value| is_valid_iso_date(value)) else {
+            continue;
+        };
+        if quote != BASE_CURRENCY
+            && latest_date
+                .as_deref()
+                .is_none_or(|current| date.as_str() > current)
+        {
+            latest_date = Some(date);
+        }
+        raw.insert(quote, rate);
     }
-    let amount = payload.amount.unwrap_or(1.0);
-    if !amount.is_finite() || amount <= 0.0 {
-        return Err("frankfurter response had invalid amount".into());
-    }
-    let date = payload
-        .date
-        .filter(|value| is_valid_iso_date(value))
-        .ok_or_else(|| "frankfurter response missing valid YYYY-MM-DD date".to_string())?;
-    let rates_map = payload
-        .rates
-        .ok_or_else(|| "frankfurter response missing rates".to_string())?;
-    let rates = extract_rates_from_json(rates_map, amount);
+
+    let rates = sanitize_rates(raw);
     if rates.len() <= 1 {
         return Err("frankfurter response contained no usable exchange rates".into());
     }
+    let date = latest_date
+        .ok_or_else(|| "frankfurter response missing valid YYYY-MM-DD date".to_string())?;
     Ok(ExchangeRates {
         base: BASE_CURRENCY.to_string(),
         date,
@@ -366,7 +378,7 @@ async fn fetch_from_endpoints(
         Err(err) => err,
     };
     match fetch_and_parse(client, fallback_url, |body| {
-        parse_frankfurter(body, fetched_at)
+        parse_frankfurter_v2(body, fetched_at)
     })
     .await
     {
@@ -379,8 +391,8 @@ async fn fetch_from_endpoints(
 
 /// Fetches latest USD-based exchange rates from hardcoded allowlisted providers with fallback.
 pub async fn fetch() -> Result<ExchangeRates, String> {
-    let client = build_client(false)?;
-    fetch_from_endpoints(&client, PRIMARY_URL, FALLBACK_URL, now_unix_millis()).await
+    let client = shared_client().await?;
+    fetch_from_endpoints(client, PRIMARY_URL, FALLBACK_URL, now_unix_millis()).await
 }
 
 #[cfg(test)]
@@ -433,7 +445,8 @@ mod tests {
             "rates": { "USD": 1, "EUR": 0.92 }
         }"#;
 
-        let parsed = parse_open_er_api(json, 1_709_164_800_000).expect("valid RFC2822 fallback");
+        // Pass a fetched_at on a different UTC date (2026-12-13) so only RFC 2822 parsing yields 2024-02-29.
+        let parsed = parse_open_er_api(json, 1_797_150_000_000).expect("valid RFC2822 fallback");
         assert_eq!(parsed.date, "2024-02-29");
     }
 
@@ -454,71 +467,61 @@ mod tests {
     }
 
     #[test]
-    fn parses_frankfurter_response_and_injects_usd_base() {
-        let json = br#"{
-            "amount": 1.0,
-            "base": "USD",
-            "date": "2024-12-13",
-            "rates": {
-                "CNY": 7.271,
-                "EUR": 0.952,
-                "GBP": 0.788,
-                "NEG": -1.2,
-                "ZERO": 0,
-                "BAD": "oops"
-            }
-        }"#;
+    fn parses_frankfurter_v2_response_and_filters_invalid_entries() {
+        let json = br#"[
+            {"date":"2026-12-12","base":"USD","quote":"AAVE","rate":0.0112},
+            {"date":"2026-12-12","base":"USD","quote":"cny","rate":7.271},
+            {"date":"2026-12-13","base":"USD","quote":"TWD","rate":33.072},
+            {"date":"2026-12-13","base":"USD","quote":"VND","rate":26041},
+            {"date":"2026-12-14","base":"USD","quote":"USD","rate":1},
+            {"date":"2026-12-13","base":"USD","quote":"NEG","rate":-1.2},
+            {"date":"2026-12-13","base":"USD","quote":"ZRO","rate":0},
+            {"date":"2026-12-13","base":"USD","quote":"BAD","rate":"oops"},
+            {"date":"2026-+1-+2","base":"USD","quote":"EUR","rate":0.95}
+        ]"#;
 
-        let parsed = parse_frankfurter(json, 1_734_050_000_000).expect("valid frankfurter payload");
+        let parsed =
+            parse_frankfurter_v2(json, 1_797_150_000_000).expect("valid frankfurter v2 payload");
         assert_eq!(parsed.base, "USD");
-        assert_eq!(parsed.date, "2024-12-13");
-        assert_eq!(parsed.fetched_at, 1_734_050_000_000);
+        assert_eq!(parsed.date, "2026-12-13");
+        assert_eq!(parsed.fetched_at, 1_797_150_000_000);
         assert_eq!(parsed.rates.0.get("USD"), Some(&1.0));
         assert_eq!(parsed.rates.0.get("CNY"), Some(&7.271));
-        assert_eq!(parsed.rates.0.get("EUR"), Some(&0.952));
-        assert_eq!(parsed.rates.0.get("GBP"), Some(&0.788));
+        assert_eq!(parsed.rates.0.get("TWD"), Some(&33.072));
+        assert_eq!(parsed.rates.0.get("VND"), Some(&26041.0));
+        assert!(!parsed.rates.0.contains_key("AAVE"));
         assert!(!parsed.rates.0.contains_key("NEG"));
-        assert!(!parsed.rates.0.contains_key("ZERO"));
+        assert!(!parsed.rates.0.contains_key("ZRO"));
         assert!(!parsed.rates.0.contains_key("BAD"));
+        assert!(!parsed.rates.0.contains_key("EUR"));
     }
 
     #[test]
-    fn normalizes_frankfurter_non_unit_amount_and_rejects_bad_inputs() {
-        let scaled = br#"{
-            "amount": 10.0,
-            "base": "USD",
-            "date": "2024-12-13",
-            "rates": { "CNY": 72.5 }
-        }"#;
-        let parsed = parse_frankfurter(scaled, 1_734_050_000_000).expect("scaled frankfurter");
-        assert_eq!(parsed.rates.0.get("CNY"), Some(&7.25));
-        assert_eq!(parsed.rates.0.get("USD"), Some(&1.0));
+    fn rejects_frankfurter_v2_invalid_dates_missing_or_wrong_base() {
+        let bad_date = br#"[{"date":"2024-02-30","base":"USD","quote":"CNY","rate":7.25}]"#;
+        assert!(parse_frankfurter_v2(bad_date, 1_734_050_000_000).is_err());
 
-        let bad_date = br#"{ "base": "USD", "date": "2024-02-30", "rates": { "CNY": 7.25 } }"#;
-        assert!(parse_frankfurter(bad_date, 1_734_050_000_000).is_err());
-
-        let signed_date = br#"{ "base": "USD", "date": "2026-+1-+2", "rates": { "CNY": 7.25 } }"#;
-        assert!(parse_frankfurter(signed_date, 1_734_050_000_000).is_err());
+        let signed_date = br#"[{"date":"2026-+1-+2","base":"USD","quote":"CNY","rate":7.25}]"#;
+        assert!(parse_frankfurter_v2(signed_date, 1_734_050_000_000).is_err());
         assert_eq!(
             parse_rfc2822_date("Fri, +13 Dec +2024 00:00:00 +0000"),
             None
         );
 
-        let missing_base = br#"{ "date": "2024-12-13", "rates": { "CNY": 7.25 } }"#;
-        assert!(parse_frankfurter(missing_base, 1_734_050_000_000).is_err());
+        let missing_base = br#"[{"date":"2024-12-13","quote":"CNY","rate":7.25}]"#;
+        assert!(parse_frankfurter_v2(missing_base, 1_734_050_000_000).is_err());
 
-        let wrong_base = br#"{ "base": "EUR", "date": "2024-12-13", "rates": { "USD": 1.1 } }"#;
-        assert!(parse_frankfurter(wrong_base, 1_734_050_000_000).is_err());
+        let wrong_base = br#"[{"date":"2024-12-13","base":"EUR","quote":"USD","rate":1.1}]"#;
+        assert!(parse_frankfurter_v2(wrong_base, 1_734_050_000_000).is_err());
 
-        let bad_amount =
-            br#"{ "amount": 0.0, "base": "USD", "date": "2024-12-13", "rates": { "CNY": 7.25 } }"#;
-        assert!(parse_frankfurter(bad_amount, 1_734_050_000_000).is_err());
+        let empty_array = br#"[]"#;
+        assert!(parse_frankfurter_v2(empty_array, 1_734_050_000_000).is_err());
     }
 
     #[test]
     fn rejects_malformed_json_for_both_sources() {
         assert!(parse_open_er_api(b"{not json", 1_734_050_000_000).is_err());
-        assert!(parse_frankfurter(b"[]", 1_734_050_000_000).is_err());
+        assert!(parse_frankfurter_v2(b"{}", 1_734_050_000_000).is_err());
     }
 
     #[test]
@@ -534,7 +537,7 @@ mod tests {
         raw.insert("eur".to_string(), 0.95);
         raw.insert("123".to_string(), 1.5);
 
-        let clean = sanitize_rates(raw, 1.0);
+        let clean = sanitize_rates(raw);
         assert_eq!(clean.len(), 3);
         assert_eq!(clean.get("USD"), Some(&1.0));
         assert_eq!(clean.get("CNY"), Some(&7.25));
@@ -613,7 +616,7 @@ mod tests {
         );
         let fallback_ok = spawn_http_once(
             "200 OK",
-            br#"{"amount":1.0,"base":"USD","date":"2026-12-13","rates":{"CNY":7.25}}"#.to_vec(),
+            br#"[{"date":"2026-12-13","base":"USD","quote":"CNY","rate":7.25}]"#.to_vec(),
         );
 
         let res = fetch_from_endpoints(&client, &primary_302, &fallback_ok, 1_797_150_000_000)
@@ -628,11 +631,11 @@ mod tests {
     async fn falls_back_when_primary_errors_or_exceeds_size_limit() {
         let client = build_client(true).expect("test client");
 
-        // 1. Primary HTTP 503 -> falls back to Frankfurter.
+        // 1. Primary HTTP 503 -> falls back to Frankfurter v2.
         let primary_503 = spawn_http_once("503 Service Unavailable", b"down".to_vec());
         let fallback_ok = spawn_http_once(
             "200 OK",
-            br#"{"amount":1.0,"base":"USD","date":"2026-12-13","rates":{"CNY":7.25}}"#.to_vec(),
+            br#"[{"date":"2026-12-13","base":"USD","quote":"CNY","rate":7.25}]"#.to_vec(),
         );
         let res = fetch_from_endpoints(&client, &primary_503, &fallback_ok, 1_797_150_000_000)
             .await
@@ -641,17 +644,18 @@ mod tests {
         assert_eq!(res.rates.0.get("CNY"), Some(&7.25));
         assert_eq!(res.rates.0.get("USD"), Some(&1.0));
 
-        // 2. Primary response exceeds 256 KiB cap -> rejected and falls back.
-        let oversized = vec![b' '; MAX_RESPONSE_BYTES + 128];
+        // 2. Valid open.er-api JSON padded past 256 KiB cap (with distinct CNY 9.99) -> rejected and falls back.
+        let mut oversized = br#"{"result":"success","base_code":"USD","time_last_update_unix":1734048151,"rates":{"USD":1,"CNY":9.99}}"#.to_vec();
+        oversized.resize(MAX_RESPONSE_BYTES + 128, b' ');
         let primary_big = spawn_http_once("200 OK", oversized);
         let fallback_ok_2 = spawn_http_once(
             "200 OK",
-            br#"{"amount":1.0,"base":"USD","date":"2026-12-13","rates":{"EUR":0.95}}"#.to_vec(),
+            br#"[{"date":"2026-12-13","base":"USD","quote":"CNY","rate":7.25}]"#.to_vec(),
         );
         let res2 = fetch_from_endpoints(&client, &primary_big, &fallback_ok_2, 1_797_150_000_000)
             .await
             .expect("fallback succeeds after oversized primary");
-        assert_eq!(res2.rates.0.get("EUR"), Some(&0.95));
+        assert_eq!(res2.rates.0.get("CNY"), Some(&7.25));
 
         // 3. Both fail -> returns descriptive combined error.
         let primary_bad = spawn_http_once("500 Internal Server Error", b"boom".to_vec());
