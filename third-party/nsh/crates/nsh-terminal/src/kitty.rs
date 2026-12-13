@@ -20,10 +20,12 @@
 //! Complete Kitty image transactions; terminal IO belongs to the embedding host.
 //!
 //! The host confirms the cursor origin before writing [`KittyFrame::into_wire`]
-//! indivisibly. The new image requests a success reply (`q=0`) and sits above
-//! the retained previous placement. Reuse a slot only after the complete write
-//! and matching success reply. Neither receipt proves monitor presentation.
-//! The sole reader ends the graphics session on errors for either owned slot.
+//! indivisibly. The new image requests a success reply (`q=0`) and replaces
+//! the previous placement atomically inside DEC 2026 synchronized output,
+//! freeing superseded image storage (`d=I`). Reuse a slot only after the
+//! complete write and matching success reply. Neither receipt proves monitor
+//! presentation. The sole reader ends the graphics session on errors for either
+//! owned slot.
 
 use std::{
     fs,
@@ -307,7 +309,10 @@ impl KittyFrame {
                 rows,
                 mut payload,
             } => {
-                wire.extend_from_slice(b"\x1b[?2026h\x1b[H");
+                // Otty's bounded Kitty image storage does not reclaim old bytes when an
+                // existing image ID is overwritten via a=T; free storage explicitly with
+                // d=I before reusing a slot and after replacing the previous full frame.
+                write!(wire, "\x1b[?2026h\x1b_Ga=d,d=I,i={image},q=2\x1b\\\x1b[H")?;
                 append_kitty_image(
                     &mut wire,
                     &mut payload,
@@ -321,10 +326,7 @@ impl KittyFrame {
                     0,
                 )?;
                 if let Some(old) = previous {
-                    write!(
-                        wire,
-                        "\x1b_Ga=p,i={old},p=1,C=1,z=0,c={columns},r={rows},q=1\x1b\\"
-                    )?;
+                    write!(wire, "\x1b_Ga=d,d=I,i={old},q=2\x1b\\")?;
                 }
                 append_delete_tiles(&mut wire, tile_base, clear_tiles)?;
                 wire.extend_from_slice(b"\x1b[?2026l");
@@ -346,9 +348,12 @@ impl KittyFrame {
                     let tile = entry.tile;
                     let tile_id = tile_base.wrapping_add(u32::from(tile.index)).max(1);
                     let quiet = if i == last_idx { 0 } else { 1 };
+                    // Explicitly free prior tile storage before overwriting tile_id;
+                    // otherwise repeated tile updates leak quota in Otty until LRU
+                    // evicts the untouched z=1 base frame.
                     write!(
                         wire,
-                        "\x1b[{};{}H",
+                        "\x1b_Ga=d,d=I,i={tile_id},q=2\x1b\\\x1b[{};{}H",
                         u32::from(tile.row) + 1,
                         u32::from(tile.col) + 1
                     )?;
@@ -532,16 +537,16 @@ mod tests {
     }
 
     #[test]
-    fn rgba_payload_survives_chunking_with_the_previous_image_retained_below() {
+    fn rgba_payload_survives_chunking_and_frees_superseded_slots() {
         let frame = frame(192, 192);
         let encoded = KittyFrame::encode(&frame, 120, 40).unwrap();
         assert_eq!(encoded.token(), frame.token());
         let bytes = encoded.into_wire(41, Some(73)).unwrap();
         let wire = std::str::from_utf8(&bytes)
             .unwrap()
-            .strip_prefix("\x1b[?2026h\x1b[H")
+            .strip_prefix("\x1b[?2026h\x1b_Ga=d,d=I,i=41,q=2\x1b\\\x1b[H")
             .unwrap()
-            .strip_suffix("\x1b_Ga=p,i=73,p=1,C=1,z=0,c=120,r=40,q=1\x1b\\\x1b[?2026l")
+            .strip_suffix("\x1b_Ga=d,d=I,i=73,q=2\x1b\\\x1b[?2026l")
             .unwrap()
             .strip_suffix("\x1b\\")
             .unwrap();
@@ -604,7 +609,7 @@ mod tests {
         let first_payload = std::str::from_utf8(&first)
             .unwrap()
             .strip_prefix(
-                "\x1b[?2026h\x1b[H\x1b_Ga=T,t=d,f=100,s=1,v=1,i=41,p=1,C=1,z=1,c=120,r=40,q=0,m=0;",
+                "\x1b[?2026h\x1b_Ga=d,d=I,i=41,q=2\x1b\\\x1b[H\x1b_Ga=T,t=d,f=100,s=1,v=1,i=41,p=1,C=1,z=1,c=120,r=40,q=0,m=0;",
             )
             .unwrap()
             .strip_suffix("\x1b\\\x1b[?2026l")
@@ -622,9 +627,9 @@ mod tests {
         assert!(wire.len() > 8 * 1024 * 1024);
         let payload: String = std::str::from_utf8(&wire)
             .unwrap()
-            .strip_prefix("\x1b[?2026h\x1b[H")
+            .strip_prefix("\x1b[?2026h\x1b_Ga=d,d=I,i=73,q=2\x1b\\\x1b[H")
             .unwrap()
-            .strip_suffix("\x1b\\\x1b_Ga=p,i=41,p=1,C=1,z=0,c=120,r=40,q=1\x1b\\\x1b[?2026l")
+            .strip_suffix("\x1b\\\x1b_Ga=d,d=I,i=41,q=2\x1b\\\x1b[?2026l")
             .unwrap()
             .split("\x1b\\")
             .map(|packet| packet.split_once(';').unwrap().1)
@@ -696,6 +701,7 @@ mod tests {
         assert!(tiled_tx.full_image.is_none());
         assert!(!tiled_tx.tiles_mask.is_empty());
         let tiled_str = std::str::from_utf8(&tiled_tx.bytes).unwrap();
+        assert!(tiled_str.contains("\x1b_Ga=d,d=I,i=100,q=2\x1b\\"));
         assert!(tiled_str.contains("z=2"));
         assert!(tiled_str.contains("q=0"));
 
@@ -727,5 +733,131 @@ mod tests {
         assert!(cleanup_str.contains("i=41,q=2"));
         assert!(cleanup_str.contains("i=73,q=2"));
         assert!(cleanup_str.contains("i=100,q=2"));
+    }
+
+    #[test]
+    fn repeated_tile_and_full_overwrites_stay_bounded_under_strict_quota() {
+        // Model a Kitty terminal whose storage quota only reclaims bytes on
+        // explicit d=I deletion (matching Otty's per-pane LRU eviction).
+        const QUOTA_BYTES: usize = 4 * 1024 * 1024;
+        let mut storage: Vec<(u32, usize)> = Vec::new();
+        let mut used_bytes = 0usize;
+
+        let apply_wire = |wire: &[u8], storage: &mut Vec<(u32, usize)>, used: &mut usize| {
+            let text = std::str::from_utf8(wire).unwrap();
+            for chunk in text.split("\x1b_G").skip(1) {
+                let header = chunk
+                    .split_once(';')
+                    .map(|(h, _)| h)
+                    .unwrap_or_else(|| chunk.split_once("\x1b\\").unwrap().0);
+                let mut action = None;
+                let mut delete_kind = None;
+                let mut id = None;
+                let mut width = 0usize;
+                let mut height = 0usize;
+                for kv in header.split(',') {
+                    if let Some((k, v)) = kv.split_once('=') {
+                        match k {
+                            "a" => action = Some(v),
+                            "d" => delete_kind = Some(v),
+                            "i" => id = v.parse::<u32>().ok(),
+                            "s" => width = v.parse::<usize>().unwrap_or(0),
+                            "v" => height = v.parse::<usize>().unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                }
+                match (action, delete_kind, id) {
+                    (Some("d"), Some("I"), Some(target)) => {
+                        storage.retain(|&(img_id, bytes)| {
+                            if img_id == target {
+                                *used -= bytes;
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    (Some("T"), _, Some(target)) => {
+                        let bytes = width * height * 4;
+                        storage.push((target, bytes));
+                        *used += bytes;
+                        while *used > QUOTA_BYTES {
+                            let (_, evicted) = storage.remove(0);
+                            *used -= evicted;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        // 640x480 RGBA = 1.2 MiB full frame (~30% of the 4 MiB quota).
+        let mut f = frame(640, 480);
+        for px in f.pixels.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let full = KittyFrame::encode_with_options(
+            &f,
+            80,
+            32,
+            KittyTransport::TempFile,
+            false,
+            &FrameDamage::Full,
+        )
+        .unwrap()
+        .into_wire_transaction(41, None, 100, TileMask::EMPTY)
+        .unwrap();
+        apply_wire(&full.bytes, &mut storage, &mut used_bytes);
+        drop(full);
+        assert!(storage.iter().any(|&(id, _)| id == 41));
+
+        // 400 repeated overwrites of the same tile (~400 * 9.6 KiB > 3.8 MiB + 1.2 MiB > 4 MiB)
+        // would evict base slot 41 without prior d=I reclamation.
+        let damage = FrameDamage::Rects(vec![crate::PixelRect::new(0, 0, 80, 30)]);
+        let mut active_tiles = TileMask::EMPTY;
+        for _ in 0..400 {
+            let tx = KittyFrame::encode_with_options(
+                &f,
+                80,
+                32,
+                KittyTransport::TempFile,
+                true,
+                &damage,
+            )
+            .unwrap()
+            .into_wire_transaction(73, Some(41), 100, active_tiles)
+            .unwrap();
+            apply_wire(&tx.bytes, &mut storage, &mut used_bytes);
+            active_tiles.merge(tx.tiles_mask);
+            drop(tx);
+            assert!(
+                storage.iter().any(|&(id, _)| id == 41),
+                "base slot 41 must never be LRU-evicted during tile updates"
+            );
+        }
+
+        // Subsequent full-frame ping-pongs free both the previous base and cleared tiles.
+        let mut current = 41u32;
+        for _ in 0..10 {
+            let next = if current == 41 { 73 } else { 41 };
+            let tx = KittyFrame::encode_with_options(
+                &f,
+                80,
+                32,
+                KittyTransport::TempFile,
+                true,
+                &FrameDamage::Full,
+            )
+            .unwrap()
+            .into_wire_transaction(next, Some(current), 100, active_tiles)
+            .unwrap();
+            apply_wire(&tx.bytes, &mut storage, &mut used_bytes);
+            active_tiles = TileMask::EMPTY;
+            current = next;
+            drop(tx);
+            assert_eq!(storage.len(), 1, "only the active full frame should remain");
+            assert_eq!(storage[0].0, current);
+        }
     }
 }
