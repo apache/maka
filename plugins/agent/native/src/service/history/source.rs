@@ -226,6 +226,10 @@ async fn project_item(
             .into_iter()
             .find(|row| row.chunk.position == *address)
             .ok_or("agent_history_source_missing")?;
+            // Decode snapshot tool results after the large projection frame has returned.
+            if row.chunk.role == wire::Role::ToolResult {
+                media::describe_source(&data, item, &mut row, stop).await?;
+            }
             row.chunk.timing = cache.timing.clone();
             if let Some(work) = completed {
                 let run = item.recorded.run;
@@ -553,78 +557,8 @@ async fn scan_window(
                 .map_err(|e| e.to_string())?
         };
         let mut positions = positions.into_iter().peekable();
-        if shape == Shape::Steps && reverse {
-            // Advance the group extent across the already-fetched reverse batch first
-            // so in-batch calls and boundaries resolve without redundant fallback scans.
-            let mut batch_steps = Vec::new();
-            let mut hit_boundary = false;
-            while let Some(qualified) = positions.next() {
-                if stop.is_cancelled() {
-                    return Err("agent_history_cancelled".into());
-                }
-                let item = match &qualified.address {
-                    wire::HistoryRowAddress::Live { sequence, fact, .. } => {
-                        let item = if positions.peek().and_then(live_sequence) == Some(*sequence) {
-                            live.get(sequence).cloned()
-                        } else {
-                            live.remove(sequence)
-                        };
-                        SourceItem::Canonical(
-                            item.filter(|item| item.recorded.id == *fact)
-                                .ok_or("agent_history_source_missing")?,
-                        )
-                    }
-                    address => tree.item(address).await.map_err(|e| e.to_string())?,
-                };
-                if let SourceItem::Canonical(item) = &item
-                    && !projection::visible(&item.recorded.fact)
-                {
-                    continue;
-                }
-                let row =
-                    project_item(tree, &qualified.address, qualified.order, item, cache, stop)
-                        .await?;
-                if !row.row.visible
-                    || (!include_thinking && row.row.chunk.field == wire::HistoryField::Thinking)
-                    || (matches!(qualified.address, wire::HistoryRowAddress::Live { .. })
-                        && folded.is_some_and(|(run, _)| qualified.run == Some(run))
-                        && row.row.chunk.role == wire::Role::Assistant
-                        && !row.row.chunk.final_output)
-                {
-                    continue;
-                }
-                let key = turn_key(&row.row.chunk);
-                if !step(&row.row.chunk) || *steps_turn.get_or_insert_with(|| key.clone()) != key {
-                    if let Some(extent) = step_group {
-                        cache.step_groups[extent].1.bounded = true;
-                    }
-                    hit_boundary = true;
-                    break;
-                }
-                let extent = record_step_group(
-                    cache,
-                    &mut step_group,
-                    &key,
-                    &row.row.chunk.position,
-                    &row.row.chunk.order,
-                );
-                batch_steps.push((row, extent, key));
-            }
-            if !full && let Some(extent) = step_group {
-                cache.step_groups[extent].1.bounded = true;
-            }
-            for (mut row, extent, key) in batch_steps {
-                if keep_step_in_group(tree, &mut row, extent, &key, cache, stop).await? {
-                    rows.push(row);
-                    if rows.len() >= limit {
-                        return Ok(rows);
-                    }
-                }
-            }
-            if hit_boundary {
-                return Ok(rows);
-            }
-        }
+        let mut batch_steps = Vec::new();
+        let mut hit_boundary = false;
         while let Some(qualified) = positions.next() {
             if stop.is_cancelled() {
                 return Err("agent_history_cancelled".into());
@@ -672,7 +606,8 @@ async fn scan_window(
                 Shape::Steps => {
                     let key = turn_key(&row.row.chunk);
                     if !step || *steps_turn.get_or_insert_with(|| key.clone()) != key {
-                        return Ok(rows);
+                        hit_boundary = true;
+                        break;
                     }
                     let extent = record_step_group(
                         cache,
@@ -681,6 +616,11 @@ async fn scan_window(
                         &row.row.chunk.position,
                         &row.row.chunk.order,
                     );
+                    if reverse {
+                        // Resolve calls only once the entire reverse batch has extended the group.
+                        batch_steps.push((row, extent, key));
+                        continue;
+                    }
                     if !keep_step_in_group(tree, &mut row, extent, &key, cache, stop).await? {
                         continue;
                     }
@@ -752,6 +692,23 @@ async fn scan_window(
                 return Ok(rows);
             }
         }
+        if reverse
+            && (hit_boundary || !full)
+            && let Some(extent) = step_group
+        {
+            cache.step_groups[extent].1.bounded = true;
+        }
+        for (mut row, extent, key) in batch_steps {
+            if keep_step_in_group(tree, &mut row, extent, &key, cache, stop).await? {
+                rows.push(row);
+                if rows.len() >= limit {
+                    return Ok(rows);
+                }
+            }
+        }
+        if hit_boundary {
+            return Ok(rows);
+        }
         if let Some((_, address, work)) = seek {
             bound = Some(address);
             exclude_anchor = false;
@@ -759,9 +716,6 @@ async fn scan_window(
             continue;
         }
         if !full {
-            if reverse && let Some(extent) = step_group {
-                cache.step_groups[extent].1.bounded = true;
-            }
             if let Some((_, members, extend)) = pending.take() {
                 rows.extend(
                     group(

@@ -506,6 +506,7 @@ pub(crate) fn field(
     // What the native field holds: the time as it shows, or what the user
     // just typed until it is taken back to that.
     let text_now = signal(untracked(shown));
+    let last_native = stored(String::new());
     let correction = stored(None::<Spawned<()>>);
     let echoes = stored(Vec::<String>::new());
     let focused = signal(false);
@@ -524,6 +525,7 @@ pub(crate) fn field(
                 return;
             }
             echoes.with(Vec::clear);
+            last_native.with(String::clear);
             editor.update(|e| {
                 e.set_time(t);
             });
@@ -544,6 +546,7 @@ pub(crate) fn field(
     effect(move || {
         if config.disabled.get() {
             untracked(|| {
+                last_native.with(String::clear);
                 if focused.get() {
                     focused.set(false);
                     field_ref.blur();
@@ -590,8 +593,20 @@ pub(crate) fn field(
                 }
                 return;
             }
-            let before = text_now.get_untracked();
-            let (deleted, inserted) = diff(&before, text);
+            // Native edits may already be queued against the previous buffer
+            // when we send the formatted time back. Identical reports are
+            // repeated input against the corrected time, not an empty edit.
+            let previous = last_native.replace(text.to_owned());
+            let formatted = untracked(shown);
+            let before = if previous.len() > formatted.len()
+                && text != previous
+                && (text.starts_with(&previous) || previous.starts_with(text))
+            {
+                &previous
+            } else {
+                &formatted
+            };
+            let (deleted, inserted) = diff(before, text);
             if inserted.is_empty() && deleted > 0 {
                 edit(&SegmentEditor::clear_segment);
             }
@@ -727,6 +742,7 @@ pub(crate) fn field(
             focused.set(true);
         })
         .on_blur(move || {
+            last_native.with(String::clear);
             focused.set(false);
             commit(&SegmentEditor::hold);
         })
