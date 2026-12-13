@@ -605,6 +605,11 @@ struct KnownSession {
     history: Option<HistoryState>,
 }
 
+pub(super) enum SyncStepError {
+    Session(HostError),
+    Transport(HostError),
+}
+
 struct Publisher<'a> {
     client: &'a MakaServerClient,
     token: &'a str,
@@ -794,7 +799,8 @@ impl Publisher<'_> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
             let mut agent_client: Option<Client> = None;
-            let loop_result: Result<(), HostError> = async {
+            let loop_result: Result<Option<HostError>, HostError> = async {
+                let mut first_session_error: Option<HostError> = None;
                 for (_, item) in sessions {
                     let already_mirrored = self.sessions.contains_key(&item.session.session_id);
                     let active = item.session.activity != MirrorActivity::Idle;
@@ -812,18 +818,29 @@ impl Publisher<'_> {
                     {
                         continue;
                     }
-                    self.refresh_session(source, &mut agent_client, item)
-                        .await?;
-                    self.persist_checkpoint(false).await;
+                    let session_id = item.session.session_id.clone();
+                    match self.refresh_session(source, &mut agent_client, item).await {
+                        Ok(()) => self.persist_checkpoint(false).await,
+                        Err(SyncStepError::Transport(error)) => return Err(error),
+                        Err(SyncStepError::Session(error)) => {
+                            log::warn!("Maka Server mirror sync skipped failing session {session_id}: {error}");
+                            if first_session_error.is_none() {
+                                first_session_error = Some(error);
+                            }
+                        }
+                    }
                 }
-                Ok(())
+                Ok(first_session_error)
             }
             .await;
             if let Some(mut client) = agent_client {
                 let _ = client.close().await;
             }
-            loop_result?;
+            let first_session_error = loop_result?;
             self.remote_history_digests.clear();
+            if let Some(error) = first_session_error {
+                return Err(error);
+            }
             self.catalog_dirty = false;
         }
         if self.cursor.is_none() || !enabled && self.cursor == previous_cursor {
@@ -885,7 +902,7 @@ impl Publisher<'_> {
         source: &Source<'_>,
         agent_client: &mut Option<Client>,
         mut item: CatalogSession,
-    ) -> Result<(), HostError> {
+    ) -> Result<(), SyncStepError> {
         let id = item.session.session_id.clone();
         let cursor_before = self.cursor;
         // Retain the old read fences only while no partial delta has reached the server.
@@ -921,7 +938,9 @@ impl Publisher<'_> {
             }
             Err(error) => {
                 if self.cursor == cursor_before {
-                    self.sessions.insert(id, old);
+                    if let Some(slot) = self.sessions.get_mut(&id) {
+                        *slot = old;
+                    }
                 } else {
                     // Partial deltas already advanced the server cursor; mark this session
                     // unknown so the next refresh or restart forces full reconciliation.
@@ -940,7 +959,7 @@ impl Publisher<'_> {
         agent_client: &mut Option<Client>,
         item: &mut CatalogSession,
         old: Option<&mut KnownSession>,
-    ) -> Result<Option<(Option<HistoryState>, Option<u64>)>, HostError> {
+    ) -> Result<Option<(Option<HistoryState>, Option<u64>)>, SyncStepError> {
         let id = &item.session.session_id;
         let previous_approvals = old.as_deref().and_then(|known| known.approvals_revision);
         let (approvals_revision, approvals) = if old.is_none()
@@ -949,16 +968,21 @@ impl Publisher<'_> {
                 .as_deref()
                 .is_some_and(|known| known.item.session.pending_approvals_count != 0)
         {
-            approvals(source, id, previous_approvals).await?
+            approvals(source, id, previous_approvals)
+                .await
+                .map_err(SyncStepError::Session)?
         } else {
             (None, None)
         };
-        item.session.pending_approvals_count = match &approvals {
-            Some(snapshot) => snapshot.entries.len().try_into()?,
-            None => old
-                .as_deref()
-                .map_or(0, |known| known.item.session.pending_approvals_count),
-        };
+        item.session.pending_approvals_count =
+            match &approvals {
+                Some(snapshot) => snapshot.entries.len().try_into().map_err(
+                    |error: std::num::TryFromIntError| SyncStepError::Session(error.into()),
+                )?,
+                None => old
+                    .as_deref()
+                    .map_or(0, |known| known.item.session.pending_approvals_count),
+            };
         let needs_metadata = old
             .as_deref()
             .is_none_or(|known| known.item.session != item.session);
@@ -976,8 +1000,10 @@ impl Publisher<'_> {
         if !needs_metadata && !needs_history && approvals.is_none() {
             return Ok(Some((None, approvals_revision)));
         }
-        if !source.permits(id).await? {
-            self.remove_session(id).await?;
+        if !source.permits(id).await.map_err(SyncStepError::Transport)? {
+            self.remove_session(id)
+                .await
+                .map_err(SyncStepError::Transport)?;
             return Ok(None);
         }
         if needs_metadata || approvals.is_some() {
@@ -989,7 +1015,8 @@ impl Publisher<'_> {
                 approvals,
                 ..Default::default()
             })
-            .await?;
+            .await
+            .map_err(SyncStepError::Transport)?;
         }
         let history = if needs_history {
             let previous = old.and_then(|known| known.history.as_mut());
@@ -1011,7 +1038,9 @@ impl Publisher<'_> {
                 HistoryUpdate::Published(state) => Some(state),
                 HistoryUpdate::Unchanged => None,
                 HistoryUpdate::Excluded => {
-                    self.remove_session(id).await?;
+                    self.remove_session(id)
+                        .await
+                        .map_err(SyncStepError::Transport)?;
                     return Ok(None);
                 }
             }
