@@ -378,7 +378,11 @@ async fn read_window(
         }
     }
 }
-async fn measure(source: &SourceBytes, budget: &Arc<dyn SourceBudget>) -> Result<u64, String> {
+async fn measure(
+    source: &SourceBytes,
+    budget: &Arc<dyn SourceBudget>,
+    stop: &CancellationToken,
+) -> Result<u64, String> {
     if let Some(length) = source.len() {
         return Ok(length);
     }
@@ -389,6 +393,9 @@ async fn measure(source: &SourceBytes, budget: &Arc<dyn SourceBudget>) -> Result
         .map_err(|e| e.to_string())?;
     let mut total = 0;
     loop {
+        if stop.is_cancelled() {
+            return Err("agent_observation_cancelled".into());
+        }
         let read = cursor.read_chunk(buffer).await.map_err(|e| e.to_string())?;
         total += read.bytes_read as u64;
         buffer = read.buffer;
@@ -743,15 +750,25 @@ pub(super) async fn stream_field(
     field: &projection::Field,
     chunk_limit: usize,
     stop: &CancellationToken,
-    mut on_piece: impl AsyncFnMut(u64, u64, String) -> Result<(), String>,
+    on_piece: impl AsyncFnMut(u64, u64, String) -> Result<(), String>,
 ) -> Result<(), String> {
     let budget = budget();
     let source = field_source(data, item, field, None, true, false, stop, &budget).await?;
-    let total = measure(&source.bytes, &budget).await?;
+    stream_bytes(source.bytes, chunk_limit, &budget, stop, on_piece).await
+}
+
+async fn stream_bytes(
+    bytes: SourceBytes,
+    chunk_limit: usize,
+    budget: &Arc<dyn SourceBudget>,
+    stop: &CancellationToken,
+    mut on_piece: impl AsyncFnMut(u64, u64, String) -> Result<(), String>,
+) -> Result<(), String> {
+    let total = measure(&bytes, budget, stop).await?;
     if total == 0 {
         return on_piece(0, 0, String::new()).await;
     }
-    let mut cursor = source.bytes.open(budget.clone());
+    let mut cursor = bytes.open(budget.clone());
     let mut buffer = budget
         .allocate(32 * 1024)
         .await
@@ -999,5 +1016,60 @@ mod tests {
         run(wire::SourcePosition::Before { offset: total + 1 }, 20).await;
         run(wire::SourcePosition::Tail, 15).await;
         run(wire::SourcePosition::Tail, 0).await;
+    }
+
+    #[tokio::test]
+    async fn stream_bytes_splits_multibyte_utf8_cleanly_and_honors_cancellation() {
+        let mut payload = "a".repeat(32 * 1024 - 2);
+        payload.push_str("你好世界😀");
+        payload.push_str(&"b".repeat(32 * 1024));
+        payload.push_str("尾端🚀");
+        let budget = budget();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let unknown = SourceBytes::Source(Arc::new(CountingUnknownLen {
+            inner: SourceBytes::Inline(Bytes::from(payload.clone().into_bytes())),
+            opens: opens.clone(),
+        }));
+        let stop = CancellationToken::new();
+        let mut joined = String::new();
+        let mut expected_offset = 0u64;
+        let mut chunks = 0usize;
+        stream_bytes(
+            unknown,
+            32 * 1024,
+            &budget,
+            &stop,
+            async |offset, total, text| {
+                assert_eq!(offset, expected_offset);
+                assert_eq!(total, payload.len() as u64);
+                expected_offset += text.len() as u64;
+                joined.push_str(&text);
+                chunks += 1;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(chunks >= 3);
+        assert_eq!(joined, payload);
+        assert_eq!(expected_offset, payload.len() as u64);
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+
+        // Cancelled token aborts before scanning an unknown-length stream.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = stream_bytes(
+            SourceBytes::Source(Arc::new(CountingUnknownLen {
+                inner: SourceBytes::Inline(Bytes::from(payload.into_bytes())),
+                opens: Arc::new(AtomicUsize::new(0)),
+            })),
+            32 * 1024,
+            &budget,
+            &cancelled,
+            async |_, _, _| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "agent_observation_cancelled");
     }
 }

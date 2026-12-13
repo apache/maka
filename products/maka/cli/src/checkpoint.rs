@@ -22,7 +22,6 @@ use maka_agent_facts::{
     durable::RunOwner,
     history_snapshot::{Entry, Origin},
 };
-use maka_agent_ports::session::history::HistoryView;
 use maka_agent_state::{DriverDomain, Store, session_history::snapshot::Snapshot};
 use maka_event_log::{
     RootStore,
@@ -185,13 +184,9 @@ async fn open(archive: PathBuf, output: PathBuf, max_bytes: u64) -> Result<(), H
             tokio::fs::File::create_new(stage.path().join("history.jsonl")).await?,
         );
         use tokio::io::AsyncWriteExt;
-        maka_agent_native::stream_checkpoint_history(
-            &snapshot,
-            true,
-            HistoryView::Text,
-            &stop,
-            async |chunk| write_record(&mut transcript, &chunk, &mut remaining_bytes).await,
-        )
+        maka_agent_native::stream_checkpoint_history(&snapshot, true, &stop, async |chunk| {
+            write_record(&mut transcript, &chunk, &mut remaining_bytes).await
+        })
         .await?;
         transcript.flush().await?;
         transcript.get_ref().sync_all().await?;

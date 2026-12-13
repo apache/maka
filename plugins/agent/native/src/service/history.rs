@@ -369,19 +369,12 @@ pub async fn snapshot_page(
     tree_window(&tree, through, position, None, include_thinking, view, stop).await
 }
 
-pub async fn stream_snapshot_chunks<E: From<String>>(
+pub async fn stream_snapshot_text_chunks<E: From<String>>(
     snapshot: &maka_agent_state::session_history::snapshot::Snapshot,
     include_thinking: bool,
-    view: wire::HistoryView,
     stop: &tokio_util::sync::CancellationToken,
     mut on_chunk: impl AsyncFnMut(wire::Chunk) -> Result<(), E>,
 ) -> Result<(), E> {
-    if !matches!(
-        view,
-        wire::HistoryView::Text | wire::HistoryView::Conversation
-    ) {
-        return Err(E::from("agent_cursor_invalid".into()));
-    }
     let tree = maka_agent_state::session_history::source_tree::SourceTree::snapshot(snapshot)
         .await
         .map_err(|error| E::from(error.to_string()))?;
@@ -419,9 +412,8 @@ pub async fn stream_snapshot_chunks<E: From<String>>(
                 .map_err(E::from)?;
             let base_chunk = selected.row.chunk.clone();
             let mut emit_error: Option<E> = None;
-            let stream_res = source::stream_display(
+            let stream_res = source::stream_text_display(
                 &selected,
-                view,
                 32 * 1024,
                 stop,
                 async |offset: u64, total: u64, text: String| {
@@ -437,10 +429,7 @@ pub async fn stream_snapshot_chunks<E: From<String>>(
                             chunk.total_bytes = total;
                             chunk.text = text[pos..end].to_owned();
                             fragment_metadata(&mut chunk);
-                            let encoded_len = serde_json::to_vec(&chunk)
-                                .map_err(|error| error.to_string())?
-                                .len();
-                            if encoded_len <= 60 * 1024 {
+                            if encoded_bytes(&chunk)? <= 60 * 1024 {
                                 break chunk;
                             }
                             if end == pos {

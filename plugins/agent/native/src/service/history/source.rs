@@ -1783,18 +1783,14 @@ pub(super) fn resolve_range(
     Ok((start, end))
 }
 
-pub(super) async fn stream_display(
+pub(super) async fn stream_text_display(
     selected: &Selected,
-    view: wire::HistoryView,
     chunk_limit: usize,
     stop: &tokio_util::sync::CancellationToken,
     mut on_piece: impl AsyncFnMut(u64, u64, String) -> Result<(), String>,
 ) -> Result<(), String> {
     let row = &selected.row;
-    if view != wire::HistoryView::Text && row.chunk.role == wire::Role::Compaction {
-        return on_piece(0, 0, String::new()).await;
-    }
-    if let Some(field) = display_field(row, view) {
+    if let Some(field) = display_field(row, wire::HistoryView::Text) {
         let value = &row
             .fields
             .iter()
@@ -1802,10 +1798,8 @@ pub(super) async fn stream_display(
             .ok_or("agent_history_display_field_missing")?
             .1;
         return match value {
-            Field::Text(body) => emit_text_body(body, chunk_limit, &mut on_piece).await,
-            Field::Json(json) => {
-                let encoded = serde_json::to_string(json).map_err(|error| error.to_string())?;
-                emit_str(&encoded, chunk_limit, &mut on_piece).await
+            Field::Text(_) | Field::Json(_) => {
+                stream_inline_field(value, chunk_limit, stop, &mut on_piece).await
             }
             _ => {
                 stream::stream_field(
@@ -1821,15 +1815,35 @@ pub(super) async fn stream_display(
         };
     }
     match &row.body {
-        projection::Body::Text(body) => emit_text_body(body, chunk_limit, &mut on_piece).await,
+        projection::Body::Text(body) => {
+            emit_text_body(body, chunk_limit, stop, &mut on_piece).await
+        }
         projection::Body::Empty => on_piece(0, 0, String::new()).await,
         projection::Body::Field(_) => Err("agent_history_display_field_missing".into()),
+    }
+}
+
+async fn stream_inline_field(
+    field: &Field,
+    chunk_limit: usize,
+    stop: &tokio_util::sync::CancellationToken,
+    on_piece: &mut impl AsyncFnMut(u64, u64, String) -> Result<(), String>,
+) -> Result<(), String> {
+    match field {
+        Field::Text(body) => emit_text_body(body, chunk_limit, stop, on_piece).await,
+        Field::Json(Value::String(text)) => emit_str(text, chunk_limit, stop, on_piece).await,
+        Field::Json(json) => {
+            let encoded = serde_json::to_string(json).map_err(|error| error.to_string())?;
+            emit_str(&encoded, chunk_limit, stop, on_piece).await
+        }
+        _ => Err("agent_history_unresolved_content".into()),
     }
 }
 
 async fn emit_str(
     text: &str,
     chunk_limit: usize,
+    stop: &tokio_util::sync::CancellationToken,
     on_piece: &mut impl AsyncFnMut(u64, u64, String) -> Result<(), String>,
 ) -> Result<(), String> {
     let total = text.len() as u64;
@@ -1838,6 +1852,9 @@ async fn emit_str(
     }
     let mut pos = 0;
     while pos < text.len() {
+        if stop.is_cancelled() {
+            return Err("agent_observation_cancelled".into());
+        }
         let end = text.floor_char_boundary((pos + chunk_limit).min(text.len()));
         on_piece(pos as u64, total, text[pos..end].to_owned()).await?;
         pos = end;
@@ -1848,6 +1865,7 @@ async fn emit_str(
 async fn emit_text_body(
     body: &TextBody,
     chunk_limit: usize,
+    stop: &tokio_util::sync::CancellationToken,
     on_piece: &mut impl AsyncFnMut(u64, u64, String) -> Result<(), String>,
 ) -> Result<(), String> {
     let total = body.len_bytes() as u64;
@@ -1859,6 +1877,9 @@ async fn emit_text_body(
     for piece in body.chunks() {
         let mut rest = piece;
         while !rest.is_empty() {
+            if stop.is_cancelled() {
+                return Err("agent_observation_cancelled".into());
+            }
             let space = chunk_limit.saturating_sub(pending.len());
             if space == 0 {
                 let len = pending.len() as u64;
@@ -1878,6 +1899,9 @@ async fn emit_text_body(
         }
     }
     if !pending.is_empty() {
+        if stop.is_cancelled() {
+            return Err("agent_observation_cancelled".into());
+        }
         on_piece(offset, total, pending).await?;
     }
     Ok(())
@@ -2022,5 +2046,34 @@ mod tests {
         let nested = excerpt_ref(&field, Some(&path), SourcePosition::Tail, 10).unwrap();
         assert_eq!(nested.format, SourceFormat::Text);
         assert!("你好世界🚀尾端".ends_with(&nested.text));
+    }
+
+    #[tokio::test]
+    async fn stream_inline_field_matches_excerpt_ref_for_json_string_and_json_object() {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let raw = "line1\n\"quoted\" 你好🚀";
+        let field = Field::Json(Value::String(raw.to_owned()));
+        let expected = excerpt_ref(&field, None, SourcePosition::Start, raw.len()).unwrap();
+        assert_eq!(expected.text, raw);
+        assert_eq!(expected.total, raw.len() as u64);
+
+        let mut chunks = Vec::new();
+        stream_inline_field(&field, 8, &stop, &mut async |offset, total, text| {
+            chunks.push((offset, total, text));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(chunks.len() >= 2);
+        let mut expected_offset = 0u64;
+        let mut joined = String::new();
+        for (offset, total, text) in chunks {
+            assert_eq!(offset, expected_offset);
+            assert_eq!(total, raw.len() as u64);
+            expected_offset += text.len() as u64;
+            joined.push_str(&text);
+        }
+        assert_eq!(joined, raw);
+        assert_eq!(expected_offset, raw.len() as u64);
     }
 }
