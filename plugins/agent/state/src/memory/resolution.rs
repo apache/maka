@@ -66,9 +66,18 @@ pub struct Inspect {
     pub writes: Vec<MemoryWrite>,
 }
 
+fn mode_name(mode: MemoryMode) -> &'static str {
+    match mode {
+        MemoryMode::AutoRecall => "auto_recall",
+        MemoryMode::UserRecall => "user_recall",
+        MemoryMode::UserAlways => "user_always",
+    }
+}
+
 pub fn body(edit: &MemoryEdit) -> Option<(&str, &MemoryMetadata)> {
     match edit {
         MemoryEdit::Create { body, metadata }
+        | MemoryEdit::CreateAlways { body, metadata }
         | MemoryEdit::Correct { body, metadata, .. }
         | MemoryEdit::Restore { body, metadata, .. } => Some((body, metadata)),
         _ => None,
@@ -76,7 +85,7 @@ pub fn body(edit: &MemoryEdit) -> Option<(&str, &MemoryMetadata)> {
 }
 fn target(edit: &MemoryEdit) -> Option<(&MemoryId, MemoryRevision)> {
     match edit {
-        MemoryEdit::Create { .. } => None,
+        MemoryEdit::Create { .. } | MemoryEdit::CreateAlways { .. } => None,
         MemoryEdit::Correct {
             id,
             expected_revision,
@@ -192,7 +201,7 @@ fn expression(text: &str) -> String {
 const COLUMNS: &str = "m.id,m.revision,v.revision,v.body,v.metadata,m.mode,m.state,v.disposition,v.source,COALESCE((SELECT json_extract(e.source,'$.observedAt') FROM agent_memory_evidence e WHERE e.namespace=v.namespace AND e.scope=v.scope AND e.id=v.id AND e.assertion=v.revision ORDER BY json_extract(e.source,'$.observedAt') DESC LIMIT 1),json_extract(v.source,'$.observedAt'))";
 const CATEGORIES: [&str; 3] = [
     "v.disposition='current' AND m.state='active' AND m.mode='auto_recall'",
-    "v.disposition='current' AND m.state<>'suppressed' AND (m.mode<>'auto_recall' OR m.state='unresolved')",
+    "v.disposition='current' AND m.state='active' AND m.mode<>'auto_recall'",
     "v.disposition<>'current' OR m.state='suppressed'",
 ];
 fn candidate_sql(exact: bool, category: &str) -> String {
@@ -350,7 +359,7 @@ impl Snapshot {
         let mut result = Vec::new();
         for (i, write) in writes.iter().enumerate() {
             let mut row = Vec::new();
-            let suppressed = matches!(write.edit, MemoryEdit::Create { .. })
+            let suppressed = target(&write.edit).is_none()
                 && body(&write.edit).is_some_and(|(text, meta)| {
                     self.candidates.iter().enumerate().any(|(j, other)| {
                         other.restricted
@@ -557,7 +566,8 @@ impl ExtractionGuard {
         self.history.check(c)?;
         self.source.validate(c)?;
         self.destination.validate(c)?;
-        if self.source.binding.as_ref().map(|(id, _)| id) != Some(&self.history.cut.session)
+        if self.source.session_binding().map(|(id, _)| id)
+            != Some(self.history.cut.session.as_str())
             || self.source.namespace != serde_json::to_string(&self.history.cut.owner)?
             || self.destination.namespace != self.source.namespace
             || (self.destination.location != "personal"
@@ -748,8 +758,10 @@ impl Commit {
             Ok(results) => {
                 c.execute_batch("RELEASE memory_resolution")?;
                 Ok(Prepared {
+                    changed: results
+                        .iter()
+                        .any(|result| !matches!(result, MemoryResult::SkippedConflict)),
                     value: MemoryBatchResult::Committed { results },
-                    changed: true,
                     notification: Notification::NONE,
                 })
             }
@@ -765,8 +777,16 @@ impl Commit {
         sources: &[MemorySource],
         grants: Option<&[ExtractionGrant]>,
     ) -> Result<Vec<MemoryResult>, StoreError> {
+        enum Prior<'a> {
+            Assertion(Candidate),
+            SkippedConflict {
+                digest: String,
+                metadata: &'a MemoryMetadata,
+            },
+            NoAssertion,
+        }
         let mut results = Vec::new();
-        let mut batch = Vec::<Option<Candidate>>::new();
+        let mut batch = Vec::new();
         for (index, write) in self.writes.iter().enumerate() {
             let grant = grants.map(|grants| &grants[index]);
             let automatic = grant.map_or_else(
@@ -818,30 +838,41 @@ impl Commit {
                     c.execute("WITH RECURSIVE related(id,assertion) AS (SELECT id,revision FROM agent_memory_versions WHERE namespace=?1 AND scope=?2 AND id=?3 UNION SELECT r.id,r.assertion FROM agent_memory_relations r JOIN related x ON r.target=x.id AND r.target_assertion=x.assertion WHERE r.namespace=?1 AND r.scope=?2) UPDATE agent_memories SET state='suppressed',mode='user_recall',revision=revision+1 WHERE namespace=?1 AND scope=?2 AND (id,assertion) IN (SELECT id,assertion FROM related) AND state<>'suppressed'",params![self.scope.namespace,self.scope.location,id.0.to_string()])?;
                 }
                 results.push(result);
-                batch.push(None);
+                batch.push(Prior::NoAssertion);
                 continue;
             };
-            if matches!(write.edit, MemoryEdit::Create { .. })
+            if target(&write.edit).is_none()
                 && let Some((id, assertion)) = matching::restricted(c, &self.scope, text, meta)?
             {
                 let mut other = self.assertion(c, &id, assertion)?;
                 other.body = text.into();
                 results.push(MemoryResult::Suppressed);
-                batch.push(Some(other));
+                batch.push(Prior::Assertion(other));
                 continue;
             }
             let mut equivalent = None;
-            let mut equivalent_targets = Vec::new();
             let mut replace = None;
             let mut conflicts = Vec::new();
             let mut suppressed = None;
+            let digest = matching::digest(text);
+            let mut matches_skipped = false;
             for (j, judgment) in self.decisions[index].iter().enumerate() {
                 let other = if j < self.snapshot.candidates.len() {
-                    Some(&self.snapshot.candidates[j])
+                    &self.snapshot.candidates[j]
                 } else {
-                    batch[j - self.snapshot.candidates.len()].as_ref()
+                    match &batch[j - self.snapshot.candidates.len()] {
+                        Prior::Assertion(other) => other,
+                        Prior::SkippedConflict {
+                            digest: previous,
+                            metadata,
+                        } => {
+                            matches_skipped |= matches!(judgment.relation, Relation::Equivalent)
+                                || (meta == *metadata && &digest == previous);
+                            continue;
+                        }
+                        Prior::NoAssertion => continue,
+                    }
                 };
-                let Some(other) = other else { continue };
                 // Earlier writes can protect, correct or delete a snapshot assertion.
                 let mut refreshed;
                 let other = if index > 0 {
@@ -856,7 +887,7 @@ impl Commit {
                 }
                 let identical = meta == &other.metadata && c.query_row(
                     "SELECT EXISTS(SELECT 1 FROM agent_memory_matches WHERE namespace=? AND scope=? AND id=? AND assertion=? AND digest=?)",
-                    params![self.scope.namespace, self.scope.location, other.id.0.to_string(), other.assertion.0 as i64, matching::digest(text)],
+                    params![self.scope.namespace, self.scope.location, other.id.0.to_string(), other.assertion.0 as i64, digest],
                     |r| r.get::<_, bool>(0),
                 )?;
                 let relation = if identical {
@@ -897,17 +928,16 @@ impl Commit {
                         suppressed = Some(matched);
                     }
                     Relation::Equivalent if other.state != MemoryState::Suppressed => {
-                        equivalent_targets.push(other.clone());
                         // A target-bound edit cannot retire another protected identity or silently change its own ID.
                         if target(&write.edit).is_some() {
-                            conflicts.push(other.clone());
+                            conflicts.push((other.id.clone(), other.restricted));
                             continue;
                         }
                         if equivalent
                             .as_ref()
                             .is_some_and(|old: &Candidate| old.id != other.id)
                         {
-                            conflicts.push(other.clone());
+                            conflicts.push((other.id.clone(), other.restricted));
                         } else {
                             equivalent = Some(other.clone());
                         }
@@ -945,55 +975,44 @@ impl Commit {
                         }
                         replace = Some(other.clone());
                     }
-                    _ => conflicts.push(other.clone()),
+                    _ => conflicts.push((other.id.clone(), other.restricted)),
                 }
             }
             if let Some(other) = suppressed {
                 results.push(MemoryResult::Suppressed);
-                batch.push(Some(other));
+                batch.push(Prior::Assertion(other));
                 continue;
             }
             if equivalent.is_some() && replace.is_some() {
                 return Err(invalid("incompatible memory actions"));
             }
             if let Some(current) = equivalent.as_ref().or(replace.as_ref()) {
-                conflicts.retain(|other| other.id != current.id || !other.restricted);
+                conflicts.retain(|(id, restricted)| *id != current.id || !restricted);
             }
-            if let Some(other) = self.active_restore_target(c, &write.edit)? {
-                equivalent_targets.push(other.clone());
-                conflicts.push(other);
+            if matches_skipped
+                || !conflicts.is_empty()
+                || self.has_active_restore_target(c, &write.edit)?
+            {
+                results.push(MemoryResult::SkippedConflict);
+                batch.push(Prior::SkippedConflict {
+                    digest,
+                    metadata: meta,
+                });
+                continue;
             }
             let source = &sources[index];
-            let (result, current) = if !conflicts.is_empty() {
-                let record = if let Some(other) = equivalent
-                    .as_ref()
-                    .filter(|other| other.state == MemoryState::Unresolved)
-                {
-                    self.evidence(c, other, text, source, !automatic)?;
-                    self.current(c, &other.id)?
-                } else {
-                    self.insert(c, text, meta, source, MemoryState::Unresolved, automatic)?
-                };
-                for other in &conflicts {
-                    self.relate(c, &record, other, "conflict")?;
-                }
-                for other in &equivalent_targets {
-                    if other.id != record.id {
-                        self.relate(c, &record, other, "equivalent")?;
-                    }
-                }
-                if let Some((id, _)) = target(&write.edit) {
-                    self.relate(c, &record, &self.current(c, id)?, "conflict")?;
-                }
-                (
-                    MemoryResult::Unresolved {
-                        id: record.id.clone(),
-                        revision: record.revision,
-                    },
-                    record,
-                )
-            } else if let Some(other) = equivalent {
-                self.evidence(c, &other, text, source, !automatic)?;
+            let recall_mode = if automatic {
+                MemoryMode::AutoRecall
+            } else {
+                MemoryMode::UserRecall
+            };
+            let mode = if matches!(write.edit, MemoryEdit::CreateAlways { .. }) {
+                MemoryMode::UserAlways
+            } else {
+                recall_mode
+            };
+            let (result, current) = if let Some(other) = equivalent {
+                self.evidence(c, &other, text, source, mode)?;
                 let current = self.current(c, &other.id)?;
                 (
                     MemoryResult::EvidenceAdded {
@@ -1039,7 +1058,7 @@ impl Commit {
                     current,
                 )
             } else {
-                let current = self.insert(c, text, meta, source, MemoryState::Active, automatic)?;
+                let current = self.insert(c, text, meta, source, mode)?;
                 (
                     MemoryResult::Created {
                         id: current.id.clone(),
@@ -1048,47 +1067,40 @@ impl Commit {
                     current,
                 )
             };
+            if mode == MemoryMode::UserAlways && current.state == MemoryState::Active {
+                pinned::check_budget(c, &self.scope)?;
+            }
             results.push(result);
-            batch.push(Some(current));
+            batch.push(Prior::Assertion(current));
         }
         Ok(results)
     }
-    fn active_restore_target(
+    fn has_active_restore_target(
         &self,
         c: &Connection,
         edit: &MemoryEdit,
-    ) -> Result<Option<Candidate>, StoreError> {
+    ) -> Result<bool, StoreError> {
         let MemoryEdit::Restore {
             id, body, metadata, ..
         } = edit
         else {
-            return Ok(None);
+            return Ok(false);
         };
         let sql = format!(
-            "{} SELECT m.id FROM equivalent e JOIN agent_memories m ON m.namespace=?1 AND m.scope=?2 AND m.id=e.id JOIN agent_memory_versions current ON current.namespace=m.namespace AND current.scope=m.scope AND current.id=m.id AND current.revision=m.assertion JOIN agent_memory_matches known ON known.namespace=m.namespace AND known.scope=m.scope AND known.id=m.id AND known.assertion=e.assertion AND known.digest=current.digest WHERE m.id<>?3 AND m.state='active' AND json(current.metadata)=json(?5) LIMIT 1",
+            "{} SELECT EXISTS(SELECT 1 FROM equivalent e JOIN agent_memories m ON m.namespace=?1 AND m.scope=?2 AND m.id=e.id JOIN agent_memory_versions current ON current.namespace=m.namespace AND current.scope=m.scope AND current.id=m.id AND current.revision=m.assertion JOIN agent_memory_matches known ON known.namespace=m.namespace AND known.scope=m.scope AND known.id=m.id AND known.assertion=e.assertion AND known.digest=current.digest WHERE m.id<>?3 AND m.state='active' AND json(current.metadata)=json(?5))",
             matching::EQUIVALENT_HISTORY
         );
-        let target: Option<String> = c
-            .query_row(
-                &sql,
-                params![
-                    self.scope.namespace,
-                    self.scope.location,
-                    id.0.to_string(),
-                    matching::digest(body),
-                    serde_json::to_string(metadata)?
-                ],
-                |r| r.get(0),
-            )
-            .optional()?;
-        target
-            .map(|id| {
-                self.current(
-                    c,
-                    &MemoryId(uuid::Uuid::parse_str(&id).map_err(|e| invalid(e.to_string()))?),
-                )
-            })
-            .transpose()
+        Ok(c.query_row(
+            &sql,
+            params![
+                self.scope.namespace,
+                self.scope.location,
+                id.0.to_string(),
+                matching::digest(body),
+                serde_json::to_string(metadata)?
+            ],
+            |r| r.get(0),
+        )?)
     }
     fn restores(
         &self,
@@ -1183,12 +1195,11 @@ impl Commit {
         text: &str,
         meta: &MemoryMetadata,
         source: &MemorySource,
-        state: MemoryState,
-        automatic: bool,
+        mode: MemoryMode,
     ) -> Result<Candidate, StoreError> {
         let id = MemoryId(uuid::Uuid::new_v4());
         let key = id.0.to_string();
-        c.execute("INSERT INTO agent_memories(namespace,scope,id,revision,assertion,mode,state,created_at,modified_at) VALUES(?,?,?,1,1,?,?,?,?)",params![self.scope.namespace,self.scope.location,key,if automatic {"auto_recall"}else{"user_recall"},if state==MemoryState::Active {"active"}else{"unresolved"},self.at,self.at])?;
+        c.execute("INSERT INTO agent_memories(namespace,scope,id,revision,assertion,mode,state,created_at,modified_at) VALUES(?,?,?,1,1,?,'active',?,?)",params![self.scope.namespace,self.scope.location,key,mode_name(mode),self.at,self.at])?;
         c.execute("INSERT INTO agent_memory_versions(namespace,scope,id,revision,body,source,digest,disposition,metadata,method) VALUES(?,?,?,1,?,?,?,'current',?,?)",params![self.scope.namespace,self.scope.location,key,text,serde_json::to_string(source)?,matching::digest(text),serde_json::to_string(meta)?,generation_method(source)])?;
         self.initial_evidence(c, &id, MemoryRevision(1), source)?;
         self.bump(c)?;
@@ -1224,7 +1235,7 @@ impl Commit {
         other: &Candidate,
         text: &str,
         source: &MemorySource,
-        user: bool,
+        requested: MemoryMode,
     ) -> Result<(), StoreError> {
         let current = self.current(c, &other.id)?;
         if current.state == MemoryState::Suppressed || current.assertion != other.assertion {
@@ -1232,10 +1243,17 @@ impl Commit {
         }
         let alias = self.match_text(c, other, text)?;
         let inserted = self.initial_evidence(c, &other.id, other.assertion, source)?;
-        if alias == 0 && !inserted && !(user && current.mode == MemoryMode::AutoRecall) {
+        let mode = match (current.mode, requested) {
+            (MemoryMode::UserAlways, _) | (_, MemoryMode::AutoRecall) => current.mode,
+            _ => requested,
+        };
+        if alias == 0 && !inserted && mode == current.mode {
             return Ok(());
         }
-        c.execute("UPDATE agent_memories SET revision=revision+1,mode=CASE WHEN ?1 AND mode='auto_recall' THEN 'user_recall' ELSE mode END WHERE namespace=?2 AND scope=?3 AND id=?4",params![user,self.scope.namespace,self.scope.location,other.id.0.to_string()])?;
+        c.execute(
+            "UPDATE agent_memories SET revision=revision+1,mode=?1 WHERE namespace=?2 AND scope=?3 AND id=?4",
+            params![mode_name(mode),self.scope.namespace,self.scope.location,other.id.0.to_string()],
+        )?;
         self.bump(c)
     }
     #[expect(
@@ -1319,16 +1337,6 @@ impl Commit {
             c.execute("UPDATE agent_memories SET mode='auto_recall' WHERE namespace=? AND scope=? AND id=?",params![self.scope.namespace,self.scope.location,id.0.to_string()])?;
         }
         self.current(c, id)
-    }
-    fn relate(
-        &self,
-        c: &Connection,
-        record: &Candidate,
-        other: &Candidate,
-        kind: &str,
-    ) -> Result<(), StoreError> {
-        c.execute("INSERT OR IGNORE INTO agent_memory_relations(namespace,scope,id,assertion,target,target_assertion,kind) VALUES(?,?,?,?,?,?,?)",params![self.scope.namespace,self.scope.location,record.id.0.to_string(),record.assertion.0 as i64,other.id.0.to_string(),other.assertion.0 as i64,kind])?;
-        Ok(())
     }
 }
 

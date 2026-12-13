@@ -38,12 +38,22 @@ pub(super) struct CompletionRequest {
     workspace: Workspace,
     binding: maka_sandbox::workspace::BindingStamp,
 }
+pub(super) struct ProducedArtifactSummary {
+    pub name: String,
+    pub mime_type: String,
+    pub bytes: u64,
+    pub resource_path: String,
+}
+
+const MAX_INLINE_WORKER_ARTIFACTS: usize = 20;
+
 /// What the recipient of a finished run needs to decide its next step: the last
-/// thing the worker said, and why the run failed when it did.
+/// thing the worker said, artifacts produced in the run, and why it failed when it did.
 #[derive(Default)]
 pub(super) struct RunResult {
     pub reply: Option<String>,
     pub failure: Option<String>,
+    pub artifacts: Vec<ProducedArtifactSummary>,
 }
 impl RunResult {
     pub(super) fn inline(&self) -> String {
@@ -52,7 +62,31 @@ impl RunResult {
                 .map(|body| format!("\n\n<{tag}>\n{body}\n</{tag}>"))
                 .unwrap_or_default()
         };
-        block("worker_result", &self.reply) + block("failure_reason", &self.failure).as_str()
+        let artifacts_body = if self.artifacts.is_empty() {
+            None
+        } else {
+            let mut lines: Vec<String> = self
+                .artifacts
+                .iter()
+                .take(MAX_INLINE_WORKER_ARTIFACTS)
+                .map(|item| {
+                    format!(
+                        "- {} ({}, {} bytes): {}",
+                        item.name, item.mime_type, item.bytes, item.resource_path
+                    )
+                })
+                .collect();
+            if self.artifacts.len() > MAX_INLINE_WORKER_ARTIFACTS {
+                lines.push(format!(
+                    "… (+{} more; call SessionRead to inspect all run artifacts)",
+                    self.artifacts.len() - MAX_INLINE_WORKER_ARTIFACTS
+                ));
+            }
+            Some(lines.join("\n"))
+        };
+        block("worker_result", &self.reply)
+            + block("worker_artifacts", &artifacts_body).as_str()
+            + block("failure_reason", &self.failure).as_str()
     }
 }
 fn excerpt(text: &str) -> Option<String> {
@@ -374,9 +408,41 @@ impl Owner {
             }
         }
 
+        let artifacts = self
+            .durable
+            .artifacts()
+            .list_produced_for_run(
+                maka_agent_state::artifacts::SessionScope {
+                    owner: self.run_owner(),
+                    session: session_id.to_owned(),
+                },
+                run,
+            )
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|artifact| {
+                let resource_path = maka_agent_facts::read::ResourceAddress::SessionAttachment {
+                    session_id: session_id.to_owned(),
+                    attachment_id: artifact.id,
+                }
+                .canonical_path()
+                .ok()?;
+                Some(ProducedArtifactSummary {
+                    name: artifact.name,
+                    mime_type: artifact
+                        .mime_type
+                        .unwrap_or_else(|| "application/octet-stream".into()),
+                    bytes: artifact.size_bytes,
+                    resource_path,
+                })
+            })
+            .collect();
+
         RunResult {
             reply: reply.as_deref().and_then(excerpt),
             failure: excerpt(&deduped.join("\n")),
+            artifacts,
         }
     }
 

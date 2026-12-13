@@ -561,12 +561,44 @@ pub use media_source::MediaSource;
     clippy::too_many_arguments,
     reason = "Projection keeps media authority, source content, language, model capabilities and preparation resources explicit"
 )]
+/// Model input modalities paired with whether `VideoView` is actually bound in this step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaProjection {
+    pub modalities: maka_agent_facts::configuration::InputModalities,
+    pub video_view_available: bool,
+}
+
+impl MediaProjection {
+    pub const fn new(
+        modalities: maka_agent_facts::configuration::InputModalities,
+        video_view_available: bool,
+    ) -> Self {
+        Self {
+            modalities,
+            video_view_available,
+        }
+    }
+
+    pub const fn modalities_only(
+        modalities: maka_agent_facts::configuration::InputModalities,
+    ) -> Self {
+        Self {
+            modalities,
+            video_view_available: false,
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Projection keeps source content, language, model capabilities and preparation resources explicit"
+)]
 pub async fn project_input(
     artifacts: &maka_agent_state::artifacts::ArtifactStore,
     scope: &maka_agent_state::artifacts::SessionScope,
     content: &maka_agent_facts::input::MessageInput,
     language: Language,
-    modalities: maka_agent_facts::configuration::InputModalities,
+    media_projection: MediaProjection,
     steering: bool,
     origin: Option<&maka_agent_facts::message::MessageOrigin>,
     resources: &maka_model::ModelPreparationResources,
@@ -579,7 +611,7 @@ pub async fn project_input(
         },
         content,
         language,
-        modalities,
+        media_projection,
         steering,
         origin,
         resources,
@@ -596,12 +628,13 @@ pub async fn project_input_from(
     media: MediaSource<'_>,
     content: &maka_agent_facts::input::MessageInput,
     language: Language,
-    modalities: maka_agent_facts::configuration::InputModalities,
+    media_projection: MediaProjection,
     steering: bool,
     origin: Option<&maka_agent_facts::message::MessageOrigin>,
     _resources: &maka_model::ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<maka_model::prompt::Message, RunError> {
+    let modalities = media_projection.modalities;
     use maka_agent_facts::attachment::{AttachmentKind, StorageRef};
     use maka_model::prompt::{ContentPart, Message};
     let mut message = history::user::project(
@@ -635,7 +668,7 @@ pub async fn project_input_from(
                         Some(&attachment.name),
                         Some(attachment.bytes),
                         resource_ref.as_deref(),
-                        modalities.image,
+                        media_projection.video_view_available,
                     ),
                 ));
             }
@@ -720,7 +753,7 @@ pub async fn project_returned_tool(
     scope: &maka_agent_state::artifacts::ArtifactScope,
     returned: &ReturnedToolResult,
     language: Language,
-    modalities: maka_agent_facts::configuration::InputModalities,
+    media_projection: MediaProjection,
     resources: &maka_model::ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<maka_model::prompt::ToolOutput, RunError> {
@@ -731,7 +764,7 @@ pub async fn project_returned_tool(
         },
         returned,
         language,
-        modalities,
+        media_projection,
         resources,
         cancellation,
     )
@@ -742,7 +775,7 @@ pub async fn project_returned_tool_from(
     media: MediaSource<'_>,
     returned: &ReturnedToolResult,
     language: Language,
-    modalities: maka_agent_facts::configuration::InputModalities,
+    media_projection: MediaProjection,
     resources: &maka_model::ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<maka_model::prompt::ToolOutput, RunError> {
@@ -751,7 +784,7 @@ pub async fn project_returned_tool_from(
         &returned.projection,
         returned.is_error,
         language,
-        modalities,
+        media_projection,
         resources,
         cancellation,
     )
@@ -763,12 +796,13 @@ pub async fn project_durable_projection(
     projection: &maka_agent_facts::tool_output::DurableToolProjection,
     is_error: bool,
     language: Language,
-    modalities: maka_agent_facts::configuration::InputModalities,
+    media_projection: MediaProjection,
     _resources: &maka_model::ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<maka_model::prompt::ToolOutput, RunError> {
     use maka_agent_facts::tool_output::{DurableToolProjection, ProjectionPart};
     use maka_model::prompt::{ContentPart, ToolOutput};
+    let modalities = media_projection.modalities;
     projection
         .validate(media.session())
         .map_err(|error| RunError::InvalidInput(error.into()))?;
@@ -817,7 +851,7 @@ pub async fn project_durable_projection(
                                     None,
                                     None,
                                     uri.as_deref(),
-                                    modalities.image,
+                                    media_projection.video_view_available,
                                 ),
                             ));
                             continue;
@@ -845,7 +879,7 @@ pub async fn project_durable_projection(
                                     None,
                                     None,
                                     uri.as_deref(),
-                                    modalities.image,
+                                    media_projection.video_view_available,
                                 ),
                             ));
                             continue;

@@ -74,12 +74,30 @@ pub enum MediaRefFrame {
     },
 }
 
+pub const MAX_CROSS_SESSION_AUDIO_READ_BYTES: usize = 20 * 1024 * 1024;
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "WorkspaceAudioFrame")]
+pub enum AudioFrame {
+    AudioChunk {
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+        #[serde(rename = "totalBytes")]
+        total_bytes: usize,
+        offset: usize,
+        data: String,
+    },
+    AudioComplete {},
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(untagged)]
 #[schemars(rename = "WorkspaceReadFrame")]
 pub enum ReadFrame {
     MediaRef(MediaRefFrame),
     Image(maka_agent_api::contract::ImageFrame),
+    Audio(AudioFrame),
     File(FileResult),
 }
 

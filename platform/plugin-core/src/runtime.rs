@@ -194,7 +194,7 @@ pub struct Status {
 /// The owner task serializes changes; this kernel does not execute UI modules.
 pub struct Runtime<T> {
     identity: Uuid,
-    desired: Plan,
+    desired: Arc<Plan>,
     live: BTreeMap<Origin, Live<T>>,
 }
 
@@ -202,7 +202,7 @@ impl<T> Runtime<T> {
     pub fn new(plan: Plan) -> Self {
         Self {
             identity: Uuid::new_v4(),
-            desired: plan,
+            desired: Arc::new(plan),
             live: BTreeMap::new(),
         }
     }
@@ -212,6 +212,10 @@ impl<T> Runtime<T> {
     /// Immutable derived plan, for executors to compare desired and actual owners.
     pub fn desired(&self) -> &Plan {
         &self.desired
+    }
+
+    pub fn desired_snapshot(&self) -> Arc<Plan> {
+        Arc::clone(&self.desired)
     }
 
     pub fn install(&mut self, plan: Plan) -> Vec<Activation> {
@@ -230,7 +234,7 @@ impl<T> Runtime<T> {
             })
             .map(|(_, live)| live.activation.clone())
             .collect();
-        self.desired = plan;
+        self.desired = Arc::new(plan);
         for (origin, live) in &mut self.live {
             if let Origin::Local(id) = origin
                 && let Some(next) = self.desired.instances().get(id)

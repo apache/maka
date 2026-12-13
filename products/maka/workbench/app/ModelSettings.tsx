@@ -102,6 +102,7 @@ import {
 const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> = {
   general: 'settings',
   connections: 'cpu',
+  memory: 'thinking',
   roles: 'bot',
   skills: 'book',
   mcp: 'link',
@@ -400,10 +401,10 @@ export function ModelSettings(props: {
     untracked(() => {
       const requestedPage = props.input.page;
       if (!requestedPage || !alive || busy()) return;
-      const targetRoute =
-        requestedPage === 'external-agents'
-          ? props.defaultRoute
-          : { instance: props.context.instance, id: requestedPage };
+      const targetRoute = {
+        instance: props.context.instance,
+        id: requestedPage === 'external-agents' ? 'connections' : requestedPage,
+      };
       const target =
         pages().find((item) => matches(item, targetRoute)) ??
         pages().find((item) => item.id === requestedPage);

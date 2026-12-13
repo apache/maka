@@ -1485,8 +1485,8 @@ async fn cold_archived_session_recall_search_works_without_thaw_and_removal_clea
         .query(maka_agent_state::memory::CaptureEvidence {
             scope: maka_agent_state::memory::Scope {
                 namespace: owner_json.clone(),
-                location: "global".into(),
-                binding: None,
+                location: "personal".into(),
+                binding: maka_agent_state::memory::ScopeBinding::Personal,
             },
             selection: maka_agent_facts::memory::MemorySourceSelection {
                 session_id: session.into(),

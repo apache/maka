@@ -50,9 +50,27 @@ pub(super) async fn desktop_settings_page_shell_preserves_state_and_overlays() {
     assert_eq!(back.left(), general.left());
     assert!(back.bottom() < general.top());
 
-    desktop.press("Settings section General").await;
+    // First plain open defaults to General without needing to click the tab.
     let language = desktop.control("Language").await;
     assert!(back.right() <= language.left());
+
+    // Switching to Models, closing, and reopening via Open settings remembers Models.
+    desktop.press("Settings section Models").await;
+    desktop.control("Default model").await;
+    desktop.press("Back to app").await;
+    desktop.press("Open settings").await;
+    desktop.control("Default model").await;
+
+    // Switching back to General and returning to the app still lets Manage models jump to Models.
+    desktop.press("Settings section General").await;
+    desktop.control("Language").await;
+    desktop.press("Back to app").await;
+    desktop.press("Choose model and effort").await;
+    desktop.press("Manage models").await;
+    desktop.control("Default model").await;
+
+    desktop.press("Settings section General").await;
+    desktop.control("Language").await;
 
     // Pressing mod+, while Settings is already open is idempotent and keeps the current category.
     desktop.key_with(",", mod_key);
@@ -147,7 +165,6 @@ pub(super) async fn desktop_settings_page_shell_preserves_state_and_overlays() {
     narrow.press("Open settings").await;
     let narrow_back = narrow.control("Back to app").await;
     let narrow_general = narrow.control("Settings section General").await;
-    narrow.press("Settings section General").await;
     let narrow_content = narrow.control("Edit personalization").await;
     assert!(narrow_back.bottom() <= narrow_general.top());
     assert!(narrow_general.bottom() <= narrow_content.top());

@@ -991,7 +991,7 @@ async fn channel_telegram_real_host_js_secret_attachment_and_polling_boundary() 
                     inbox.sequence,
                     1,
                     "deliver-ok reply".into(),
-                )
+                 Vec::new(),)
                 .await
                 .unwrap()
         );
@@ -1004,7 +1004,7 @@ async fn channel_telegram_real_host_js_secret_attachment_and_polling_boundary() 
                     inbox.sequence,
                     2,
                     "force-terminal reply".into(),
-                )
+                 Vec::new(),)
                 .await
                 .unwrap()
         );

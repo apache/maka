@@ -120,11 +120,9 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 
 [build-dependencies]
 zstd.workspace = true
-hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 maka-ui-build.workspace = true
-sha2.workspace = true
 
 [dev-dependencies]
 maka-external-agent.workspace = true

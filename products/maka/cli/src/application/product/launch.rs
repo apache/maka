@@ -156,9 +156,18 @@ pub(super) async fn ensure_replacement(
     if revision != expected {
         return Err("restoration conflicts with a later source revision".into());
     }
+    commit_replacement(store, previous, publication, target).await
+}
+
+pub(super) async fn commit_replacement(
+    store: &RootStore,
+    previous: &DeploymentRef,
+    publication: &Configuration,
+    target: PreparedApplication,
+) -> Result<(), HostError> {
     migrate_host_peer_grants(store, previous, publication).await?;
     store
-        .commit_prepared_application(deployment, expected, target)
+        .commit_prepared_application(previous.deployment, previous.revision, target)
         .await?;
     Ok(())
 }

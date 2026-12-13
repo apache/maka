@@ -6982,6 +6982,8 @@ export function Conversation(props: ConversationProps) {
                 }
                 messages={() => bot.forTurn(initial.turnId)}
                 sessionId={sessionId}
+                previewImage={props.previewImage}
+                openAttachment={props.openAttachment}
                 openLink={openLink}
                 userScroll={() => cancelNavigation()}
               />

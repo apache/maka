@@ -80,6 +80,10 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
 
 ## Retained local capabilities
 
+- **Theme fonts:** Maka keeps the full CSS family list for platform fallback
+  (#7297) unless the list starts with a system font. Upstream keeps only the
+  first family. Preserve this distinction in theme import tests, including
+  the numeric `font-weight-*` test added in the 0.9 sync.
 - **Diff controls:** DiffView reserves scroll padding for floating iOS chrome and reports hunk bounds and scroll offsets in content coordinates. Changing padding moves hunk bounds but does not itself scroll the view. The iOS quote view opts in to tap selection in the code as well as the gutter; both report the displayed file number separately from the diff's internal text index.
 - **iOS dictation:** The iOS shell registers only `nsh-extra`’s Speech feature.
   Its iOS backend rejects recognizers without on-device support, requires
@@ -97,6 +101,12 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   provide Kitty, Sixel and iTerm2 pixel transport, shared with the AppKit and
   Direct2D offscreen terminal surfaces and the TUI image store. GPUI and its
   embed example remain retired.
+- **macOS terminal input:** Caret and candidate bounds use AppKit's input
+  client so a narrow RichEditor sink still reports the IME anchor when its
+  text wraps outside the TextKit viewport.
+- **macOS inline attachments:** When a text leaf gains an inline child,
+  materialize its enclosing layer-only box before promoting the text so
+  the paragraph and its attachments join the AppKit view hierarchy.
 - **Linux embedded loading:** both configured and default engine loading read the standalone flag from the owning surface, matching the upstream ownership move.
 - **Embedding and packages:** `EmbeddedHost` binds the main `AppView` window to
   `ROOT_ID` and already mounts plain JS roots inline (#3528). Configured host loading, lazy plugin chunks,
@@ -115,7 +125,9 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   and reload ordering. Subtree-scoped key bindings use upstream
   `onFocusIn`/`onFocusOut` with conditional `keymap.bind` (and `forFocus` /
   `overFocused`); the former `within`/`fallback`/`focusedWithin` vendor patch
-  is retired.
+  is retired. The local macOS patch fences native editor focus even without
+  a direct `onFocus` listener, so queued shortcuts wait for ancestor
+  `onFocusIn` bindings to reach the platform.
   Upstreamed and retired from the local patch set: `ReadonlyListSource`
   (#4272), list scroll replay refinements (#4257), RichEditor runtime Tab
   fall-through and read-only hidden input (#4225), conceal/replacement
@@ -184,6 +196,9 @@ time focus was lost and rechecks the current policy and key window at delivery.
 Autofocus completion and cancellation release buffered keyboard input, including
 when an unattached input exhausts its focus attempts. A newly opened window
 keeps autofocus pending until AppKit orders its first frame on screen.
+The local macOS input patch hides only lifted editor pads when a subtree
+detaches. In-tree pads move with the subtree and remain available for
+autofocus when the opening batch already has the window's first frame.
 Replayed native keys retain
 their originating window rather than being dispatched to the main window.
 

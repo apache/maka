@@ -106,7 +106,9 @@ pub fn provide_with_configuration_root(
                             catalog,
                             configuration: store,
                             log: persistence.store().clone(),
-                            channel_deployment: Arc::new(channels::DeploymentCache::default()),
+                            channel_deployment: Arc::new(channels::DeploymentIndex::new(
+                                persistence.plan(),
+                            )),
                             configured_locale: LanguagePreference::from_locale(
                                 &configuration.locale,
                             ),
