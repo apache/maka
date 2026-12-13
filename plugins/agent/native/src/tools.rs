@@ -569,7 +569,7 @@ pub(crate) fn catalog(
     let computer_contract = maka_workspace_api::computer::contract();
     let web_contract = maka_web_api::contract();
     let skill_contract = maka_skills_api::contract();
-    let agent_contract = maka_agent_api::contract::contract();
+    let agent_contract = &*crate::AGENT_CONTRACT;
     let questions_contract = maka_interactions_api::questions::contract();
     let process_contract = maka_workspace_api::processes::contract();
     let deployment_contract =
@@ -640,7 +640,7 @@ pub(crate) fn catalog(
                     "search" => (Some(Kind::Search), Group::Web, None),
                     _ => (None, Group::Other, None),
                 }
-            } else if contract == &agent_contract {
+            } else if contract == agent_contract {
                 match selection.method.as_str() {
                     "create" | "sessionCreate" => {
                         (Some(Kind::CreateSession), Group::Sessions, None)
@@ -687,7 +687,7 @@ pub(crate) fn catalog(
                     ToolResult::Image => method.mode != MethodMode::Subscription,
                     ToolResult::Computer => {
                         method.mode != MethodMode::Mutation
-                            || binding.contract() != &maka_workspace_api::computer::contract()
+                            || contract != &computer_contract
                             || selection.nestable
                     }
                 }
@@ -708,7 +708,7 @@ pub(crate) fn catalog(
             }
             let input_schema = match selection.input {
                 ToolInput::Shell => {
-                    if binding.contract() != &maka_workspace_api::processes::contract()
+                    if contract != &process_contract
                         || selection.method != "execute"
                         || selection.result != ToolResult::Json
                     {
@@ -717,7 +717,7 @@ pub(crate) fn catalog(
                     shell::schema(method.input.as_ref().clone(), true)
                 }
                 ToolInput::Json => {
-                    if binding.contract() == &maka_web_api::contract()
+                    if contract == &web_contract
                         && maka_web_api::contract::model_input_schema(&selection.method).is_some()
                     {
                         return Err("agent_web_tool_projection_required".into());
@@ -730,7 +730,7 @@ pub(crate) fn catalog(
                     method.input.as_ref().clone()
                 }
                 ToolInput::Web => {
-                    if binding.contract() != &maka_web_api::contract()
+                    if contract != &web_contract
                         || selection.result != ToolResult::Json
                     {
                         return Err("agent_web_tool_contract_invalid".into());
@@ -753,14 +753,14 @@ pub(crate) fn catalog(
                 (Projection::Direct, input_schema)
             };
             let selected = SelectedTool {
-                requests_memory_extraction: contract == &agent_contract && selection.method == "requestMemoryExtraction",
+                requests_memory_extraction: contract == agent_contract && selection.method == "requestMemoryExtraction",
                 discovery_group,
                 automation_operation,
                 selection: selection.clone(),
                 binding: binding.execution_basis().into(),
             };
             let presentation = selection.presentation.clone().or_else(|| {
-                (contract == &agent_contract
+                (contract == agent_contract
                     || contract == &deployment_contract
                     || contract == &questions_contract
                     || contract == &computer_contract
