@@ -19,7 +19,7 @@
 
 mod controls;
 #[cfg(test)]
-mod e2e_tests;
+pub(super) mod e2e_tests;
 use super::capture_budget::{GOAL_ALLOWANCE_CHANGED, QueuedBudget};
 use super::scheduler::Retry;
 use super::*;
@@ -1156,6 +1156,11 @@ impl Owner {
                 return Ok(());
             }
         }
+        if !view.stopped && self.mcp_projects.client_closing(&view.spec.session_id) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        e2e_tests::wait_for_reservation(&view.spec.session_id).await;
         let cancellation = self.stop.child_token();
         let Some(claim) = self
             .durable
@@ -1188,16 +1193,18 @@ impl Owner {
                 ordered = owner.runs.ordered(&target) => Some(ordered),
             };
             let admitted = if let Some(ordered) = ordered {
-                let state = ordered.state().await;
-                let current = !state.closing
+                let client_mcp = owner.mcp_projects.ready_client(&target);
+                let mut state = ordered.state().await;
+                if !state.closing
                     && !token.is_cancelled()
-                    && state
-                        .preparing
-                        .get(&target)
-                        .is_some_and(|preparing| preparing.run == run);
-                drop(state);
-                drop(ordered);
-                current
+                    && let Some(preparing) =
+                        state.preparing.get_mut(&target).filter(|p| p.run == run)
+                {
+                    preparing.client_mcp = client_mcp;
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             };
@@ -1235,6 +1242,7 @@ impl Owner {
             session,
             PreparingRun {
                 run,
+                client_mcp: None,
                 cancellation,
                 completion,
             },
@@ -1270,7 +1278,13 @@ impl Owner {
             }
         };
         let view = loop {
-            match self.durable.frontier(run).await {
+            let frontier = self.durable.frontier(run).await;
+            #[cfg(test)]
+            let frontier = frontier.and_then(|view| {
+                e2e_tests::BusyRead::Frontier.check(&session)?;
+                Ok(view)
+            });
+            match frontier {
                 Ok(view) => break view,
                 Err(error) => {
                     let error = RunError::from(error);
@@ -1327,13 +1341,12 @@ impl Owner {
             if !transient || retries == DRIVER_RETRY_DELAYS.len() {
                 break (result, cleanup);
             }
-            let cancelled = tokio::select! {
+            tokio::select! {
                 biased;
-                _ = cancellation.cancelled() => true,
-                _ = tokio::time::sleep(DRIVER_RETRY_DELAYS[retries]) => false,
-            };
-            if cancelled {
-                break (Err(RunError::Cancelled), cleanup);
+                _ = cancellation.cancelled() => {
+                    break (Ok(maka_agent_engine::DriverExit::Retired { run }), cleanup);
+                }
+                _ = tokio::time::sleep(DRIVER_RETRY_DELAYS[retries]) => {}
             }
             retries += 1;
             let retried = async {
@@ -1515,7 +1528,7 @@ impl Owner {
         let mut unconfirmed = false;
         if cancelled {
             tracing::info!(%run, %error, stage, "Agent Run capability probe was cancelled");
-            pin = true;
+            probe_authority = true;
         } else if !fails_run(&error) {
             tracing::error!(
                 %run,
@@ -1596,7 +1609,7 @@ impl Owner {
                 }
             } else {
                 cleanup.finish();
-                pin = true;
+                probe_authority = true;
             }
         }
         drop(activity);

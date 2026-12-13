@@ -189,6 +189,7 @@ struct Control {
 #[derive(Clone)]
 struct PreparingRun {
     run: maka_agent_facts::durable::RunId,
+    client_mcp: Option<crate::mcp::ClientGeneration>,
     cancellation: CancellationToken,
     completion: futures_util::future::Shared<
         BoxFuture<'static, maka_plugin_core::operation::OperationCleanup>,
