@@ -154,7 +154,9 @@ import { createSuggestions, SuggestionList } from './ComposerSuggestions';
 import { dedupePromptHistory } from '../../../../workbench/app/promptHistory';
 import { DraftQuoteStrip, HistoryQuotes, MessageBody, ReplyActions } from './ChatQuotes';
 import { ChatSheet } from './ChatSheet';
-import { ChatContextLabel, GoalContinuation, GoalSheet } from './GoalSheet';
+import { goalStatus } from '../../state/goal';
+import { ChatContext, type ContextPin } from './ChatContext';
+import { GoalContinuation, GoalSheet } from './GoalSheet';
 import { createDictation, DictationStatus } from './Dictation';
 import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
 import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
@@ -2021,6 +2023,44 @@ export function ChatScreen(
     // The page scope includes a transparent UIKit bar, but not the in-flow fallback header.
     const insets = safeAreaInsets();
     const composerLayout = signal<{ compact: boolean; height: number } | undefined>(undefined);
+    const selectedPin = signal<ContextPin['id']>();
+    const pins = computed(() => {
+      const items: ContextPin[] = [];
+      if (pending || ctrl.forking()) return items;
+      const goal = ctrl.goal.current();
+      if (goal && !goal.dismissed) {
+        items.push({ id: 'goal', title: goalStatus(goal.status), detail: goal.objective });
+      }
+      const children = familyAvailable() && !childrenCatalog.error() && childrenCatalog.sessions();
+      if (children && children.length) {
+        let waiting = 0;
+        let working = 0;
+        for (const child of children) {
+          if (child.activity === 'waiting') waiting++;
+          if (child.activity === 'working') working++;
+        }
+        items.push({
+          id: 'family',
+          title: tr('Subagents') + ' (' + formatCount(children.length) + ')',
+          detail:
+            [
+              waiting && tr('{count} waiting', { count: waiting }),
+              working && tr('{count} running', { count: working }),
+            ]
+              .filter(Boolean)
+              .join(' · ') || children[0].title,
+        });
+      }
+      const sides = canBranch() && !sideCatalog.error() && sideCatalog.sessions();
+      if (sides && sides.length) {
+        items.push({
+          id: 'sides',
+          title: tr('Side questions ({count})', { count: sides.length }),
+          detail: sides[0].title,
+        });
+      }
+      return items;
+    });
     const contextHeight = signal(26);
     const contextGap = 6;
     const transcriptGap = 16;
@@ -2685,27 +2725,62 @@ export function ChatScreen(
               left: left(),
               right: right(),
               alignItems: 'center',
-              pointerEvents: 'none',
+              pointerEvents: 'box-none',
             }}
           >
             <View
               testID="chat-context"
               onLayout={({ bounds }) => contextHeight.set(Math.ceil(bounds.size.height))}
               style={{
-                ...glassSurfaceStyle(spacing.pillRadius),
                 maxWidth: '100%',
-                paddingHorizontal: 10,
-                paddingVertical: 3,
-                flexDirection: 'row',
+                width: pins().length ? '100%' : 'auto',
                 alignItems: 'center',
-                gap: 6,
-                pointerEvents: 'none',
+                pointerEvents: 'box-none',
               }}
             >
-              <View accessible accessibilityLabel={hostStatusText(rootId)}>
-                <StatusDot kind={hostStatusKind(rootId)} size={7} />
-              </View>
-              <ChatContextLabel subtitle={subtitleLine()} goal={ctrl.goal.current()} />
+              <If
+                when={pins().length}
+                else={
+                  <View
+                    style={{
+                      ...glassSurfaceStyle(spacing.pillRadius),
+                      maxWidth: '100%',
+                      paddingHorizontal: 10,
+                      paddingVertical: 3,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 6,
+                      pointerEvents: 'none',
+                    }}
+                  >
+                    <View accessible accessibilityLabel={hostStatusText(rootId)}>
+                      <StatusDot kind={hostStatusKind(rootId)} size={7} />
+                    </View>
+                    <Text
+                      testID="chat-context-label"
+                      style={{
+                        ...type.footnote,
+                        color: token('glass-muted'),
+                        minWidth: 0,
+                        flexShrink: 1,
+                        numberOfLines: 1,
+                        textOverflow: 'ellipsis',
+                      }}
+                    >
+                      {subtitleLine()}
+                    </Text>
+                  </View>
+                }
+              >
+                <ChatContext
+                  pins={pins()}
+                  subtitle={subtitleLine()}
+                  rootId={rootId}
+                  selected={selectedPin()}
+                  onSelect={(id) => selectedPin.set(id)}
+                  onOpen={selectNavigationAction}
+                />
+              </If>
             </View>
           </View>
         </If>

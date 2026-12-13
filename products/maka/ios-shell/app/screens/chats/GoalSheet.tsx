@@ -17,20 +17,7 @@
  * under the License.
  */
 
-import {
-  announce,
-  batch,
-  effect,
-  computed,
-  fontScale,
-  signal,
-  Text,
-  token,
-  View,
-  windowSize,
-  safeAreaInsets,
-  type ScrollRef,
-} from 'nsh';
+import { announce, batch, effect, computed, signal, Text, token, View, type ScrollRef } from 'nsh';
 import { AlertDialog, Input } from 'nsh/base';
 import type { AgentGoalDetail } from '../../bridge';
 import { trimHostWhitespace } from '../../hostText';
@@ -585,59 +572,5 @@ export function GoalContinuation(props: { objective: string }) {
     >
       {label()}
     </Text>
-  );
-}
-
-export function ChatContextLabel(props: { subtitle: string; goal: AgentGoalDetail | null }) {
-  const insets = safeAreaInsets();
-  const candidate = computed(() => {
-    const goal = props.goal;
-    return goal && !goal.dismissed ? props.subtitle + ' · ' + goalStatus(goal.status) : null;
-  });
-  const width = () =>
-    Math.max(
-      0,
-      windowSize().width -
-        Math.max(spacing.pageX, insets().left) -
-        Math.max(spacing.pageX, insets().right) -
-        33, // Pill padding, status dot and gap.
-    );
-  const sample = computed(() => (candidate() ? JSON.stringify([candidate(), fontScale()]) : null));
-  const measured = signal<{ key: string; width: number } | null>(null);
-  const fits = () => {
-    const size = measured();
-    return size && size.key === sample() && Math.ceil(size.width) <= width();
-  };
-  return (
-    <>
-      <Each of={sample() ? [sample()!] : []} key={(key) => key}>
-        {(key) => (
-          // Measure before wrapping or truncating; a clipped line can report
-          // the available width even when its full label does not fit.
-          <View
-            accessibilityElementsHidden
-            style={{ position: 'absolute', opacity: 0, width: 'max-content' }}
-            onLayout={({ bounds }) => {
-              if (key() === sample()) measured.set({ key: key(), width: bounds.size.width });
-            }}
-          >
-            <Text style={{ ...type.footnote, numberOfLines: 1 }}>{candidate()}</Text>
-          </View>
-        )}
-      </Each>
-      <Text
-        testID="chat-context-label"
-        style={{
-          ...type.footnote,
-          color: token('glass-muted'),
-          minWidth: 0,
-          flexShrink: 1,
-          numberOfLines: 1,
-          textOverflow: 'ellipsis',
-        }}
-      >
-        {fits() ? candidate() : props.subtitle}
-      </Text>
-    </>
   );
 }
