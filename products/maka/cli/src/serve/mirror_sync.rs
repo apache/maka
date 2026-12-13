@@ -878,29 +878,28 @@ impl Publisher<'_> {
                         continue;
                     }
                     let snapshot = item.clone();
-                    match self.refresh_session(source, &mut agent_client, item).await {
+                    let mut synced_approvals_revision = None;
+                    match self
+                        .refresh_session(
+                            source,
+                            &mut agent_client,
+                            item,
+                            &mut synced_approvals_revision,
+                        )
+                        .await
+                    {
                         Ok(()) => {
                             self.failed_sessions.remove(&session_id);
                             self.persist_checkpoint(false).await;
                         }
                         Err(SyncStepError::Transport(error)) => return Err(error),
                         Err(SyncStepError::Session(error)) => {
-                            let approvals_revision =
-                                if snapshot.session.activity == MirrorActivity::Waiting {
-                                    InteractionsStore::new(source.data.clone())
-                                        .pending(&session_id)
-                                        .await
-                                        .ok()
-                                        .map(|page| page.revision)
-                                } else {
-                                    None
-                                };
                             let attempts = self
                                 .failed_sessions
                                 .get(&session_id)
                                 .filter(|failed| {
                                     failed.item == snapshot
-                                        && failed.approvals_revision == approvals_revision
+                                        && failed.approvals_revision == synced_approvals_revision
                                 })
                                 .map_or(1, |failed| failed.attempts.saturating_add(1));
                             let backoff = SESSION_RETRY_BASE
@@ -914,7 +913,7 @@ impl Publisher<'_> {
                                 session_id,
                                 FailedSession {
                                     item: snapshot,
-                                    approvals_revision,
+                                    approvals_revision: synced_approvals_revision,
                                     attempts,
                                     next_retry_at: Instant::now() + backoff,
                                 },
@@ -993,6 +992,7 @@ impl Publisher<'_> {
         source: &Source<'_>,
         agent_client: &mut Option<Client>,
         mut item: CatalogSession,
+        synced_approvals_revision: &mut Option<u64>,
     ) -> Result<(), SyncStepError> {
         let id = item.session.session_id.clone();
         let cursor_before = self.cursor;
@@ -1004,6 +1004,7 @@ impl Publisher<'_> {
                 agent_client,
                 &mut item,
                 old.as_mut().map(Arc::make_mut),
+                synced_approvals_revision,
             )
             .await
         {
@@ -1050,6 +1051,7 @@ impl Publisher<'_> {
         agent_client: &mut Option<Client>,
         item: &mut CatalogSession,
         old: Option<&mut KnownSession>,
+        synced_approvals_revision: &mut Option<u64>,
     ) -> Result<Option<(Option<HistoryState>, Option<u64>)>, SyncStepError> {
         let id = &item.session.session_id;
         let previous_approvals = old.as_deref().and_then(|known| known.approvals_revision);
@@ -1109,6 +1111,7 @@ impl Publisher<'_> {
             .await
             .map_err(SyncStepError::Transport)?;
         }
+        *synced_approvals_revision = approvals_revision;
         let history = if needs_history {
             let previous = old.and_then(|known| known.history.as_mut());
             let remote_digest = if previous.is_none() {
