@@ -41,6 +41,7 @@ import {
   keymap,
   windowSize,
   platform,
+  Storage,
   type InputRef,
   type ViewRef,
   type Signal,
@@ -262,6 +263,16 @@ import {
   TerminalInterrupt,
 } from '../../../../products/maka/workbench/app/TerminalInterrupt';
 import { viewRuntimeContext } from '../../../../products/maka/workbench/app/plugins/viewContext';
+import {
+  capabilityHintsAllowed,
+  sharedCapabilityHintStore,
+} from '../../../../products/maka/workbench/app/composerCapabilityHints';
+import {
+  ensurePredictionPreferences,
+  observePredictionPreferences,
+  predictionPreferences,
+  subscribePredictionPreferences,
+} from '../../../../products/maka/workbench/app/messagePrediction';
 import { projectComposerAttachments } from '../../../../products/maka/workbench/app/composerSession';
 import { watchBotHead } from '../../../../products/maka/workbench/app/botNotificationHead';
 import {
@@ -574,12 +585,24 @@ export function createConversationUi(
   // Reads and writes of the Host default run in order, so an earlier read
   // never replaces a later choice.
   let defaultAccessTask = Promise.resolve();
-  const preferences = async () => {
+  const readFreshPreferences = async () => {
     const value = (await host.query(
       'settings',
       'assistantPreferences',
       {},
     )) as SettingsAssistantPreferences;
+    if (alive) {
+      promptTemplates.observe(value, host.rootId);
+      if (value?.predictions) observePredictionPreferences(value, host.rootId);
+    }
+    return value;
+  };
+  const preferences = async () => {
+    const value = await ensurePredictionPreferences(
+      () =>
+        host.query('settings', 'assistantPreferences', {}) as Promise<SettingsAssistantPreferences>,
+      host.rootId,
+    );
     if (alive) promptTemplates.observe(value, host.rootId);
     return value;
   };
@@ -593,6 +616,27 @@ export function createConversationUi(
       }
     });
   };
+  const hintStore = sharedCapabilityHintStore(Storage);
+  const hintStoreVersion = signal(0);
+  cleanup(hintStore.subscribe(() => hintStoreVersion.set(hintStoreVersion() + 1)));
+  const predictionPrefsVersion = signal(0);
+  cleanup(
+    subscribePredictionPreferences(
+      () => predictionPrefsVersion.set(predictionPrefsVersion() + 1),
+      host.rootId,
+    ),
+  );
+  effect(() => {
+    predictionPrefsVersion();
+    if (
+      !alive ||
+      selected() !== null ||
+      pendingWorkspace() === null ||
+      predictionPreferences(host.rootId) !== null
+    )
+      return;
+    void preferences().catch(report);
+  });
   // What the draft shows is what its conversation gets: submission applies it
   // even when the Host default changed after it was read.
   const draftAccess = () => pendingAccess() ?? defaultAccess();
@@ -601,7 +645,7 @@ export function createConversationUi(
     defaultAccess.set(access);
     defaultAccessTask = defaultAccessTask.then(async () => {
       try {
-        const current = await preferences();
+        const current = await readFreshPreferences();
         const mode = sandboxModeOfAccess[access];
         if (current.defaultSandboxMode === mode) return;
         const result = settingsValue(
@@ -1534,8 +1578,22 @@ export function createConversationUi(
       pendingWorkspace() === workspace &&
       pendingDraftGeneration() === generation;
     const confirmation = () => `${generation}/${pending()?.revision ?? 0}`;
+    const pendingHintDismissed = signal(false);
     return {
       id: `pending/${generation}`,
+      prediction: {
+        current: () => {
+          predictionPrefsVersion();
+          hintStoreVersion();
+          if (pendingHintDismissed() || !owns()) return null;
+          if (!capabilityHintsAllowed(predictionPreferences(host.rootId), 'workspace')) return null;
+          return hintStore.pick('workspace', `pending/${generation}`, tr);
+        },
+        dismiss: (sourceTurnId: string) => {
+          pendingHintDismissed.set(true);
+          hintStore.retire(sourceTurnId);
+        },
+      },
       completion: projectComposerCompletion(
         host,
         { kind: 'draft', workspace },
