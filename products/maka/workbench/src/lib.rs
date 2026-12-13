@@ -204,6 +204,35 @@ pub fn configuration_with_media_roots(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ui_bundles_exclude_authoring_contracts_catalog() {
+        for (name, bytes) in [
+            (
+                "bootstrap",
+                include_bytes!(concat!(env!("OUT_DIR"), "/bootstrap.js.zst")).as_slice(),
+            ),
+            (
+                "computer-permission-setup",
+                include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/computer-permission-setup.js.zst"
+                ))
+                .as_slice(),
+            ),
+            (
+                "startup-progress",
+                include_bytes!(concat!(env!("OUT_DIR"), "/startup-progress.js.zst")).as_slice(),
+            ),
+        ] {
+            let source = bundle_source(bytes);
+            assert!(
+                !source.contains("maka.agent.Agent"),
+                "{name} UI bundle unexpectedly pulled in the authoring-only plugin-sdk contracts catalog ({} bytes)",
+                source.len()
+            );
+        }
+    }
+
     use super::*;
     use nsh_core::access::{MediaFiles, TrustedPaths};
 

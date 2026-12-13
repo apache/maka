@@ -2043,8 +2043,10 @@ export function Conversation(props: ConversationProps) {
   }
   const expandedByTurn = new Map<string, boolean>();
   effect(() => {
+    const activeTurns = new Set<string>();
     for (const section of projectionSections()) {
       for (const turn of section.turns.values()) {
+        activeTurns.add(turn.turnKey);
         const expanded = turnExpanded(turn);
         if (!expanded && expandedByTurn.get(turn.turnKey)) {
           for (const entry of section.entries)
@@ -2053,6 +2055,9 @@ export function Conversation(props: ConversationProps) {
         }
         expandedByTurn.set(turn.turnKey, expanded);
       }
+    }
+    for (const key of expandedByTurn.keys()) {
+      if (!activeTurns.has(key)) expandedByTurn.delete(key);
     }
   });
   // A side question's card shows what was asked in it. What its conversation
@@ -2791,6 +2796,43 @@ export function Conversation(props: ConversationProps) {
           position.kind !== 'tail' || (pendingRestore !== null && !jumpToTail),
         );
         innerReader.set(null);
+      });
+      untracked(() => {
+        indexedSections();
+        const history = historyRows();
+        const live = liveRows();
+        const pendingIds = new Set(shownPending().map((row) => stableRowId(row)));
+        for (const [id, state] of rowStates) {
+          if (
+            !history.byId.has(id) &&
+            !history.byKey.has(id) &&
+            !live.byId.has(id) &&
+            !live.byKey.has(id) &&
+            !pendingIds.has(id) &&
+            !entriesByKey.has(id) &&
+            !state.expanded() &&
+            !state.sourceMode() &&
+            state.edit() === null
+          ) {
+            rowStates.delete(id);
+          }
+        }
+        for (const [key, state] of turnStates) {
+          if (!history.byTurn.has(key) && !live.byTurn.has(key) && state.expanded() === null) {
+            turnStates.delete(key);
+          }
+        }
+        for (const [key, state] of groupStates) {
+          if (
+            !entriesByKey.has(key) &&
+            !state.open() &&
+            !state.following() &&
+            state.revealRow === undefined &&
+            !state.list
+          ) {
+            groupStates.delete(key);
+          }
+        }
       });
       for (const [key, state] of turnStates) {
         if (
