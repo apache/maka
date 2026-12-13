@@ -1997,32 +1997,29 @@ async fn desktop_quotes_a_message_into_the_current_session() {
     let mut token_reply = desktop.request(&mut fixture).await;
     token_reply.delta("Checked.").await;
     desktop.finish_turn(token_reply).await;
-    // Wait until the third reply's actions are laid out and scrolled into place before
-    // sampling the token user message's screen position.
+    // Native traversal order need not match transcript order. Re-locate the
+    // token row between the last two replies after the draft changes height.
+    let token_action = |label: &str| {
+        let mut replies = desktop.controls("Copy message");
+        replies.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
+        let [.., _, previous, last] = replies.as_slice() else {
+            return None;
+        };
+        desktop
+            .controls(label)
+            .into_iter()
+            .find(|bounds| bounds.top() > previous.bottom() && bounds.bottom() < last.top())
+    };
     desktop
-        .until("the token reply actions did not settle", || {
-            (desktop.controls("Copy message").len() >= 3).then_some(())
-        })
-        .await;
-    let copy_token_user = desktop
         .until("the token user message action row did not appear", || {
-            let replies = desktop.controls("Copy message");
-            let prev_reply = replies.iter().rev().nth(1)?;
-            let last_reply = replies.last()?;
-            desktop
-                .controls("Copy user message")
-                .into_iter()
-                .find(|bounds| {
-                    bounds.top() > prev_reply.bottom() && bounds.bottom() < last_reply.top()
-                })
+            token_action("Copy user message")
         })
         .await;
-    let _ = copy_token_user;
     // Double-click TARGET_TOKEN_WORD on the right half of the token bubble (vertical center
     // of the text line is 4pt gap + 16pt bubble padding + 12pt half line = 32pt above actions).
     // Re-sample the action row each time because adding a draft quote shifts the transcript.
     let select_token_word = || {
-        let copy = *desktop.controls("Copy user message").last().unwrap();
+        let copy = token_action("Copy user message").expect("token message copy action");
         let token_word = point(copy.right() + px(24.), copy.top() - px(32.));
         for click_count in [1, 2] {
             for input in [
@@ -2060,7 +2057,7 @@ async fn desktop_quotes_a_message_into_the_current_session() {
             || desktop.controls("Quote selection").is_empty().then_some(()),
         )
         .await;
-    let quote_token_full = *desktop.controls("Quote user message").last().unwrap();
+    let quote_token_full = token_action("Quote user message").expect("token message quote action");
     desktop.press_at(quote_token_full.center());
     desktop.control("Remove quote").await;
 
