@@ -687,14 +687,14 @@ function BuiltinServerSection({ owner }: Props) {
                             style={{
                               ...captionTextStyle,
                               color: C.secondary,
-                              backgroundColor: C.field,
+                              backgroundColor: C.cardRaised,
                               borderRadius: radius(6),
                               paddingHorizontal: 8,
                               paddingVertical: 2,
                               userSelect: 'text',
                             }}
                           >
-                            {`${addr.kind === 'lan' ? tr('LAN') : addr.kind === 'vpn' ? tr('VPN') : addr.kind === 'public' ? tr('Public') : tr('Custom')} · ${addr.host}`}
+                            {`${addr().kind === 'lan' ? tr('LAN') : addr().kind === 'vpn' ? tr('VPN') : addr().kind === 'public' ? tr('Public') : tr('Custom')} · ${addr().host}`}
                           </Text>
                         )}
                       </Each>

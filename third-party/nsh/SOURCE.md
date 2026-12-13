@@ -80,6 +80,10 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
 
 ## Retained local capabilities
 
+- **Theme fonts:** Maka keeps the full CSS family list for platform fallback
+  (#7297) unless the list starts with a system font. Upstream keeps only the
+  first family. Preserve this distinction in theme import tests, including
+  the numeric `font-weight-*` test added in the 0.9 sync.
 - **TimeField:** Segment edits account for native input queued before the formatted time reaches the field.
 - **Diff controls:** DiffView reserves scroll padding for floating iOS chrome and reports hunk bounds and scroll offsets in content coordinates. Changing padding moves hunk bounds but does not itself scroll the view. The iOS quote view opts in to tap selection in the code as well as the gutter; both report the displayed file number separately from the diff's internal text index.
 - **iOS dictation:** The iOS shell registers only `nsh-extra`’s Speech feature.
@@ -116,7 +120,9 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   and reload ordering. Subtree-scoped key bindings use upstream
   `onFocusIn`/`onFocusOut` with conditional `keymap.bind` (and `forFocus` /
   `overFocused`); the former `within`/`fallback`/`focusedWithin` vendor patch
-  is retired.
+  is retired. The local macOS patch fences native editor focus even without
+  a direct `onFocus` listener, so queued shortcuts wait for ancestor
+  `onFocusIn` bindings to reach the platform.
   Upstreamed and retired from the local patch set: `ReadonlyListSource`
   (#4272), list scroll replay refinements (#4257), RichEditor runtime Tab
   fall-through and read-only hidden input (#4225), conceal/replacement
