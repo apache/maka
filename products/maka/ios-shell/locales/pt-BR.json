@@ -525,6 +525,8 @@
   "Scan up to 10 pages and 16 MiB at a time.": "Escaneie até 10 páginas e 16 MiB por vez.",
   "Take photos, record videos and scan documents in chat, or scan a QR code to pair with your Maka Host.": "Tirar fotos, gravar vídeos ou escanear documentos na conversa, ou escanear um código QR para emparelhar com o seu host Maka.",
   "Scan again": "Escanear novamente",
+  "Back to reading position": "Voltar à posição de leitura",
+  "Show original: {text}": "Ver original: {text}",
   "Scroll to latest": "Ir para o final",
   "Search authentication": "Autenticação da pesquisa",
   "Search chats or projects": "Buscar conversas ou projetos",
