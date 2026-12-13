@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, keymap, signal, untracked, type ViewRef } from 'nsh';
+import { cleanup, computed, effect, keymap, signal, untracked, type ViewRef } from 'nsh';
 import { hasOpenModalSurface } from './ModalDialog';
 
 export function createSettingsList(keys: () => readonly string[], enabled: () => boolean) {
@@ -27,7 +27,7 @@ export function createSettingsList(keys: () => readonly string[], enabled: () =>
   const laidOut = signal(false);
   const nodes = new Map<string, ViewRef>();
   const enter = new Map<string, () => void>();
-  let focusFrame: ReturnType<typeof requestAnimationFrame> | undefined;
+  const focusFrame = signal<ReturnType<typeof requestAnimationFrame> | undefined>(undefined);
   let lastRoot: ViewRef | null = null;
   let hadKeys = false;
   let wasEnabled = false;
@@ -35,9 +35,10 @@ export function createSettingsList(keys: () => readonly string[], enabled: () =>
   let userLeftFocus = false;
 
   const cancelFocusFrame = () => {
-    if (focusFrame !== undefined) {
-      cancelAnimationFrame(focusFrame);
-      focusFrame = undefined;
+    const frame = untracked(focusFrame);
+    if (frame !== undefined) {
+      cancelAnimationFrame(frame);
+      focusFrame.set(undefined);
     }
   };
   cleanup(cancelFocusFrame);
@@ -57,8 +58,8 @@ export function createSettingsList(keys: () => readonly string[], enabled: () =>
     // display: none -> flex can be dropped by is_key_stop() before layout gives
     // the view a non-zero frame; retry once on the next frame if focus has not
     // landed or been moved elsewhere.
-    focusFrame = requestAnimationFrame(() => {
-      focusFrame = undefined;
+    const frame = requestAnimationFrame(() => {
+      focusFrame.set(undefined);
       if (
         rootNode() !== node ||
         focused() ||
@@ -70,6 +71,7 @@ export function createSettingsList(keys: () => readonly string[], enabled: () =>
         return;
       focusTarget(node);
     });
+    focusFrame.set(frame);
   };
   const move = (delta: number) => {
     const items = keys();
@@ -107,16 +109,38 @@ export function createSettingsList(keys: () => readonly string[], enabled: () =>
       claimInitialFocus(node);
     }
   });
+  // A key can arrive after the row's onFocus but before the parent's onFocusIn.
+  // Mount bindings with the focus request and keep their IDs stable through confirmation.
+  const listening = computed(
+    () =>
+      (focused() || focusFrame() !== undefined) &&
+      enabled() &&
+      !hasOpenModalSurface() &&
+      keys().length > 0,
+  );
   effect(() => {
-    if (!focused() || !enabled() || hasOpenModalSurface() || keys().length === 0) return;
+    if (!listening()) return;
     const opts = { repeat: true, when: 'notEditing' } as const;
-    cleanup(keymap.bind('up', () => move(-1), opts));
-    cleanup(keymap.bind('down', () => move(1), opts));
-    cleanup(keymap.bind('enter', () => enter.get(current() ?? '')?.(), { when: 'notEditing' }));
+    cleanup(keymap.bind('up', () => focused() && move(-1), opts));
+    cleanup(keymap.bind('down', () => focused() && move(1), opts));
+    cleanup(
+      keymap.bind('enter', () => focused() && enter.get(current() ?? '')?.(), {
+        when: 'notEditing',
+      }),
+    );
   });
+  const onFocus = () => {
+    focused.set(true);
+    userLeftFocus = false;
+    cancelFocusFrame();
+  };
   return {
     active: current,
     select: active.set,
+    onRowFocus(key: string) {
+      active.set(key);
+      onFocus();
+    },
     focus(key: string) {
       active.set(key);
       userLeftFocus = false;
@@ -134,11 +158,8 @@ export function createSettingsList(keys: () => readonly string[], enabled: () =>
       });
     },
     focusProps: {
-      onFocusIn: () => {
-        focused.set(true);
-        userLeftFocus = false;
-        cancelFocusFrame();
-      },
+      onFocus,
+      onFocusIn: onFocus,
       onFocusOut: () => {
         focused.set(false);
         if (keys().length > 0 && enabled()) userLeftFocus = true;
