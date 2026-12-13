@@ -277,7 +277,8 @@ mod tests {
 
     #[test]
     fn posix_locale_settings_reads_timezone_and_regional_categories() {
-        let env = |pairs: &[(&str, &str)]| -> Box<dyn Fn(&str) -> Option<String>> {
+        type EnvLookup = Box<dyn Fn(&str) -> Option<String>>;
+        let env = |pairs: &[(&str, &str)]| -> EnvLookup {
             let pairs: Vec<(String, String)> = pairs
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))

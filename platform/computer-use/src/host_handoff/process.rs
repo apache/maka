@@ -261,17 +261,21 @@ impl ExecutableMatcher {
     }
 
     fn matches_path(&self, candidate: &Path) -> bool {
-        if candidate == self.expected || self.canonical_expected.as_deref() == Some(candidate) {
-            return true;
-        }
+        let direct =
+            candidate == self.expected || self.canonical_expected.as_deref() == Some(candidate);
         #[cfg(windows)]
-        if let Some(normalized) = normalize_windows_path(candidate) {
-            return self
-                .normalized_targets
-                .iter()
-                .any(|target| target == &normalized);
+        {
+            direct
+                || normalize_windows_path(candidate).is_some_and(|normalized| {
+                    self.normalized_targets
+                        .iter()
+                        .any(|target| target == &normalized)
+                })
         }
-        false
+        #[cfg(not(windows))]
+        {
+            direct
+        }
     }
 }
 

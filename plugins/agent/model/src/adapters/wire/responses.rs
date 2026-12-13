@@ -1015,18 +1015,16 @@ pub(in crate::adapters) fn open_staged_cursor(
                             self.active_seq = None;
                         }
                         if written == 0 {
-                            if done {
-                                if let Some((prev_bytes, prev_start)) = self.buffered.take() {
-                                    return Ok(Some(
-                                        maka_agent_facts::model::prompt_source::WireChunk {
-                                            bytes: prev_bytes,
-                                            item_start: prev_start,
-                                            item_end: true,
-                                            message_index: self.active_message_index,
-                                            metadata: None,
-                                        },
-                                    ));
-                                }
+                            if done && let Some((prev_bytes, prev_start)) = self.buffered.take() {
+                                return Ok(Some(
+                                    maka_agent_facts::model::prompt_source::WireChunk {
+                                        bytes: prev_bytes,
+                                        item_start: prev_start,
+                                        item_end: true,
+                                        message_index: self.active_message_index,
+                                        metadata: None,
+                                    },
+                                ));
                             }
                             continue;
                         }

@@ -133,7 +133,7 @@ fn run_deferred(
     let updater_store = Arc::clone(&updater_slot);
     let handle = runtime.handle().clone();
     let coordinator = runtime.spawn(async move {
-        let Some(outcome) = crate::startup_progress::await_with_progress(
+        let outcome = crate::startup_progress::await_with_progress(
             root_path,
             started,
             startup_host,
@@ -141,10 +141,7 @@ fn run_deferred(
             connect_rx,
             &mut quit_rx,
         )
-        .await
-        else {
-            return None;
-        };
+        .await?;
         let (first, root, endpoint, epoch) = match outcome {
             Ok(connected) => connected,
             Err(error) => {

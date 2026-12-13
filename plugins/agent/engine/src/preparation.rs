@@ -556,11 +556,6 @@ pub use snapshot::{
 mod media_source;
 pub use media_source::MediaSource;
 
-/// Render admitted input data under this execution's current Session artifact authority.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Projection keeps media authority, source content, language, model capabilities and preparation resources explicit"
-)]
 /// Model input modalities paired with whether `VideoView` is actually bound in this step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MediaProjection {
