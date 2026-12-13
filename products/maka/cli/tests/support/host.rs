@@ -209,6 +209,8 @@ impl Host {
     }
 
     pub async fn ready(&mut self) -> Result<(Client, PathBuf)> {
+        let begin = std::time::Instant::now();
+        let mut count = 0;
         let mut line = String::new();
         if self
             .stdout
@@ -242,7 +244,9 @@ impl Host {
         );
         let epoch = serde_json::from_value(ready["hostEpoch"].clone())
             .map_err(|error| error.to_string())?;
+        let line_ms = begin.elapsed().as_millis();
         let mut client = Client::connect(&address, Some(epoch)).await?;
+        let connected = begin.elapsed().as_millis();
         let status = Client::status(&address, Some(epoch)).await?;
         if Some(status.pid.get()) != self.child.id() {
             return Err("ready endpoint does not belong to the held Host child".into());
@@ -262,9 +266,14 @@ impl Host {
             if registered {
                 break;
             }
+            count += 1;
             client.refresh().await?;
             tokio::task::yield_now().await;
         }
+        eprintln!(
+            "ACP_READY {line_ms} {connected} {count} {}",
+            begin.elapsed().as_millis()
+        );
         Ok((client, address))
     }
 

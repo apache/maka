@@ -411,16 +411,25 @@ impl Rig {
         })
     }
     async fn start(&mut self) -> Result<(HostClient, Client)> {
-        self.hosts.push(Host::spawn(&self.sandbox)?);
+        let mut cmd = host::command(&self.sandbox)?;
+        if ACP_BEGIN.get().is_some() {
+            cmd.env("ACP_COST", "1");
+        }
+        self.hosts
+            .push(Host::spawn_command(cmd, &self.sandbox.root)?);
+        acp_stamp("spawn");
         let (anchor, address) = self.hosts.last_mut().unwrap().ready().await?;
+        acp_stamp("anchor");
         self.endpoint = Some(address.clone());
         let journal = Journal::open(&self.sandbox.journal).await?;
+        acp_stamp("journal");
         let sdk = Client::new(
             HostClient::connect(&address, Some(anchor.epoch())).await?,
             journal,
             "receipts".into(),
         )?;
         self.clients.push(sdk.clone());
+        acp_stamp("bootstrap");
         Ok((anchor, sdk))
     }
     async fn configure(
@@ -439,13 +448,16 @@ impl Rig {
         extra_env: &[(&str, String)],
     ) -> Result<DeploymentRef> {
         let node = node_executable().await?;
+        acp_stamp("node");
         let path = self.sandbox.workspace.join("external-codex-cli.mjs");
         tokio::fs::write(&path, include_bytes!("support/external_codex_cli.mjs"))
             .await
             .map_err(|error| error.to_string())?;
         let external = query(sdk, "agent", "externalAgents", json!({"inspect":true})).await?;
+        acp_stamp("inspect");
         assert_eq!(external["configured"], false);
         let source = query(sdk, "management", "read", json!({})).await?;
+        acp_stamp("read");
         let target = &external["target"];
         let original_epoch = anchor.catalogue().describe("agent")?.registration_epoch;
         let status = HostClient::status(
@@ -455,6 +467,7 @@ impl Rig {
             Some(anchor.epoch()),
         )
         .await?;
+        acp_stamp("status");
         self.root_pid = Some(status.pid.get());
         let mut deployment: maka_plugin_core::deployment::management::ManagedDeployment =
             serde_json::from_value(source).map_err(|error| error.to_string())?;
@@ -488,6 +501,7 @@ impl Rig {
                 ],
             )
             .map_err(|error| error.to_string())?;
+        acp_stamp("document");
         let configured = mutate(
             sdk,
             "management",
@@ -499,17 +513,27 @@ impl Rig {
             }),
         )
         .await?;
+        acp_stamp("replace");
         assert_eq!(configured["status"], "committed", "{configured}");
         let committed: DeploymentRef = serde_json::from_value(configured["value"].clone())
             .map_err(|error| error.to_string())?;
+        let mut count = 0;
+        let mut max = 0;
         loop {
+            let start = std::time::Instant::now();
             anchor.refresh().await?;
+            count += 1;
+            max = max.max(start.elapsed().as_millis());
             let current = anchor.catalogue().describe("agent")?.registration_epoch;
             if current.is_some() && current != original_epoch {
                 break;
             }
             tokio::task::yield_now().await;
         }
+        if ACP_BEGIN.get().is_some() {
+            eprintln!("ACP_REFRESH {count} {max}");
+        }
+        acp_stamp("refresh");
         Ok(committed)
     }
     async fn resource(&self, pid: u64) -> Result<Descriptor> {
@@ -2432,12 +2456,16 @@ async fn antigravity_steers_new_and_queued_messages_before_older_followups() {
 async fn antigravity_accepts_steers_through_cancel_and_resume() {
     let mut rig = Rig::new().await.expect("isolated Host and ACP fixture");
     let work = async {
+        ACP_BEGIN.set(std::time::Instant::now()).unwrap();
         let (mut anchor, bootstrap) = rig.start().await?;
         rig.configure(&mut anchor, &bootstrap, "antigravity")
             .await?;
+        acp_stamp("configured");
         bootstrap.close().await?;
+        acp_stamp("bootstrap_closed");
         rig.clients.pop();
         let sdk = connect_sdk(&mut rig, &anchor).await?;
+        acp_stamp("sdk");
         let (session, parent) = launch(
             &sdk,
             &rig.sandbox.workspace,
@@ -2447,10 +2475,14 @@ async fn antigravity_accepts_steers_through_cancel_and_resume() {
             "antigravity",
         )
         .await?;
+        acp_stamp("launch");
         let child = rig.controller.event("ACP-child", "ready").await?;
+        acp_stamp("child");
         terminal_state(&sdk, &session, &parent, "completed").await?;
+        acp_stamp("parent_done");
         let original = send_native(&sdk, &session, "ACP-handoff", "Handoff", true).await?;
         let original_prompt = rig.controller.event("ACP-handoff", "ready").await?;
+        acp_stamp("original_ready");
         rig.controller.send(
             child["pid"].as_u64().unwrap(),
             json!({"action":"complete","promptId":child["promptId"]}),
@@ -2487,6 +2519,7 @@ async fn antigravity_accepts_steers_through_cancel_and_resume() {
         };
         let during_cancel = enqueue("ACP-steer-promote-cancel").await?;
         let during_resume = enqueue("ACP-steer-promote-resume").await?;
+        acp_stamp("queued");
         let snapshot = || query(&sdk, "agent", "queue", json!({"sessionId":session}));
         let promote = |message: &Value, snapshot: &Value| {
             mutate(
@@ -2502,11 +2535,13 @@ async fn antigravity_accepts_steers_through_cancel_and_resume() {
         let gate = rig.sandbox.workspace.join("hold-acp-resume");
         std::fs::write(&gate, []).map_err(|e| e.to_string())?;
         let first = steer("ACP-peer", Some(&original)).await?;
+        acp_stamp("first_steer");
         assert_eq!(first["kind"], "queued", "{first}");
         let cancel = rig
             .controller
             .event("ACP-handoff", "cancel_pending")
             .await?;
+        acp_stamp("cancel");
         let initial = snapshot().await?;
         let (one, two) = tokio::try_join!(
             promote(&during_cancel, &initial),
@@ -2532,6 +2567,7 @@ async fn antigravity_accepts_steers_through_cancel_and_resume() {
             .controller
             .event("ACP-handoff", "resume_pending")
             .await?;
+        acp_stamp("resume");
         assert_eq!(original_prompt["thread"], resume["thread"]);
         let promoted = promote(&during_resume, &snapshot().await?).await?;
         assert_eq!(promoted["kind"], "committed", "{promoted}");
@@ -2557,6 +2593,7 @@ async fn antigravity_accepts_steers_through_cancel_and_resume() {
             json!({"action":"release_resume"}),
         )?;
         let peer = rig.controller.event("ACP-peer", "ready").await?;
+        acp_stamp("peer");
         let queue = snapshot().await?;
         assert_eq!(
             promote(&during_cancel, &queue).await?,
@@ -2581,6 +2618,7 @@ async fn antigravity_accepts_steers_through_cancel_and_resume() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         terminal_state(&sdk, &session, &receipt_run, "completed").await?;
+        acp_stamp("receipt_done");
         let events = rig.controller.events();
         let jobs: Vec<_> = events
             .iter()
@@ -2611,6 +2649,7 @@ async fn antigravity_accepts_steers_through_cancel_and_resume() {
         );
         let manual = send_native(&sdk, &session, "ACP-manual", "Manual stop", true).await?;
         rig.controller.event("ACP-manual", "ready").await?;
+        acp_stamp("manual_ready");
         let stopped = mutate(
             &sdk,
             "agent",
@@ -2620,6 +2659,7 @@ async fn antigravity_accepts_steers_through_cancel_and_resume() {
         .await?;
         assert_eq!(stopped["requested"], true);
         let cancel = rig.controller.event("ACP-manual", "cancel_pending").await?;
+        acp_stamp("cancel_pending");
         let rejected = steer("unexpected", Some(&manual)).await?;
         assert_eq!(rejected["reason"], "turn_stopped", "{rejected}");
         let after_manual = steer("ACP-steer-after-manual-stop", None).await?;
@@ -2643,9 +2683,11 @@ async fn antigravity_accepts_steers_through_cancel_and_resume() {
             json!({"action":"release_cancel"}),
         )?;
         terminal_state(&sdk, &session, &manual, "cancelled").await?;
+        acp_stamp("cancelled");
         rig.controller
             .event("ACP-steer-after-manual-stop", "ready")
             .await?;
+        acp_stamp("after_manual_ready");
         let after_manual_run = loop {
             let work = query(
                 &sdk,
@@ -2660,14 +2702,18 @@ async fn antigravity_accepts_steers_through_cancel_and_resume() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         terminal_state(&sdk, &session, &after_manual_run, "completed").await?;
+        acp_stamp("after_manual_done");
         sdk.close().await?;
+        acp_stamp("sdk_closed");
         rig.clients.pop();
         rig.hosts[0].quit(&mut anchor).await?;
+        acp_stamp("quit");
         Ok::<_, String>(())
     };
     let outcome = AssertUnwindSafe(phase("ACP steering handoff", work))
         .catch_unwind()
         .await;
+    acp_stamp("outcome");
     let cleanup = rig.cleanup().await;
     match outcome {
         Err(panic) => std::panic::resume_unwind(panic),
@@ -4303,5 +4349,12 @@ rl.on('line', (line) => {
         Err(panic) => std::panic::resume_unwind(panic),
         Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
         Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}
+
+static ACP_BEGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+fn acp_stamp(stage: &str) {
+    if let Some(start) = ACP_BEGIN.get() {
+        eprintln!("ACP_CLOCK {stage} {}", start.elapsed().as_millis());
     }
 }

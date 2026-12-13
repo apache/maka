@@ -597,7 +597,7 @@ impl Owner {
             .clone();
         self.loading_adoption = Some(source.clone());
         self.jobs.push(Box::pin(async move {
-            let loaded = store
+            let clock=std::time::Instant::now();let loaded = store
                 .load_application_at(&source)
                 .await
                 .map_err(|error| {
@@ -614,7 +614,7 @@ impl Owner {
                     "committed deployment not found".into()
                 }))
                 .map(Box::new);
-            Done::Loaded { loaded, reply }
+            if std::env::var_os("ACP_COST").is_some(){eprintln!("ACP_COST load {:?}",clock.elapsed());}Done::Loaded { loaded, reply }
         }));
     }
     fn adopt(&mut self, loaded: maka_event_log::applications::LoadedDeployment) -> Result<()> {
@@ -2611,7 +2611,11 @@ impl Owner {
                 let source = self.loading_adoption.take();
                 let result = match loaded {
                     Ok(loaded) => {
+                        let clock = std::time::Instant::now();
                         let result = self.adopt(*loaded);
+                        if std::env::var_os("ACP_COST").is_some() {
+                            eprintln!("ACP_COST adopt {:?}", clock.elapsed());
+                        }
                         if result.is_err() && !self.closing {
                             tracing::warn!(target: "maka_host_runtime::application", stage = "source_adoption", cause = "adoption_failed",
                                 state_domain = source.as_ref().map(|source| source.state_domain.as_str()),

@@ -376,7 +376,7 @@ impl Host {
             if let Err(error) = store.release_superseded_application_sources(&source).await {
                 tracing::error!(%error, "Superseded application sources remain installed");
             }
-            let release_superseded = release_started.elapsed();
+            let release_superseded = release_started.elapsed();if std::env::var_os("ACP_COST").is_some(){eprintln!("ACP_COST endpoints {endpoints_start:?} access {access_prepare:?} release {release_superseded:?}");}
             let slowest_plugin = application_client.snapshot().slowest_init;
             let startup_timings = StartupTimings {
                 endpoints_start,

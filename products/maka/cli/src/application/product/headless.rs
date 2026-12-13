@@ -277,6 +277,11 @@ pub(crate) async fn open_host(
     }
     .await;
     let host_open_elapsed = host_open_started.elapsed();
+    if std::env::var_os("ACP_COST").is_some() {
+        eprintln!(
+            "ACP_COST store {open_store_elapsed:?} catalog {catalog_elapsed:?} prepare {prepare_elapsed:?} open {host_open_elapsed:?}"
+        );
+    }
     match result {
         Ok(host) => {
             let mut product = ProductHost::admitted(host, store, catalog);

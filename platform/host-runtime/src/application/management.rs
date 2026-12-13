@@ -508,12 +508,16 @@ impl Manager {
         }) {
             return rejected(ManagementRejection::PackageUnavailable);
         }
+        let clock = std::time::Instant::now();
         let loaded = self
             .store
             .load_application_at(&metadata.source.reference)
             .await
             .map_err(|error| error.to_string())?
             .ok_or("managed source not found")?;
+        if std::env::var_os("ACP_COST").is_some() {
+            eprintln!("ACP_COST original {:?}", clock.elapsed());
+        }
         let mut available: BTreeMap<_, _> = loaded
             .packages()
             .iter()
@@ -594,11 +598,16 @@ impl Manager {
         packages: Vec<Package>,
         result: impl FnOnce(DeploymentRef) -> T,
     ) -> Result<Value> {
+        let clock = std::time::Instant::now();
         let prepared = tokio::task::spawn_blocking(move || {
             PreparedApplication::new(input, observations, packages)
         })
         .await
         .map_err(|error| error.to_string())?;
+        if std::env::var_os("ACP_COST").is_some() {
+            eprintln!("ACP_COST prepare {:?}", clock.elapsed());
+        }
+        let clock = std::time::Instant::now();
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -611,6 +620,9 @@ impl Manager {
             .await
         {
             Ok(loaded) => {
+                if std::env::var_os("ACP_COST").is_some() {
+                    eprintln!("ACP_COST commit {:?}", clock.elapsed());
+                }
                 let (source, _, _, _) = loaded.into_parts();
                 serde_json::to_value(ManagementResult::Committed {
                     value: result(source.reference),
