@@ -44,6 +44,10 @@ struct PackageData {
     digest: String,
 }
 
+thread_local! { static COST: std::cell::Cell<[u128;5]> = const { std::cell::Cell::new([0;5]) }; }
+pub fn take_cost() -> [u128; 5] {
+    COST.with(|c| c.take())
+}
 impl Package {
     pub fn new(files: BTreeMap<String, Vec<u8>>) -> Result<Self, Error> {
         if files.is_empty() {
@@ -66,9 +70,12 @@ impl Package {
         let bytes = files
             .get(MANIFEST_FILE)
             .ok_or_else(|| Error::Invalid("package manifest is missing".into()))?;
+        let start = std::time::Instant::now();
         let manifest: Manifest = serde_json::from_slice(bytes)
             .map_err(|error| Error::Invalid(format!("manifest: {error}")))?;
+        let parsed = start.elapsed().as_micros();
         maka_plugin_core::with_validation_cache(|| manifest.validate())?;
+        let checked = start.elapsed().as_micros() - parsed;
         for application in manifest.application.iter() {
             let host_modules = application
                 .all_host_entries()
@@ -95,11 +102,23 @@ impl Package {
                 )));
             }
         }
+        let sha = std::time::Instant::now();
         let digest = content_digest(
             files
                 .iter()
                 .map(|(path, bytes)| (path.as_str(), bytes.as_slice())),
         );
+        let hashed = sha.elapsed().as_micros();
+        COST.with(|c| {
+            let [n, total, p, v, h] = c.get();
+            c.set([
+                n + 1,
+                total + files.values().map(|b| b.len() as u128).sum::<u128>(),
+                p + parsed,
+                v + checked,
+                h + hashed,
+            ]);
+        });
         Ok(Self(Arc::new(PackageData {
             manifest,
             files,

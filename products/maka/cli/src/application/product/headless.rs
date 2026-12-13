@@ -467,7 +467,9 @@ async fn resume(
     Ok((loaded, selection))
 }
 async fn initialize(store: &RootStore) -> Result<(LoadedDeployment, Selection), HostError> {
+    let t = std::time::Instant::now();
     let (packages, source) = tokio::task::spawn_blocking(load_product).await??;
+    let bundle = t.elapsed();
     let release = super::bundle_fingerprint()?;
     let home = crate::serve::home_directory()?;
     let (sources, baseline) = super::baseline::generate(
@@ -489,6 +491,7 @@ async fn initialize(store: &RootStore) -> Result<(LoadedDeployment, Selection), 
         &release,
     )
     .await?;
+    let baseline_at = t.elapsed();
     let prepared = PreparedApplication::new(
         sources.host.clone(),
         vec![],
@@ -496,9 +499,18 @@ async fn initialize(store: &RootStore) -> Result<(LoadedDeployment, Selection), 
     )?;
     let deployment = sources.deployment;
     let selection = initial_selection(sources.endpoints, prepared.plan())?;
+    let plan_at = t.elapsed();
     let loaded = store
         .initialize_application_launch(deployment, prepared, serde_json::to_value(&selection)?)
         .await?;
+    if std::env::var_os("ACP_COST").is_some() {
+        eprintln!(
+            "ACP_COST init bundle={bundle:?} baseline={:?} plan_selection={:?} launch={:?}",
+            baseline_at - bundle,
+            plan_at - baseline_at,
+            t.elapsed() - plan_at
+        );
+    }
     Ok((loaded, selection))
 }
 

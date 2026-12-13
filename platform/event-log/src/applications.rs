@@ -533,38 +533,50 @@ impl EventLog {
             return Err(invalid("invalid deployment"));
         }
         let owner = std::sync::Arc::downgrade(self.root_owner.as_ref().expect("owned source Root"));
+        let t = std::time::Instant::now();
         let raw = self
             .connection
             .read(move |connection| {
+                let scheduled = t.elapsed();
                 let tx = Transaction::new_unchecked(connection, TransactionBehavior::Deferred)?;
                 let Some(metadata) = read_metadata(&tx, domain, deployment, revision)? else {
                     return Ok(None);
                 };
+                let metadata_at = t.elapsed();
                 let mut raw_packages = Vec::with_capacity(metadata.packages.len());
                 for reference in &metadata.packages {
                     let files = read_package_files(&tx, reference)?;
                     raw_packages.push((reference.clone(), files));
                 }
                 tx.commit()?;
-                Ok(Some((metadata, raw_packages)))
+                Ok(Some((
+                    metadata,
+                    raw_packages,
+                    scheduled,
+                    metadata_at,
+                    t.elapsed(),
+                )))
             })
             .await?;
-        let Some((metadata, raw_packages)) = raw else {
+        let Some((metadata, raw_packages, scheduled, metadata_at, read_at)) = raw else {
             return Ok(None);
         };
+        let returned = t.elapsed();
         tokio::task::spawn_blocking(move || {
             maka_plugin_core::with_validation_cache(|| {
-                let mut packages = Vec::with_capacity(raw_packages.len());
+                let start=t.elapsed();maka_packages::take_cost();let mut packages = Vec::with_capacity(raw_packages.len());
                 for (reference, files) in raw_packages {
                     packages.push(build_checked_package(files, &reference)?);
                 }
-                let plan = validate(
+                let built=t.elapsed();let stats=maka_packages::take_cost();let plan = validate(
                     &metadata.source.input,
                     &metadata.source.remote_exports,
                     &packages,
                 )?;
-                let snapshot = SourceSnapshot::new(owner, metadata.source.reference.clone(), &plan);
-                Ok(Some(LoadedDeployment {
+                let plan_at=t.elapsed();let snapshot = SourceSnapshot::new(owner, metadata.source.reference.clone(), &plan);
+                let snapshot_at=t.elapsed();
+if std::env::var_os("ACP_COST").is_some(){eprintln!("ACP_COST read_us rev={} queue={} metadata={} files={} return={} pool={} build={} plan={} snapshot={} pkg_count_bytes_parse_check_sha={stats:?}",metadata.source.reference.revision,scheduled.as_micros(),(metadata_at-scheduled).as_micros(),(read_at-metadata_at).as_micros(),(returned-read_at).as_micros(),(start-returned).as_micros(),(built-start).as_micros(),(plan_at-built).as_micros(),(snapshot_at-plan_at).as_micros());}
+Ok(Some(LoadedDeployment {
                     snapshot,
                     source: metadata.source,
                     packages,
