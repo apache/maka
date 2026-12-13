@@ -281,6 +281,15 @@ pub(crate) fn set_app_id(id: &str) {
     let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(id)) };
 }
 
+/// The host's current locale and regional preferences.
+pub fn system_locale_settings() -> (Locale, LocaleSettings) {
+    let name = user_locale_name();
+    let locale = user_locale(name.as_deref());
+    let mut preferences = locale_settings(locale, name.as_deref());
+    preferences.time_zone = time_zone();
+    (locale, preferences)
+}
+
 /// The system's settings now.
 fn settings() -> Settings {
     let name = user_locale_name();

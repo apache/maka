@@ -25,6 +25,7 @@ import {
   effect,
   Image,
   keymap,
+  lifecycle,
   host as shell,
   platform,
   Scroll,
@@ -46,6 +47,7 @@ import { inputEditor } from './ComposerEditor';
 import { attachDictation } from './InlineDictation';
 import { dictationPreferences, supportsDictation } from './dictationPreferences';
 import { InlineCallout, Toaster } from './Feedback';
+import { useLocalDayClock } from './localDayClock';
 import { rememberInput, historyAtSelection, shouldRememberQuery } from './quick-input-history';
 import {
   clearUnavailableQuickToolSurfaces,
@@ -1704,6 +1706,7 @@ export function QuickLauncher(
 ) {
   const { quick } = props;
   const { commands, handles } = quick;
+  useLocalDayClock(() => props.opened() && quick.enabled() && lifecycle() !== 'background');
   const failure = signal<ReturnType<typeof errorText> | null>(null);
   const usage = createUsageStore(props.prepareUsage);
   const launcherOverlay = signal(false);
