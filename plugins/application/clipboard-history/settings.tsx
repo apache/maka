@@ -38,7 +38,7 @@ export type History = {
   setWatcherFailure(reason: unknown): void;
   rememberEntry(entry: HistoryEntry): void;
   setLimit(limit: Limit): void;
-  togglePin(id: string): void;
+  togglePin(id: string, onError?: (reason: unknown) => void): void;
   remove(id: string): void;
   clear(): void;
 };

@@ -78,7 +78,7 @@ import {
 import { matchOf } from '../../../../plugins/shared/quick-search';
 import { Icon } from './Icon';
 import { loadDraft, saveDraft, type Output } from './host';
-import { stageBotDraft } from './quick-bot-draft';
+import { createNavigationGuard, stageBotDraft } from './quick-bot-draft';
 import { roomResult } from './roomMessage';
 import { getToastStore } from './toastStore';
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
@@ -1702,7 +1702,7 @@ export function QuickLauncher(
   const launcherOverlay = signal(false);
   const frontmostApp = signal<string | null>(null);
   const openAt = signal(Date.now());
-  let creating = false;
+  const navigation = createNavigationGuard();
   const inputs = signal<string[]>([]);
   const historyKey = 'maka.quick-launcher.search-history';
   let saves = Storage.getItem(historyKey)
@@ -1898,22 +1898,27 @@ export function QuickLauncher(
     options?: QuickOpenSessionOptions,
   ): Promise<boolean> => {
     const id = sessionId.trim();
-    if (creating || !id || !quick.enabled() || !hasActiveTool(target)) return false;
-    creating = true;
+    if (!id || !quick.enabled() || !hasActiveTool(target)) return false;
+    const lease = navigation.acquire();
+    if (!lease) return false;
+    const active = () =>
+      lease.isCurrent() &&
+      props.opened() &&
+      !props.conversing() &&
+      quick.enabled() &&
+      hasActiveTool(target);
     try {
       if (options?.target === 'main') {
         return await props.openMainSession(id);
       }
-      if (!props.opened() || props.conversing()) return false;
+      if (!active()) return false;
       if (!(await props.vacate(id))) return false;
-      if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
-        return false;
+      if (!active()) return false;
       let message = options?.initialMessage;
       if (message && options?.preserveDraft) {
         const session = host.session(id);
         const draft = await loadDraft(session);
-        if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
-          return false;
+        if (!active()) return false;
         // A saved draft is unfinished work and a slash command needs the composer: neither is sent.
         if (
           hasComposerContent(draft.text, draft.attachments, draft.quotes) ||
@@ -1927,8 +1932,7 @@ export function QuickLauncher(
           // The draft holds it now; a retry after refused navigation must not append it again.
           if (query().trim() === message) query.set('');
           message = undefined;
-          if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
-            return false;
+          if (!active()) return false;
         }
       }
       let opened = false;
@@ -1940,17 +1944,24 @@ export function QuickLauncher(
       });
       return opened;
     } finally {
-      creating = false;
+      lease.release();
     }
   };
   const stageToolBotDraft = async (
     target: UiContributionRef,
     draft: QuickBotDraftInput,
   ): Promise<boolean> => {
-    const active = () =>
+    const canStart =
       props.opened() && !props.conversing() && quick.enabled() && hasActiveTool(target);
-    if (creating || !active()) return false;
-    creating = true;
+    if (!canStart) return false;
+    const lease = navigation.acquire();
+    if (!lease) return false;
+    const active = () =>
+      lease.isCurrent() &&
+      props.opened() &&
+      !props.conversing() &&
+      quick.enabled() &&
+      hasActiveTool(target);
     try {
       return await stageBotDraft(draft, {
         isActive: active,
@@ -1984,17 +1995,18 @@ export function QuickLauncher(
         },
       });
     } finally {
-      creating = false;
+      lease.release();
     }
   };
   const openToolStageUri = async (target: UiContributionRef, uri: string): Promise<boolean> => {
     const trimmed = uri.trim();
-    if (creating || !trimmed || !quick.enabled() || !hasActiveTool(target)) return false;
-    creating = true;
+    if (!trimmed || !quick.enabled() || !hasActiveTool(target)) return false;
+    const lease = navigation.acquire();
+    if (!lease) return false;
     try {
       return await props.openMainStageUri(trimmed);
     } finally {
-      creating = false;
+      lease.release();
     }
   };
   function renderPanel(current: Panel) {
@@ -2075,6 +2087,7 @@ export function QuickLauncher(
     );
   };
   const show = (entered: ToolEntry | null, listen: VoiceRequest = null) => {
+    navigation.bump();
     if (!untracked(props.opened)) void frontmost.refresh();
     batch(() => {
       panelBlurred.set(false);
@@ -2093,7 +2106,11 @@ export function QuickLauncher(
     if (props.opened()) void props.close();
     else show(null, 'automatic');
   };
+  let wasVisible = false;
   effect(() => {
+    const isVisible = props.opened() && quick.enabled();
+    if (wasVisible && !isVisible) navigation.bump();
+    wasVisible = isVisible;
     frontmost.sync(props.opened(), quick.enabled());
   });
   /** A command's shortcut: runs it, or opens the launcher inside its tool. */
@@ -2235,6 +2252,7 @@ export function QuickLauncher(
         open={props.opened() && quick.enabled()}
         onOpenChange={({ open }) => {
           if (open) return;
+          navigation.bump();
           frontmost.clear();
           listenOnOpen.set(null);
           panelBlurred.set(true);

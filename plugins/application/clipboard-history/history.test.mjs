@@ -293,9 +293,21 @@ test('corrupted or unreadable persisted storage fails honestly without fake-pinn
     await store.ready();
     assert.ok(store.failure() instanceof Error);
 
+    const reported = [];
     store.rememberEntry(textEntry('e1', 'hello', 100));
-    assert.equal(store.togglePin('e1'), false);
+    assert.equal(
+      store.togglePin('e1', (reason) => reported.push(reason)),
+      false,
+    );
     assert.equal(isPinned(store.entries().find((e) => e.id === 'e1')), false);
+    // Simulating a Launcher reopen that cleared the launcher's failure banner: re-attempting
+    // Pin still reports the same hydrateError reference directly rather than failing silently.
+    assert.equal(
+      store.togglePin('e1', (reason) => reported.push(reason)),
+      false,
+    );
+    assert.equal(reported.length, 2);
+    assert.equal(reported[0], reported[1]);
     store.remove('e1');
     store.clear();
     await store.flush();

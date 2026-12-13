@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { stageBotDraft } from '../app/quick-bot-draft.ts';
+import { createNavigationGuard, stageBotDraft } from '../app/quick-bot-draft.ts';
 
 function makeHarness(initialDraft = { revision: 1, text: '', attachments: [], quotes: [] }) {
   const savedDrafts = [];
@@ -201,4 +201,91 @@ test('stageBotDraft stages directory text fallback into draft and respects vacat
   assert.equal(await stageBotDraft({ kind: 'text', text: 'hello' }, dismissed.deps), false);
   assert.deepEqual(dismissed.savedDrafts, []);
   assert.deepEqual(dismissed.openedSessions, []);
+});
+
+test('closing and reopening Launcher during an in-flight upload never blocks new tools or hijacks the new window', async () => {
+  const navigation = createNavigationGuard();
+  let launcherOpen = true;
+  const openedSessions = [];
+  const partialFailures = [];
+
+  let releaseOldUpload;
+  const oldUploadGate = new Promise((resolve) => {
+    releaseOldUpload = resolve;
+  });
+
+  const runStage = async (draft, beginIntake) => {
+    const lease = navigation.acquire();
+    if (!lease) return false;
+    try {
+      return await stageBotDraft(draft, {
+        isActive: () => lease.isCurrent() && launcherOpen,
+        openBotSession: async () => 'bot-session-1',
+        vacate: async () => true,
+        loadDraft: async () => ({ revision: 1, text: '', attachments: [], quotes: [] }),
+        saveDraft: async () => {},
+        beginIntake,
+        open: (sessionId) => {
+          openedSessions.push(sessionId);
+          return true;
+        },
+        onPartialFailure: (failed) => partialFailures.push(failed),
+      });
+    } finally {
+      lease.release();
+    }
+  };
+
+  // Cycle 1: start slow multi-file upload.
+  navigation.bump();
+  const staleTask = runStage({ kind: 'files', paths: ['/tmp/slow.png'] }, () => {
+    let step = 0;
+    return {
+      next: async () => {
+        if (step === 0) {
+          step = 1;
+          await oldUploadGate;
+          return { operationId: 'op-old', kind: 'complete', name: 'slow.png' };
+        }
+        return null;
+      },
+      close: () => {},
+    };
+  });
+
+  // Concurrent call in the SAME open cycle is blocked by the generation guard.
+  assert.equal(
+    await runStage({ kind: 'text', text: 'duplicate-click' }, () => {
+      throw new Error('unused');
+    }),
+    false,
+  );
+
+  // User dismisses QuickLauncher and reopens it (advancing generation twice).
+  launcherOpen = false;
+  navigation.bump();
+  launcherOpen = true;
+  navigation.bump();
+
+  // New cycle must NOT be blocked by the still-in-flight stale upload from cycle 1.
+  const newLease = navigation.acquire();
+  assert.notEqual(newLease, null);
+  assert.equal(newLease.isCurrent(), true);
+
+  // Now the stale upload finishes while the new Launcher window is open and holding newLease.
+  releaseOldUpload();
+  assert.equal(await staleTask, false);
+  // Stale task must NOT hijack the new window or emit partial-failure noise or clear newLease.
+  assert.deepEqual(openedSessions, []);
+  assert.deepEqual(partialFailures, []);
+  assert.equal(navigation.acquire(), null);
+
+  newLease.release();
+  assert.equal(
+    await runStage({ kind: 'text', text: 'fresh-session-draft' }, () => {
+      throw new Error('unused');
+    }),
+    true,
+  );
+  assert.deepEqual(openedSessions, ['bot-session-1']);
 });

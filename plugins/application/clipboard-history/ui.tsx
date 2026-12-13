@@ -81,8 +81,8 @@ function createHistory(): History {
     setWatcherFailure: (reason) => store.setWatcherFailure(reason),
     rememberEntry: (entry) => store.rememberEntry(entry),
     setLimit: (next) => store.setLimit(next),
-    togglePin: (id) => {
-      store.togglePin(id);
+    togglePin: (id, onError) => {
+      store.togglePin(id, onError);
     },
     remove: (id) => store.remove(id),
     clear: () => store.clear(),
@@ -197,7 +197,7 @@ function ClipboardHistory(props: {
           icon: 'pin',
           title: pinned ? tr('Unpin') : tr('Pin'),
           shortcut: 'mod+shift+p',
-          run: () => history.togglePin(entry.id),
+          run: () => history.togglePin(entry.id, input.report),
         },
         ...(input.stageBotDraft && canSendEntryToBot(entry)
           ? [

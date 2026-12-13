@@ -66,7 +66,7 @@ export interface ClipboardStore {
   applyExternalLimit(limit: Limit): void;
   rememberEntry(entry: HistoryEntry): void;
   setLimit(limit: Limit): void;
-  togglePin(id: string): boolean;
+  togglePin(id: string, onError?: (reason: unknown) => void): boolean;
   remove(id: string): void;
   clear(): void;
   ready(): Promise<void>;
@@ -156,7 +156,10 @@ export function createClipboardStore(options: ClipboardStoreOptions): ClipboardS
   const initialLoad = Promise.all([limitLoad, pinnedLoad]).then(() => undefined);
   let queue: Promise<void> = initialLoad;
 
-  const persistSnapshot = (rollback?: { readonly id: string; readonly pinnedAt: number }) => {
+  const persistSnapshot = (
+    rollback?: { readonly id: string; readonly pinnedAt: number },
+    onError?: (reason: unknown) => void,
+  ) => {
     queue = queue.then(async () => {
       if (hydrateError !== null) return;
       try {
@@ -166,6 +169,7 @@ export function createClipboardStore(options: ClipboardStoreOptions): ClipboardS
           setEntries(rollbackPin(currentEntries, rollback.id, rollback.pinnedAt, currentLimit));
         }
         setStorageFailure(reason);
+        onError?.(reason);
       }
     });
   };
@@ -174,9 +178,11 @@ export function createClipboardStore(options: ClipboardStoreOptions): ClipboardS
     target: HistoryEntry,
     wantPinned: boolean,
     timestamp: number,
+    onError?: (reason: unknown) => void,
   ): boolean => {
     if (hydrateError !== null) {
       setStorageFailure(hydrateError);
+      onError?.(hydrateError);
       return false;
     }
     const live =
@@ -186,12 +192,14 @@ export function createClipboardStore(options: ClipboardStoreOptions): ClipboardS
     if (isPinned(live) === wantPinned) return true;
     const next = togglePin(currentEntries, live.id, timestamp, currentLimit);
     if (wantPinned && !checkPinnedBudget(next, maxPinnedBytes).ok) {
-      setStorageFailure(makeBudgetError());
+      const error = makeBudgetError();
+      setStorageFailure(error);
+      onError?.(error);
       return false;
     }
     setStorageFailure(null);
     setEntries(next);
-    persistSnapshot(wantPinned ? { id: live.id, pinnedAt: timestamp } : undefined);
+    persistSnapshot(wantPinned ? { id: live.id, pinnedAt: timestamp } : undefined, onError);
     return true;
   };
 
@@ -225,14 +233,14 @@ export function createClipboardStore(options: ClipboardStoreOptions): ClipboardS
         }
       });
     },
-    togglePin(id) {
+    togglePin(id, onError) {
       const target = currentEntries.find((item) => item.id === id);
       if (!target) return false;
       const wantPinned = !isPinned(target);
       const timestamp = now();
-      if (hydrated) return applyPinIntent(target, wantPinned, timestamp);
+      if (hydrated) return applyPinIntent(target, wantPinned, timestamp, onError);
       queue = queue.then(() => {
-        applyPinIntent(target, wantPinned, timestamp);
+        applyPinIntent(target, wantPinned, timestamp, onError);
       });
       return true;
     },

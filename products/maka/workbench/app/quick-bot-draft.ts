@@ -27,6 +27,45 @@ import type {
   QuickBotDraftInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 
+export interface NavigationLease {
+  readonly generation: number;
+  isCurrent(): boolean;
+  release(): void;
+}
+
+export interface NavigationGuard {
+  /** Advances the open/close generation so stale tasks never block or hijack new cycles. */
+  bump(): number;
+  /** Claims exclusive navigation for the current generation, or returns null when busy. */
+  acquire(): NavigationLease | null;
+}
+
+export function createNavigationGuard(): NavigationGuard {
+  let generation = 0;
+  let activeGeneration: number | null = null;
+  return {
+    bump() {
+      generation += 1;
+      return generation;
+    },
+    acquire() {
+      if (activeGeneration === generation) return null;
+      const claimed = generation;
+      activeGeneration = claimed;
+      let released = false;
+      return {
+        generation: claimed,
+        isCurrent: () => claimed === generation,
+        release() {
+          if (released) return;
+          released = true;
+          if (activeGeneration === claimed) activeGeneration = null;
+        },
+      };
+    },
+  };
+}
+
 export interface BotIntakeStream {
   next(): Promise<unknown>;
   close(): void;
