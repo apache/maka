@@ -58,13 +58,14 @@ import {
   type AgentSession,
   type HistoryRowAddress,
 } from '../../bridge';
+import { trimHostWhitespace } from '../../hostText';
 import { approvalFeedback } from '../../ui/ApprovalCard';
 import { TranscriptSkeleton } from '../../ui/Skeleton';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
 import { QuestionForm } from '../../ui/QuestionForm';
 import { currentLocale, formatCount, isThinkingLevel, thinkingLevelLabel, tr } from '../../locale';
 import {
-  appendDraftQuote,
+  appendDraftQuotes,
   appendSideLink,
   assembleHistoryRows,
   isCompleteHistoryRow,
@@ -154,6 +155,7 @@ import { createSuggestions, SuggestionList } from './ComposerSuggestions';
 import { dedupePromptHistory } from '../../../../workbench/app/promptHistory';
 import {
   DraftQuoteStrip,
+  draftQuoteHeight,
   HistoryQuotes,
   QuoteReturnButton,
   MessageBody,
@@ -817,8 +819,8 @@ export function ChatScreen(
   const hostOnline = () => isHostConnected(rootId);
   const canReconnect = () => !hostOnline() && !hostConnectionProgress(rootId);
   const draft = () => getDraft(rootId, sessionId);
-  const quotes = () => (sideDraft ? sideDraft.quotes() : draft().quotes);
-  const links = () => (sideDraft ? [] : draft().links);
+  const quotes = computed(() => (sideDraft ? sideDraft.quotes() : draft().quotes));
+  const links = computed(() => (sideDraft ? [] : draft().links));
   const composerText = () => (sideDraft ? sideDraft.text() : draft().input.text);
   const editComposer = (text: string) =>
     sideDraft ? sideDraft.text.set(text) : setDraft(rootId, sessionId, text);
@@ -1107,8 +1109,7 @@ export function ChatScreen(
     const row = rows.findLast((row) => rowAnchor(row));
     return row && rowAnchor(row);
   };
-  const quoteMessage = (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) => {
-    if (ctrl.isRoom()) return false;
+  const messageQuote = (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) => {
     const reference = historyQuote(row, text);
     const anchor = combined
       ? combined.every(rowAnchor)
@@ -1116,7 +1117,11 @@ export function ChatScreen(
         : undefined
       : rowAnchor(row);
     if (combined) reference.sourceMessageId = undefined;
-    if (!appendDraftQuote(rootId, sessionId, row.key, reference, anchor)) return false;
+    return { sourceKey: row.key, reference, anchor };
+  };
+  const quoteMessage = (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) => {
+    if (ctrl.isRoom() || !appendDraftQuotes(rootId, sessionId, [messageQuote(row, text, combined)]))
+      return false;
     hapticSelection();
     inputRef?.blur();
     return true;
@@ -1269,7 +1274,7 @@ export function ChatScreen(
         transcriptReserve() +
         dockReserve() +
         (attachmentCount() ? attachmentStripReserve() : 0) +
-        (hasReferences() ? (canAskFromTray() ? 148 : 104) : 0),
+        (hasReferences() ? draftQuoteHeight() : 0),
   );
 
   const backend = ctrl.selectedBackend;
@@ -1495,10 +1500,15 @@ export function ChatScreen(
     const fence = ctrl.historyFence();
     if (props.active() && fence?.generation === generation()) return fence;
   };
-  const readFoldedTurn = (anchor: AgentHistoryChunk, fence: HistoryFence) => {
+  const readFoldedTurn = (
+    anchor: AgentHistoryChunk,
+    fence: HistoryFence,
+    wanted?: () => boolean,
+  ) => {
     const key = anchor.runId ?? historyAddressKey(anchor.position);
     const existing = turnPages.get(key);
     if (existing?.generation === fence.generation) return existing.read;
+    if (wanted) return ctrl.readHistoryDetail(anchor, 'turn', fence, wanted);
     const read = ctrl.readHistoryDetail(anchor, 'turn', fence, () => true);
     const entry = { generation: fence.generation, read };
     turnPages.set(key, entry);
@@ -1510,15 +1520,98 @@ export function ChatScreen(
     }, forget);
     return read;
   };
-  const fullReply = async (anchor: AgentHistoryChunk) => {
+  const fullReply = async (anchor: AgentHistoryChunk, wanted?: () => boolean) => {
     const fence = liveFence();
     if (!fence) return;
-    const rows = await readFoldedTurn(anchor, fence);
-    if (!rows || liveFence()?.generation !== fence.generation) return;
+    const rows = await readFoldedTurn(anchor, fence, wanted);
+    if (!rows || liveFence()?.generation !== fence.generation || (wanted && !wanted())) return;
     return assembleHistoryRows(rows).filter(
       ({ first, text }) =>
         text && !first.work && !first.tool && first.role !== 'user' && first.field === 'body',
     );
+  };
+
+  const selectedReplies = signal<ReadonlySet<string> | null>(null);
+  const addingReplies = signal(false);
+  const cancelSelection = () => selectedReplies.set(null);
+  cleanup(cancelSelection);
+  const selectionGeneration = computed(() =>
+    canBranch() && !ctrl.sending() ? liveFence()?.generation : undefined,
+  );
+  effect(() => {
+    selectionGeneration();
+    cancelSelection();
+  });
+  const replySource = (row: HistoryRow) =>
+    row.first.role === 'assistant' &&
+    row.first.field === 'body' &&
+    !row.first.sourceCitation &&
+    !!trimHostWhitespace(row.text);
+  const selectable = (turn: DisplayTurn) =>
+    selectionGeneration() != null &&
+    turn.role === 'assistant' &&
+    (!hasMoreBefore() || turn.key !== turns()[0]?.key) &&
+    (turn.folded || turn.bodies.every(isCompleteHistoryRow)) &&
+    turn.bodies.some(replySource);
+  const toggleReply = (turn: DisplayTurn) => {
+    if (addingReplies() || !selectable(turn)) return;
+    const next = new Set(selectedReplies());
+    if (!next.delete(turn.key)) {
+      if (next.size + quotes().length >= quoteLimit) {
+        showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
+        return;
+      }
+      next.add(turn.key);
+    }
+    if (!selectedReplies()) inputRef?.blur();
+    selectedReplies.set(next);
+    hapticSelection();
+  };
+  const addReplies = async () => {
+    const keys = selectedReplies();
+    const fence = liveFence();
+    if (!keys?.size || !fence || addingReplies() || selectionGeneration() == null) return;
+    const current = () => selectedReplies() === keys && selectionGeneration() === fence.generation;
+    const wanted = () => current() && liveFence()?.through === fence.through;
+    const selected = turns().filter((turn) => keys.has(turn.key));
+    const additions: Omit<DraftQuote, 'id'>[] = [];
+    addingReplies.set(true);
+    try {
+      if (selected.length !== keys.size || !selected.every(selectable)) {
+        showToast(tr('Refresh and try again.'));
+        return;
+      }
+      for (const turn of selected) {
+        const bodies = turn.folded ? await fullReply(turn.folded, wanted) : turn.bodies;
+        if (!current()) return;
+        const rows = bodies?.filter(replySource);
+        const fields = turn.folded && rows && new Set(rows.map(historyField));
+        if (
+          !wanted() ||
+          !rows?.length ||
+          !bodies?.every(isCompleteHistoryRow) ||
+          (fields && turn.bodies.some((row) => replySource(row) && !fields.has(historyField(row))))
+        ) {
+          showToast(tr('Refresh and try again.'));
+          return;
+        }
+        additions.push(
+          messageQuote(
+            rows[0],
+            rows.map((row) => row.text).join('\n\n'),
+            rows.length > 1 ? rows : undefined,
+          ),
+        );
+      }
+      if (appendDraftQuotes(rootId, sessionId, additions)) {
+        cancelSelection();
+        hapticSelection();
+      }
+    } catch (cause) {
+      if (current()) showToast(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      addingReplies.set(false);
+    }
   };
 
   const activityTurns = computed(
@@ -1728,6 +1821,7 @@ export function ChatScreen(
   );
 
   const AgentTranscriptItem = (props: { turn: DisplayTurn }) => {
+    const checked = () => !!selectedReplies()?.has(props.turn.key);
     const detail = () => activityDetail(props.turn.activityKey);
     const expanded = () => expandedTurns().has(props.turn.activityKey);
     const bodies = computed(() =>
@@ -1743,7 +1837,73 @@ export function ChatScreen(
         when={props.turn.role === 'user'}
         else={
           <View style={{ width: '100%', gap: 4 }}>
-            <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
+            <If
+              when={
+                props.turn.bodies.length && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
+              }
+              else={<Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>}
+            >
+              <If
+                when={selectedReplies() !== null}
+                else={
+                  <ReplyActions
+                    onSelectMultiple={
+                      selectable(props.turn) ? () => toggleReply(props.turn) : undefined
+                    }
+                    bodies={props.turn.bodies}
+                    loadBodies={props.turn.folded ? () => fullReply(props.turn.folded!) : undefined}
+                    limitReached={quoteLimitReached()}
+                    onQuote={quoteMessage}
+                    fork={canFork() ? forkReply(props.turn.bodies) : undefined}
+                    onAskSide={
+                      canBranch() && replyAnchor(props.turn.bodies)
+                        ? () => askAboutReply(props.turn.bodies)
+                        : undefined
+                    }
+                  />
+                }
+              >
+                <View style={{ minHeight: 44, flexDirection: 'row', alignItems: 'center' }}>
+                  <Text style={{ ...type.caption, color: token('muted-foreground'), flex: 1 }}>
+                    Maka
+                  </Text>
+                  <If when={selectable(props.turn)}>
+                    <Button
+                      accessibilityLabel={
+                        (checked() ? tr('Deselect reply') : tr('Select reply')) +
+                        ': ' +
+                        props.turn.bodies.find(replySource)?.text.slice(0, 80)
+                      }
+                      accessibilityState={{ selected: checked() }}
+                      disabled={addingReplies()}
+                      onPress={() => toggleReply(props.turn)}
+                      style={{
+                        width: 44,
+                        height: 44,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <View
+                        style={{
+                          width: 22,
+                          height: 22,
+                          borderRadius: 11,
+                          borderWidth: 1.5,
+                          borderColor: checked() ? token('primary') : token('muted-foreground'),
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <If when={checked()}>
+                          <Icon name="check" size={16} color={token('primary')} />
+                        </If>
+                      </View>
+                    </Button>
+                  </If>
+                </View>
+              </If>
+            </If>
             <CollapsibleActivity
               activity={activity()}
               history={{
@@ -1760,24 +1920,6 @@ export function ChatScreen(
             <Each of={bodies().tail} key={(row) => row.key}>
               {(row) => <AssistantBody row={row()} projected />}
             </Each>
-            <If
-              when={
-                props.turn.bodies.length && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
-              }
-            >
-              <ReplyActions
-                bodies={props.turn.bodies}
-                loadBodies={props.turn.folded ? () => fullReply(props.turn.folded!) : undefined}
-                limitReached={quoteLimitReached()}
-                onQuote={quoteMessage}
-                fork={canFork() ? forkReply(props.turn.bodies) : undefined}
-                onAskSide={
-                  canBranch() && replyAnchor(props.turn.bodies)
-                    ? () => askAboutReply(props.turn.bodies)
-                    : undefined
-                }
-              />
-            </If>
           </View>
         }
       >
@@ -1972,6 +2114,19 @@ export function ChatScreen(
           },
         ],
   }));
+  const selectionHeader = computed(() => ({
+    headerLeftItems: [
+      { key: 'cancel-selection', systemItem: 'cancel' as const, onPress: cancelSelection },
+    ],
+    headerRightItems: [
+      {
+        key: 'quote-selection',
+        label: tr('Quote'),
+        disabled: !selectedReplies()?.size || addingReplies(),
+        onPress: () => void addReplies(),
+      },
+    ],
+  }));
   const headerActions = () => (
     <View style={{ flexDirection: 'row', alignItems: 'center' }}>
       <Button
@@ -2022,9 +2177,15 @@ export function ChatScreen(
   return (
     <NavPage
       style={{ flex: 1 }}
-      title={sessionTitle()}
+      title={
+        selectedReplies()
+          ? addingReplies()
+            ? tr('Loading…')
+            : tr('{count} selected', { count: selectedReplies()!.size })
+          : sessionTitle()
+      }
       headerTitle={
-        fitsTitleStatus() && titleStatus() ? (
+        !selectedReplies() && fitsTitleStatus() && titleStatus() ? (
           <View
             accessible
             role="header"
@@ -2056,11 +2217,12 @@ export function ChatScreen(
           </View>
         ) : undefined
       }
-      headerBackVisible={!sideDraft?.busy()}
-      popOnBack={!sideDraft?.busy()}
+      headerBackVisible={!selectedReplies() && !sideDraft?.busy()}
+      popOnBack={!selectedReplies() && !sideDraft?.busy()}
+      onBackPress={selectedReplies() ? cancelSelection : undefined}
       hidesBottomBarWhenPushed
       headerShadowVisible={false}
-      ios={nativeHeader()}
+      ios={selectedReplies() ? selectionHeader() : nativeHeader()}
       header={
         <ScreenHeader
           compact
@@ -2352,11 +2514,32 @@ export function ChatScreen(
         ...(showLatest() ? [{ id: 'latest', label: latestLabel(), icon: 'arrow.down' }] : []),
       ];
     };
-    const quoteStrip = () => (
+    const references = computed(() => [...quotes(), ...links()]);
+    type Reference = ReturnType<typeof references>[number];
+    const selectedReference = signal<Reference['id']>();
+    let previous: readonly Reference[] = [];
+    effect(() => {
+      const items = references();
+      const ids = new Set(previous.map((item) => item.id));
+      const appended = items.findLast((item) => !ids.has(item.id));
+      selectedReference.update((id) => {
+        if (appended) return appended.id;
+        const index = previous.findIndex((item) => item.id === id);
+        return (
+          items.find((item) => item.id === id)?.id ?? items[Math.min(index, items.length - 1)]?.id
+        );
+      });
+      previous = items;
+      if (!items.length && composerSheet() === 'quotes') composerSheet.set(null);
+    });
+    const quoteStrip = (sheet: boolean) => (
       <DraftQuoteStrip
-        quotes={quotes()}
+        items={references()}
+        sheet={sheet}
+        selected={selectedReference()}
+        onSelect={(id) => selectedReference.set(id)}
+        onShowAll={() => composerSheet.set('quotes')}
         onLocate={mainDraft() && !side() ? locateQuote : undefined}
-        links={links()}
         disabled={sideDraft?.busy()}
         onClearQuotes={() =>
           sideDraft ? sideDraft.quotes.set([]) : clearDraftQuotes(rootId, sessionId)
@@ -3034,7 +3217,6 @@ export function ChatScreen(
           <If when={inlineDock() && hasPendingDock() && !suggestions.visible()}>
             {pendingDock(false)}
           </If>
-          <If when={!compact() && hasReferences() && !suggestions.visible()}>{quoteStrip()}</If>
           <If when={attachments && !compact() && attachmentCount() && !suggestions.visible()}>
             <AttachmentStrip composer={attachments!} onPreview={openDraftPreview} />
           </If>
@@ -3106,6 +3288,9 @@ export function ChatScreen(
                 paddingVertical: 6,
               }}
             >
+              <If when={!compact() && hasReferences() && !suggestions.visible()}>
+                {quoteStrip(false)}
+              </If>
               <If when={dictation.recording()}>
                 {(current) => <DictationStatus recording={current()} />}
               </If>
@@ -3485,7 +3670,7 @@ export function ChatScreen(
             scrollId="chat-quote-sheet-scroll"
             onClose={() => composerSheet.set(null)}
           >
-            {quoteStrip()}
+            {quoteStrip(true)}
           </ChatSheet>
         </If>
 

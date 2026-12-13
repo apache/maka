@@ -493,22 +493,33 @@ export function appendDraftQuote(
   reference: QuoteRef,
   anchor?: SideAnchor,
 ): boolean {
-  const text = trimHostWhitespace(reference.text);
-  if (!text) return false;
-  const label = trimHostWhitespace(reference.label ?? '') || undefined;
+  return appendDraftQuotes(rootId, sessionId, [{ sourceKey, reference, anchor }]);
+}
+
+export function appendDraftQuotes(
+  rootId: string,
+  sessionId: string,
+  additions: readonly Omit<DraftQuote, 'id'>[],
+): boolean {
   const { quotes } = getDraft(rootId, sessionId);
-  if (quotes.length >= quoteLimit) {
-    showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
-    return false;
+  const next = [...quotes];
+  for (const { sourceKey, reference, anchor } of additions) {
+    const text = trimHostWhitespace(reference.text);
+    if (!text) return false;
+    if (next.some((quote) => quote.sourceKey === sourceKey && quote.reference.text === text))
+      continue;
+    if (next.length >= quoteLimit) {
+      showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
+      return false;
+    }
+    const label = trimHostWhitespace(reference.label ?? '') || undefined;
+    next.push(draftQuote(sourceKey, { ...reference, text, label }, anchor));
   }
-  if (quotes.some((quote) => quote.sourceKey === sourceKey && quote.reference.text === text)) {
+  if (next.length === quotes.length) {
     showToast(tr('Already quoted'));
     return false;
   }
-  updateDraft(rootId, sessionId, (draft) => ({
-    ...draft,
-    quotes: [...draft.quotes, draftQuote(sourceKey, { ...reference, text, label }, anchor)],
-  }));
+  updateDraft(rootId, sessionId, (draft) => ({ ...draft, quotes: next }));
   return true;
 }
 
