@@ -155,20 +155,18 @@ mod tests {
         // connected server handle continues draining.
         drop(listener);
 
-        let started = Instant::now();
-        let err = connect_with_timeout(&pipe, Duration::from_millis(80))
-            .await
-            .err()
-            .expect("connecting to a retiring pipe must fail instead of hanging");
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_with_timeout(&pipe, Duration::from_millis(80)),
+        )
+        .await
+        .expect("connecting to a retiring pipe must not hang")
+        .err()
+        .expect("connecting to a retiring pipe must fail instead of succeeding");
         let io_err = err
             .downcast_ref::<io::Error>()
             .expect("busy timeout should return an io::Error");
         assert_eq!(io_err.kind(), io::ErrorKind::ConnectionRefused);
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "expected bounded wait, elapsed {:?}",
-            started.elapsed()
-        );
 
         drop(client_stream);
         drop(server_stream);
