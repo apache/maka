@@ -255,7 +255,6 @@ fn service_tool(name: &str, method: &str) -> Value {
 pub(crate) struct Boundary {
     services: NativeServices,
     host: Arc<Host>,
-    pub(super) state: AgentStore,
     pub(crate) root: Arc<RootOwner>,
     revision: u64,
     access: String,
@@ -422,12 +421,12 @@ impl Boundary {
         ));
 
         let deployment = Uuid::new_v4();
-        let (host, services, state) =
-            Self::activate(root.clone(), deployment, 0, access, bot, external).await;
+        let (store, state) = Self::open_state(root.clone()).await;
+        let (host, services) =
+            Self::activate(store, state, deployment, 0, access, bot, external).await;
         Self {
             services,
             host,
-            state,
             root,
             revision: 1,
             access: access.into(),
@@ -441,14 +440,7 @@ impl Boundary {
         }
     }
 
-    async fn activate(
-        root: Arc<RootOwner>,
-        deployment: Uuid,
-        expected_revision: u64,
-        access: &str,
-        bot: bool,
-        external: Option<Value>,
-    ) -> (Arc<Host>, NativeServices, AgentStore) {
+    async fn open_state(root: Arc<RootOwner>) -> (Arc<RootStore>, AgentStore) {
         let mut migrations = ROOT_MIGRATIONS.to_vec();
         migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
         let store = Arc::new(
@@ -462,7 +454,18 @@ impl Boundary {
             maka_agent_state::DriverDomain::new(data).expect("driver domain"),
         )
         .expect("agent state");
+        (store, state)
+    }
 
+    async fn activate(
+        store: Arc<RootStore>,
+        state: AgentStore,
+        deployment: Uuid,
+        expected_revision: u64,
+        access: &str,
+        bot: bool,
+        external: Option<Value>,
+    ) -> (Arc<Host>, NativeServices) {
         let (tx, rx) = oneshot::channel::<NativeServices>();
         let tx = Arc::new(AsyncMutex::new(Some(tx)));
         let mut native = NativeRegistry::default();
@@ -471,7 +474,7 @@ impl Boundary {
             Arc::new(maka_providers::catalog::Catalog::new(
                 maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
             )),
-            state.clone(),
+            state,
             std::env::current_exe().expect("current exe"),
         )
         .expect("provide agent");
@@ -613,13 +616,26 @@ impl Boundary {
         )
         .await
         .expect("open host");
-        (host, rx.await.expect("gateway services"), state)
+        (host, rx.await.expect("gateway services"))
     }
 
     pub(crate) async fn reactivate_external(&mut self, external: Option<Value>) {
+        self.reactivate_external_with_seed(external, async |_, _, _| {})
+            .await;
+    }
+
+    pub(super) async fn reactivate_external_with_seed<T>(
+        &mut self,
+        external: Option<Value>,
+        seed: impl AsyncFnOnce(&AgentStore, Uuid, &str) -> T,
+    ) -> T {
         self.host.shutdown().await.expect("shutdown prior host");
-        let (host, services, state) = Self::activate(
-            self.root.clone(),
+        let (store, state) = Self::open_state(self.root.clone()).await;
+        // A live queue can advance a newly admitted Run before the fixture claims it.
+        let seeded = seed(&state, self.deployment, &self.ws_path).await;
+        let (host, services) = Self::activate(
+            store,
+            state,
             self.deployment,
             self.revision,
             &self.access,
@@ -630,7 +646,7 @@ impl Boundary {
         self.revision += 1;
         self.host = host;
         self.services = services;
-        self.state = state;
+        seeded
     }
 
     pub(crate) fn request(&self) -> NativeRequest {
