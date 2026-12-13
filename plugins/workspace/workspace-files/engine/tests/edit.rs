@@ -439,4 +439,17 @@ async fn edit_preserves_crlf_line_endings_across_exact_fuzzy_short_and_multiline
     .await
     .unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"top\r\nmid\nlast\nextra");
+
+    // 9. Escape strategy still matches escaped \r\n against CRLF source lines.
+    fs::write(&path, "first\r\nsecond\r\n").unwrap();
+    assert_eq!(
+        edit(
+            &executor,
+            json!({"path":"script.ps1","old_string":r"first\r\nsecond","new_string":"updated"})
+        )
+        .await
+        .unwrap(),
+        json!({"ok":true,"path":path,"replacements":1,"matchedVia":"escape","startLine":1,"endLine":2})
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"updated\r\n");
 }
