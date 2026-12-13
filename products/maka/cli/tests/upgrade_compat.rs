@@ -3448,7 +3448,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 "cold upgrade did not preserve exactly the valid legacy pairing");
         }
         if let Some((_, directory, fixture, config_revision)) = &maka_server {
-            maka_server_compat::verify_live(directory, fixture, &manifest).await;
+            maka_server_compat::verify_live(directory, fixture, &manifest, &dirs).await;
             tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
                     match tokio::fs::read(dirs.root.join("shared-config.json")).await {
