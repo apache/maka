@@ -3402,7 +3402,7 @@
   "That connection ID is already in use. Choose another ID.": "Этот ID подключения уже используется. Выберите другой ID.",
   "The Bot did not reply this time": "На этот раз Bot не ответил",
   "The Goal changed. Review it and try again.": "Цель изменилась. Проверьте её и попробуйте снова.",
-  "The Host cannot copy this history yet. Fork a completed turn, or wait for the current turn to finish.": "Хост пока не может скопировать эту историю. Создайте ветку из завершённого хода или дождитесь окончания текущего.",
+  "The Host cannot fork at this point. If work is still running, wait for it to finish. Otherwise, try an earlier turn.": "Хост не может создать ветку в этой точке. Если есть активные задачи, дождитесь их завершения. Иначе попробуйте создать ветку с более раннего хода.",
   "The Host closed output without an end marker.": "Хост закрыл вывод без маркера завершения.",
   "The Host closed the terminal list.": "Хост закрыл список терминалов.",
   "The Host closed the terminal resource observation.": "Хост закрыл наблюдение за ресурсом терминала.",
