@@ -22,7 +22,7 @@ import { evaluateNumericExpression } from './calculate.ts';
 const MAX_LENGTH = 256;
 
 /** Active ISO 4217 3-letter currency codes (plus common territory codes served by open.er-api). */
-export const ISO_4217_CODES: ReadonlySet<string> = new Set([
+const ISO_4217_CODES: ReadonlySet<string> = new Set([
   'AED',
   'AFN',
   'ALL',
@@ -245,7 +245,7 @@ function normalizeZero(value: number): number {
   return value === 0 ? 0 : value;
 }
 
-export function resolveCurrencyCode(raw: string): string | null {
+function resolveCurrencyCode(raw: string): string | null {
   const lower = raw.trim().toLowerCase();
   if (Object.hasOwn(CURRENCY_ALIASES, lower)) {
     return CURRENCY_ALIASES[lower]!;

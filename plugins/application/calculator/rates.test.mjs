@@ -305,3 +305,78 @@ test('parseStoredExchangeRates rejects invalid shapes and sanitizes rate maps', 
     rates: Object.assign(Object.create(null), { CNY: 7.25, USD: 1 }),
   });
 });
+
+test('treats future-dated cache and backward clock skew as stale/uncooled', async () => {
+  let nowMs = 10_000_000;
+  const futureCached = makeSnapshot(nowMs + 60_000, '2026-12-14', 7.11);
+  const storage = createMemoryStorage({
+    [EXCHANGE_RATES_STORAGE_KEY]: JSON.stringify(futureCached),
+  });
+  let fetchCalls = 0;
+  const store = createExchangeRatesStore({
+    storage,
+    fetcher: async () => {
+      fetchCalls++;
+      return makeSnapshot(nowMs, '2026-12-13', 7.28);
+    },
+    now: () => nowMs,
+    warn: () => {},
+  });
+
+  // Future fetchedAt must not be treated as fresh forever; triggers background refresh.
+  const immediate = await store.ensureLoaded();
+  assert.equal(immediate?.rates.CNY, 7.11);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(fetchCalls, 1);
+  assert.equal(store.getState().snapshot?.rates.CNY, 7.28);
+
+  // Backward clock skew after failure must not trap the store in cooldown.
+  let failNowMs = 500_000;
+  let coldCalls = 0;
+  const coldStore = createExchangeRatesStore({
+    storage: createMemoryStorage(),
+    fetcher: async () => {
+      coldCalls++;
+      if (coldCalls === 1) throw new Error('offline');
+      return makeSnapshot(failNowMs, '2026-12-13', 7.31);
+    },
+    now: () => failNowMs,
+    warn: () => {},
+  });
+  assert.equal(await coldStore.ensureLoaded(), null);
+  assert.equal(coldCalls, 1);
+  failNowMs -= 5_000;
+  const recovered = await coldStore.ensureLoaded();
+  assert.equal(coldCalls, 2);
+  assert.equal(recovered?.rates.CNY, 7.31);
+});
+
+test('clears in-flight handle before notifying subscribers and handles invalid host payloads', async () => {
+  const nowMs = 1_000_000;
+  let calls = 0;
+  let retryPromise = null;
+  const store = createExchangeRatesStore({
+    storage: createMemoryStorage(),
+    fetcher: async () => {
+      calls++;
+      if (calls === 1) return { base: 'USD', date: 'bad-date', fetchedAt: nowMs, rates: {} };
+      return makeSnapshot(nowMs, '2026-12-13', 7.33);
+    },
+    now: () => nowMs,
+    warn: () => {},
+  });
+
+  store.subscribe((next) => {
+    if (next.status === 'error' && retryPromise === null) {
+      retryPromise = store.retry();
+    }
+  });
+
+  const first = await store.ensureLoaded();
+  assert.equal(first, null);
+  assert.ok(retryPromise !== null);
+  const second = await retryPromise;
+  assert.equal(calls, 2);
+  assert.equal(second?.rates.CNY, 7.33);
+  assert.equal(store.getState().status, 'ready');
+});

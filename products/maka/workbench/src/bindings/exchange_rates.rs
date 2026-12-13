@@ -22,7 +22,6 @@ use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PRIMARY_URL: &str = "https://open.er-api.com/v6/latest/USD";
@@ -94,18 +93,19 @@ struct FrankfurterResponse {
     rates: Option<serde_json::Map<String, Value>>,
 }
 
-fn shared_client() -> Result<&'static reqwest::Client, String> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    match CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .user_agent("Maka-calculator-exchange-rates")
-            .build()
-            .map_err(|e| e.to_string())
-    }) {
-        Ok(client) => Ok(client),
-        Err(error) => Err(error.clone()),
+/// Builds a fresh client per refresh (at most once per 6h TTL / 60s cooldown) so
+/// proxy environment changes take effect without restarting and redirects are strictly blocked.
+/// Like `community.rs`, `maka-workbench` runs in the UI process without `maka-network`
+/// Host proxy credentials and therefore relies on `reqwest`'s environment/system proxy handling.
+fn build_client(disable_proxy: bool) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("Maka-calculator-exchange-rates");
+    if disable_proxy {
+        builder = builder.no_proxy();
     }
+    builder.build().map_err(|e| e.to_string())
 }
 
 fn now_unix_millis() -> u64 {
@@ -194,18 +194,25 @@ fn days_in_month(year: u32, month: u32) -> u32 {
     }
 }
 
+fn parse_ascii_u32(segment: &str) -> Option<u32> {
+    if segment.is_empty() || !segment.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    segment.parse::<u32>().ok()
+}
+
 fn is_valid_iso_date(date: &str) -> bool {
     let bytes = date.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return false;
     }
-    let Ok(year) = date[0..4].parse::<u32>() else {
+    let Some(year) = parse_ascii_u32(&date[0..4]) else {
         return false;
     };
-    let Ok(month) = date[5..7].parse::<u32>() else {
+    let Some(month) = parse_ascii_u32(&date[5..7]) else {
         return false;
     };
-    let Ok(day) = date[8..10].parse::<u32>() else {
+    let Some(day) = parse_ascii_u32(&date[8..10]) else {
         return false;
     };
     (1970..=9999).contains(&year)
@@ -218,7 +225,7 @@ fn is_valid_iso_date(date: &str) -> bool {
 fn parse_rfc2822_date(raw: &str) -> Option<String> {
     let after_comma = raw.split_once(',').map_or(raw, |(_, rest)| rest).trim();
     let mut parts = after_comma.split_whitespace();
-    let day = parts.next()?.parse::<u32>().ok()?;
+    let day = parse_ascii_u32(parts.next()?)?;
     let month = match parts.next()?.to_ascii_lowercase().as_str() {
         "jan" => 1,
         "feb" => 2,
@@ -234,7 +241,7 @@ fn parse_rfc2822_date(raw: &str) -> Option<String> {
         "dec" => 12,
         _ => return None,
     };
-    let year = parts.next()?.parse::<u32>().ok()?;
+    let year = parse_ascii_u32(parts.next()?)?;
     if !(1970..=9999).contains(&year) || day < 1 || day > days_in_month(year, month) {
         return None;
     }
@@ -247,10 +254,10 @@ fn parse_open_er_api(body: &[u8], fetched_at: u64) -> Result<ExchangeRates, Stri
     if payload.result.as_deref() != Some("success") {
         return Err("open.er-api did not return success".into());
     }
-    if let Some(base) = payload.base_code.as_deref()
-        && !base.eq_ignore_ascii_case(BASE_CURRENCY)
-    {
-        return Err(format!("Unexpected open.er-api base currency: {base}"));
+    match payload.base_code.as_deref() {
+        Some(base) if base.eq_ignore_ascii_case(BASE_CURRENCY) => {}
+        Some(base) => return Err(format!("Unexpected open.er-api base currency: {base}")),
+        None => return Err("open.er-api response missing base_code".into()),
     }
     let rates_map = payload
         .rates
@@ -281,10 +288,10 @@ fn parse_open_er_api(body: &[u8], fetched_at: u64) -> Result<ExchangeRates, Stri
 fn parse_frankfurter(body: &[u8], fetched_at: u64) -> Result<ExchangeRates, String> {
     let payload: FrankfurterResponse =
         serde_json::from_slice(body).map_err(|e| format!("Invalid frankfurter JSON: {e}"))?;
-    if let Some(base) = payload.base.as_deref()
-        && !base.eq_ignore_ascii_case(BASE_CURRENCY)
-    {
-        return Err(format!("Unexpected frankfurter base currency: {base}"));
+    match payload.base.as_deref() {
+        Some(base) if base.eq_ignore_ascii_case(BASE_CURRENCY) => {}
+        Some(base) => return Err(format!("Unexpected frankfurter base currency: {base}")),
+        None => return Err("frankfurter response missing base".into()),
     }
     let amount = payload.amount.unwrap_or(1.0);
     if !amount.is_finite() || amount <= 0.0 {
@@ -334,13 +341,12 @@ async fn fetch_and_parse(
     url: &str,
     parse: impl FnOnce(&[u8]) -> Result<ExchangeRates, String>,
 ) -> Result<ExchangeRates, String> {
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?;
+    let response = client.get(url).send().await.map_err(|e| e.to_string())?;
+    // Explicitly require 2xx because reqwest::Response::error_for_status() allows 3xx through.
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("Unexpected HTTP status {status}"));
+    }
     let body = read_bounded_body(response).await?;
     parse(&body)
 }
@@ -373,8 +379,8 @@ async fn fetch_from_endpoints(
 
 /// Fetches latest USD-based exchange rates from hardcoded allowlisted providers with fallback.
 pub async fn fetch() -> Result<ExchangeRates, String> {
-    let client = shared_client()?;
-    fetch_from_endpoints(client, PRIMARY_URL, FALLBACK_URL, now_unix_millis()).await
+    let client = build_client(false)?;
+    fetch_from_endpoints(&client, PRIMARY_URL, FALLBACK_URL, now_unix_millis()).await
 }
 
 #[cfg(test)]
@@ -422,6 +428,7 @@ mod tests {
     fn parses_open_er_api_rfc2822_date_when_unix_timestamp_absent() {
         let json = br#"{
             "result": "success",
+            "base_code": "USD",
             "time_last_update_utc": "Thu, 29 Feb 2024 00:00:01 +0000",
             "rates": { "USD": 1, "EUR": 0.92 }
         }"#;
@@ -431,14 +438,18 @@ mod tests {
     }
 
     #[test]
-    fn rejects_open_er_api_non_success_or_wrong_base() {
-        let err_status = br#"{ "result": "error", "rates": { "CNY": 7.2 } }"#;
+    fn rejects_open_er_api_non_success_missing_or_wrong_base() {
+        let err_status = br#"{ "result": "error", "base_code": "USD", "rates": { "CNY": 7.2 } }"#;
         assert!(parse_open_er_api(err_status, 1_734_050_000_000).is_err());
+
+        let missing_base = br#"{ "result": "success", "rates": { "CNY": 7.2 } }"#;
+        assert!(parse_open_er_api(missing_base, 1_734_050_000_000).is_err());
 
         let wrong_base = br#"{ "result": "success", "base_code": "EUR", "rates": { "USD": 1.1 } }"#;
         assert!(parse_open_er_api(wrong_base, 1_734_050_000_000).is_err());
 
-        let no_usable_rates = br#"{ "result": "success", "rates": { "USD": 1, "CNY": -1 } }"#;
+        let no_usable_rates =
+            br#"{ "result": "success", "base_code": "USD", "rates": { "USD": 1, "CNY": -1 } }"#;
         assert!(parse_open_er_api(no_usable_rates, 1_734_050_000_000).is_err());
     }
 
@@ -485,6 +496,16 @@ mod tests {
 
         let bad_date = br#"{ "base": "USD", "date": "2024-02-30", "rates": { "CNY": 7.25 } }"#;
         assert!(parse_frankfurter(bad_date, 1_734_050_000_000).is_err());
+
+        let signed_date = br#"{ "base": "USD", "date": "2026-+1-+2", "rates": { "CNY": 7.25 } }"#;
+        assert!(parse_frankfurter(signed_date, 1_734_050_000_000).is_err());
+        assert_eq!(
+            parse_rfc2822_date("Fri, +13 Dec +2024 00:00:00 +0000"),
+            None
+        );
+
+        let missing_base = br#"{ "date": "2024-12-13", "rates": { "CNY": 7.25 } }"#;
+        assert!(parse_frankfurter(missing_base, 1_734_050_000_000).is_err());
 
         let wrong_base = br#"{ "base": "EUR", "date": "2024-12-13", "rates": { "USD": 1.1 } }"#;
         assert!(parse_frankfurter(wrong_base, 1_734_050_000_000).is_err());
@@ -537,19 +558,29 @@ mod tests {
         assert_eq!(format_utc_date_from_unix_secs(-1), None);
     }
 
-    fn spawn_http_once(status: &str, body: Vec<u8>) -> String {
+    fn spawn_http_once_with_headers(
+        status: &str,
+        extra_headers: &str,
+        body: Vec<u8>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::io::{Read, Write};
         use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
         let status = status.to_string();
+        let extra_headers = extra_headers.to_string();
         std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
                 let mut req_buf = [0u8; 1024];
                 let _ = stream.read(&mut req_buf);
                 let header = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = stream.write_all(header.as_bytes());
@@ -557,16 +588,45 @@ mod tests {
                 let _ = stream.flush();
             }
         });
-        format!("http://{addr}/")
+        (format!("http://{addr}/"), hits)
+    }
+
+    fn spawn_http_once(status: &str, body: Vec<u8>) -> String {
+        spawn_http_once_with_headers(status, "", body).0
+    }
+
+    #[tokio::test]
+    async fn rejects_http_redirect_and_falls_back_without_following() {
+        use std::sync::atomic::Ordering;
+
+        let client = build_client(true).expect("test client");
+        let (redirect_target, target_hits) = spawn_http_once_with_headers(
+            "200 OK",
+            "",
+            br#"{"result":"success","base_code":"USD","time_last_update_unix":1734048151,"rates":{"CNY":999.0}}"#
+                .to_vec(),
+        );
+        let (primary_302, primary_hits) = spawn_http_once_with_headers(
+            "302 Found",
+            &format!("Location: {redirect_target}\r\n"),
+            Vec::new(),
+        );
+        let fallback_ok = spawn_http_once(
+            "200 OK",
+            br#"{"amount":1.0,"base":"USD","date":"2026-12-13","rates":{"CNY":7.25}}"#.to_vec(),
+        );
+
+        let res = fetch_from_endpoints(&client, &primary_302, &fallback_ok, 1_797_150_000_000)
+            .await
+            .expect("302 primary must be rejected and fall back");
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(res.rates.0.get("CNY"), Some(&7.25));
     }
 
     #[tokio::test]
     async fn falls_back_when_primary_errors_or_exceeds_size_limit() {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(2))
-            .build()
-            .expect("test client");
+        let client = build_client(true).expect("test client");
 
         // 1. Primary HTTP 503 -> falls back to Frankfurter.
         let primary_503 = spawn_http_once("503 Service Unavailable", b"down".to_vec());
