@@ -1230,6 +1230,7 @@ impl Owner {
                         .persisted
                         .as_ref()
                         .map(|(source, store)| NativePersistence {
+                            plan: self.runtime.desired_snapshot(),
                             source: source.reference().clone(),
                             store: store.clone(),
                         }),

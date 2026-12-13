@@ -25,7 +25,6 @@ use maka_config::{
         Updated, WorkerAccount,
     },
 };
-use maka_event_log::RootStore;
 use maka_host_runtime::application::Context;
 use maka_plugin_core::{
     composition::InstanceId, contract::text_resource_type, deployment::DeploymentRef,
@@ -35,7 +34,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 const SECRET_LIMIT_BYTES: usize = 256 * 1024;
@@ -172,84 +170,51 @@ fn require_unconstrained(context: &Context) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Default)]
-pub(crate) struct DeploymentCache {
-    cell: OnceCell<DeploymentIndex>,
-}
-
-struct DeploymentIndex {
+pub(crate) struct DeploymentIndex {
     host_packages: BTreeMap<InstanceId, String>,
     bot_installations: Vec<Installation>,
 }
 
-impl DeploymentCache {
-    async fn index(
-        &self,
-        log: &RootStore,
-        source: &DeploymentRef,
-    ) -> Result<&DeploymentIndex, String> {
-        self.cell
-            .get_or_try_init(|| async move {
-                let loaded = log
-                    .load_application_at(source)
-                    .await
-                    .map_err(|_| "settings_deployment_unavailable".to_owned())?
-                    .ok_or_else(|| "settings_deployment_unavailable".to_owned())?;
-                let mut host_packages = BTreeMap::new();
-                let mut bot_installations = Vec::new();
-                for (id, node) in loaded.plan().instances() {
-                    if node.disabled {
-                        continue;
-                    }
-                    let Some(entry) = node.host_entry() else {
-                        continue;
-                    };
-                    host_packages.insert(id.clone(), node.package.id.clone());
-                    if node.configuration.get("bot").and_then(Value::as_bool) == Some(true)
-                        && matches!(
-                            &entry.implementation,
-                            Implementation::Native { implementation }
-                                if implementation == maka_agent_api::IMPLEMENTATION
-                        )
-                    {
-                        bot_installations.push(Installation {
-                            id: node.identity.clone(),
-                            name: node.path.join(" / "),
-                        });
-                    }
-                }
-                Ok(DeploymentIndex {
-                    host_packages,
-                    bot_installations,
-                })
-            })
-            .await
+impl DeploymentIndex {
+    pub(crate) fn new(plan: &maka_plugin_core::plan::Plan) -> Self {
+        let mut host_packages = BTreeMap::new();
+        let mut bot_installations = Vec::new();
+        for (id, node) in plan.instances() {
+            if node.disabled {
+                continue;
+            }
+            let Some(entry) = node.host_entry() else {
+                continue;
+            };
+            host_packages.insert(id.clone(), node.package.id.clone());
+            if node.configuration.get("bot").and_then(Value::as_bool) == Some(true)
+                && matches!(
+                    &entry.implementation,
+                    Implementation::Native { implementation }
+                        if implementation == maka_agent_api::IMPLEMENTATION
+                )
+            {
+                bot_installations.push(Installation {
+                    id: node.identity.clone(),
+                    name: node.path.join(" / "),
+                });
+            }
+        }
+        Self {
+            host_packages,
+            bot_installations,
+        }
     }
 
-    async fn requester_package(
-        &self,
-        log: &RootStore,
-        source: &DeploymentRef,
-        context: &Context,
-    ) -> Result<String, String> {
+    fn requester_package(&self, context: &Context) -> Result<String, String> {
         require_unconstrained(context)?;
         if context.requester().remote_target().is_some() {
             return Err("channel_runtime_local_only".into());
         }
-        let index = self.index(log, source).await?;
-        index
-            .host_packages
+        self.host_packages
             .get(context.requester().instance())
             .cloned()
             .ok_or_else(|| "channel_provider_unauthorized".into())
-    }
-
-    async fn installations(
-        &self,
-        log: &RootStore,
-        source: &DeploymentRef,
-    ) -> Result<Vec<Installation>, String> {
-        Ok(self.index(log, source).await?.bot_installations.clone())
     }
 }
 
@@ -292,9 +257,8 @@ fn read_secret_attachment(context: &Context) -> Result<Option<String>, String> {
 
 pub(crate) async fn read(
     store: &ConfigurationStore,
-    log: &RootStore,
     source: &DeploymentRef,
-    deployment: &DeploymentCache,
+    deployment: &DeploymentIndex,
     input: Value,
     context: Context,
 ) -> Result<Value, String> {
@@ -306,15 +270,14 @@ pub(crate) async fn read(
         .map_err(|_| "settings_store_unavailable")?;
     super::connections::encode(Snapshot {
         channels,
-        installations: deployment.installations(log, source).await?,
+        installations: deployment.bot_installations.clone(),
     })
 }
 
 pub(crate) async fn save(
     store: &ConfigurationStore,
-    log: &RootStore,
     source: &DeploymentRef,
-    deployment: &DeploymentCache,
+    deployment: &DeploymentIndex,
     input: Value,
     context: Context,
 ) -> Result<Value, String> {
@@ -322,8 +285,7 @@ pub(crate) async fn save(
     context.operation().ok_or("settings_mutation_required")?;
     let input: Save = decode(input)?;
     if !deployment
-        .installations(log, source)
-        .await?
+        .bot_installations
         .iter()
         .any(|i| i.id == input.installation_id)
     {
@@ -392,13 +354,12 @@ pub(crate) async fn bump_generation(
 
 pub(crate) async fn worker_accounts(
     store: &ConfigurationStore,
-    log: &RootStore,
     source: &DeploymentRef,
-    deployment: &DeploymentCache,
+    deployment: &DeploymentIndex,
     input: Value,
     context: Context,
 ) -> Result<Value, String> {
-    let provider = deployment.requester_package(log, source, &context).await?;
+    let provider = deployment.requester_package(&context)?;
     let input: WorkerAccountsRead = decode(input)?;
     let accounts = store
         .channel_worker_accounts(source.deployment, Some(provider), input.channel_kind, None)
@@ -409,13 +370,12 @@ pub(crate) async fn worker_accounts(
 
 pub(crate) async fn credential_read(
     store: &ConfigurationStore,
-    log: &RootStore,
     source: &DeploymentRef,
-    deployment: &DeploymentCache,
+    deployment: &DeploymentIndex,
     input: Value,
     context: Context,
 ) -> Result<Value, String> {
-    let provider = deployment.requester_package(log, source, &context).await?;
+    let provider = deployment.requester_package(&context)?;
     let input: CredentialRead = decode(input)?;
     super::connections::encode(
         store
@@ -427,13 +387,12 @@ pub(crate) async fn credential_read(
 
 pub(crate) async fn credential_write(
     store: &ConfigurationStore,
-    log: &RootStore,
     source: &DeploymentRef,
-    deployment: &DeploymentCache,
+    deployment: &DeploymentIndex,
     input: Value,
     context: Context,
 ) -> Result<Value, String> {
-    let provider = deployment.requester_package(log, source, &context).await?;
+    let provider = deployment.requester_package(&context)?;
     context.operation().ok_or("settings_mutation_required")?;
     let input: CredentialWrite = decode(input)?;
     let secret = if input.clear {
@@ -460,13 +419,12 @@ pub(crate) async fn credential_write(
 
 pub(crate) async fn status_report(
     store: &ConfigurationStore,
-    log: &RootStore,
     source: &DeploymentRef,
-    deployment: &DeploymentCache,
+    deployment: &DeploymentIndex,
     input: Value,
     context: Context,
 ) -> Result<Value, String> {
-    let provider = deployment.requester_package(log, source, &context).await?;
+    let provider = deployment.requester_package(&context)?;
     context.operation().ok_or("settings_mutation_required")?;
     let input: StatusReport = decode(input)?;
     super::connections::encode(
@@ -486,13 +444,12 @@ pub(crate) async fn status_report(
 
 pub(crate) async fn inbound_submit(
     store: &ConfigurationStore,
-    log: &RootStore,
     source: &DeploymentRef,
-    deployment: &DeploymentCache,
+    deployment: &DeploymentIndex,
     input: Value,
     context: Context,
 ) -> Result<Value, String> {
-    let provider = deployment.requester_package(log, source, &context).await?;
+    let provider = deployment.requester_package(&context)?;
     context.operation().ok_or("settings_mutation_required")?;
     let input: InboundSubmit = decode(input)?;
     let incoming = Incoming {
@@ -518,13 +475,12 @@ pub(crate) async fn inbound_submit(
 
 pub(crate) async fn outbox_pull(
     store: &ConfigurationStore,
-    log: &RootStore,
     source: &DeploymentRef,
-    deployment: &DeploymentCache,
+    deployment: &DeploymentIndex,
     input: Value,
     context: Context,
 ) -> Result<Value, String> {
-    let provider = deployment.requester_package(log, source, &context).await?;
+    let provider = deployment.requester_package(&context)?;
     let input: OutboxPull = decode(input)?;
     let limit = usize::try_from(input.limit.unwrap_or(20)).unwrap_or(20);
     super::connections::encode(
@@ -543,13 +499,12 @@ pub(crate) async fn outbox_pull(
 
 pub(crate) async fn outbox_ack(
     store: &ConfigurationStore,
-    log: &RootStore,
     source: &DeploymentRef,
-    deployment: &DeploymentCache,
+    deployment: &DeploymentIndex,
     input: Value,
     context: Context,
 ) -> Result<Value, String> {
-    let provider = deployment.requester_package(log, source, &context).await?;
+    let provider = deployment.requester_package(&context)?;
     context.operation().ok_or("settings_mutation_required")?;
     let input: OutboxAck = decode(input)?;
     super::connections::encode(
@@ -571,13 +526,12 @@ pub(crate) async fn outbox_ack(
 
 pub(crate) async fn feedback_ack(
     store: &ConfigurationStore,
-    log: &RootStore,
     source: &DeploymentRef,
-    deployment: &DeploymentCache,
+    deployment: &DeploymentIndex,
     input: Value,
     context: Context,
 ) -> Result<Value, String> {
-    let provider = deployment.requester_package(log, source, &context).await?;
+    let provider = deployment.requester_package(&context)?;
     context.operation().ok_or("settings_mutation_required")?;
     let input: FeedbackAck = decode(input)?;
     super::connections::encode(
