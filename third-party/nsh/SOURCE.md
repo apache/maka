@@ -114,6 +114,8 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   terminal inspection are required by Maka's shells and plugin composition.
 - **Source-aware reading:** TextView preserves canonical source identity,
   byte offsets and reading anchors through Markdown rendering and repair.
+  On iOS, custom Markdown image renderers expose their own accessible
+  controls instead of a labelled wrapper that hides them from VoiceOver.
   List geometry replays pending instant scrolls without projecting animated
   targets; end-follow tolerates platform rounding without quantizing reading
   anchors or native overscroll.

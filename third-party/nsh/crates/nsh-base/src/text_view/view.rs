@@ -3737,6 +3737,8 @@ impl Cx {
             AccessibilityRole::ImageButton
         };
         if let Some(render) = &self.render_image {
+            // A labelled UIKit wrapper hides the custom renderer's accessible children.
+            let label_wrapper = !cfg!(target_os = "ios");
             let el = render.render(format!("image:{key}"), InContext(image.clone(), context));
             if let ImageFlow::Block(width) = flow {
                 return view()
@@ -3750,14 +3752,16 @@ impl Cx {
                             .on_press(press)
                             .when_some(link_menu.clone(), |v, menu| v.on_context_menu(menu))
                     })
-                    .child(el.w_full().when(!is_link, |el| {
+                    .child(el.w_full().when(!is_link && label_wrapper, |el| {
                         el.label(SharedString::from(image.alt.clone()))
                     }))
                     .when_some(hint, |v, hint| v.child(hint.0))
                     .into_element();
             }
             return el
-                .label(SharedString::from(image.alt.clone()))
+                .when(label_wrapper, |el| {
+                    el.label(SharedString::from(image.alt.clone()))
+                })
                 .when_some(link_menu, |el, menu| el.on_context_menu(menu))
                 .into_element();
         }
