@@ -62,6 +62,8 @@ use uuid::Uuid;
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(2);
 const PROJECT_REFRESH: Duration = Duration::from_secs(30);
+const SESSION_RETRY_BASE: Duration = Duration::from_secs(20);
+const SESSION_RETRY_MAX: Duration = Duration::from_secs(300);
 const CHECKPOINT_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 const CHECKPOINT_FILE: &str = "mirror-sync-checkpoint.json";
 const CHECKPOINT_VERSION: u32 = 1;
@@ -368,7 +370,9 @@ pub(super) async fn run(
         projects,
         sessions,
         supports_history_digests: false,
+        reconciling: false,
         remote_history_digests: BTreeMap::new(),
+        failed_sessions: BTreeMap::new(),
         settings: None,
         server_policy: MirrorSyncPolicy::default(),
         project_refresh: Instant::now(),
@@ -605,6 +609,26 @@ struct KnownSession {
     history: Option<HistoryState>,
 }
 
+pub(super) enum SyncStepError {
+    Session(HostError),
+    Transport(HostError),
+}
+
+impl SyncStepError {
+    fn into_host_error(self) -> HostError {
+        match self {
+            Self::Session(error) | Self::Transport(error) => error,
+        }
+    }
+}
+
+struct FailedSession {
+    item: CatalogSession,
+    approvals_revision: Option<u64>,
+    attempts: u32,
+    next_retry_at: Instant,
+}
+
 struct Publisher<'a> {
     client: &'a MakaServerClient,
     token: &'a str,
@@ -612,7 +636,9 @@ struct Publisher<'a> {
     projects: BTreeMap<String, Option<Arc<MirrorProject>>>,
     sessions: BTreeMap<String, Option<Arc<KnownSession>>>,
     pub(super) supports_history_digests: bool,
+    reconciling: bool,
     remote_history_digests: BTreeMap<String, String>,
+    failed_sessions: BTreeMap<String, FailedSession>,
     settings: Option<Settings>,
     server_policy: MirrorSyncPolicy,
     project_refresh: Instant,
@@ -643,6 +669,8 @@ impl Publisher<'_> {
                 .map(|id| (id, None))
                 .collect();
             self.remote_history_digests = inventory.history_digests;
+            self.reconciling = !self.remote_history_digests.is_empty();
+            self.failed_sessions.clear();
             self.project_refresh = Instant::now();
             self.catalog_dirty = true;
             self.clear_checkpoint().await;
@@ -694,12 +722,14 @@ impl Publisher<'_> {
         self.cursor = None;
         self.projects.clear();
         self.sessions.clear();
+        self.reconciling = false;
         self.remote_history_digests.clear();
+        self.failed_sessions.clear();
         self.clear_checkpoint().await;
     }
 
     async fn persist_checkpoint(&mut self, force: bool) {
-        if !self.remote_history_digests.is_empty() {
+        if self.reconciling {
             return;
         }
         if let Some(store) = self.checkpoint.as_mut() {
@@ -735,6 +765,8 @@ impl Publisher<'_> {
                 .cloned()
                 .collect();
             self.remove_sessions(&removed).await?;
+            self.failed_sessions
+                .retain(|id, _| local_permitted.contains_key(id));
             self.catalog_dirty = false;
         }
         self.settings = Some(settings);
@@ -753,7 +785,12 @@ impl Publisher<'_> {
         if data_changed {
             source.changes.borrow_and_update();
         }
-        self.catalog_dirty |= data_changed || settings_changed || !enabled;
+        let now = Instant::now();
+        let retry_due = self
+            .failed_sessions
+            .values()
+            .any(|failed| failed.next_retry_at <= now);
+        self.catalog_dirty |= data_changed || settings_changed || !enabled || retry_due;
         let mut sessions = None;
         if self.catalog_dirty {
             let excluded = self
@@ -774,6 +811,8 @@ impl Publisher<'_> {
                 .cloned()
                 .collect();
             self.remove_sessions(&removed).await?;
+            self.failed_sessions
+                .retain(|id, _| local_permitted.contains_key(id));
             sessions = Some(local_permitted);
         }
         let refresh_projects = self.project_refresh <= Instant::now() || settings_changed;
@@ -810,11 +849,77 @@ impl Publisher<'_> {
                             now_ms,
                         )
                     {
+                        self.failed_sessions.remove(&item.session.session_id);
                         continue;
                     }
-                    self.refresh_session(source, &mut agent_client, item)
-                        .await?;
-                    self.persist_checkpoint(false).await;
+                    let session_id = item.session.session_id.clone();
+                    let current_approvals_revision = if item.session.activity
+                        == MirrorActivity::Waiting
+                        && self.failed_sessions.contains_key(&session_id)
+                    {
+                        InteractionsStore::new(source.data.clone())
+                            .pending(&session_id)
+                            .await
+                            .ok()
+                            .map(|page| page.revision)
+                    } else {
+                        None
+                    };
+                    if self
+                        .failed_sessions
+                        .get(&session_id)
+                        .is_some_and(|failed| {
+                            failed.item == item
+                                && failed.next_retry_at > now
+                                && (item.session.activity != MirrorActivity::Waiting
+                                    || failed.approvals_revision == current_approvals_revision)
+                        })
+                    {
+                        continue;
+                    }
+                    let snapshot = item.clone();
+                    let mut synced_approvals_revision = None;
+                    match self
+                        .refresh_session(
+                            source,
+                            &mut agent_client,
+                            item,
+                            &mut synced_approvals_revision,
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            self.failed_sessions.remove(&session_id);
+                            self.persist_checkpoint(false).await;
+                        }
+                        Err(SyncStepError::Transport(error)) => return Err(error),
+                        Err(SyncStepError::Session(error)) => {
+                            let attempts = self
+                                .failed_sessions
+                                .get(&session_id)
+                                .filter(|failed| {
+                                    failed.item == snapshot
+                                        && failed.approvals_revision == synced_approvals_revision
+                                })
+                                .map_or(1, |failed| failed.attempts.saturating_add(1));
+                            let backoff = SESSION_RETRY_BASE
+                                .saturating_mul(1u32 << (attempts - 1).min(4))
+                                .min(SESSION_RETRY_MAX);
+                            log::warn!(
+                                "Maka Server mirror sync skipped failing session {session_id} (retry in {}s): {error}",
+                                backoff.as_secs()
+                            );
+                            self.failed_sessions.insert(
+                                session_id,
+                                FailedSession {
+                                    item: snapshot,
+                                    approvals_revision: synced_approvals_revision,
+                                    attempts,
+                                    next_retry_at: Instant::now() + backoff,
+                                },
+                            );
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -823,7 +928,9 @@ impl Publisher<'_> {
                 let _ = client.close().await;
             }
             loop_result?;
-            self.remote_history_digests.clear();
+            self.reconciling = false;
+            self.remote_history_digests
+                .retain(|id, _| self.failed_sessions.contains_key(id));
             self.catalog_dirty = false;
         }
         if self.cursor.is_none() || !enabled && self.cursor == previous_cursor {
@@ -885,7 +992,8 @@ impl Publisher<'_> {
         source: &Source<'_>,
         agent_client: &mut Option<Client>,
         mut item: CatalogSession,
-    ) -> Result<(), HostError> {
+        synced_approvals_revision: &mut Option<u64>,
+    ) -> Result<(), SyncStepError> {
         let id = item.session.session_id.clone();
         let cursor_before = self.cursor;
         // Retain the old read fences only while no partial delta has reached the server.
@@ -896,6 +1004,7 @@ impl Publisher<'_> {
                 agent_client,
                 &mut item,
                 old.as_mut().map(Arc::make_mut),
+                synced_approvals_revision,
             )
             .await
         {
@@ -921,7 +1030,9 @@ impl Publisher<'_> {
             }
             Err(error) => {
                 if self.cursor == cursor_before {
-                    self.sessions.insert(id, old);
+                    if let Some(slot) = self.sessions.get_mut(&id) {
+                        *slot = old;
+                    }
                 } else {
                     // Partial deltas already advanced the server cursor; mark this session
                     // unknown so the next refresh or restart forces full reconciliation.
@@ -940,7 +1051,8 @@ impl Publisher<'_> {
         agent_client: &mut Option<Client>,
         item: &mut CatalogSession,
         old: Option<&mut KnownSession>,
-    ) -> Result<Option<(Option<HistoryState>, Option<u64>)>, HostError> {
+        synced_approvals_revision: &mut Option<u64>,
+    ) -> Result<Option<(Option<HistoryState>, Option<u64>)>, SyncStepError> {
         let id = &item.session.session_id;
         let previous_approvals = old.as_deref().and_then(|known| known.approvals_revision);
         let (approvals_revision, approvals) = if old.is_none()
@@ -949,16 +1061,21 @@ impl Publisher<'_> {
                 .as_deref()
                 .is_some_and(|known| known.item.session.pending_approvals_count != 0)
         {
-            approvals(source, id, previous_approvals).await?
+            approvals(source, id, previous_approvals)
+                .await
+                .map_err(SyncStepError::Session)?
         } else {
             (None, None)
         };
-        item.session.pending_approvals_count = match &approvals {
-            Some(snapshot) => snapshot.entries.len().try_into()?,
-            None => old
-                .as_deref()
-                .map_or(0, |known| known.item.session.pending_approvals_count),
-        };
+        item.session.pending_approvals_count =
+            match &approvals {
+                Some(snapshot) => snapshot.entries.len().try_into().map_err(
+                    |error: std::num::TryFromIntError| SyncStepError::Session(error.into()),
+                )?,
+                None => old
+                    .as_deref()
+                    .map_or(0, |known| known.item.session.pending_approvals_count),
+            };
         let needs_metadata = old
             .as_deref()
             .is_none_or(|known| known.item.session != item.session);
@@ -976,8 +1093,10 @@ impl Publisher<'_> {
         if !needs_metadata && !needs_history && approvals.is_none() {
             return Ok(Some((None, approvals_revision)));
         }
-        if !source.permits(id).await? {
-            self.remove_session(id).await?;
+        if !source.permits(id).await.map_err(SyncStepError::Transport)? {
+            self.remove_session(id)
+                .await
+                .map_err(SyncStepError::Transport)?;
             return Ok(None);
         }
         if needs_metadata || approvals.is_some() {
@@ -989,8 +1108,10 @@ impl Publisher<'_> {
                 approvals,
                 ..Default::default()
             })
-            .await?;
+            .await
+            .map_err(SyncStepError::Transport)?;
         }
+        *synced_approvals_revision = approvals_revision;
         let history = if needs_history {
             let previous = old.and_then(|known| known.history.as_mut());
             let remote_digest = if previous.is_none() {
@@ -1011,7 +1132,9 @@ impl Publisher<'_> {
                 HistoryUpdate::Published(state) => Some(state),
                 HistoryUpdate::Unchanged => None,
                 HistoryUpdate::Excluded => {
-                    self.remove_session(id).await?;
+                    self.remove_session(id)
+                        .await
+                        .map_err(SyncStepError::Transport)?;
                     return Ok(None);
                 }
             }
@@ -1039,6 +1162,7 @@ impl Publisher<'_> {
             for id in ids {
                 self.sessions.remove(id);
                 self.remote_history_digests.remove(id);
+                self.failed_sessions.remove(id);
             }
         }
         Ok(())
@@ -1108,22 +1232,44 @@ pub(super) async fn query<T: DeserializeOwned>(
     method: &str,
     input: Value,
 ) -> Result<T, HostError> {
+    query_step(client, method, input)
+        .await
+        .map_err(SyncStepError::into_host_error)
+}
+
+pub(super) async fn query_step<T: DeserializeOwned>(
+    client: &Client,
+    method: &str,
+    input: Value,
+) -> Result<T, SyncStepError> {
     let mut call = client
         .call(ENDPOINT, method.into(), input, Default::default())
-        .await?;
-    call.start().await?;
-    match call.receive().await? {
+        .await
+        .map_err(|error| SyncStepError::Transport(error.into()))?;
+    call.start()
+        .await
+        .map_err(|error| SyncStepError::Transport(error.into()))?;
+    match call
+        .receive()
+        .await
+        .map_err(|error| SyncStepError::Transport(error.into()))?
+    {
         Reply::Finished { result, cleanup } => {
-            cleanup?;
-            Ok(serde_json::from_value(result?)?)
+            cleanup.map_err(|error| SyncStepError::Transport(error.into()))?;
+            let value = result.map_err(|error| SyncStepError::Session(error.into()))?;
+            serde_json::from_value(value).map_err(|error| SyncStepError::Session(error.into()))
         }
         Reply::Aborted { reason, cleanup } => {
-            cleanup?;
-            Err(reason.into())
+            cleanup.map_err(|error| SyncStepError::Transport(error.into()))?;
+            Err(SyncStepError::Session(reason.into()))
         }
         _ => {
-            call.close().await?;
-            Err(format!("unexpected reply for Agent {method}").into())
+            call.close()
+                .await
+                .map_err(|error| SyncStepError::Transport(error.into()))?;
+            Err(SyncStepError::Transport(
+                format!("unexpected reply for Agent {method}").into(),
+            ))
         }
     }
 }

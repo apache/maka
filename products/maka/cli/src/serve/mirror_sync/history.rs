@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::{Publisher, Source, query};
+use super::{Publisher, Source, SyncStepError, query_step};
 use maka_agent_api::contract::HistoryPage;
 use maka_agent_facts::{
     durable::RunOwner,
@@ -133,7 +133,11 @@ impl<'a, 'b> HistoryBatcher<'a, 'b> {
         }
     }
 
-    async fn push(&mut self, part: MirrorMessagePart, count: &mut u64) -> Result<bool, HostError> {
+    async fn push(
+        &mut self,
+        part: MirrorMessagePart,
+        count: &mut u64,
+    ) -> Result<bool, SyncStepError> {
         for mut sub in split_body(part) {
             let sub_body = sub.message.body_text.len();
             let sub_wire = part_json_bytes(&sub);
@@ -158,7 +162,7 @@ impl<'a, 'b> HistoryBatcher<'a, 'b> {
         mut self,
         count: u64,
         source_digest: Option<String>,
-    ) -> Result<bool, HostError> {
+    ) -> Result<bool, SyncStepError> {
         let digest = self
             .publisher
             .supports_history_digests
@@ -171,8 +175,13 @@ impl<'a, 'b> HistoryBatcher<'a, 'b> {
         &mut self,
         truncate_after: Option<u64>,
         source_digest: Option<String>,
-    ) -> Result<bool, HostError> {
-        if !self.source.permits(self.session_id).await? {
+    ) -> Result<bool, SyncStepError> {
+        if !self
+            .source
+            .permits(self.session_id)
+            .await
+            .map_err(SyncStepError::Transport)?
+        {
             return Ok(false);
         }
         let messages = std::mem::take(&mut self.pending);
@@ -188,7 +197,8 @@ impl<'a, 'b> HistoryBatcher<'a, 'b> {
                 }),
                 ..Default::default()
             })
-            .await?;
+            .await
+            .map_err(SyncStepError::Transport)?;
         Ok(true)
     }
 }
@@ -232,7 +242,7 @@ impl Publisher<'_> {
         session: &MirrorSession,
         old: Option<&mut HistoryState>,
         remote_digest: Option<&str>,
-    ) -> Result<HistoryUpdate, HostError> {
+    ) -> Result<HistoryUpdate, SyncStepError> {
         let id = &session.session_id;
         match session.kind {
             MirrorSessionKind::Agent => {
@@ -259,7 +269,7 @@ impl Publisher<'_> {
         id: &str,
         mut old: Option<&mut RoomHistory>,
         remote_digest: Option<&str>,
-    ) -> Result<HistoryUpdate, HostError> {
+    ) -> Result<HistoryUpdate, SyncStepError> {
         let rooms = RoomStore::new(source.data.clone(), source.owner.clone());
         let (cut, rewritten) = source
             .data
@@ -268,7 +278,8 @@ impl Publisher<'_> {
                 session: id.to_owned(),
                 previous: old.as_ref().map(|history| history.cut),
             })
-            .await?;
+            .await
+            .map_err(|error| SyncStepError::Session(error.into()))?;
         let through = cut.through;
         if let Some(history) = old
             .as_mut()
@@ -297,7 +308,8 @@ impl Publisher<'_> {
         loop {
             let page = rooms
                 .page(id.to_owned(), Some(through), position, 64)
-                .await?;
+                .await
+                .map_err(|error| SyncStepError::Session(error.into()))?;
             if let Some(last) = page.items.last() {
                 // Deleted messages still provide a Room cursor.
                 tail = Some(last.id.clone());
@@ -345,13 +357,16 @@ impl Publisher<'_> {
         id: &str,
         old: Option<&mut AgentHistory>,
         remote_digest: Option<&str>,
-    ) -> Result<HistoryUpdate, HostError> {
+    ) -> Result<HistoryUpdate, SyncStepError> {
         let history = SessionHistory::new(source.data.clone(), source.owner.clone(), id.to_owned());
-        let cut = history.capture().await?;
+        let cut = history
+            .capture()
+            .await
+            .map_err(|error| SyncStepError::Session(error.into()))?;
         if old.as_ref().is_some_and(|history| history.cut == cut) {
             return Ok(HistoryUpdate::Unchanged);
         }
-        let digest = agent_source_digest(id, &cut)?;
+        let digest = agent_source_digest(id, &cut).map_err(SyncStepError::Session)?;
         if old.is_none() && remote_digest == Some(digest.as_str()) {
             return Ok(HistoryUpdate::Published(HistoryState::Agent(
                 AgentHistory {
@@ -371,7 +386,8 @@ impl Publisher<'_> {
                     .filter(|old| !old.checkpoints.is_empty())
                     .map(|old| old.cut.clone()),
             })
-            .await?;
+            .await
+            .map_err(|error| SyncStepError::Session(error.into()))?;
         let prefix = old.as_ref().and_then(|old| {
             plan.earliest
                 .and_then(|sequence| old.checkpoints.range(..sequence).next_back())
@@ -395,7 +411,11 @@ impl Publisher<'_> {
         };
         let mut tail = prefix;
         if agent_client.is_none() {
-            *agent_client = Some(Client::connect_internal(source.socket, source.epoch).await?);
+            *agent_client = Some(
+                Client::connect_internal(source.socket, source.epoch)
+                    .await
+                    .map_err(|err| SyncStepError::Transport(err.into()))?,
+            );
         }
         let published = async {
             let mut batcher = HistoryBatcher::new(self, source, id);
@@ -403,7 +423,7 @@ impl Publisher<'_> {
                 let client = agent_client
                     .as_ref()
                     .expect("internal mirror Agent client connected");
-                let page: HistoryPage = query(
+                let page: HistoryPage = query_step(
                     client,
                     "history",
                     json!({
@@ -413,7 +433,9 @@ impl Publisher<'_> {
                 )
                 .await?;
                 let HistoryPage::Ready { chunks, after, .. } = page else {
-                    return Err("unexpected Agent history page".into());
+                    return Err(SyncStepError::Session(
+                        "unexpected Agent history page".into(),
+                    ));
                 };
                 for chunk in chunks
                     .into_iter()
@@ -421,7 +443,8 @@ impl Publisher<'_> {
                 {
                     let message_id = match chunk.message_id {
                         Some(id) => id,
-                        None => serde_json::to_string(&chunk.position)?,
+                        None => serde_json::to_string(&chunk.position)
+                            .map_err(|error| SyncStepError::Session(error.into()))?,
                     };
                     let sequence = match &chunk.position {
                         HistoryRowAddress::Live { sequence, .. } => *sequence,
@@ -460,8 +483,9 @@ impl Publisher<'_> {
         let published = match published {
             Ok(published) => published,
             Err(error) => {
-                // Drop the shared internal client on query/push error so the next attempt reconnects cleanly.
-                if let Some(mut client) = agent_client.take() {
+                if matches!(error, SyncStepError::Transport(_))
+                    && let Some(mut client) = agent_client.take()
+                {
                     let _ = client.close().await;
                 }
                 return Err(error);
