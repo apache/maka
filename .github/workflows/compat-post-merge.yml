@@ -64,6 +64,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
           node scripts/rust/compat-capsule.mjs verify-release \
             --bin "${CARGO_TARGET_DIR:-target}/debug/maka" \
             --repo "$GITHUB_REPOSITORY" \
