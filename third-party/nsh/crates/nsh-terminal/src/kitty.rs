@@ -21,11 +21,11 @@
 //!
 //! The host confirms the cursor origin before writing [`KittyFrame::into_wire`]
 //! indivisibly. The new image requests a success reply (`q=0`) and replaces
-//! the previous placement atomically inside DEC 2026 synchronized output,
-//! freeing superseded image storage (`d=I`). Reuse a slot only after the
-//! complete write and matching success reply. Neither receipt proves monitor
-//! presentation. The sole reader ends the graphics session on errors for either
-//! owned slot.
+//! the previous placement inside DEC 2026 synchronized output (atomically while
+//! the terminal holds synchronization), freeing superseded image storage
+//! (`d=I`). Reuse a slot only after the complete write and matching success
+//! reply. Neither receipt proves monitor presentation. The sole reader ends the
+//! graphics session on errors for either owned slot.
 
 use std::{
     fs,
@@ -226,7 +226,8 @@ impl KittyFrame {
 
         if same_viewport_flushed
             && opaque
-            && let Some(dirty_tiles) = wire::dirty_fixed_tiles(width, height, columns, rows, damage)
+            && let Some(dirty_tiles) =
+                wire::dirty_fixed_tiles(width, height, columns, rows, damage, false)
         {
             let mut tiles = Vec::with_capacity(dirty_tiles.len());
             for tile in dirty_tiles {
@@ -737,21 +738,21 @@ mod tests {
 
     #[test]
     fn repeated_tile_and_full_overwrites_stay_bounded_under_strict_quota() {
-        // Model a Kitty terminal whose storage quota only reclaims bytes on
-        // explicit d=I deletion (matching Otty's per-pane LRU eviction).
+        // Model Otty's per-pane LRU quota, which only reclaims storage on explicit d=I.
         const QUOTA_BYTES: usize = 4 * 1024 * 1024;
+        const FULL_BYTES: usize = 640 * 480 * 4;
+        const TILE_BYTES: usize = 80 * 30 * 4;
         let mut storage: Vec<(u32, usize)> = Vec::new();
         let mut used_bytes = 0usize;
 
         let apply_wire = |wire: &[u8], storage: &mut Vec<(u32, usize)>, used: &mut usize| {
             let text = std::str::from_utf8(wire).unwrap();
             for chunk in text.split("\x1b_G").skip(1) {
-                let header = chunk
-                    .split_once(';')
-                    .map(|(h, _)| h)
-                    .unwrap_or_else(|| chunk.split_once("\x1b\\").unwrap().0);
+                let apc = chunk.split_once("\x1b\\").unwrap().0;
+                let header = apc.split_once(';').map_or(apc, |(h, _)| h);
                 let mut action = None;
                 let mut delete_kind = None;
+                let mut quiet = None;
                 let mut id = None;
                 let mut width = 0usize;
                 let mut height = 0usize;
@@ -760,6 +761,7 @@ mod tests {
                         match k {
                             "a" => action = Some(v),
                             "d" => delete_kind = Some(v),
+                            "q" => quiet = Some(v),
                             "i" => id = v.parse::<u32>().ok(),
                             "s" => width = v.parse::<usize>().unwrap_or(0),
                             "v" => height = v.parse::<usize>().unwrap_or(0),
@@ -769,6 +771,7 @@ mod tests {
                 }
                 match (action, delete_kind, id) {
                     (Some("d"), Some("I"), Some(target)) => {
+                        let before = storage.len();
                         storage.retain(|&(img_id, bytes)| {
                             if img_id == target {
                                 *used -= bytes;
@@ -777,6 +780,13 @@ mod tests {
                                 true
                             }
                         });
+                        if storage.len() == before {
+                            assert_eq!(
+                                quiet,
+                                Some("2"),
+                                "deleting a nonexistent image id {target} must suppress ENOENT with q=2"
+                            );
+                        }
                     }
                     (Some("T"), _, Some(target)) => {
                         let bytes = width * height * 4;
@@ -792,7 +802,6 @@ mod tests {
             }
         };
 
-        // 640x480 RGBA = 1.2 MiB full frame (~30% of the 4 MiB quota).
         let mut f = frame(640, 480);
         for px in f.pixels.chunks_exact_mut(4) {
             px[3] = 255;
@@ -810,10 +819,9 @@ mod tests {
         .unwrap();
         apply_wire(&full.bytes, &mut storage, &mut used_bytes);
         drop(full);
-        assert!(storage.iter().any(|&(id, _)| id == 41));
+        assert_eq!(storage, [(41, FULL_BYTES)]);
+        assert_eq!(used_bytes, FULL_BYTES);
 
-        // 400 repeated overwrites of the same tile (~400 * 9.6 KiB > 3.8 MiB + 1.2 MiB > 4 MiB)
-        // would evict base slot 41 without prior d=I reclamation.
         let damage = FrameDamage::Rects(vec![crate::PixelRect::new(0, 0, 80, 30)]);
         let mut active_tiles = TileMask::EMPTY;
         for _ in 0..400 {
@@ -831,13 +839,10 @@ mod tests {
             apply_wire(&tx.bytes, &mut storage, &mut used_bytes);
             active_tiles.merge(tx.tiles_mask);
             drop(tx);
-            assert!(
-                storage.iter().any(|&(id, _)| id == 41),
-                "base slot 41 must never be LRU-evicted during tile updates"
-            );
+            assert_eq!(storage, [(41, FULL_BYTES), (100, TILE_BYTES)]);
+            assert_eq!(used_bytes, FULL_BYTES + TILE_BYTES);
         }
 
-        // Subsequent full-frame ping-pongs free both the previous base and cleared tiles.
         let mut current = 41u32;
         for _ in 0..10 {
             let next = if current == 41 { 73 } else { 41 };
@@ -856,8 +861,8 @@ mod tests {
             active_tiles = TileMask::EMPTY;
             current = next;
             drop(tx);
-            assert_eq!(storage.len(), 1, "only the active full frame should remain");
-            assert_eq!(storage[0].0, current);
+            assert_eq!(storage, [(current, FULL_BYTES)]);
+            assert_eq!(used_bytes, FULL_BYTES);
         }
     }
 }

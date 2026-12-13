@@ -91,70 +91,12 @@ pub(crate) fn crop_rgba(src: &[u8], src_width: u32, rect: PixelRect) -> Result<V
     Ok(out)
 }
 
-/// Maps pixel damage onto a deterministic 8x16 cell-aligned grid.
+/// Maps pixel damage onto a deterministic non-overlapping cell-aligned grid
+/// (at most 8x16 tiles). Using fixed tile bounds across Kitty, Sixel, and
+/// iTerm2 prevents cell-referenced terminals (WezTerm, iTerm2) from retaining
+/// partially-occluded inline image fragments across overlapping patches.
 /// Returns None when full-frame replacement is required or cheaper.
 pub(crate) fn dirty_fixed_tiles(
-    width: u32,
-    height: u32,
-    columns: u16,
-    rows: u16,
-    damage: &FrameDamage,
-) -> Option<Vec<CellTile>> {
-    let FrameDamage::Rects(rects) = damage else {
-        return None;
-    };
-    if rects.is_empty() {
-        return None;
-    }
-    let cols_u32 = u32::from(columns);
-    let rows_u32 = u32::from(rows);
-    if !width.is_multiple_of(cols_u32) || !height.is_multiple_of(rows_u32) {
-        return None;
-    }
-    let cell_w = width / cols_u32;
-    let cell_h = height / rows_u32;
-    // Wider horizontal bands match text-line edits while keeping vertical
-    // granularity tight, minimizing per-file temp I/O and total pixel area.
-    let tile_cols = columns.div_ceil(8).max(1);
-    let tile_rows = rows.div_ceil(16).max(1);
-    let gx = columns.div_ceil(tile_cols);
-    let gy = rows.div_ceil(tile_rows);
-    let total_tiles = usize::from(gx) * usize::from(gy);
-    debug_assert!(total_tiles <= MAX_FIXED_TILES as usize);
-
-    let mut dirty = Vec::new();
-    for ty in 0..gy {
-        let r0 = ty * tile_rows;
-        let r1 = (r0 + tile_rows).min(rows);
-        let y0 = u32::from(r0) * cell_h;
-        let y1 = u32::from(r1) * cell_h;
-        for tx in 0..gx {
-            let c0 = tx * tile_cols;
-            let c1 = (c0 + tile_cols).min(columns);
-            let x0 = u32::from(c0) * cell_w;
-            let x1 = u32::from(c1) * cell_w;
-            let tile_rect = PixelRect::new(x0, y0, x1 - x0, y1 - y0);
-            if rects.iter().any(|r| r.intersects(&tile_rect)) {
-                dirty.push(CellTile {
-                    index: ty * gx + tx,
-                    col: c0,
-                    row: r0,
-                    cols: c1 - c0,
-                    rows: r1 - r0,
-                    rect: tile_rect,
-                });
-            }
-        }
-    }
-    if dirty.is_empty() || dirty.len() * 2 > total_tiles {
-        return None;
-    }
-    Some(dirty)
-}
-
-/// Snaps pixel damage to tight cell-aligned rectangles for inline protocols
-/// (Sixel and iTerm2) that overwrite cells in-place without fixed image IDs.
-pub(crate) fn dirty_cell_rects(
     width: u32,
     height: u32,
     columns: u16,
@@ -175,73 +117,61 @@ pub(crate) fn dirty_cell_rects(
     }
     let cell_w = width / cols_u32;
     let cell_h = height / rows_u32;
-
-    let align_sixel_end = |r0: u16, mut r1: u16| -> Option<u16> {
-        if !sixel_align {
-            return Some(r1);
-        }
-        while !((u32::from(r1 - r0) * cell_h).is_multiple_of(6)) {
-            r1 += 1;
-            if r1 >= rows {
-                return None;
-            }
-        }
-        // Under DECSDM reset (?80l), a Sixel patch reaching the bottom row can
-        // trigger terminal scrolling; fall back to a full DECSDM (?80h) frame.
-        (r1 < rows).then_some(r1)
-    };
-
-    let mut merged: Vec<(u16, u16, u16, u16)> = Vec::with_capacity(rects.len());
-    for rect in rects {
-        let Some(r) = rect.clamped(width, height) else {
-            continue;
+    let tile_cols = columns.div_ceil(8).max(1);
+    let base_tile_rows = rows.div_ceil(16).max(1);
+    let tile_rows = if sixel_align {
+        let row_step: u16 = if cell_h.is_multiple_of(6) {
+            1
+        } else if cell_h.is_multiple_of(3) {
+            2
+        } else if cell_h.is_multiple_of(2) {
+            3
+        } else {
+            6
         };
-        let c0 = (r.x / cell_w) as u16;
-        let c1 = r.right().div_ceil(cell_w).min(cols_u32) as u16;
-        let r0 = (r.y / cell_h) as u16;
-        let r1 = align_sixel_end(r0, r.bottom().div_ceil(cell_h).min(rows_u32) as u16)?;
-        let mut cur = (c0, r0, c1, r1);
-        let mut i = 0;
-        while i < merged.len() {
-            let m = merged[i];
-            if cur.0 <= m.2 && m.0 <= cur.2 && cur.1 <= m.3 && m.1 <= cur.3 {
-                let nr0 = cur.1.min(m.1);
-                let nr1 = align_sixel_end(nr0, cur.3.max(m.3))?;
-                cur = (cur.0.min(m.0), nr0, cur.2.max(m.2), nr1);
-                merged.swap_remove(i);
-                i = 0;
-            } else {
-                i += 1;
+        base_tile_rows.checked_next_multiple_of(row_step)?
+    } else {
+        base_tile_rows
+    };
+    let gx = columns.div_ceil(tile_cols);
+    let gy = rows.div_ceil(tile_rows);
+    let total_tiles = usize::from(gx) * usize::from(gy);
+    debug_assert!(total_tiles <= MAX_FIXED_TILES as usize);
+
+    let mut dirty = Vec::new();
+    for ty in 0..gy {
+        let r0 = ty * tile_rows;
+        let r1 = (r0 + tile_rows).min(rows);
+        let y0 = u32::from(r0) * cell_h;
+        let y1 = u32::from(r1) * cell_h;
+        for tx in 0..gx {
+            let c0 = tx * tile_cols;
+            let c1 = (c0 + tile_cols).min(columns);
+            let x0 = u32::from(c0) * cell_w;
+            let x1 = u32::from(c1) * cell_w;
+            let tile_rect = PixelRect::new(x0, y0, x1 - x0, y1 - y0);
+            if rects.iter().any(|r| r.intersects(&tile_rect)) {
+                // Under DECSDM reset (?80l), a Sixel patch reaching the bottom
+                // row can scroll the viewport (and the final band may not be
+                // 6px-aligned); fall back to a full DECSDM (?80h) frame.
+                if sixel_align && r1 >= rows {
+                    return None;
+                }
+                dirty.push(CellTile {
+                    index: ty * gx + tx,
+                    col: c0,
+                    row: r0,
+                    cols: c1 - c0,
+                    rows: r1 - r0,
+                    rect: tile_rect,
+                });
             }
         }
-        merged.push(cur);
     }
-
-    let mut covered_cells = 0u64;
-    let mut tiles = Vec::with_capacity(merged.len());
-    for (idx, (c0, r0, c1, r1)) in merged.into_iter().enumerate() {
-        let cols = c1 - c0;
-        let rows = r1 - r0;
-        covered_cells += u64::from(cols) * u64::from(rows);
-        tiles.push(CellTile {
-            index: idx as u16,
-            col: c0,
-            row: r0,
-            cols,
-            rows,
-            rect: PixelRect::new(
-                u32::from(c0) * cell_w,
-                u32::from(r0) * cell_h,
-                u32::from(cols) * cell_w,
-                u32::from(rows) * cell_h,
-            ),
-        });
-    }
-    let total_cells = u64::from(columns) * u64::from(rows);
-    if tiles.is_empty() || covered_cells * 100 >= total_cells * 55 {
+    if dirty.is_empty() || dirty.len() * 2 > total_tiles {
         return None;
     }
-    Some(tiles)
+    Some(dirty)
 }
 
 pub(crate) fn append_base64(output: &mut FrameBytes, raw: &[u8]) -> Result<()> {
