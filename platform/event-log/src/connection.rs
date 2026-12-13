@@ -1506,24 +1506,33 @@ struct SharedConnectionState {
 
 /// Coordinates per-Root reuse of a single physical `OwnedConnection` without
 /// keeping a strong reference cycle back to `RootOwner`.
-#[derive(Default)]
 pub struct SharedConnectionSlot {
-    open_gate: tokio::sync::Mutex<()>,
+    open_gate: Arc<tokio::sync::Mutex<()>>,
     state: Mutex<SharedConnectionState>,
+}
+
+impl Default for SharedConnectionSlot {
+    fn default() -> Self {
+        Self {
+            open_gate: Arc::new(tokio::sync::Mutex::new(())),
+            state: Mutex::new(SharedConnectionState::default()),
+        }
+    }
 }
 
 impl SharedConnectionSlot {
     pub async fn acquire<E, Fut>(
         self: &Arc<Self>,
-        open: impl FnOnce() -> Fut,
+        open: impl FnOnce() -> Fut + Send + 'static,
     ) -> Result<SharedConnectionLease, E>
     where
-        Fut: Future<Output = Result<OwnedConnection, E>>,
+        E: From<StoreError> + Send + 'static,
+        Fut: Future<Output = Result<OwnedConnection, E>> + Send + 'static,
     {
         if let Some(lease) = self.try_acquire_active() {
             return Ok(lease);
         }
-        let _guard = self.open_gate.lock().await;
+        let guard = Arc::clone(&self.open_gate).lock_owned().await;
         loop {
             if let Some(lease) = self.try_acquire_active() {
                 return Ok(lease);
@@ -1535,7 +1544,9 @@ impl SharedConnectionSlot {
                 .closing
                 .clone();
             if let Some(receipt) = pending_close {
-                let _ = receipt.await;
+                receipt
+                    .await
+                    .map_err(|message| E::from(StoreError::CloseFailed(message)))?;
                 let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
                 if state.active.is_none() {
                     state.closing = None;
@@ -1544,20 +1555,43 @@ impl SharedConnectionSlot {
             }
             break;
         }
-        let connection = Arc::new(open().await?);
-        {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            state.active = Some(ActiveSharedConnection {
-                connection: Arc::downgrade(&connection),
-                closed: connection.closed.clone(),
-                leases: 1,
-            });
-            state.closing = None;
+        // Run physical initialization on an owned task holding `open_gate` so
+        // cancelling the caller cannot let a second writer overlap while the
+        // first SQLite thread is still initializing or shutting down.
+        let slot = Arc::clone(self);
+        let (tx, rx) = oneshot::channel::<Result<SharedConnectionLease, E>>();
+        tokio::spawn(async move {
+            let _guard = guard;
+            match open().await {
+                Ok(connection) => {
+                    let connection = Arc::new(connection);
+                    let lease = {
+                        let mut state =
+                            slot.state.lock().unwrap_or_else(|error| error.into_inner());
+                        state.active = Some(ActiveSharedConnection {
+                            connection: Arc::downgrade(&connection),
+                            closed: connection.closed.clone(),
+                            leases: 1,
+                        });
+                        state.closing = None;
+                        SharedConnectionLease {
+                            slot: Arc::clone(&slot),
+                            state: Mutex::new(LeaseState::Open(connection)),
+                        }
+                    };
+                    if let Err(Ok(orphaned_lease)) = tx.send(Ok(lease)) {
+                        let _ = orphaned_lease.shutdown().await;
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send(Err(error));
+                }
+            }
+        });
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => Err(E::from(StoreError::Initialization)),
         }
-        Ok(SharedConnectionLease {
-            slot: Arc::clone(self),
-            connection: Mutex::new(Some(connection)),
-        })
     }
 
     fn try_acquire_active(self: &Arc<Self>) -> Option<SharedConnectionLease> {
@@ -1570,7 +1604,7 @@ impl SharedConnectionSlot {
         active.leases += 1;
         Some(SharedConnectionLease {
             slot: Arc::clone(self),
-            connection: Mutex::new(Some(connection)),
+            state: Mutex::new(LeaseState::Open(connection)),
         })
     }
 
@@ -1591,12 +1625,17 @@ impl SharedConnectionSlot {
     }
 }
 
+enum LeaseState {
+    Open(Arc<OwnedConnection>),
+    Closing(CloseReceipt),
+}
+
 /// Independent logical handle to a shared physical `OwnedConnection`.
-/// Closing one lease only revokes that handle; physical shutdown happens once
-/// the final lease closes or drops.
+/// Closing one lease revokes that handle and waits for its accepted writer jobs
+/// to finish; physical shutdown happens once the final lease closes or drops.
 pub struct SharedConnectionLease {
     slot: Arc<SharedConnectionSlot>,
-    connection: Mutex<Option<Arc<OwnedConnection>>>,
+    state: Mutex<LeaseState>,
 }
 
 impl SharedConnectionLease {
@@ -1604,29 +1643,44 @@ impl SharedConnectionLease {
         &self,
         operation: impl FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<T, StoreError> {
-        let connection = self
-            .connection
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
-            .ok_or(StoreError::ConnectionClosed)?;
+        let connection = match &*self.state.lock().unwrap_or_else(|error| error.into_inner()) {
+            LeaseState::Open(connection) => Arc::clone(connection),
+            LeaseState::Closing(_) => return Err(StoreError::ConnectionClosed),
+        };
         connection.run(operation).await
     }
 
     pub async fn shutdown(&self) -> Result<(), StoreError> {
-        let Some(connection) = self
-            .connection
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-        else {
-            return Ok(());
+        let receipt = {
+            let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            match &*guard {
+                LeaseState::Closing(receipt) => receipt.clone(),
+                LeaseState::Open(connection) => {
+                    let connection = Arc::clone(connection);
+                    let is_last = self.slot.release_lease(&connection);
+                    let receipt = if is_last {
+                        connection.request_shutdown();
+                        connection.closed.clone()
+                    } else {
+                        let drain_connection = Arc::clone(&connection);
+                        async move {
+                            match drain_connection.run(|_| Ok(())).await {
+                                Ok(()) => Ok(()),
+                                Err(StoreError::ConnectionClosed) => {
+                                    drain_connection.closed.clone().await
+                                }
+                                Err(error) => Err(error.to_string()),
+                            }
+                        }
+                        .boxed()
+                        .shared()
+                    };
+                    *guard = LeaseState::Closing(receipt.clone());
+                    receipt
+                }
+            }
         };
-        if self.slot.release_lease(&connection) {
-            connection.shutdown().await
-        } else {
-            Ok(())
-        }
+        receipt.await.map_err(StoreError::CloseFailed)
     }
 
     pub async fn close(self) -> Result<(), StoreError> {
@@ -1636,13 +1690,16 @@ impl SharedConnectionLease {
 
 impl Drop for SharedConnectionLease {
     fn drop(&mut self) {
-        let Some(connection) = self
-            .connection
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-        else {
-            return;
+        let connection = {
+            let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            match &*guard {
+                LeaseState::Closing(_) => return,
+                LeaseState::Open(connection) => {
+                    let connection = Arc::clone(connection);
+                    *guard = LeaseState::Closing(connection.closed.clone());
+                    connection
+                }
+            }
         };
         if self.slot.release_lease(&connection) {
             connection.request_shutdown();
@@ -1664,17 +1721,15 @@ mod shared_slot_tests {
             let slot = Arc::clone(&slot);
             let opens = Arc::clone(&opens);
             async move {
-                slot.acquire(|| {
-                    let opens = Arc::clone(&opens);
-                    async move {
-                        opens.fetch_add(1, Ordering::AcqRel);
-                        OwnedConnection::open(
-                            OpenOptions::memory(),
-                            ConnectionAuthority::Temporary,
-                            |_| Ok(()),
-                        )
-                        .await
-                    }
+                let opens = Arc::clone(&opens);
+                slot.acquire(move || async move {
+                    opens.fetch_add(1, Ordering::AcqRel);
+                    OwnedConnection::open(
+                        OpenOptions::memory(),
+                        ConnectionAuthority::Temporary,
+                        |_| Ok(()),
+                    )
+                    .await
                 })
                 .await
                 .unwrap()
@@ -1701,22 +1756,138 @@ mod shared_slot_tests {
             lease.close().await.unwrap();
         }
 
+        let opens_reopen = Arc::clone(&opens);
         let reopened = slot
-            .acquire(|| {
-                let opens = Arc::clone(&opens);
-                async move {
-                    opens.fetch_add(1, Ordering::AcqRel);
+            .acquire(move || async move {
+                opens_reopen.fetch_add(1, Ordering::AcqRel);
+                OwnedConnection::open(
+                    OpenOptions::memory(),
+                    ConnectionAuthority::Temporary,
+                    |_| Ok(()),
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(opens.load(Ordering::Acquire), 2);
+        reopened.run(|_| Ok(())).await.unwrap();
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_cold_acquire_blocks_reopen_until_first_writer_closes() {
+        let slot = Arc::new(SharedConnectionSlot::default());
+        let opens = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let slot_first = Arc::clone(&slot);
+        let opens_first = Arc::clone(&opens);
+        let mut first = Box::pin(async move {
+            slot_first
+                .acquire(move || async move {
+                    opens_first.fetch_add(1, Ordering::AcqRel);
+                    OwnedConnection::open(
+                        OpenOptions::memory(),
+                        ConnectionAuthority::Temporary,
+                        move |_| {
+                            let _ = entered_tx.send(());
+                            let _ = release_rx.recv();
+                            Ok(())
+                        },
+                    )
+                    .await
+                })
+                .await
+        });
+
+        // Poll until the first SQLite writer thread has entered initialize().
+        tokio::select! {
+            _ = &mut first => panic!("first acquire must wait for blocked initializer"),
+            _ = entered_rx => {}
+        }
+        // Cancel the first acquire while the SQLite writer thread is still initializing.
+        drop(first);
+
+        let slot_second = Arc::clone(&slot);
+        let opens_second = Arc::clone(&opens);
+        let second = tokio::spawn(async move {
+            slot_second
+                .acquire(move || async move {
+                    opens_second.fetch_add(1, Ordering::AcqRel);
                     OwnedConnection::open(
                         OpenOptions::memory(),
                         ConnectionAuthority::Temporary,
                         |_| Ok(()),
                     )
                     .await
-                }
-            })
-            .await
-            .unwrap();
+                })
+                .await
+                .unwrap()
+        });
+
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            opens.load(Ordering::Acquire),
+            1,
+            "second acquire must wait for the cancelled first writer to close"
+        );
+
+        release_tx.send(()).unwrap();
+        let lease = second.await.unwrap();
         assert_eq!(opens.load(Ordering::Acquire), 2);
+        lease.run(|_| Ok(())).await.unwrap();
+        lease.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_last_lease_shutdown_drains_cancelled_accepted_job_and_drop_reopen_waits() {
+        let slot = Arc::new(SharedConnectionSlot::default());
+        let open = || async {
+            OwnedConnection::open(
+                OpenOptions::memory(),
+                ConnectionAuthority::Temporary,
+                |_| Ok(()),
+            )
+            .await
+        };
+        let lease_a = slot.acquire(open).await.unwrap();
+        let lease_b = slot.acquire(open).await.unwrap();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_writer = Arc::clone(&finished);
+
+        let mut in_flight = Box::pin(lease_a.run(move |_| {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            finished_writer.store(true, Ordering::Release);
+            Ok(())
+        }));
+        tokio::select! {
+            _ = &mut in_flight => panic!("writer job must block until released"),
+            _ = started_rx => {}
+        }
+        // Cancel caller waiting on the accepted writer job, then shut down lease_a while lease_b is open.
+        drop(in_flight);
+
+        let shutdown_a = tokio::spawn(async move { lease_a.shutdown().await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            !shutdown_a.is_finished(),
+            "non-last lease shutdown must wait for previously accepted jobs to drain"
+        );
+        assert!(!finished.load(Ordering::Acquire));
+
+        release_tx.send(()).unwrap();
+        shutdown_a.await.unwrap().unwrap();
+        assert!(finished.load(Ordering::Acquire));
+
+        // Drop the final lease without explicit shutdown and immediately reopen on the same slot.
+        drop(lease_b);
+        let reopened = slot.acquire(open).await.unwrap();
         reopened.run(|_| Ok(())).await.unwrap();
         reopened.close().await.unwrap();
     }
