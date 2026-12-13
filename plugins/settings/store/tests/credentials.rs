@@ -74,7 +74,7 @@ async fn replacing_a_usage_key_retires_its_reading_without_changing_inference_au
     );
     assert!(
         store
-            .usage_observation_current(&observed, true)
+            .usage_fingerprint_current(&observed.fingerprint(true))
             .await
             .unwrap()
     );
@@ -92,28 +92,22 @@ async fn replacing_a_usage_key_retires_its_reading_without_changing_inference_au
     ));
     assert!(
         !store
-            .usage_observation_current(&observed, true)
+            .usage_fingerprint_current(&observed.fingerprint(true))
             .await
             .unwrap()
     );
     assert!(
         store
-            .usage_observation_current(&observed, false)
+            .usage_fingerprint_current(&observed.fingerprint(false))
             .await
             .unwrap()
     );
     assert!(store.provider_credential(target).await.unwrap().is_none());
+    let rotated = store.observe_usage(connection).await.unwrap().unwrap();
+    assert_ne!(rotated.fingerprint(true), observed.fingerprint(true));
+    assert_eq!(rotated.fingerprint(false), observed.fingerprint(false));
     assert_eq!(
-        store
-            .observe_usage(connection)
-            .await
-            .unwrap()
-            .unwrap()
-            .access_key()
-            .unwrap()
-            .unwrap()
-            .team_id
-            .as_deref(),
+        rotated.access_key().unwrap().unwrap().team_id.as_deref(),
         Some("team-second")
     );
 }
@@ -310,4 +304,170 @@ async fn catalog_and_vault_keep_independent_cas_and_private_material_across_reop
         2,
         "vault writes do not invent catalog changes"
     );
+}
+
+#[tokio::test]
+async fn usage_fingerprint_and_currency_stay_aligned_across_credentials_and_proxy_auth() {
+    use maka_agent_facts::configuration::policy::{
+        NetworkProxy,
+        network_update::{CredentialTarget, CredentialUpdate, Update, UpdateResult},
+    };
+    use maka_agent_facts::provider::Credential;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        ConfigurationStore::for_root(super::support::root(dir.path()))
+            .await
+            .unwrap(),
+    );
+    let create = serde_json::from_value(json!({
+        "expectedCatalogRevision": 0,
+        "connection": {
+            "slug":"openai-main","name":"OpenAI","enabled":true,"enabledModelIds":["gpt-5"],
+            "provider":{"packageId":"maka.providers","entryId":"maka.providers","scope":"profile","name":"openai"},
+            "configuration":{"baseUrl":"https://api.openai.com/v1"}
+        }
+    })).unwrap();
+    let CatalogMutationResult::Committed {
+        connection: Some(mut basis),
+        ..
+    } = store.create_connection(create).await.unwrap()
+    else {
+        panic!("create failed")
+    };
+    super::support::login(&store, &basis.connection_id, "key-1").await;
+    basis.revision += 1;
+
+    async fn verify(
+        s: &ConfigurationStore,
+        prev: maka_config::UsageObservation,
+        basis: &ConnectionVersionBasis,
+        prov_cur: bool,
+        key_cur: bool,
+    ) -> maka_config::UsageObservation {
+        let next = s.observe_usage(basis.clone()).await.unwrap().unwrap();
+        for (uses_key, expected) in [(false, prov_cur), (true, key_cur)] {
+            assert_eq!(
+                s.usage_fingerprint_current(&prev.fingerprint(uses_key))
+                    .await
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(
+                next.fingerprint(uses_key) == prev.fingerprint(uses_key),
+                expected
+            );
+            assert!(
+                s.usage_fingerprint_current(&next.fingerprint(uses_key))
+                    .await
+                    .unwrap()
+            );
+        }
+        next
+    }
+
+    let obs = store.observe_usage(basis.clone()).await.unwrap().unwrap();
+    assert!(
+        store
+            .usage_fingerprint_current(&obs.fingerprint(false))
+            .await
+            .unwrap()
+    );
+
+    let conn = store
+        .observe_enabled_connection(basis.connection_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let refreshed = conn
+        .credential
+        .unwrap()
+        .commit_refresh(
+            Credential {
+                secret: "oauth-rotated".into(),
+                refresh_at: Some(60_000),
+            },
+            2,
+        )
+        .await
+        .unwrap();
+    assert!(refreshed.is_some());
+    let obs = verify(&store, obs, &basis, false, true).await;
+
+    let ConnectionCatalogEntry {
+        connection_id,
+        slug,
+        provider,
+        configuration,
+        ..
+    } = conn.connection;
+    let hdrs = SetCredentialInput {
+        locator: CredentialLocator::Connection {
+            connection_id: connection_id.clone(),
+            kind: ConnectionCredentialKind::RequestHeaders,
+        },
+        expected: None,
+        expected_connection: Some(ConnectionCredentialTarget {
+            connection_id,
+            revision: basis.revision,
+            slug,
+            provider,
+            configuration,
+        }),
+        secret: r#"{"X-Tenant":"alpha"}"#.into(),
+    };
+    let res = store.set_credential(hdrs, 3).await.unwrap();
+    assert!(matches!(res, CredentialMutationResult::Committed { .. }));
+    let mut obs = verify(&store, obs, &basis, false, true).await;
+
+    let CredentialMutationResult::Committed { status: p0, .. } = store
+        .set_credential(
+            SetCredentialInput {
+                locator: CredentialLocator::NetworkProxy {
+                    kind: PasswordKind::Password,
+                },
+                expected: None,
+                expected_connection: None,
+                secret: "p0".into(),
+            },
+            4,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("proxy password write failed")
+    };
+    obs = verify(&store, obs, &basis, true, true).await;
+
+    let policy0 = store.runtime_policy().await.unwrap();
+    let auth_proxy = NetworkProxy {
+        enabled: true,
+        auth_enabled: true,
+        host: "127.0.0.1".into(),
+        port: 8888,
+        username: "u".into(),
+        ..policy0.policy.network_proxy.clone()
+    };
+    let (mut rev, mut exp_cred, mut prev_proxy) =
+        (policy0.revision, p0.basis(), policy0.policy.network_proxy);
+    for (secret, ts) in [("p1", 5), ("p2", 6)] {
+        let update = Update {
+            expected_policy_revision: rev,
+            expected_credential: exp_cred,
+            network_proxy: auth_proxy.clone(),
+            credential: CredentialUpdate::Replace {
+                secret: secret.into(),
+                expected_target: Some(CredentialTarget::from_proxy(&prev_proxy)),
+            },
+        };
+        let UpdateResult::Committed {
+            revision,
+            credential_status,
+        } = store.update_network_proxy(update, ts).await.unwrap()
+        else {
+            panic!("proxy update failed")
+        };
+        (rev, exp_cred, prev_proxy) = (revision, credential_status.basis(), auth_proxy.clone());
+        obs = verify(&store, obs, &basis, false, false).await;
+    }
 }

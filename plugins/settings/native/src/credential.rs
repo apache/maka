@@ -365,7 +365,9 @@ async fn authenticate(
                     provider::Error::AuthenticationRequired => {
                         (LoginFailure::Expired, String::new())
                     }
-                    provider::Error::Transport(_) | provider::Error::Http(_) => {
+                    provider::Error::Transport(_)
+                    | provider::Error::Http(_)
+                    | provider::Error::RateLimited { .. } => {
                         (LoginFailure::Transport, String::new())
                     }
                     provider::Error::Rejected(message) => (LoginFailure::Authentication, message),
