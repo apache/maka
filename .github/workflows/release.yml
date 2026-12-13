@@ -324,15 +324,33 @@ jobs:
             --title "Apache Maka ${VERSION} (incubating)" \
             --notes-file release-notes.md
 
+  seal-capsule:
+    needs: [prepare, publish]
+    if: >-
+      inputs.publish_release &&
+      !cancelled() &&
+      needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+
       - name: Download verified candidate time capsule
-        if: inputs.publish_release
         uses: actions/download-artifact@v8
         with:
           name: compat-capsule-candidate
           path: compat-capsule
 
       - name: Publish pinned milestone capsule to compat-capsules release
-        if: inputs.publish_release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
