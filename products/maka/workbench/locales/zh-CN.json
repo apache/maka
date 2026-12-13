@@ -4621,8 +4621,7 @@
   "Could not attach: {files}": "以下附件未能添加：{files}",
   "Fetching exchange rates…": "正在获取汇率…",
   "Exchange rates unavailable": "无法获取汇率",
-  "Diagnostic logs": "诊断日志",
   "Host logs": "主机日志",
   "No diagnostic logs": "无诊断日志",
-  "{count} stale host sessions": "{count} 个残留主机目录"
+  "{count} diagnostic log files": "{count} 个诊断日志文件"
 }

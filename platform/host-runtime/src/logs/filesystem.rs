@@ -19,12 +19,14 @@
 
 use std::{
     fs::{self, File},
-    io,
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
 const ACTIVE_LOG_NAME: &str = "host.stderr.log";
 const BACKUP_LOG_NAME: &str = "host.stderr.log.1";
+const TEMP_LOG_NAME: &str = "host.stderr.log.tmp";
+const COPY_BUFFER_BYTES: usize = 64 * 1024;
 
 fn denied() -> io::Error {
     io::Error::new(
@@ -33,47 +35,65 @@ fn denied() -> io::Error {
     )
 }
 
-fn backup_path(path: &Path) -> io::Result<PathBuf> {
+fn sibling_path(path: &Path, name: &str) -> io::Result<PathBuf> {
     let parent = path.parent().ok_or_else(denied)?;
-    Ok(parent.join(BACKUP_LOG_NAME))
+    Ok(parent.join(name))
+}
+
+fn copy_tail(source: &mut File, len: u64, max_bytes: u64, dest: &mut File) -> io::Result<()> {
+    let keep = len.min(max_bytes);
+    if keep == 0 {
+        return Ok(());
+    }
+    source.seek(SeekFrom::Start(len - keep))?;
+    let mut remaining = keep;
+    let mut buffer = [0u8; COPY_BUFFER_BYTES];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buffer.len());
+        let read = source.read(&mut buffer[..want])?;
+        if read == 0 {
+            break;
+        }
+        dest.write_all(&buffer[..read])?;
+        remaining -= read as u64;
+    }
+    Ok(())
 }
 
 pub(super) fn capture_with_limit(path: &Path, max_bytes: u64) -> io::Result<File> {
     let parent = path.parent().ok_or_else(denied)?;
     maka_event_log::root::private_directory(parent)?;
-    if let Some(existing) = read(path)?
-        && existing.metadata()?.len() >= max_bytes
-    {
-        drop(existing);
-        rotate_existing(path)?;
-    }
+    let _ = bound_existing(path, max_bytes)?;
     open(path, true)?.ok_or_else(denied)
 }
 
-pub(super) fn rotate_if_oversize(path: &Path, max_bytes: u64) -> io::Result<Option<File>> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() && meta.len() >= max_bytes => {}
-        Ok(_) => return Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+pub(super) fn maintain_with_limit(path: &Path, max_bytes: u64) -> io::Result<bool> {
+    let active_over = match fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_file() && meta.len() >= max_bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(error) => return Err(error),
-    }
-    let Some(existing) = read(path)? else {
-        return Ok(None);
     };
-    if existing.metadata()?.len() < max_bytes {
-        return Ok(None);
+    let backup = sibling_path(path, BACKUP_LOG_NAME)?;
+    let backup_over = match fs::symlink_metadata(&backup) {
+        Ok(meta) => meta.is_file() && meta.len() > max_bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    if !active_over && !backup_over {
+        return Ok(false);
     }
-    drop(existing);
-    rotate_existing(path)?;
-    open(path, true)?.ok_or_else(denied).map(Some)
+    bound_existing(path, max_bytes)
 }
 
 pub(super) fn current_bytes(path: &Path) -> (u64, u64) {
     let mut bytes = 0u64;
     let mut files = 0u64;
-    for candidate in [Some(path.to_path_buf()), backup_path(path).ok()]
-        .into_iter()
-        .flatten()
+    for candidate in [
+        Some(path.to_path_buf()),
+        sibling_path(path, BACKUP_LOG_NAME).ok(),
+    ]
+    .into_iter()
+    .flatten()
     {
         if let Ok(meta) = fs::symlink_metadata(&candidate)
             && meta.is_file()
@@ -188,6 +208,95 @@ fn open_in_dir(
 }
 
 #[cfg(unix)]
+fn unlink_in_dir(dir: &File, basename: &str) -> io::Result<()> {
+    use std::{ffi::CString, os::fd::AsRawFd};
+    let name = CString::new(basename).map_err(io::Error::other)?;
+    // SAFETY: owned directory FD and NUL-terminated fixed basename.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_bounded_backup(
+    dir: &File,
+    parent: &Path,
+    source: &mut File,
+    len: u64,
+    max_bytes: u64,
+) -> io::Result<()> {
+    use std::{ffi::CString, os::fd::AsRawFd};
+    if max_bytes == 0 {
+        unlink_in_dir(dir, BACKUP_LOG_NAME)?;
+        return stable_directory(dir, parent);
+    }
+    unlink_in_dir(dir, TEMP_LOG_NAME)?;
+    let temp_flags = libc::O_NOFOLLOW
+        | libc::O_NONBLOCK
+        | libc::O_CLOEXEC
+        | libc::O_WRONLY
+        | libc::O_CREAT
+        | libc::O_EXCL;
+    let mut temp =
+        open_in_dir(dir, parent, TEMP_LOG_NAME, temp_flags, false)?.ok_or_else(denied)?;
+    let write_result = copy_tail(source, len, max_bytes, &mut temp);
+    drop(temp);
+    if let Err(error) = write_result {
+        let _ = unlink_in_dir(dir, TEMP_LOG_NAME);
+        return Err(error);
+    }
+    let tmp_name = CString::new(TEMP_LOG_NAME).map_err(io::Error::other)?;
+    let backup_name = CString::new(BACKUP_LOG_NAME).map_err(io::Error::other)?;
+    // SAFETY: owned directory FD and NUL-terminated fixed basenames.
+    if unsafe {
+        libc::renameat(
+            dir.as_raw_fd(),
+            tmp_name.as_ptr(),
+            dir.as_raw_fd(),
+            backup_name.as_ptr(),
+        )
+    } != 0
+    {
+        let error = io::Error::last_os_error();
+        let _ = unlink_in_dir(dir, TEMP_LOG_NAME);
+        return Err(error);
+    }
+    stable_directory(dir, parent)
+}
+
+#[cfg(unix)]
+fn bound_existing(path: &Path, max_bytes: u64) -> io::Result<bool> {
+    let parent = path.parent().ok_or_else(denied)?;
+    let dir = match directory(parent) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let rw_flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_RDWR;
+    if let Some(mut active) = open_in_dir(&dir, parent, ACTIVE_LOG_NAME, rw_flags, true)? {
+        let len = active.metadata()?.len();
+        if len >= max_bytes {
+            write_bounded_backup(&dir, parent, &mut active, len, max_bytes)?;
+            active.set_len(0)?;
+            return Ok(true);
+        }
+    }
+    let rd_flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_RDONLY;
+    if let Some(mut backup) = open_in_dir(&dir, parent, BACKUP_LOG_NAME, rd_flags, true)? {
+        let len = backup.metadata()?.len();
+        if len > max_bytes {
+            write_bounded_backup(&dir, parent, &mut backup, len, max_bytes)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(unix)]
 fn open(path: &Path, create: bool) -> io::Result<Option<File>> {
     let parent = path.parent().ok_or_else(denied)?;
     let directory = match directory(parent) {
@@ -207,37 +316,7 @@ fn open(path: &Path, create: bool) -> io::Result<Option<File>> {
 }
 
 #[cfg(unix)]
-fn rotate_existing(path: &Path) -> io::Result<()> {
-    use std::{ffi::CString, os::fd::AsRawFd};
-    let parent = path.parent().ok_or_else(denied)?;
-    let dir = directory(parent)?;
-    let write_flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_WRONLY;
-    // Truncate any existing backup before replacing it so an outer wrapper
-    // (such as macOS maka-host-shell) still holding the initial stderr FD does
-    // not pin an unlinked file's disk blocks until Host exit.
-    if let Some(backup) = open_in_dir(&dir, parent, BACKUP_LOG_NAME, write_flags, true)? {
-        let _ = backup.set_len(0);
-    }
-    let active = CString::new(ACTIVE_LOG_NAME).map_err(io::Error::other)?;
-    let backup = CString::new(BACKUP_LOG_NAME).map_err(io::Error::other)?;
-    // SAFETY: owned directory FD and NUL-terminated fixed basenames.
-    if unsafe {
-        libc::renameat(
-            dir.as_raw_fd(),
-            active.as_ptr(),
-            dir.as_raw_fd(),
-            backup.as_ptr(),
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    stable_directory(&dir, parent)
-}
-
-#[cfg(unix)]
 pub(super) fn clear(path: &Path) -> io::Result<(u64, u64)> {
-    use std::{ffi::CString, os::fd::AsRawFd};
     let parent = path.parent().ok_or_else(denied)?;
     let dir = match directory(parent) {
         Ok(dir) => dir,
@@ -251,19 +330,13 @@ pub(super) fn clear(path: &Path) -> io::Result<(u64, u64)> {
         let len = backup.metadata()?.len();
         backup.set_len(0)?;
         drop(backup);
-        let backup_name = CString::new(BACKUP_LOG_NAME).map_err(io::Error::other)?;
-        // SAFETY: owned directory FD and NUL-terminated fixed basename.
-        if unsafe { libc::unlinkat(dir.as_raw_fd(), backup_name.as_ptr(), 0) } != 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::NotFound {
-                return Err(error);
-            }
-        }
+        unlink_in_dir(&dir, BACKUP_LOG_NAME)?;
         if len > 0 {
             reclaimed = reclaimed.saturating_add(len);
             removed = removed.saturating_add(1);
         }
     }
+    let _ = unlink_in_dir(&dir, TEMP_LOG_NAME);
     if let Some(active) = open_in_dir(&dir, parent, ACTIVE_LOG_NAME, write_flags, true)? {
         let len = active.metadata()?.len();
         if len > 0 {
@@ -334,14 +407,14 @@ fn open(path: &Path, create: bool) -> io::Result<Option<File>> {
 }
 
 #[cfg(windows)]
-fn open_existing_write(path: &Path) -> io::Result<Option<File>> {
+fn open_existing_with_access(path: &Path, desired_access: u32) -> io::Result<Option<File>> {
     use maka_event_log::root::windows::{file_identity, open_nofollow, validate_private};
     use std::{
         os::windows::{ffi::OsStrExt, io::FromRawHandle},
         ptr,
     };
     use windows_sys::Win32::{
-        Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
+        Foundation::INVALID_HANDLE_VALUE,
         Storage::FileSystem::{
             CreateFileW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
             FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -358,7 +431,7 @@ fn open_existing_write(path: &Path) -> io::Result<Option<File>> {
     let handle = unsafe {
         CreateFileW(
             name.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
+            desired_access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             ptr::null(),
             OPEN_EXISTING,
@@ -382,7 +455,7 @@ fn open_existing_write(path: &Path) -> io::Result<Option<File>> {
         maka_sandbox::windows::ReparsePointKind::None => initial,
         maka_sandbox::windows::ReparsePointKind::Disallowed(_) => return Err(denied()),
         maka_sandbox::windows::ReparsePointKind::Transparent(_) => {
-            reopen_existing_without_reparse_flag(&name, &initial, GENERIC_READ | GENERIC_WRITE)?
+            reopen_existing_without_reparse_flag(&name, &initial, desired_access)?
         }
     };
     validate_private(&file)?;
@@ -400,28 +473,119 @@ fn open_existing_write(path: &Path) -> io::Result<Option<File>> {
 }
 
 #[cfg(windows)]
-fn rotate_existing(path: &Path) -> io::Result<()> {
+fn create_private_temp(path: &Path) -> io::Result<File> {
+    use maka_event_log::root::windows::{PrivateSecurity, file_identity, validate_private};
+    use std::{
+        os::windows::{ffi::OsStrExt, io::FromRawHandle},
+        ptr,
+    };
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{
+            CREATE_ALWAYS, CreateFileW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE,
+        },
+    };
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let security = PrivateSecurity::current_account()?;
+    // SAFETY: NUL-terminated pathname and private security descriptor remain live for CreateFileW.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &security.attributes(),
+            CREATE_ALWAYS,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful CreateFileW transfers one owned handle.
+    let file = unsafe { File::from_raw_handle(handle) };
+    if !matches!(
+        maka_sandbox::windows::inspect_reparse_point(&file)?,
+        maka_sandbox::windows::ReparsePointKind::None
+    ) {
+        return Err(denied());
+    }
+    validate_private(&file)?;
+    if !file.metadata()?.is_file() || file_identity(&file)?.links != 1 {
+        return Err(denied());
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn write_bounded_backup(
+    path: &Path,
+    source: &mut File,
+    len: u64,
+    max_bytes: u64,
+) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
-    let backup = backup_path(path)?;
-    if let Some(existing_backup) = open_existing_write(&backup)? {
-        let _ = existing_backup.set_len(0);
+    let backup = sibling_path(path, BACKUP_LOG_NAME)?;
+    if max_bytes == 0 {
+        if let Err(error) = fs::remove_file(&backup)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+        return Ok(());
     }
-    let from: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let temp_path = sibling_path(path, TEMP_LOG_NAME)?;
+    let _ = fs::remove_file(&temp_path);
+    let mut temp = create_private_temp(&temp_path)?;
+    let write_result = copy_tail(source, len, max_bytes, &mut temp);
+    drop(temp);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    let from: Vec<u16> = temp_path.as_os_str().encode_wide().chain(Some(0)).collect();
     let to: Vec<u16> = backup.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: both NUL-terminated pathnames remain live for MoveFileExW.
     if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING) } == 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
     }
     Ok(())
 }
 
 #[cfg(windows)]
+fn bound_existing(path: &Path, max_bytes: u64) -> io::Result<bool> {
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+    if let Some(mut active) = open_existing_with_access(path, GENERIC_READ | GENERIC_WRITE)? {
+        let len = active.metadata()?.len();
+        if len >= max_bytes {
+            write_bounded_backup(path, &mut active, len, max_bytes)?;
+            active.set_len(0)?;
+            return Ok(true);
+        }
+    }
+    let backup_path = sibling_path(path, BACKUP_LOG_NAME)?;
+    if let Some(mut backup) = open_existing_with_access(&backup_path, GENERIC_READ)? {
+        let len = backup.metadata()?.len();
+        if len > max_bytes {
+            write_bounded_backup(path, &mut backup, len, max_bytes)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(windows)]
 pub(super) fn clear(path: &Path) -> io::Result<(u64, u64)> {
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
     let mut reclaimed = 0u64;
     let mut removed = 0u64;
-    let backup = backup_path(path)?;
-    if let Some(existing_backup) = open_existing_write(&backup)? {
+    let backup = sibling_path(path, BACKUP_LOG_NAME)?;
+    if let Some(existing_backup) = open_existing_with_access(&backup, GENERIC_READ | GENERIC_WRITE)?
+    {
         let len = existing_backup.metadata()?.len();
         existing_backup.set_len(0)?;
         drop(existing_backup);
@@ -435,7 +599,10 @@ pub(super) fn clear(path: &Path) -> io::Result<(u64, u64)> {
             removed = removed.saturating_add(1);
         }
     }
-    if let Some(active) = open_existing_write(path)? {
+    if let Ok(temp) = sibling_path(path, TEMP_LOG_NAME) {
+        let _ = fs::remove_file(&temp);
+    }
+    if let Some(active) = open_existing_with_access(path, GENERIC_READ | GENERIC_WRITE)? {
         let len = active.metadata()?.len();
         if len > 0 {
             active.set_len(0)?;

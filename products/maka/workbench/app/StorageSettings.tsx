@@ -1414,11 +1414,9 @@ function SystemDetail(props: { owner: StorageSettingsOwner }) {
         <SettingsRow
           label={tr('Host logs')}
           description={
-            details().staleHostLogDirs > 0
-              ? tr('{count} stale host sessions', { count: details().staleHostLogDirs })
-              : details().hostLogsBytes > 0
-                ? tr('Diagnostic logs')
-                : tr('No diagnostic logs')
+            details().hostLogsFiles > 0
+              ? tr('{count} diagnostic log files', { count: details().hostLogsFiles })
+              : tr('No diagnostic logs')
           }
           trailing={
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
@@ -1427,10 +1425,7 @@ function SystemDetail(props: { owner: StorageSettingsOwner }) {
               </Text>
               <SettingsButton
                 label={tr('Clear')}
-                disabled={
-                  owner.busy() ||
-                  (details().hostLogsBytes === 0 && details().staleHostLogDirs === 0)
-                }
+                disabled={owner.busy() || details().hostLogsBytes === 0}
                 onPress={owner.clearHostLogs}
               />
             </View>

@@ -4621,8 +4621,7 @@
   "Could not attach: {files}": "添付できませんでした: {files}",
   "Fetching exchange rates…": "為替レートを取得中…",
   "Exchange rates unavailable": "為替レートを取得できません",
-  "Diagnostic logs": "診断ログ",
   "Host logs": "ホストログ",
   "No diagnostic logs": "診断ログはありません",
-  "{count} stale host sessions": "古いホストセッション {count} 件"
+  "{count} diagnostic log files": "診断ログファイル {count} 件"
 }

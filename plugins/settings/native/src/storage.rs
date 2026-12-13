@@ -723,7 +723,7 @@ pub struct OverviewDetails {
     pub updates_cache_bytes: u64,
     pub updates_cache_files: u64,
     pub host_logs_bytes: u64,
-    pub stale_host_log_dirs: u64,
+    pub host_logs_files: u64,
     pub checkpoint_orphan_bytes: u64,
     pub checkpoint_orphan_objects: u64,
     pub checkpoint_orphan_sessions: u64,
@@ -1284,13 +1284,14 @@ pub async fn cleanup(
 
             if set.contains(&SafeReclaimTarget::HostLogs) {
                 let owner_clone = Arc::clone(&owner);
-                let (bytes, items) =
+                let (bytes, items, skipped) =
                     tokio::task::spawn_blocking(move || clean_host_logs(&owner_clone))
                         .await
                         .map_err(|_| "settings_storage_cleanup_failed")?
                         .map_err(|_| "settings_storage_cleanup_failed")?;
                 reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
                 removed_items = removed_items.saturating_add(items);
+                skipped_items = skipped_items.saturating_add(skipped);
             }
 
             if set.contains(&SafeReclaimTarget::OrphanCheckpoints)
@@ -1508,7 +1509,7 @@ struct FilesystemScan {
     updates_cache_bytes: u64,
     updates_cache_files: u64,
     host_logs_bytes: u64,
-    stale_host_log_dirs: u64,
+    host_logs_files: u64,
     worktrees_total_bytes: u64,
     worktrees_reclaimable_bytes: u64,
     worktree_count: u64,
@@ -1556,7 +1557,7 @@ struct RawFilesystemScan {
     updates_cache_bytes: u64,
     updates_cache_files: u64,
     host_logs_bytes: u64,
-    stale_host_log_dirs: u64,
+    host_logs_files: u64,
     worktree_dirs: Vec<RawWorktreeDirScan>,
     plugin_data_dirs: BTreeMap<String, u64>,
 }
@@ -1655,7 +1656,7 @@ fn scan_filesystem_raw(
 
     let updates_dir = std::env::temp_dir().join("maka-updates");
     let (updates_cache_bytes, updates_cache_files) = scan_updates_cache(&updates_dir);
-    let (host_logs_bytes, stale_host_log_dirs) = scan_host_logs(owner);
+    let (host_logs_bytes, host_logs_files) = scan_host_logs(owner);
 
     let wt_root = root_path.join("subagent-worktrees");
     let worktree_dirs = scan_worktree_dirs_parallel(&wt_root, false, false);
@@ -1680,7 +1681,7 @@ fn scan_filesystem_raw(
         updates_cache_bytes,
         updates_cache_files,
         host_logs_bytes,
-        stale_host_log_dirs,
+        host_logs_files,
         worktree_dirs,
         plugin_data_dirs,
     }
@@ -1761,7 +1762,7 @@ fn finalize_filesystem_scan(
         updates_cache_bytes: raw.updates_cache_bytes,
         updates_cache_files: raw.updates_cache_files,
         host_logs_bytes: raw.host_logs_bytes,
-        stale_host_log_dirs: raw.stale_host_log_dirs,
+        host_logs_files: raw.host_logs_files,
         worktrees_total_bytes,
         worktrees_reclaimable_bytes,
         worktree_count,
@@ -1946,7 +1947,7 @@ fn assemble_overview(
             updates_cache_bytes: fs_scan.updates_cache_bytes,
             updates_cache_files: fs_scan.updates_cache_files,
             host_logs_bytes: fs_scan.host_logs_bytes,
-            stale_host_log_dirs: fs_scan.stale_host_log_dirs,
+            host_logs_files: fs_scan.host_logs_files,
             checkpoint_orphan_bytes: ckpt.orphan_bytes,
             checkpoint_orphan_objects: ckpt.orphan_object_count,
             checkpoint_orphan_sessions: ckpt.orphan_session_count,
@@ -2586,20 +2587,23 @@ fn is_root_id_dir_name(name: &str) -> bool {
 }
 
 fn scan_host_logs(owner: &maka_event_log::root::RootOwner) -> (u64, u64) {
-    let mut total_bytes = maka_host_runtime::logs::Source::from_owner(owner)
-        .map(|source| source.current_bytes().0)
-        .unwrap_or(0);
-    let mut stale_dirs = 0u64;
+    let (mut total_bytes, mut total_files) = maka_host_runtime::logs::Source::from_owner(owner)
+        .map(|source| source.current_bytes())
+        .unwrap_or((0, 0));
 
     let (Some(control_root), Some(ownership_root)) = (
         owner.control_directory().parent(),
         owner.lock_path().parent(),
     ) else {
-        return (total_bytes, 0);
+        return (total_bytes, total_files);
+    };
+    let namespaces = maka_event_log::root::RootNamespaces {
+        ownership: ownership_root.to_path_buf(),
+        control: control_root.to_path_buf(),
     };
     let current_id = owner.root_id();
     let Ok(entries) = fs::read_dir(control_root) else {
-        return (total_bytes, 0);
+        return (total_bytes, total_files);
     };
     for entry in entries.flatten() {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -2616,35 +2620,57 @@ fn scan_host_logs(owner: &maka_event_log::root::RootOwner) -> (u64, u64) {
             continue;
         }
         let lock_path = ownership_root.join(format!("{name}.lock"));
-        let is_stale = match maka_event_log::root::try_acquire_existing_root_lease(&lock_path) {
+        let is_inactive = match maka_event_log::root::try_acquire_existing_root_lease(&lock_path) {
             Ok(Some(_guard)) => true,
             Ok(None) => false,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
             Err(_) => false,
         };
-        if is_stale {
-            total_bytes = total_bytes.saturating_add(directory_bytes(&path));
-            stale_dirs = stale_dirs.saturating_add(1);
+        if is_inactive
+            && let Ok(source) = maka_host_runtime::logs::Source::for_root(&name, &namespaces)
+        {
+            let (bytes, files) = source.current_bytes();
+            total_bytes = total_bytes.saturating_add(bytes);
+            total_files = total_files.saturating_add(files);
         }
     }
-    (total_bytes, stale_dirs)
+    (total_bytes, total_files)
 }
 
-fn clean_host_logs(owner: &maka_event_log::root::RootOwner) -> std::io::Result<(u64, u64)> {
+fn clean_host_logs(owner: &maka_event_log::root::RootOwner) -> std::io::Result<(u64, u64, u64)> {
     let (mut reclaimed_bytes, mut removed_items) =
         maka_host_runtime::logs::Source::from_owner(owner)?.clear()?;
+    let mut skipped_items = 0u64;
 
     let (Some(control_root), Some(ownership_root)) = (
         owner.control_directory().parent(),
         owner.lock_path().parent(),
     ) else {
-        return Ok((reclaimed_bytes, removed_items));
+        return Ok((reclaimed_bytes, removed_items, skipped_items));
+    };
+    let namespaces = maka_event_log::root::RootNamespaces {
+        ownership: ownership_root.to_path_buf(),
+        control: control_root.to_path_buf(),
     };
     let current_id = owner.root_id();
-    let Ok(entries) = fs::read_dir(control_root) else {
-        return Ok((reclaimed_bytes, removed_items));
+    let entries = match fs::read_dir(control_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((reclaimed_bytes, removed_items, skipped_items));
+        }
+        Err(_) => {
+            return Ok((
+                reclaimed_bytes,
+                removed_items,
+                skipped_items.saturating_add(1),
+            ));
+        }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            skipped_items = skipped_items.saturating_add(1);
+            continue;
+        };
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
@@ -2659,26 +2685,43 @@ fn clean_host_logs(owner: &maka_event_log::root::RootOwner) -> std::io::Result<(
             continue;
         }
         let lock_path = ownership_root.join(format!("{name}.lock"));
+        // Clear only the known log files while preserving peer control directories
+        // and active log inodes so offline Roots remain openable via open_existing
+        // and candidate launch handoffs keep their inherited O_APPEND descriptor.
         match maka_event_log::root::try_acquire_existing_root_lease(&lock_path) {
             Ok(Some(_guard)) => {
-                let bytes = directory_bytes(&path);
-                if fs::remove_dir_all(&path).is_ok() {
-                    reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
-                    removed_items = removed_items.saturating_add(1);
+                match maka_host_runtime::logs::Source::for_root(&name, &namespaces)
+                    .and_then(|source| source.clear())
+                {
+                    Ok((bytes, files)) => {
+                        reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+                        removed_items = removed_items.saturating_add(files);
+                    }
+                    Err(_) => {
+                        skipped_items = skipped_items.saturating_add(1);
+                    }
                 }
             }
             Ok(None) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let bytes = directory_bytes(&path);
-                if fs::remove_dir_all(&path).is_ok() {
-                    reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
-                    removed_items = removed_items.saturating_add(1);
+                match maka_host_runtime::logs::Source::for_root(&name, &namespaces)
+                    .and_then(|source| source.clear())
+                {
+                    Ok((bytes, files)) => {
+                        reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+                        removed_items = removed_items.saturating_add(files);
+                    }
+                    Err(_) => {
+                        skipped_items = skipped_items.saturating_add(1);
+                    }
                 }
             }
-            Err(_) => {}
+            Err(_) => {
+                skipped_items = skipped_items.saturating_add(1);
+            }
         }
     }
-    Ok((reclaimed_bytes, removed_items))
+    Ok((reclaimed_bytes, removed_items, skipped_items))
 }
 
 fn remove_plugin_data_subdir(root_path: &Path, dir_name: &str) -> Option<u64> {
@@ -2795,18 +2838,11 @@ mod host_log_storage_tests {
         active_log.write_all(&vec![b'x'; 80]).unwrap();
         drop(active_log);
         let mut active_log = current_source.open_capture_with_limit(64).unwrap();
-        active_log
-            .write_all(
-                b"current-active-line
-",
-            )
-            .unwrap();
-        let current_log_bytes = 80
-            + b"current-active-line
-"
-            .len() as u64;
+        active_log.write_all(b"current-active-line\n").unwrap();
+        // Backup holds bounded tail (64 bytes) plus active bytes.
+        let current_log_bytes = 64 + b"current-active-line\n".len() as u64;
 
-        // 2. Another live Host root that must never be counted or deleted.
+        // 2. Another live Host root that must never be counted or cleared.
         let other_live_owner = RootOwner::create(&dir.path().join("root-other-live"), &ns).unwrap();
         let other_live_source =
             maka_host_runtime::logs::Source::from_owner(&other_live_owner).unwrap();
@@ -2814,21 +2850,25 @@ mod host_log_storage_tests {
         other_live_log.write_all(&vec![b'L'; 512]).unwrap();
         drop(other_live_log);
 
-        // 3. A stale released root with an existing unlocked .lock file.
-        let stale_owner = RootOwner::create(&dir.path().join("root-stale"), &ns).unwrap();
-        let stale_dir = stale_owner.control_directory().to_path_buf();
-        let stale_lock = stale_owner.lock_path().to_path_buf();
-        let stale_source = maka_host_runtime::logs::Source::from_owner(&stale_owner).unwrap();
-        let mut stale_log = stale_source.open_capture().unwrap();
-        stale_log.write_all(&vec![b'S'; 300]).unwrap();
-        drop(stale_log);
-        drop(stale_owner);
+        // 3. An offline Root with an open capture handle simulating candidate launch handoff
+        //    (deployment/local.rs opens capture, drops RootOwner, then spawns candidate).
+        let offline_root_path = dir.path().join("root-offline");
+        let offline_owner = RootOwner::create(&offline_root_path, &ns).unwrap();
+        let offline_dir = offline_owner.control_directory().to_path_buf();
+        let offline_lock = offline_owner.lock_path().to_path_buf();
+        let offline_source = maka_host_runtime::logs::Source::from_owner(&offline_owner).unwrap();
+        let mut handoff_log = offline_source.open_capture().unwrap();
+        handoff_log.write_all(&vec![b'S'; 300]).unwrap();
+        drop(offline_owner);
 
         // 4. An orphan control directory with no lock file at all.
         let orphan_id = "a".repeat(64);
         let orphan_dir = ns.control.join(&orphan_id);
-        fs::create_dir_all(&orphan_dir).unwrap();
-        fs::write(orphan_dir.join("host.stderr.log"), vec![b'O'; 200]).unwrap();
+        maka_event_log::root::private_directory(&orphan_dir).unwrap();
+        let orphan_source = maka_host_runtime::logs::Source::for_root(&orphan_id, &ns).unwrap();
+        let mut orphan_log = orphan_source.open_capture().unwrap();
+        orphan_log.write_all(&vec![b'O'; 200]).unwrap();
+        drop(orphan_log);
 
         let expected_host_log_bytes = current_log_bytes + 300 + 200;
 
@@ -2844,7 +2884,7 @@ mod host_log_storage_tests {
         let before: StorageOverview =
             serde_json::from_value(overview(&store, serde_json::json!({})).await.unwrap()).unwrap();
         assert_eq!(before.details.host_logs_bytes, expected_host_log_bytes);
-        assert_eq!(before.details.stale_host_log_dirs, 2);
+        assert_eq!(before.details.host_logs_files, 4);
         let system_cat = before
             .categories
             .iter()
@@ -2872,37 +2912,44 @@ mod host_log_storage_tests {
         assert_eq!(cleaned.removed_items, 4);
         assert_eq!(cleaned.skipped_items, 0);
 
-        // Stale dirs are removed, coordination lock file is preserved, live peer is untouched.
-        assert!(!stale_dir.exists());
-        assert!(stale_lock.exists());
-        assert!(!orphan_dir.exists());
+        // Offline Root control directory and lock survive cleanup and remain open_existing-capable.
+        assert!(offline_dir.exists());
+        assert!(offline_lock.exists());
+        assert_eq!(offline_source.current_bytes(), (0, 0));
+        let reopened = RootOwner::open_existing(&offline_root_path, &ns)
+            .expect("offline Root must remain usable via open_existing after Host log cleanup");
+        drop(reopened);
+
+        // Candidate launch-handoff descriptor on the offline Root keeps writing to the active file.
+        handoff_log.write_all(b"handoff-line\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(offline_source.path()).unwrap(),
+            "handoff-line\n"
+        );
+        offline_source.clear().unwrap();
+
+        // Orphan control directory itself is preserved while its logs are cleared; live peer untouched.
+        assert!(orphan_dir.exists());
+        assert_eq!(orphan_source.current_bytes(), (0, 0));
         assert!(other_live_owner.control_directory().exists());
         assert_eq!(other_live_source.current_bytes(), (512, 1));
         assert!(current_owner.control_directory().exists());
         assert_eq!(current_source.current_bytes(), (0, 0));
 
         // Existing O_APPEND writer on the current Host remains usable after cleanup.
-        active_log
-            .write_all(
-                b"post-cleanup
-",
-            )
-            .unwrap();
+        active_log.write_all(b"post-cleanup\n").unwrap();
         assert_eq!(
             fs::read_to_string(current_source.path()).unwrap(),
-            "post-cleanup
-"
+            "post-cleanup\n"
         );
 
         let after: StorageOverview =
             serde_json::from_value(overview(&store, serde_json::json!({})).await.unwrap()).unwrap();
         assert_eq!(
             after.details.host_logs_bytes,
-            b"post-cleanup
-"
-            .len() as u64
+            b"post-cleanup\n".len() as u64
         );
-        assert_eq!(after.details.stale_host_log_dirs, 0);
+        assert_eq!(after.details.host_logs_files, 1);
 
         store.drain().await;
     }

@@ -90986,7 +90986,7 @@ export const contracts: {
                     format: 'uint64',
                     minimum: 0,
                   },
-                  staleHostLogDirs: {
+                  hostLogsFiles: {
                     type: 'integer',
                     format: 'uint64',
                     minimum: 0,
@@ -91042,7 +91042,7 @@ export const contracts: {
                   'updatesCacheBytes',
                   'updatesCacheFiles',
                   'hostLogsBytes',
-                  'staleHostLogDirs',
+                  'hostLogsFiles',
                   'checkpointOrphanBytes',
                   'checkpointOrphanObjects',
                   'checkpointOrphanSessions',

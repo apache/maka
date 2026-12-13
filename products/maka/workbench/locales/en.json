@@ -4621,8 +4621,7 @@
   "Could not attach: {files}": "Could not attach: {files}",
   "Fetching exchange rates…": "Fetching exchange rates…",
   "Exchange rates unavailable": "Exchange rates unavailable",
-  "Diagnostic logs": "Diagnostic logs",
   "Host logs": "Host logs",
   "No diagnostic logs": "No diagnostic logs",
-  "{count} stale host sessions": "{count} stale host sessions"
+  "{count} diagnostic log files": "{count} diagnostic log files"
 }

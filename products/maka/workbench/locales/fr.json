@@ -4621,8 +4621,7 @@
   "Could not attach: {files}": "Impossible de joindre : {files}",
   "Fetching exchange rates…": "Récupération des taux de change…",
   "Exchange rates unavailable": "Taux de change indisponibles",
-  "Diagnostic logs": "Journaux de diagnostic",
   "Host logs": "Journaux de l'hôte",
   "No diagnostic logs": "Aucun journal de diagnostic",
-  "{count} stale host sessions": "{count} sessions d'hôte obsolètes"
+  "{count} diagnostic log files": "{count} fichiers journaux de diagnostic"
 }

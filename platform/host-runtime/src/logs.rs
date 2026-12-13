@@ -186,9 +186,11 @@ impl Source {
         filesystem::capture_with_limit(&self.path, max_bytes)
     }
 
-    /// Rotate and return a fresh capture file only if the active log reached `max_bytes`.
-    pub fn rotate_if_oversize(&self, max_bytes: u64) -> io::Result<Option<File>> {
-        filesystem::rotate_if_oversize(&self.path, max_bytes)
+    /// Bound the active log and backup in place when oversize (retaining at most
+    /// `max_bytes` of tail in `host.stderr.log.1` and truncating `host.stderr.log`
+    /// without replacing live `O_APPEND` descriptors). Returns `true` if rotated/trimmed.
+    pub fn maintain_with_limit(&self, max_bytes: u64) -> io::Result<bool> {
+        filesystem::maintain_with_limit(&self.path, max_bytes)
     }
 
     /// Reclaim space from this Host's active log (in-place truncate so live O_APPEND
@@ -360,78 +362,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capture_rotation_bounds_active_log_and_resets_reader_cursor() {
+    async fn maintenance_bounds_oversize_active_and_backup_across_repeated_rotations() {
         let dir = tempfile::tempdir().unwrap();
         let owner =
             RootOwner::create(&dir.path().join("root"), &test_namespaces(dir.path())).unwrap();
         let source = Source::from_owner(&owner).unwrap();
         let backup = source.path().with_file_name("host.stderr.log.1");
 
-        let mut first = source.open_capture_with_limit(128).unwrap();
-        let gen1 = "gen1-line
-"
-        .repeat(20);
-        first.write_all(gen1.as_bytes()).unwrap();
-        drop(first);
+        // Keep one initial O_APPEND handle open across two consecutive rotations,
+        // matching both macOS maka-host-shell and Windows candidate stderr inheritance.
+        let mut live_handle = source.open_capture_with_limit(128).unwrap();
+        let gen1 = format!("{}END1", "A".repeat(300));
+        live_handle.write_all(gen1.as_bytes()).unwrap();
 
-        let initial_page = source
+        let HostLogPage::Data {
+            cursor: cursor_gen1,
+            ..
+        } = source
             .read(HostLogRequest {
                 position: HostLogPosition::Tail,
             })
             .await
-            .unwrap();
-        let HostLogPage::Data {
-            cursor: cursor_gen1,
-            ..
-        } = initial_page
+            .unwrap()
         else {
             panic!("expected initial log page");
         };
 
-        let mut second = source
-            .rotate_if_oversize(128)
-            .unwrap()
-            .expect("oversize log should rotate");
-        assert_eq!(std::fs::read_to_string(&backup).unwrap(), gen1);
-        let gen2 = "gen2-line
-"
-        .repeat(20);
-        second.write_all(gen2.as_bytes()).unwrap();
-        drop(second);
+        assert!(source.maintain_with_limit(128).unwrap());
+        let backup_gen1 = std::fs::read_to_string(&backup).unwrap();
+        assert_eq!(backup_gen1.len(), 128);
+        assert_eq!(backup_gen1, &gen1[gen1.len() - 128..]);
+        assert_eq!(std::fs::metadata(source.path()).unwrap().len(), 0);
 
-        let rotated_page = source
+        let HostLogPage::Data { reset, bytes, .. } = source
             .read(HostLogRequest {
                 position: HostLogPosition::After {
                     cursor: cursor_gen1,
                 },
             })
             .await
-            .unwrap();
-        let HostLogPage::Data { reset, bytes, .. } = rotated_page else {
-            panic!("expected rotated log page");
+            .unwrap()
+        else {
+            panic!("expected truncated log page");
         };
-        assert_eq!(reset, Some(HostLogReset::Replaced));
-        assert_eq!(
-            String::from_utf8(STANDARD.decode(bytes).unwrap()).unwrap(),
-            gen2
-        );
+        assert_eq!(reset, Some(HostLogReset::Truncated));
+        assert!(STANDARD.decode(bytes).unwrap().is_empty());
 
-        let mut third = source.open_capture_with_limit(128).unwrap();
-        third
-            .write_all(
-                b"gen3-line
-",
-            )
-            .unwrap();
-        drop(third);
+        // Second rotation through the exact same open handle.
+        let gen2 = format!("{}END2", "B".repeat(250));
+        live_handle.write_all(gen2.as_bytes()).unwrap();
+        assert!(source.maintain_with_limit(128).unwrap());
+        let backup_gen2 = std::fs::read_to_string(&backup).unwrap();
+        assert_eq!(backup_gen2.len(), 128);
+        assert_eq!(backup_gen2, &gen2[gen2.len() - 128..]);
+        assert_eq!(std::fs::metadata(source.path()).unwrap().len(), 0);
 
-        assert_eq!(std::fs::read_to_string(&backup).unwrap(), gen2);
+        live_handle.write_all(b"gen3-line\n").unwrap();
+        assert!(!source.maintain_with_limit(128).unwrap());
         assert_eq!(
             std::fs::read_to_string(source.path()).unwrap(),
-            "gen3-line
-"
+            "gen3-line\n"
         );
-        assert!(source.rotate_if_oversize(128).unwrap().is_none());
+
+        // Pre-existing oversize backup (e.g. legacy file) is also bounded.
+        let legacy_backup = format!("{}LEGACY", "Z".repeat(400));
+        std::fs::write(&backup, &legacy_backup).unwrap();
+        assert!(source.maintain_with_limit(128).unwrap());
+        let trimmed = std::fs::read_to_string(&backup).unwrap();
+        assert_eq!(trimmed.len(), 128);
+        assert_eq!(trimmed, &legacy_backup[legacy_backup.len() - 128..]);
     }
 
     #[tokio::test]
@@ -447,12 +446,7 @@ mod tests {
         drop(first);
 
         let mut active_writer = source.open_capture_with_limit(64).unwrap();
-        active_writer
-            .write_all(
-                b"before-clear
-",
-            )
-            .unwrap();
+        active_writer.write_all(b"before-clear\n").unwrap();
         assert!(backup.exists());
 
         let HostLogPage::Data { cursor, .. } = source
@@ -466,12 +460,8 @@ mod tests {
         };
 
         let (reclaimed, files) = source.clear().unwrap();
-        assert_eq!(
-            reclaimed,
-            96 + b"before-clear
-"
-            .len() as u64
-        );
+        // Backup holds bounded tail (64 bytes) plus active bytes.
+        assert_eq!(reclaimed, 64 + b"before-clear\n".len() as u64);
         assert_eq!(files, 2);
         assert!(!backup.exists());
         assert_eq!(source.current_bytes(), (0, 0));
@@ -493,12 +483,7 @@ mod tests {
         assert_eq!(reset, Some(HostLogReset::Truncated));
         assert!(STANDARD.decode(bytes).unwrap().is_empty());
 
-        active_writer
-            .write_all(
-                b"after-clear
-",
-            )
-            .unwrap();
+        active_writer.write_all(b"after-clear\n").unwrap();
         let HostLogPage::Data { bytes, .. } = source
             .read(HostLogRequest {
                 position: HostLogPosition::After {
@@ -512,8 +497,7 @@ mod tests {
         };
         assert_eq!(
             String::from_utf8(STANDARD.decode(bytes).unwrap()).unwrap(),
-            "after-clear
-"
+            "after-clear\n"
         );
     }
 }

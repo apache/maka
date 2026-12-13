@@ -4621,8 +4621,7 @@
   "Could not attach: {files}": "No se pudieron adjuntar: {files}",
   "Fetching exchange rates…": "Obteniendo tipos de cambio…",
   "Exchange rates unavailable": "Tipos de cambio no disponibles",
-  "Diagnostic logs": "Registros de diagnóstico",
   "Host logs": "Registros del host",
   "No diagnostic logs": "Sin registros de diagnóstico",
-  "{count} stale host sessions": "{count} sesiones de host obsoletas"
+  "{count} diagnostic log files": "{count} archivos de registro de diagnóstico"
 }

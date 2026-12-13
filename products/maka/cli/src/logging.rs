@@ -134,15 +134,21 @@ pub(super) fn capture(file: std::fs::File) -> std::io::Result<()> {
     {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, SetStdHandle};
-        // SetStdHandle borrows the handle. Keeping the owned File in a static
-        // Mutex keeps the current handle alive until replaced or process exit.
-        static STDERR: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
-        let mut slot = STDERR.lock().unwrap_or_else(|poison| poison.into_inner());
-        // SAFETY: STDERR retains the owned file while STD_ERROR_HANDLE points to it.
-        if unsafe { SetStdHandle(STD_ERROR_HANDLE, file.as_raw_handle()) } == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        *slot = Some(file);
-        Ok(())
+        // SetStdHandle borrows the handle. Statics are not dropped at shutdown;
+        // the OS closes it after the last process error has been written.
+        static STDERR: std::sync::OnceLock<std::io::Result<std::fs::File>> =
+            std::sync::OnceLock::new();
+        STDERR
+            .get_or_init(|| {
+                // SAFETY: STDERR retains the owned file until process exit.
+                if unsafe { SetStdHandle(STD_ERROR_HANDLE, file.as_raw_handle()) } == 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(file)
+                }
+            })
+            .as_ref()
+            .map(|_| ())
+            .map_err(|error| std::io::Error::new(error.kind(), error.to_string()))
     }
 }

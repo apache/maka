@@ -11500,7 +11500,7 @@ export interface SettingsStorageOverviewOutput_SettingsStorageOverviewDetails {
   updatesCacheBytes: number;
   updatesCacheFiles: number;
   hostLogsBytes: number;
-  staleHostLogDirs: number;
+  hostLogsFiles: number;
   checkpointOrphanBytes: number;
   checkpointOrphanObjects: number;
   checkpointOrphanSessions: number;
