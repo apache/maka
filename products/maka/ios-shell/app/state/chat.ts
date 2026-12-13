@@ -1191,7 +1191,7 @@ export function createConversationController(
   const busyInteractionIds = signal<Record<string, boolean>>({});
 
   const accumulator = new LivePreviewAccumulator();
-  const livePreview = signal<LivePreviewSnapshot>(accumulator.snapshot());
+  const livePreview = signal<LivePreviewSnapshot>(accumulator.publish());
 
   let disposed = false;
   let lastThrough: number | null = null;
@@ -1425,6 +1425,7 @@ export function createConversationController(
               showToast(cause instanceof Error ? cause.message : String(cause));
             }
           }
+          livePreview.set(accumulator.history(page.chunks, through));
           if (through !== null) lastThrough = Math.max(lastThrough ?? 0, through);
           const head = chunks()?.[0]?.position;
           if (before != null && head?.kind === 'live') {
@@ -1434,8 +1435,6 @@ export function createConversationController(
           }
         });
       }
-      const handoff = !historyDirty && accumulator.completeHandoffIfPending();
-      if (handoff) livePreview.set(handoff);
     } catch (cause) {
       if (current()) error.set(cause instanceof Error ? cause.message : String(cause));
     }
@@ -1524,6 +1523,7 @@ export function createConversationController(
           }
           batch(() => {
             observed.set({ generation, value: obs });
+            livePreview.set(accumulator.observe(obs));
             const request = pendingContinuation();
             const observedRunId = obs.run?.runId ?? obs.latestRunId;
             if (
@@ -1572,7 +1572,11 @@ export function createConversationController(
     stopWatch();
     const fence = historyFence();
     const subId = 'watch:' + rootId + ':' + sessionId + ':' + String(++watchSeq);
-    const input = { sessionId, after: fence?.generation === gen ? (fence.through ?? 0) : 0 };
+    const historyThrough = fence?.generation === gen ? (fence.through ?? 0) : 0;
+    const input = {
+      sessionId,
+      after: isRoom() ? historyThrough : accumulator.replayAfter(historyThrough, observation()),
+    };
     let deliveredPending: AgentOutput<'pendingInteractions'> | undefined;
     stopSubscription = watchHost<AgentDeliveryPage>(
       rootId,
@@ -1594,7 +1598,7 @@ export function createConversationController(
           if (!replay || !matches(pendingInteractions())) void loadInteractions();
           return;
         }
-        applyWatchItem(page, gen);
+        applyWatchItem(page, gen, historyThrough);
         // through can be ahead of the last delivered page during catch-up.
         if (page.kind === 'events') input.after = page.nextAfter;
         if (page.kind === 'room') input.after = page.through;
@@ -2627,7 +2631,7 @@ export function createConversationController(
     }
   };
 
-  const applyWatchItem = (page: AgentDeliveryPage, generation: number) => {
+  const applyWatchItem = (page: AgentDeliveryPage, generation: number, historyThrough: number) => {
     if (page.kind === 'preview') {
       livePreview.set(accumulator.applyPreviewPage(page.page));
       if (page.page.kind === 'empty') void loadHistory();
@@ -2650,12 +2654,14 @@ export function createConversationController(
       let needsHistory = false;
       let needsObserve = false;
       let needsCatalog = false;
-      for (const ev of page.events ?? []) {
+      const obs = observation();
+      for (const ev of page.events) {
+        accumulator.event(ev, obs);
+        // Seed replay reconstructs live display, not a new reason to refresh the Host.
+        if (ev.sequence <= historyThrough) continue;
         const fact = ev.fact;
         if (fact.kind === 'step_ended') needsObserve = true;
-        if (fact.kind === 'delta') {
-          livePreview.set(accumulator.applyDelta(ev.runId, fact.text));
-        } else if (
+        if (
           fact.kind === 'part_committed' ||
           fact.kind === 'transcript_changed' ||
           fact.kind === 'tool_settled' ||
@@ -2676,9 +2682,9 @@ export function createConversationController(
           needsHistory = true;
           needsObserve = true;
           needsCatalog = true;
-          livePreview.set(accumulator.beginHandoff());
         }
       }
+      livePreview.set(accumulator.publish());
       if (needsHistory) void loadHistory();
       if (needsObserve || (!observation()?.run && needsHistory)) {
         watchObserveTip.set({ generation, through: page.through });
@@ -2703,6 +2709,7 @@ export function createConversationController(
     if (gen === activeGeneration) return;
     stopWatch();
     activeGeneration = gen;
+    accumulator.reconnect();
     void refreshAll().then(() => {
       if (!disposed && activeHostInfo(rootId)?.generation === gen) {
         startWatch(gen);
