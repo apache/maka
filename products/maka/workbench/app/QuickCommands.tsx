@@ -316,7 +316,7 @@ function CommandRow(props: {
       <View
         focusable
         ref={(node) => props.list.row(item.key, node, () => aliasInput?.focus())}
-        onFocus={() => props.list.select(item.key)}
+        onFocus={() => props.list.onRowFocus(item.key)}
         style={{
           backgroundColor: props.list.active() === item.key ? stateLayer('selected') : undefined,
         }}

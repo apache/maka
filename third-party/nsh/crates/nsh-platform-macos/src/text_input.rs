@@ -904,14 +904,13 @@ impl Ctx {
         } else {
             input.focus_click.set(false);
         }
-        let kind = if focused {
-            EventKind::Focus
-        } else {
-            EventKind::Blur
-        };
-        self.send(kind, || EventPayload::None);
         if focused {
+            // Even without onFocus, an ancestor's onFocusIn can install key
+            // bindings. Give the focus fence a receipt for that state change.
+            surface.event(view.id(), EventKind::Focus, EventPayload::None);
             self.selection_changed();
+        } else {
+            self.send(EventKind::Blur, || EventPayload::None);
         }
         leave_changing(&surface);
         if focused {
@@ -4906,12 +4905,20 @@ fn set_hidden(input: &InputState, hidden: bool) {
 
 /// `view` is leaving its parent (`crate::view::NshView::unparent`): a pad
 /// hosted above it is not in its subtree and would stay where it was, so
-/// hide it. A sync places it again once it is attached somewhere.
+/// hide it. A pad still in the subtree moves with it and must be ready
+/// for autofocus if the new window shows before the next sync.
 pub(crate) fn left(view: &NshView) {
     // Hiding reaches AppKit, which may end the edit before it returns.
     let input = view.state().input.clone();
     if let Some(input) = input {
-        set_hidden(&input, true);
+        let lifted = input.lift.borrow().is_some();
+        if lifted {
+            set_hidden(&input, true);
+        } else {
+            // AppKit can detach a multiline editor without calling its
+            // resign handler, which commits any marked text and clears focus.
+            input.cx.unfocus();
+        }
     }
     if view.state().input_count == 0 {
         return;
@@ -6440,15 +6447,9 @@ pub(crate) fn terminal_editor(surface: &Surface) -> Option<(u32, Retained<NSText
 
 #[cfg(feature = "terminal")]
 pub(crate) fn terminal_caret(surface: &Surface) -> Option<Bounds<Points>> {
-    let (id, _) = terminal_editor(surface)?;
-    let mounter = surface.mounter.borrow();
-    let view = mounter.views.get(&id)?;
-    let input = view.state().input.clone()?;
-    Editor::caret(
-        input.editor.borrow().editing()?.as_ref(),
-        surface.root.ns(),
-        false,
-    )
+    let (_, editor) = terminal_editor(surface)?;
+    let range = editor.selectedRange();
+    terminal_input_rect(surface, &editor, range.location + range.length)
 }
 
 /// Reads a focused editor without exposing secure input content.
@@ -6591,8 +6592,19 @@ pub(crate) fn terminal_candidate(surface: &Surface) -> Option<Bounds<Points>> {
     if !editor.hasMarkedText() {
         return terminal_caret(surface);
     }
+    terminal_input_rect(surface, &editor, editor.markedRange().location)
+}
+
+// Ask the input client, not the strict TextKit query: a rich editor's
+// narrow sink can wrap out of view while its IME anchor stays at the caret.
+#[cfg(feature = "terminal")]
+fn terminal_input_rect(
+    surface: &Surface,
+    editor: &NSTextView,
+    location: usize,
+) -> Option<Bounds<Points>> {
     let window = editor.window()?;
-    let at = NSRange::new(editor.markedRange().location, 0);
+    let at = NSRange::new(location, 0);
     // SAFETY: no actual range is requested from AppKit.
     let screen = unsafe { editor.firstRectForCharacterRange_actualRange(at, std::ptr::null_mut()) };
     let rect = surface

@@ -424,6 +424,9 @@ impl NativeCallAccess for BoundCall {
             Ok(reference)
         })
     }
+    fn resources_only(&self) -> bool {
+        self.access.resources_only()
+    }
     fn authorize_session_read<'a>(
         &'a self,
         session_id: &'a str,

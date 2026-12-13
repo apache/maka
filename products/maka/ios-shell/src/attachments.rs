@@ -17,6 +17,8 @@
  * under the License.
  */
 
+mod document_scan;
+
 use crate::{
     bridge::AttachmentHost,
     media::{self, MediaPick, Playback},
@@ -25,7 +27,7 @@ use bytes::Bytes;
 use maka_remote_client::{Attachments, ReadResource, RemoteClientError};
 use nsh_core::{
     ImageData,
-    element::{Arg, Instance, JsIn, Later, PropError, Registry, TsTypes},
+    element::{Arg, Instance, JsError, JsIn, Later, PropError, Registry, System, TsTypes},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -110,6 +112,7 @@ impl Drop for UploadAttempt {
 #[nsh_core::element::class]
 struct IosAttachments {
     host: Option<AttachmentHost>,
+    scan: Option<CancellationToken>,
     attempts: Attempts,
     slot: Arc<Semaphore>,
 }
@@ -120,6 +123,7 @@ pub(crate) fn registry(host: Option<AttachmentHost>) -> Registry {
     registry.value("iosAttachments", move || {
         Instance::new(IosAttachments {
             host: host.clone(),
+            scan: None,
             attempts: Default::default(),
             slot: slot.clone(),
         })
@@ -129,6 +133,7 @@ pub(crate) fn registry(host: Option<AttachmentHost>) -> Registry {
 
 impl Drop for IosAttachments {
     fn drop(&mut self) {
+        self.cancel_scan();
         for state in self.attempts.lock().expect("upload attempts").values() {
             state.cancel.cancel();
         }
@@ -155,6 +160,39 @@ impl IosAttachments {
 
     pub fn share(&self, blob: PickedBlob, name: String) -> Later<()> {
         Later::new(media::share(blob.0, name))
+    }
+
+    pub fn scan_available(&self, sys: System) -> Later<bool> {
+        if !sys.access.allows_picker() {
+            return Later::new(ready(Ok::<_, JsError>(false)));
+        }
+        Later::new(document_scan::available())
+    }
+
+    pub fn scan_document(&mut self, sys: System) -> Result<Later<document_scan::Scan>, JsError> {
+        if !sys.access.allows_picker() {
+            return Err(JsError::access_denied(
+                "Picker is not granted",
+                "picker",
+                "",
+            ));
+        }
+        if self.scan.as_ref().is_some_and(|scan| !scan.is_cancelled()) {
+            return Err(JsError::Error("A document scan is already active".into()));
+        }
+        let cancel = CancellationToken::new();
+        self.scan = Some(cancel.clone());
+        let guard = cancel.clone().drop_guard();
+        Ok(Later::new(async move {
+            let _guard = guard;
+            document_scan::scan(cancel).await
+        }))
+    }
+
+    pub fn cancel_scan(&mut self) {
+        if let Some(cancel) = self.scan.take() {
+            cancel.cancel();
+        }
     }
 
     pub fn upload(

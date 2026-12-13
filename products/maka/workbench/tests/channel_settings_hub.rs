@@ -109,8 +109,8 @@ fn channels_hub_modal_discard_guard_keyboard_switching_and_modifier_safety() {
     app.press_key("end").unwrap();
     assert!(app.shows("Alpha panel active"));
 
-    // Switching tabs with a dirty draft opens a real SettingsDiscard modal; confirming
-    // inside batch() must complete the transition instead of being blocked by the closing modal.
+    // Switching tabs with a dirty draft opens a real createSettingsDiscard modal (non-batched);
+    // confirming must complete the transition and restore keyboard focus to the target tab.
     app.press("role:tab[Channel Beta Channel]").unwrap();
     app.wait_for("text:Discard unsaved changes?").unwrap();
     app.press("role:button[Keep editing]").unwrap();
@@ -331,4 +331,25 @@ fn deferred_and_same_channel_reveal_target_remap_suppress_and_clear_pending() {
         .is_err()
     );
     assert!(app.shows("reveal:alpha=2;suppressed=0;late=0;gen=0"));
+}
+
+#[test]
+fn tablist_uses_roving_tabindex_single_tab_stop() {
+    let mut app = channels_hub_app();
+    app.wait_for("text:General body").unwrap();
+
+    app.press("role:button[Settings section Channels]").unwrap();
+    app.wait_for("text:Alpha panel active").unwrap();
+
+    // Focus the tablist on Beta, then move back to Alpha via ArrowLeft.
+    app.press("role:tab[Channel Beta Channel]").unwrap();
+    app.wait_for("text:Beta panel active").unwrap();
+    app.press_key("left").unwrap();
+    app.wait_for("text:Alpha panel active").unwrap();
+
+    // Pressing Tab once exits the tablist (skipping inactive Beta), so ArrowRight does not switch.
+    app.press_key("tab").unwrap();
+    app.press_key("right").unwrap();
+    assert!(app.shows("Alpha panel active"));
+    assert!(!app.shows("Beta panel active"));
 }

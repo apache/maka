@@ -37,7 +37,7 @@ use maka_agent_facts::{
     memory::MemoryAdmission,
     message::{MessageDisposition, MessageOrigin, Placement, RootSourceMessage},
 };
-use maka_agent_state::{Admission, Change, ContentBlob, DriverDomain, Store as AgentStore};
+use maka_agent_state::{Admission, Change, ContentBlob, Store};
 use maka_mock_ai::{FinishReason, HttpErrorSpec, NormalizedRequest, TurnPlan, Usage};
 use serde_json::{Value, json};
 use std::sync::{
@@ -208,6 +208,34 @@ fn codex_backend() -> Value {
     json!({ "kind": "executor", "selection": codex_selection() })
 }
 
+fn codex_enabled() -> Value {
+    json!({ "runtimes": { "claude": false, "codex": true } })
+}
+
+struct ExecutorHistory<'a> {
+    store: &'a Store,
+    deployment: Uuid,
+    workspace: &'a str,
+}
+
+async fn seed_executor_history<T>(
+    fx: &mut Boundary,
+    seed: impl AsyncFnOnce(ExecutorHistory<'_>) -> T,
+) -> T {
+    fx.reactivate_external_with_seed(
+        Some(codex_enabled()),
+        async move |store, deployment, workspace| {
+            seed(ExecutorHistory {
+                store,
+                deployment,
+                workspace,
+            })
+            .await
+        },
+    )
+    .await
+}
+
 struct ExecutorTaskPlan {
     reasoning_deltas: Vec<String>,
     intermediate_message: Option<(String, String)>,
@@ -219,7 +247,7 @@ struct ExecutorTaskPlan {
 }
 
 async fn commit_executor_run(
-    fx: &Boundary,
+    history: &ExecutorHistory<'_>,
     session: &str,
     user_text: &str,
     origin: Option<MessageOrigin>,
@@ -234,23 +262,30 @@ async fn commit_executor_run(
         include_final_message: true,
         include_tool_result: true,
     });
-    commit_executor_run_with_task(fx, session, user_text, origin, Terminal::Completed, task).await
+    commit_executor_run_with_task(
+        history,
+        session,
+        user_text,
+        origin,
+        Terminal::Completed,
+        task,
+    )
+    .await
 }
 
 async fn commit_executor_run_with_task(
-    fx: &Boundary,
+    history: &ExecutorHistory<'_>,
     session: &str,
     user_text: &str,
     origin: Option<MessageOrigin>,
     run_terminal: Terminal,
     task_plan: Option<ExecutorTaskPlan>,
 ) -> String {
-    let data = fx.root_store().data_writer().expect("data writer");
-    let store =
-        AgentStore::new(data.clone(), DriverDomain::new(data).expect("domain")).expect("store");
-    let owner: RunOwner =
-        serde_json::from_value(json!({ "deployment": fx.deployment, "namespace": [AGENT_KEY] }))
-            .expect("run owner");
+    let store = history.store;
+    let owner: RunOwner = serde_json::from_value(
+        json!({ "deployment": history.deployment, "namespace": [AGENT_KEY] }),
+    )
+    .expect("run owner");
     let empty = ContentBlob::json(&json!({})).unwrap();
     let descriptor = ContentBlob::json(&json!({
         "selection": codex_selection(),
@@ -288,7 +323,7 @@ async fn commit_executor_run_with_task(
         turn_id: turn_id.clone(),
         origin: RunOrigin::Local,
         trigger: Trigger::Message { message_id },
-        workspace: fx.ws_path.clone(),
+        workspace: history.workspace.to_owned(),
         permission_basis: maka_sandbox::workspace::PermissionBasis {
             boundary_revision: 1,
             binding: maka_sandbox::workspace::BindingStamp {
@@ -476,8 +511,6 @@ async fn commit_executor_run_with_task(
         )
         .await
         .expect("terminate");
-    drop(claim);
-    fx.wait_idle(session).await;
     turn_id
 }
 
@@ -846,19 +879,31 @@ async fn external_executor_predictions_respect_fallback_model_and_ordinary_sessi
     })
     .await;
 
-    let fx = Boundary::open_bot_with_external(
-        mock,
-        Some(json!({ "runtimes": { "claude": false, "codex": true } })),
-    )
-    .await;
+    let mut fx = Boundary::open_bot_with_external(mock, Some(codex_enabled())).await;
     let session = create_session(&fx, "codex-session", codex_backend(), Some(json!([]))).await;
-    let turn_id = commit_executor_run(
-        &fx,
-        &session,
-        "Please refactor the parser module",
-        None,
-        Some((EXT_REASONING, EXT_REPLY)),
-    )
+    let bot_session = open_bot(&fx).await;
+    let (turn_id, silent_turn) = seed_executor_history(&mut fx, async |history| {
+        let turn_id = commit_executor_run(
+            &history,
+            &session,
+            "Please refactor the parser module",
+            None,
+            Some((EXT_REASONING, EXT_REPLY)),
+        )
+        .await;
+        let silent_turn = commit_executor_run(
+            &history,
+            &bot_session,
+            "Scheduled background check: nothing urgent",
+            Some(MessageOrigin::Automation {
+                automation_id: "auto-patrol-1".into(),
+                title: "Hourly patrol".into(),
+            }),
+            None,
+        )
+        .await;
+        (turn_id, silent_turn)
+    })
     .await;
 
     enable_predictions(&fx, false, None).await;
@@ -884,28 +929,19 @@ async fn external_executor_predictions_respect_fallback_model_and_ordinary_sessi
         assert!(!text.contains(EXT_REASONING) && !text.contains("SECRET_EXTERNAL_TOOL_OUTPUT"));
     }
 
-    let bot_session = open_bot(&fx).await;
-    let silent_turn = commit_executor_run(
-        &fx,
-        &bot_session,
-        "Scheduled background check: nothing urgent",
-        Some(MessageOrigin::Automation {
-            automation_id: "auto-patrol-1".into(),
-            title: "Hourly patrol".into(),
-        }),
-        None,
-    )
-    .await;
     assert!(predict(&fx, &bot_session, &silent_turn).await["suggestion"].is_null());
     assert_eq!(seen_predictions.lock().await.len(), 1);
 
-    let bot_visible_turn = commit_executor_run(
-        &fx,
-        &bot_session,
-        "Check deployment health",
-        None,
-        Some(("hidden", "All healthy.")),
-    )
+    let bot_visible_turn = seed_executor_history(&mut fx, async |history| {
+        commit_executor_run(
+            &history,
+            &bot_session,
+            "Check deployment health",
+            None,
+            Some(("hidden", "All healthy.")),
+        )
+        .await
+    })
     .await;
     assert_eq!(
         predict(&fx, &bot_session, &bot_visible_turn).await["suggestion"],
@@ -935,11 +971,7 @@ async fn external_executor_handles_high_fact_stream_failed_retries_failed_histor
     })
     .await;
 
-    let fx = Boundary::open_bot_with_external(
-        mock,
-        Some(json!({ "runtimes": { "claude": false, "codex": true } })),
-    )
-    .await;
+    let mut fx = Boundary::open_bot_with_external(mock, Some(codex_enabled())).await;
     enable_predictions(
         &fx,
         false,
@@ -953,48 +985,51 @@ async fn external_executor_handles_high_fact_stream_failed_retries_failed_histor
 
     // 1. Failed historical run must be excluded; >4,500 facts + intermediate message must retain only the final closing tail.
     let session = create_session(&fx, "codex-scale", codex_backend(), Some(json!([]))).await;
-    let shared_msg_id = "shared-retry-msg".to_owned();
-    let _ = commit_executor_run_with_task(
-        &fx,
-        &session,
-        "FAILED_HISTORY_USER",
-        None,
-        Terminal::Failed,
-        Some(ExecutorTaskPlan {
-            reasoning_deltas: vec![],
-            intermediate_message: None,
-            output_chunks: vec!["FAILED_HISTORY_REPLY".into()],
-            message_id: shared_msg_id.clone(),
-            outcome: Terminal::Failed,
-            include_final_message: false,
-            include_tool_result: false,
-        }),
-    )
-    .await;
+    let boundary_turn = seed_executor_history(&mut fx, async |history| {
+        let shared_msg_id = "shared-retry-msg".to_owned();
+        let _ = commit_executor_run_with_task(
+            &history,
+            &session,
+            "FAILED_HISTORY_USER",
+            None,
+            Terminal::Failed,
+            Some(ExecutorTaskPlan {
+                reasoning_deltas: vec![],
+                intermediate_message: None,
+                output_chunks: vec!["FAILED_HISTORY_REPLY".into()],
+                message_id: shared_msg_id.clone(),
+                outcome: Terminal::Failed,
+                include_final_message: false,
+                include_tool_result: false,
+            }),
+        )
+        .await;
 
-    let mut output_chunks: Vec<String> = (0..120)
-        .map(|i| format!("chunk-{i:03}: {} ", "x".repeat(20)))
-        .collect();
-    output_chunks.push("FINAL_TAIL_QUESTION: Should we ship?".into());
-    let boundary_turn = commit_executor_run_with_task(
-        &fx,
-        &session,
-        "Run the large refactor",
-        None,
-        Terminal::Completed,
-        Some(ExecutorTaskPlan {
-            reasoning_deltas: (0..4_500).map(|_| "r".to_owned()).collect(),
-            intermediate_message: Some((
-                "mid-step-msg".into(),
-                "STALE_EXTERNAL_INTERMEDIATE_STEP".into(),
-            )),
-            output_chunks,
-            message_id: shared_msg_id,
-            outcome: Terminal::Completed,
-            include_final_message: true,
-            include_tool_result: false,
-        }),
-    )
+        let mut output_chunks: Vec<String> = (0..120)
+            .map(|i| format!("chunk-{i:03}: {} ", "x".repeat(20)))
+            .collect();
+        output_chunks.push("FINAL_TAIL_QUESTION: Should we ship?".into());
+        commit_executor_run_with_task(
+            &history,
+            &session,
+            "Run the large refactor",
+            None,
+            Terminal::Completed,
+            Some(ExecutorTaskPlan {
+                reasoning_deltas: (0..4_500).map(|_| "r".to_owned()).collect(),
+                intermediate_message: Some((
+                    "mid-step-msg".into(),
+                    "STALE_EXTERNAL_INTERMEDIATE_STEP".into(),
+                )),
+                output_chunks,
+                message_id: shared_msg_id,
+                outcome: Terminal::Completed,
+                include_final_message: true,
+                include_tool_result: false,
+            }),
+        )
+        .await
+    })
     .await;
 
     assert_eq!(
@@ -1018,22 +1053,31 @@ async fn external_executor_handles_high_fact_stream_failed_retries_failed_histor
 
     // 2. MakaBot with 30 silent patrols (> old 24-run cap) still recovers the prior visible user turn.
     let bot_session = open_bot(&fx).await;
-    let _ = commit_executor_run(&fx, &bot_session, "PRIOR_VISIBLE_BOT_TOPIC", None, None).await;
-    for i in 0..30 {
+    let followup_turn = seed_executor_history(&mut fx, async |history| {
         let _ = commit_executor_run(
-            &fx,
+            &history,
             &bot_session,
-            &format!("SILENT_PATROL_{i}"),
-            Some(MessageOrigin::Automation {
-                automation_id: format!("auto-{i}"),
-                title: "Patrol".into(),
-            }),
+            "PRIOR_VISIBLE_BOT_TOPIC",
+            None,
             None,
         )
         .await;
-    }
-    let followup_turn =
-        commit_executor_run(&fx, &bot_session, "Any update on that?", None, None).await;
+        for i in 0..30 {
+            let _ = commit_executor_run(
+                &history,
+                &bot_session,
+                &format!("SILENT_PATROL_{i}"),
+                Some(MessageOrigin::Automation {
+                    automation_id: format!("auto-{i}"),
+                    title: "Patrol".into(),
+                }),
+                None,
+            )
+            .await;
+        }
+        commit_executor_run(&history, &bot_session, "Any update on that?", None, None).await
+    })
+    .await;
     assert_eq!(
         predict(&fx, &bot_session, &followup_turn).await["suggestion"],
         "Ship the release"
@@ -1066,19 +1110,18 @@ async fn fallback_model_unavailable_or_unauthorized_silently_returns_none() {
     })
     .await;
 
-    let fx = Boundary::open_with_external(
-        mock,
-        Some(json!({ "runtimes": { "claude": false, "codex": true } })),
-    )
-    .await;
+    let mut fx = Boundary::open_with_external(mock, Some(codex_enabled())).await;
     let session = create_session(&fx, "codex-unavail", codex_backend(), Some(json!([]))).await;
-    let turn_id = commit_executor_run(
-        &fx,
-        &session,
-        "Summarize changes",
-        None,
-        Some(("Hidden", "External reply.")),
-    )
+    let turn_id = seed_executor_history(&mut fx, async |history| {
+        commit_executor_run(
+            &history,
+            &session,
+            "Summarize changes",
+            None,
+            Some(("Hidden", "External reply.")),
+        )
+        .await
+    })
     .await;
 
     enable_predictions(

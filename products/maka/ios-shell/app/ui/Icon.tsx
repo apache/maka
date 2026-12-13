@@ -95,6 +95,10 @@ const glyphs = {
     { tag: 'circle', cx: 12, cy: 12, r: 9 },
     { tag: 'path', d: 'm8.5 12.3 2.4 2.4 4.8-5.2' },
   ],
+  clock: [
+    { tag: 'circle', cx: 12, cy: 12, r: 9 },
+    { tag: 'path', d: 'M12 6.5V12l3.5 2' },
+  ],
   chat: [{ tag: 'path', d: 'M20 12a7.5 7.5 0 0 1-7.5 7.5H5l1.8-3A7.5 7.5 0 1 1 20 12z' }],
   inbox: [
     { tag: 'rect', x: 3.5, y: 4.5, width: 17, height: 15, rx: 2.5 },

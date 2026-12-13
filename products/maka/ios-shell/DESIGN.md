@@ -40,3 +40,5 @@ and dismissal, and return to the composer for replies.
 | Pin collapse, reply preview and mention suggestions | Reflow in place without moving focus; no entrance replay as the query changes. |
 | Pin, reply and turn jumps | Native list scroll; instant under Reduce Motion or on window replacement. |
 | Roster activity, pending writes, errors and arriving history | Keep text and status in place; never animate recycled cells or replay live changes. |
+| Chat suggestions and history | Fade in once; immediate under Reduce Motion. Keep the selection visible without animated scrolling. |
+| Attachment preview and image reply | Fade the preview; remove the fade and drag reset animation under Reduce Motion. Update the draft strip in place. |

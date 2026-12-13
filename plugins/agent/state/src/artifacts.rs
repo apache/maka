@@ -107,6 +107,9 @@ impl CopySource {
     pub fn record(&self) -> &PublishedArtifact {
         &self.record
     }
+    pub fn is_session_registration_in(&self, session_id: &str) -> bool {
+        matches!(&self.proof, SourceProof::Session { scope, .. } if scope.session == session_id)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -614,6 +617,45 @@ impl ArtifactStore {
                 id,
                 root: self.data.clone(),
             },
+        )
+        .await
+    }
+    /// Resolves either a session-registered artifact (upload/copy) or a Run-produced
+    /// tool/cell artifact in `scope`.
+    pub async fn reference_copy_source(
+        &self,
+        scope: SessionScope,
+        id: String,
+    ) -> Result<Option<CopySource>, StoreError> {
+        let owner = scope.owner.clone();
+        let session = scope.session.clone();
+        crate::cold_archive::query_session_or_thaw(
+            &self.data,
+            &owner,
+            &session,
+            false,
+            read::ReferenceSource {
+                scope,
+                id,
+                root: self.data.clone(),
+            },
+        )
+        .await
+    }
+    /// Lists artifacts produced by tools or cells during `run` in revision order.
+    pub async fn list_produced_for_run(
+        &self,
+        scope: SessionScope,
+        run: RunId,
+    ) -> Result<Vec<Artifact>, StoreError> {
+        let owner = scope.owner.clone();
+        let session = scope.session.clone();
+        crate::cold_archive::query_session_or_thaw(
+            &self.data,
+            &owner,
+            &session,
+            false,
+            read::ListProducedForRun { scope, run },
         )
         .await
     }

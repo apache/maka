@@ -145,6 +145,7 @@ fn evaluate_authorization(
                     relative.to_owned(),
                 ),
                 None => {
+                    let path = maka_fs_tools::resolve_external_write_path(&path)?;
                     let root = path
                         .ancestors()
                         .last()
@@ -316,6 +317,57 @@ mod tests {
             worktree: None,
             project_id: None,
             path: path.to_string_lossy().into_owned(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_write_checks_both_spellings_and_requests_the_resolved_file() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new("unix-ext-policy");
+        let root = temp.path().canonicalize().unwrap();
+        let ws_dir = root.join("workspace");
+        let state_root = root.join("state");
+        let external = root.join("external");
+        for dir in [&ws_dir, &state_root, &external] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        symlink(&external, root.join("alias")).unwrap();
+        symlink(&external, state_root.join("out")).unwrap();
+        symlink(&state_root, root.join("private")).unwrap();
+
+        let workspace = workspace_at(&ws_dir);
+        let floor = Sandbox::Disabled;
+        let request = |path: PathBuf| {
+            let captured =
+                capture(&workspace, WorkspaceAccess::ReadOnly, &state_root, &floor).unwrap();
+            evaluate_authorization(
+                captured,
+                vec![],
+                maka_fs_tools::WRITE_NAME,
+                json!({"path": path, "content": "hello"}),
+                &AuthorizationContext {
+                    workspace: &workspace,
+                    state_root: &state_root,
+                    floor: &floor,
+                    can_ask: true,
+                },
+            )
+            .map(|(_, required)| required.filesystem)
+        };
+        assert_eq!(
+            request(root.join("alias/new.txt")).unwrap(),
+            [Rule::exact(external.join("new.txt"), Access::Write)]
+        );
+        for path in [state_root.join("out/new.txt"), root.join("private/new.txt")] {
+            let error = request(path).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Host-private files cannot be granted"),
+                "{error}"
+            );
         }
     }
 

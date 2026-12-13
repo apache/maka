@@ -804,8 +804,7 @@ function RoleSkillsSheet(props: {
     <Sheet
       open
       accessibilityLabel={tr('Skills')}
-      detents={['medium', 'large']}
-      grabber
+      detents={['large']}
       closeOnSwipe
       onOpenChange={({ open }) => {
         if (!open) props.onClose();

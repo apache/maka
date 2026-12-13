@@ -22,6 +22,7 @@ import {
   effect,
   host,
   LayoutAnimation,
+  lifecycle,
   Picker,
   reduceMotion,
   signal,
@@ -54,12 +55,21 @@ export const isVideo = (mimeType: string) => mimeType.startsWith('video/');
 
 export type AttachmentInfo = Pick<AgentAttachment, 'name' | 'mimeType' | 'bytes'>;
 export type ReadyAttachment = AttachmentInfo & { id: string };
-export type PickerKind = 'photos' | 'camera' | 'files';
-type Local = { url: string; picker: PickerKind };
+export type PickerKind = 'photos' | 'camera' | 'files' | 'scan';
+type Local = { url: string; picker?: PickerKind };
+type ReplyImage = {
+  rootId: string;
+  sessionId: string;
+  generation: number;
+  artifactId: string;
+  name: string;
+  blob: Blob;
+};
 type Entry = {
   key: number;
   info: AttachmentInfo;
   local?: Local;
+  replyImageId?: string;
   video?: { duration: number; thumbnail: string };
 };
 export type DraftAttachment = Entry &
@@ -68,7 +78,7 @@ export type DraftAttachment = Entry &
     | { kind: 'captureFailed'; media: MediaPick; picker: 'camera'; tooLarge: boolean }
     | { kind: 'uploading'; attempt: string; phase: 'waiting' | 'uploading' | 'confirming' }
     | { kind: 'ready'; info: ReadyAttachment }
-    | {
+    | ({
         kind: 'failed';
         reason:
           | 'too_large'
@@ -77,9 +87,7 @@ export type DraftAttachment = Entry &
           | 'invalid_file'
           | 'closed'
           | 'archived';
-        action: 'retry' | 'pick' | 'remove';
-        picker: PickerKind;
-      }
+      } & ({ action: 'pick'; picker: PickerKind } | { action: 'retry' | 'remove' }))
   );
 
 export type UploadResult =
@@ -192,6 +200,12 @@ host.on('ios.attachmentProgress', (data) => {
   patchAttempt(attemptId, (item) => ({ ...item, phase }));
 });
 
+function replacement(picker?: PickerKind) {
+  return picker && picker !== 'camera'
+    ? { action: 'pick' as const, picker }
+    : { action: 'remove' as const };
+}
+
 async function upload(
   owner: string,
   rootId: string,
@@ -216,14 +230,21 @@ async function upload(
     result = { kind: 'unconfirmed' };
   }
   patchAttempt(attempt, (current) => {
-    const { key, info, local: preview } = current;
+    const { key, info, local: preview, replyImageId } = current;
     if (result.kind === 'uploaded') {
       const { sessionId: target, ...record } = result.attachment;
       if (target === sessionId) {
         const keep =
           isPreviewableImage(record.mimeType) || isVideo(record.mimeType) ? preview : undefined;
         if (!keep && preview) URL.revokeObjectURL(preview.url);
-        return { key, info: record, local: keep, video: current.video, kind: 'ready' };
+        return {
+          key,
+          info: record,
+          local: keep,
+          video: current.video,
+          replyImageId,
+          kind: 'ready',
+        };
       }
       console.warn('Host returned an attachment for a different session', target);
       result = { kind: 'unconfirmed' };
@@ -238,7 +259,6 @@ async function upload(
           kind: 'failed',
           reason: 'too_large',
           action: 'remove',
-          picker: 'camera',
         };
       }
       if (preview) URL.revokeObjectURL(preview.url);
@@ -251,28 +271,31 @@ async function upload(
         : result.kind === 'cancelled'
           ? 'not_submitted'
           : result.kind;
-    const action =
-      reason === 'not_submitted'
-        ? preview
-          ? 'retry'
-          : 'pick'
-        : reason === 'invalid_file'
-          ? 'pick'
-          : 'remove';
-    const keep = action === 'retry' || local.picker === 'camera';
+    const recovery =
+      reason === 'not_submitted' && preview
+        ? { action: 'retry' as const }
+        : replacement(
+            reason === 'invalid_file' || reason === 'not_submitted' ? local.picker : undefined,
+          );
+    const keep = recovery.action === 'retry' || local.picker === 'camera';
     if (!keep && preview) URL.revokeObjectURL(preview.url);
     return {
       key,
       info,
+      replyImageId,
       kind: 'failed',
       reason,
-      action: action === 'pick' && local.picker === 'camera' ? 'remove' : action,
+      ...recovery,
       video: current.video,
-      picker: local.picker,
       local: keep ? preview : undefined,
     };
   });
   owners.delete(attempt);
+}
+
+async function scanDocument() {
+  const file = await iosAttachments.scanDocument();
+  return file && lifecycle() === 'active' ? [{ file, name: file.name }] : [];
 }
 
 export function createAttachmentComposer(
@@ -280,15 +303,34 @@ export function createAttachmentComposer(
   sessionId: string,
   active: Accessor<boolean>,
   generation: Accessor<number | undefined>,
+  dictating: Accessor<boolean>,
 ) {
   const owner = conversationKey(rootId, sessionId);
-  const picking = signal(false);
+  const picking = signal<PickerKind | null>(null);
+  const scanAvailable = signal(false);
+  effect(() => {
+    if (!active() || lifecycle() !== 'active' || dictating() || picking() === 'scan') {
+      scanAvailable.set(false);
+      return;
+    }
+    let current = true;
+    cleanup(() => {
+      current = false;
+    });
+    void iosAttachments.scanAvailable().then(
+      (available) => {
+        if (current) scanAvailable.set(available);
+      },
+      (cause) => console.warn('Could not check document scanner availability', cause),
+    );
+  });
   let lease: object | undefined;
   effect(() => {
     if (!active() || generation() === undefined) return;
     lease = {};
     cleanup(() => {
       lease = undefined;
+      if (untracked(picking) === 'scan') iosAttachments.cancelScan();
       untracked(() =>
         update(owner, (items) =>
           items.map((item) => {
@@ -310,7 +352,7 @@ export function createAttachmentComposer(
             if (item.kind !== 'ready' && item.local?.picker === 'camera') return item;
             if (item.local) URL.revokeObjectURL(item.local.url);
             if (item.kind === 'failed' && item.action === 'retry') {
-              return { ...item, action: 'pick', local: undefined };
+              return { ...item, ...replacement(item.local?.picker), local: undefined };
             }
             return item.local ? { ...item, local: undefined } : item;
           }),
@@ -361,7 +403,7 @@ export function createAttachmentComposer(
         local: { picker, url: URL.createObjectURL(file) },
       };
       if (lease !== started) {
-        replace({ ...prepared, kind: 'failed', reason: 'not_submitted', action: 'retry', picker });
+        replace({ ...prepared, kind: 'failed', reason: 'not_submitted', action: 'retry' });
       } else {
         begin(prepared, bound, key);
       }
@@ -392,14 +434,18 @@ export function createAttachmentComposer(
       Number(replace !== undefined && items().some(({ key }) => key === replace));
     const limit = replace === undefined ? slots() : Math.min(1, slots());
     if (limit <= 0) return;
-    picking.set(true);
+    if (picker === 'scan' && (!scanAvailable() || dictating() || lifecycle() !== 'active')) {
+      showToast(tr('Could not select attachments.'));
+      return;
+    }
+    picking.set(picker);
     try {
       const valid = () =>
         active() &&
         lease === pickingLease &&
         generation() === bound &&
         (replace === undefined || items().some(({ key }) => key === replace));
-      if (picker !== 'files') {
+      if (picker === 'photos' || picker === 'camera') {
         const selected = await iosAttachments.pickMedia(picker === 'camera', limit);
         if (selected.length && valid()) animateAttachmentChange();
         for (const media of selected) {
@@ -431,14 +477,17 @@ export function createAttachmentComposer(
         }
         return;
       }
-      const selected = await Picker.pickFiles({ multiple: limit > 1, limit, maxSize: maxBytes });
+      const selected =
+        picker === 'scan'
+          ? await scanDocument()
+          : await Picker.pickFiles({ multiple: limit > 1, limit, maxSize: maxBytes });
       if (!valid()) return;
       const rejected: string[] = [];
       let remaining = replace === undefined ? slots() : 1;
       let animating = false;
       for (const picked of selected) {
         const file = picked.file;
-        const name = file?.name ?? ('name' in picked ? picked.name : '');
+        const name = picked.name;
         if (!file || file.size > maxBytes) {
           rejected.push(tr('{name} exceeds 16 MiB', { name }));
           continue;
@@ -461,9 +510,13 @@ export function createAttachmentComposer(
       }
       if (rejected.length) showToast(rejected.join('\n'));
     } catch (cause) {
-      console.warn('Could not select attachments', cause);
       if (lease !== pickingLease) return;
-      const code = (cause as { code?: string }).code;
+      const code = (cause as { code?: string })?.code;
+      if (code === 'SCAN_TOO_LARGE') {
+        showToast(tr('Scan up to 10 pages and 16 MiB at a time.'));
+        return;
+      }
+      console.warn('Could not select attachments', cause);
       showToast(
         code === 'camera_unavailable'
           ? tr('Camera unavailable on this device')
@@ -472,12 +525,44 @@ export function createAttachmentComposer(
             : tr('Could not select attachments.'),
       );
     } finally {
-      picking.set(false);
+      picking.set(null);
     }
+  };
+  const replyImageIssue = (image: ReplyImage) => {
+    if (items().some((item) => item.replyImageId === image.artifactId))
+      return tr('Already in draft');
+    if (image.blob.size > maxBytes) return tr('{name} exceeds 16 MiB', { name: image.name });
+    if (items().length >= attachmentLimit)
+      return tr('Attachment limit reached ({count})', { count: attachmentLimit });
   };
   return {
     items,
-    picking,
+    scanAvailable,
+    picking: () => picking() !== null,
+    replyImageIssue,
+    addReplyImage(image: ReplyImage) {
+      if (
+        !active() ||
+        !lease ||
+        picking() ||
+        image.rootId !== rootId ||
+        image.sessionId !== sessionId ||
+        image.generation !== generation() ||
+        replyImageIssue(image)
+      )
+        return false;
+      animateAttachmentChange();
+      begin(
+        {
+          key: ++nextKey,
+          replyImageId: image.artifactId,
+          info: { name: image.name, mimeType: image.blob.type, bytes: image.blob.size },
+          local: { url: URL.createObjectURL(image.blob) },
+        },
+        image.generation,
+      );
+      return true;
+    },
     canPick: () => generation() !== undefined && !picking() && items().length < attachmentLimit,
     pick,
     remove: (key: number) => remove(owner, key),
@@ -497,7 +582,17 @@ export function createAttachmentComposer(
       if (item.action === 'retry') {
         const bound = generation();
         if (bound !== undefined && active() && item.local) {
-          begin({ key, info: item.info, local: item.local, video: item.video }, bound, key);
+          begin(
+            {
+              key,
+              info: item.info,
+              local: item.local,
+              video: item.video,
+              replyImageId: item.replyImageId,
+            },
+            bound,
+            key,
+          );
         }
       }
     },

@@ -521,7 +521,8 @@ impl Owner {
             deployment: persistence.source().deployment,
             namespace: context.activation().instance().clone(),
         };
-        if let Some(execution) = persistence.store().checkpoint_execution() {
+        let execution = persistence.store().checkpoint_execution();
+        if let Some(execution) = execution {
             let source = &execution.grant().binding.source;
             if source.scope.state_domain != data_source.state_domain
                 || source.scope.deployment != data_source.deployment
@@ -534,14 +535,6 @@ impl Owner {
             settings.goals = false;
             settings.scheduled_tasks = false;
             settings.bot = false;
-            let agent = maka_agent_api::contract::contract();
-            let services = context.services();
-            settings.tools.retain(|tool| {
-                tool.method != "requestMemoryExtraction"
-                    || !services
-                        .binding(&tool.target)
-                        .is_ok_and(|binding| binding.contract() == &agent)
-            });
         }
         let prefix = maka_agent_authority::session_namespace(
             &persistence.source().state_domain,
@@ -557,9 +550,7 @@ impl Owner {
                 .map_err(|_| "agent_workspace_configuration_worker_failed")??;
         let home = std::env::home_dir();
         let workers = TaskTracker::new();
-        let stop = persistence
-            .store()
-            .checkpoint_execution()
+        let stop = execution
             .map(|execution| execution.cancellation().child_token())
             .unwrap_or_default();
         let revision = SourceRevision {
@@ -628,7 +619,7 @@ impl Owner {
                     "agent_configuration_unavailable"
                 })?,
         );
-        let durable = if persistence.store().checkpoint_execution().is_none() {
+        let durable = if execution.is_none() {
             durable.with_checkpoint_memory_policy(Arc::new(memory::CheckpointPolicy(
                 configuration.clone(),
             )))
@@ -719,25 +710,36 @@ impl Owner {
                 .filter(|_| settings.goals),
         )
         .collect();
-        let prepared_tools = crate::tools::catalog(
-            context.services(),
-            &settings.tools,
-            additional,
-            &always_visible,
-        )
-        .and_then(|mut catalog| {
+        let services = context.services();
+        let managed = execution.is_some();
+        let prepared_tools = tokio::task::spawn_blocking(move || {
+            if managed {
+                settings.tools.retain(|tool| {
+                    tool.method != "requestMemoryExtraction"
+                        || !services
+                            .binding(&tool.target)
+                            .is_ok_and(|binding| binding.contract() == &*crate::AGENT_CONTRACT)
+                });
+            }
+            let mut catalog =
+                crate::tools::catalog(services, &settings.tools, additional, &always_visible)?;
             catalog.tools = catalog
                 .tools
                 .with_additional(mcp_registrations)
                 .map_err(|_| "agent_tool_catalog_invalid".to_owned())?;
-            Ok(catalog)
-        });
-        let crate::tools::Catalog {
-            tools,
-            prepared: tool_catalog,
-            basis: tool_basis,
-            editing: editing_tools,
-        } = match prepared_tools {
+            Ok((settings, catalog))
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("agent tool catalog worker failed: {error}")));
+        let (
+            settings,
+            crate::tools::Catalog {
+                tools,
+                prepared: tool_catalog,
+                basis: tool_basis,
+                editing: editing_tools,
+            },
+        ) = match prepared_tools {
             Ok(tools) => tools,
             Err(error) => {
                 let mcp_cleanup = mcp.close().await;

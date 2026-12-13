@@ -745,6 +745,12 @@ fn pixel_ratio(surface: &Surface) -> f32 {
     scale as f32
 }
 
+/// The host's current locale and regional preferences.
+pub fn system_locale_settings() -> (Locale, LocaleSettings) {
+    let locale = current_locale();
+    (locale, locale_settings(locale))
+}
+
 /// The user's region format (`NSLocale.currentLocale`), `Intl`'s default.
 fn current_locale() -> Locale {
     let identifier = NSLocale::currentLocale().localeIdentifier().to_string();

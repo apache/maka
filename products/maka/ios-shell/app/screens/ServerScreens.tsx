@@ -160,6 +160,12 @@ type CompactMirrorRow =
   | { kind: 'message'; key: string; message: MirrorMessage }
   | { kind: 'activity'; key: string; count: number; createdAtMs: number | null };
 
+function activityLabel(row: CompactMirrorRow) {
+  if (row.kind !== 'activity') return;
+  const label = tr('Used {count, plural, one {# tool} other {# tools}}', { count: row.count });
+  return row.createdAtMs == null ? label : `${label} · ${formatCompactTime(row.createdAtMs)}`;
+}
+
 function compactMirrorMessages(messages: readonly MirrorMessage[]): CompactMirrorRow[] {
   const out: CompactMirrorRow[] = [];
   let i = 0;
@@ -270,10 +276,6 @@ function MirrorMessageView(props: { message(): MirrorMessage }) {
   );
 }
 
-function mirrorActivity(row: CompactMirrorRow) {
-  return row.kind === 'activity' ? row : undefined;
-}
-
 function MirrorTranscriptList(props: { ctx: MirrorTranscriptContext }) {
   const insets = safeAreaInsets();
   const rows = () => compactMirrorMessages(props.ctx.messages());
@@ -377,7 +379,7 @@ function MirrorTranscriptList(props: { ctx: MirrorTranscriptContext }) {
         <Each of={[item()]} key={(entry) => entry.key}>
           {(entry) => (
             <If
-              when={mirrorActivity(entry())}
+              when={entry().kind === 'activity'}
               else={
                 <MirrorMessageView
                   message={() =>
@@ -386,27 +388,20 @@ function MirrorTranscriptList(props: { ctx: MirrorTranscriptContext }) {
                 />
               }
             >
-              {(activity) => (
-                <View
-                  style={{
-                    alignSelf: 'flex-start',
-                    paddingHorizontal: 10,
-                    paddingVertical: 6,
-                    borderRadius: 10,
-                    borderCurve: 'continuous',
-                    backgroundColor: token('inline-card'),
-                  }}
-                >
-                  <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-                    {tr('Used {count, plural, one {# tool} other {# tools}}', {
-                      count: activity().count,
-                    })}
-                    {activity().createdAtMs != null
-                      ? ` · ${formatCompactTime(activity().createdAtMs!)}`
-                      : ''}
-                  </Text>
-                </View>
-              )}
+              <View
+                style={{
+                  alignSelf: 'flex-start',
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 10,
+                  borderCurve: 'continuous',
+                  backgroundColor: token('inline-card'),
+                }}
+              >
+                <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                  {activityLabel(entry())}
+                </Text>
+              </View>
             </If>
           )}
         </Each>
@@ -453,12 +448,13 @@ export function ServerMirror(props: {
         }
         hostName={(id) => hostById(id)?.hostName ?? id}
         labels={() => ({
-          title: mirrorTitle(),
+          title: mirrorTitle,
           offline: tr('Offline mirror · Read only'),
           synced: (timestamp: number) =>
             tr('Synced {time}', { time: formatCompactTime(timestamp) }),
           readOnly: (computer: string) => tr('{computer} is offline', { computer }),
           pendingApprovals: tr('Pending approvals'),
+          user: tr('You'),
           assistant: tr('Assistant'),
           connect: tr('Connect'),
           projects: tr('Projects'),
