@@ -326,6 +326,7 @@ export function createAttachmentPreview(
     size?: ReturnType<typeof Image.getSize>;
   };
   type Row = {
+    epoch: number;
     source: ReplyImage['location']['source'];
     listeners: Set<(entry?: Entry) => void>;
     bytes: number;
@@ -349,9 +350,24 @@ export function createAttachmentPreview(
   const clearCache = () => {
     cancelDownload();
     durations.clear();
-    rows.clear();
     for (const key of cache.keys()) evict(key);
   };
+
+  let cacheEpoch: number | undefined | null = null;
+  function syncEpoch() {
+    const epoch = active() ? generation() : null;
+    if (epoch !== cacheEpoch) {
+      cacheEpoch = epoch;
+      untracked(() => {
+        const preview = state();
+        if (epoch === null) state.set(null);
+        else if (preview && preview.request.location.kind === 'remote' && preview.kind !== 'failed')
+          state.set({ request: preview.request, kind: 'failed' });
+        clearCache();
+      });
+    }
+    return epoch;
+  }
 
   function verifiedEntry(key: string, expectedSource: string, info: AttachmentInfo) {
     const entry = cache.get(key);
@@ -382,9 +398,8 @@ export function createAttachmentPreview(
   }
 
   function pump() {
-    if (reading || !rows.size || !active()) return;
-    const epoch = generation();
-    if (epoch === undefined) return;
+    const epoch = syncEpoch();
+    if (epoch == null || reading || !rows.size) return;
     const preview = state();
     let bytes = maxCacheBytes;
     let slots = maxCacheEntries;
@@ -396,7 +411,7 @@ export function createAttachmentPreview(
     }
     if (!slots || !bytes) return;
     for (const [key, row] of rows) {
-      if (!row.failed && !cache.has(key) && row.bytes <= bytes) {
+      if (row.epoch === epoch && !row.failed && !cache.has(key) && row.bytes <= bytes) {
         start(key, row.source, epoch);
         return;
       }
@@ -408,17 +423,15 @@ export function createAttachmentPreview(
       undefined,
     );
     effect(() => {
-      const epoch = generation();
-      if (!active() || epoch === undefined) return;
+      const epoch = syncEpoch();
+      if (epoch == null) return;
       const source = { kind: 'artifact', id: id() } as const;
       const key = keyFor(source);
-      const row: Row = rows.get(key) ?? {
-        source,
-        listeners: new Set(),
-        bytes: 0,
-        failed: false,
-      };
-      rows.set(key, row);
+      let row = rows.get(key);
+      if (row?.epoch !== epoch) {
+        row = { epoch, source, listeners: new Set(), bytes: 0, failed: false };
+        rows.set(key, row);
+      }
       const notify = (entry?: Entry) => {
         if (!entry) return image.set(undefined);
         const current = () => row.listeners.has(notify) && cache.get(key) === entry;
@@ -550,8 +563,8 @@ export function createAttachmentPreview(
   }
 
   async function open(preview: Preview) {
-    if (!active()) return;
-    const epoch = generation();
+    const epoch = syncEpoch();
+    if (epoch === null) return;
     if (isRemote(preview) && epoch !== undefined) {
       const source = preview.location.source;
       const key = keyFor(source);
@@ -593,18 +606,7 @@ export function createAttachmentPreview(
   }
 
   effect(() => {
-    const shown = active();
-    generation();
-    untracked(() => {
-      if (!shown) state.set(null);
-      else {
-        const preview = state();
-        if (preview && preview.request.location.kind === 'remote' && preview.kind !== 'failed') {
-          state.set({ request: preview.request, kind: 'failed' });
-        }
-      }
-      clearCache();
-    });
+    syncEpoch();
   });
   cleanup(clearCache);
 
@@ -628,8 +630,8 @@ export function createAttachmentPreview(
       };
     },
     duration(source: AgentAttachmentImageSource) {
-      const epoch = generation();
-      if (epoch === undefined || !active()) return;
+      const epoch = syncEpoch();
+      if (epoch == null) return;
       const key = keyFor(source);
       const cached = durations.get(key);
       if (cached) return cached;
@@ -647,6 +649,7 @@ export function createAttachmentPreview(
       if (!gallery || Math.abs(gallery.index - index) !== 1) return;
       const { location, info } = gallery.items[index];
       if (location.kind === 'local') return location.url;
+      syncEpoch();
       return verifiedEntry(
         keyFor(location.source),
         JSON.stringify(sourceKey(location.source)),

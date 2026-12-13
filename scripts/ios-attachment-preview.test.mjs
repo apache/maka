@@ -34,6 +34,7 @@ function chat(t, bytes, intercept) {
   const cleanups = [];
   const effects = [];
   let epoch = 1;
+  let active = true;
   const data = Buffer.alloc(bytes, 7);
   const digest = 'sha256:' + crypto.createHash('sha256').update(data).digest('hex');
   const reads = [];
@@ -56,7 +57,8 @@ function chat(t, bytes, intercept) {
     './chat': {},
     './attachments': { isPreviewableImage: (mime) => mime === 'image/png' },
     '../bridge': {
-      async hostQuery(endpoint, method, { source, offset }) {
+      async hostQuery(endpoint, method, { source, offset }, rootId, generation) {
+        assert.equal(generation, epoch);
         assert.equal(endpoint, 'agent');
         assert.equal(method, 'attachmentImage');
         reads.push([source.id, offset]);
@@ -79,14 +81,17 @@ function chat(t, bytes, intercept) {
   const preview = mod.exports.createAttachmentPreview(
     'root',
     'chat',
-    () => true,
+    () => active,
     () => epoch,
   );
   const refresh = effects.pop();
   t.after(cleanups.pop());
-  function reconnect() {
-    epoch++;
+  function transition(row, rowFirst, shown) {
+    if (shown === undefined) epoch++;
+    else active = shown;
+    if (rowFirst) row.refresh();
     refresh();
+    if (!rowFirst) row.refresh();
   }
   function mount(id) {
     const image = preview.inlineImage(() => id);
@@ -94,15 +99,15 @@ function chat(t, bytes, intercept) {
     let release = cleanups.pop();
     return {
       image,
-      unmount: () => release(),
+      unmount: () => release?.(),
       refresh() {
-        release();
+        release?.();
         render();
         release = cleanups.pop();
       },
     };
   }
-  return { preview, mount, reads, data, reconnect };
+  return { preview, mount, reads, data, transition };
 }
 
 test('rows and a tap share one verified paged read across recycling', async (t) => {
@@ -166,24 +171,52 @@ test('a corrupt final page cannot populate either the row or preview cache', asy
   ]);
 });
 
-test('reconnecting discards late pages without replacing the new preview', async (t) => {
-  const gate = Promise.withResolvers();
-  let count = 0;
-  const { preview, mount, reconnect, reads } = chat(t, 32769, () => {
-    if (++count === 1) return gate.promise;
+for (const rowFirst of [true, false]) {
+  const order = rowFirst ? 'row first' : 'chat first';
+  test(`reconnecting discards late pages without replacing the new preview (${order})`, async (t) => {
+    const gate = Promise.withResolvers();
+    let count = 0;
+    const { preview, mount, transition, reads } = chat(t, 32769, () => {
+      if (++count === 1) return gate.promise;
+    });
+    const row = mount('shot');
+    const stale = preview.open(request('shot'));
+    transition(row, rowFirst);
+    await setImmediate();
+    const url = row.image().url;
+    await preview.open(request('shot'));
+    gate.resolve();
+    await stale;
+    assert.equal(row.image().url, url);
+    assert.equal(preview.state().url, url);
+    assert.equal(preview.replyImage().generation, 2);
+    assert.equal(reads.length, 3);
   });
-  const row = mount('shot');
-  const stale = preview.open(request('shot'));
-  reconnect();
-  row.refresh();
-  await preview.open(request('shot'));
-  const url = row.image().url;
-  gate.resolve();
-  await stale;
-  assert.equal(preview.state().url, url);
-  assert.equal(preview.replyImage().generation, 2);
-  assert.equal(reads.length, 3);
-});
+
+  test(`a cached row reloads on reconnect and reactivation (${order})`, async (t) => {
+    const { preview, mount, transition, reads } = chat(t, 1);
+    const row = mount('shot');
+    await setImmediate();
+    const original = row.image().url;
+    transition(row, rowFirst);
+    await setImmediate();
+    const fresh = row.image().url;
+    assert.notEqual(fresh, original);
+    await assert.rejects(fetch(original));
+    await preview.open(request('shot'));
+    assert.equal(preview.state().url, fresh);
+    transition(row, rowFirst, false);
+    await setImmediate();
+    assert.equal(row.image(), undefined);
+    assert.equal(preview.state(), null);
+    await assert.rejects(fetch(fresh));
+    assert.equal(reads.length, 2);
+    transition(row, rowFirst, true);
+    await setImmediate();
+    assert.notEqual(row.image().url, fresh);
+    assert.equal(reads.length, 3);
+  });
+}
 
 test('a tap can displace a mounted thumbnail and unmount wakes it again', async (t) => {
   const { preview, mount } = chat(t, 25 * 1024 * 1024);
