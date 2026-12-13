@@ -95,7 +95,7 @@ pub(super) async fn generate(
     .await?;
     configuration["keys"] = serde_json::to_value(keys)?;
     configuration["hostDeployment"] = serde_json::to_value(deployment)?;
-    let (mut sources, authored, _) = author_with_source(configuration, packages, source).await?;
+    let (mut sources, authored) = author_with_source(configuration, packages, source).await?;
     if sources.host.base.is_some() {
         return Err("product authoring must return a flat composition".into());
     }
