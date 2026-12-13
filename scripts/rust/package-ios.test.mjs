@@ -33,6 +33,7 @@ import {
   decodeIconPng,
   extractSigningLeaf,
   signSimulatorApp,
+  stageApp,
   stageLocalizations,
   options,
   validateIpa,
@@ -318,6 +319,46 @@ test('ad-hoc simulator signing produces no entitlements', {
       encoding: 'utf8',
     });
     assert.equal(entitlements.trim(), '');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the device launch screen resolves both canvas appearances and the Maka mark', {
+  skip: process.platform !== 'darwin',
+}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'maka-ios-launch-'));
+  try {
+    const app = join(dir, 'Maka.app');
+    await stageApp(
+      app,
+      '/usr/bin/true',
+      options(['--target', 'ios', '--app-version', '1.2.3'], {}),
+    );
+    const { UIColorName, UIImageName } = JSON.parse(
+      execFileSync('plutil', [
+        '-extract',
+        'UILaunchScreen',
+        'json',
+        '-o',
+        '-',
+        join(app, 'Info.plist'),
+      ]),
+    );
+    const assets = JSON.parse(
+      execFileSync('xcrun', ['assetutil', '--info', join(app, 'Assets.car')]),
+    );
+    const colors = assets.filter((asset) => asset.Name === UIColorName);
+    assert.deepEqual(colors.find((c) => !c.Appearance)?.['Color components'], [1, 1, 1, 1]);
+    assert.deepEqual(
+      colors.find((c) => c.Appearance === 'UIAppearanceDark')?.['Color components'],
+      [0, 0, 0, 1],
+    );
+    for (const scale of [2, 3]) {
+      const mark = assets.find((asset) => asset.Name === UIImageName && asset.Scale === scale);
+      assert.equal(mark.PixelWidth, 80 * scale);
+      assert.equal(mark.PixelHeight, 80 * scale);
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

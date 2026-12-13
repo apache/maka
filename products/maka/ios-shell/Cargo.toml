@@ -68,7 +68,7 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSData", "NSItemProvider", "NSProgress", "NSError", "NSObject", "NSString", "NSURL", "NSValue"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "objc2-core-foundation"] }
 objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
-    "UIActivity", "UIActivityViewController", "UIApplication", "UIImage", "UIImagePickerController",
+    "UIActivity", "UIActivityViewController", "UIApplication", "UIImage", "UIImageView", "UIImagePickerController",
     "UIPopoverPresentationController", "UIResponder", "UIView", "UIViewController", "UIWindowScene", "block2", "objc2-quartz-core",
 ] }
 core-foundation = "0.10.1"
