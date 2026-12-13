@@ -35,6 +35,10 @@ fn denied() -> io::Error {
     )
 }
 
+fn is_storage_full(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::StorageFull
+}
+
 fn sibling_path(path: &Path, name: &str) -> io::Result<PathBuf> {
     let parent = path.parent().ok_or_else(denied)?;
     Ok(parent.join(name))
@@ -280,7 +284,17 @@ fn bound_existing(path: &Path, max_bytes: u64) -> io::Result<bool> {
     if let Some(mut active) = open_in_dir(&dir, parent, ACTIVE_LOG_NAME, rw_flags, true)? {
         let len = active.metadata()?.len();
         if len >= max_bytes {
-            write_bounded_backup(&dir, parent, &mut active, len, max_bytes)?;
+            if let Err(error) = write_bounded_backup(&dir, parent, &mut active, len, max_bytes) {
+                if is_storage_full(&error) {
+                    let _ = unlink_in_dir(&dir, BACKUP_LOG_NAME);
+                    active.set_len(0)?;
+                    tracing::warn!(
+                        "Host log backup skipped because disk is full; active log truncated"
+                    );
+                    return Ok(true);
+                }
+                return Err(error);
+            }
             active.set_len(0)?;
             return Ok(true);
         }
@@ -289,7 +303,15 @@ fn bound_existing(path: &Path, max_bytes: u64) -> io::Result<bool> {
     if let Some(mut backup) = open_in_dir(&dir, parent, BACKUP_LOG_NAME, rd_flags, true)? {
         let len = backup.metadata()?.len();
         if len > max_bytes {
-            write_bounded_backup(&dir, parent, &mut backup, len, max_bytes)?;
+            if let Err(error) = write_bounded_backup(&dir, parent, &mut backup, len, max_bytes) {
+                if is_storage_full(&error) {
+                    drop(backup);
+                    unlink_in_dir(&dir, BACKUP_LOG_NAME)?;
+                    tracing::warn!("Oversize Host log backup removed because disk is full");
+                    return Ok(true);
+                }
+                return Err(error);
+            }
             return Ok(true);
         }
     }
@@ -519,22 +541,14 @@ fn create_private_temp(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(windows)]
-fn write_bounded_backup(
+fn stage_bounded_backup(
     path: &Path,
     source: &mut File,
     len: u64,
     max_bytes: u64,
-) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
-    let backup = sibling_path(path, BACKUP_LOG_NAME)?;
+) -> io::Result<Option<PathBuf>> {
     if max_bytes == 0 {
-        if let Err(error) = fs::remove_file(&backup)
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            return Err(error);
-        }
-        return Ok(());
+        return Ok(None);
     }
     let temp_path = sibling_path(path, TEMP_LOG_NAME)?;
     let _ = fs::remove_file(&temp_path);
@@ -545,6 +559,22 @@ fn write_bounded_backup(
         let _ = fs::remove_file(&temp_path);
         return Err(error);
     }
+    Ok(Some(temp_path))
+}
+
+#[cfg(windows)]
+fn publish_bounded_backup(path: &Path, staged: Option<PathBuf>) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+    let backup = sibling_path(path, BACKUP_LOG_NAME)?;
+    let Some(temp_path) = staged else {
+        if let Err(error) = fs::remove_file(&backup)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+        return Ok(());
+    };
     let from: Vec<u16> = temp_path.as_os_str().encode_wide().chain(Some(0)).collect();
     let to: Vec<u16> = backup.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: both NUL-terminated pathnames remain live for MoveFileExW.
@@ -559,19 +589,47 @@ fn write_bounded_backup(
 #[cfg(windows)]
 fn bound_existing(path: &Path, max_bytes: u64) -> io::Result<bool> {
     use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+    let backup_path = sibling_path(path, BACKUP_LOG_NAME)?;
     if let Some(mut active) = open_existing_with_access(path, GENERIC_READ | GENERIC_WRITE)? {
         let len = active.metadata()?.len();
         if len >= max_bytes {
-            write_bounded_backup(path, &mut active, len, max_bytes)?;
+            let staged = stage_bounded_backup(path, &mut active, len, max_bytes)
+                .and_then(|staged| publish_bounded_backup(path, staged));
+            if let Err(error) = staged {
+                if is_storage_full(&error) {
+                    let _ = fs::remove_file(&backup_path);
+                    active.set_len(0)?;
+                    tracing::warn!(
+                        "Host log backup skipped because disk is full; active log truncated"
+                    );
+                    return Ok(true);
+                }
+                return Err(error);
+            }
             active.set_len(0)?;
             return Ok(true);
         }
     }
-    let backup_path = sibling_path(path, BACKUP_LOG_NAME)?;
     if let Some(mut backup) = open_existing_with_access(&backup_path, GENERIC_READ)? {
         let len = backup.metadata()?.len();
         if len > max_bytes {
-            write_bounded_backup(path, &mut backup, len, max_bytes)?;
+            // Stage to temp and drop the open backup handle BEFORE MoveFileExW /
+            // remove_file so NTFS does not reject replacing an open target.
+            let staged = stage_bounded_backup(path, &mut backup, len, max_bytes);
+            drop(backup);
+            let published = staged.and_then(|staged| publish_bounded_backup(path, staged));
+            if let Err(error) = published {
+                if is_storage_full(&error) {
+                    if let Err(remove_error) = fs::remove_file(&backup_path)
+                        && remove_error.kind() != io::ErrorKind::NotFound
+                    {
+                        return Err(remove_error);
+                    }
+                    tracing::warn!("Oversize Host log backup removed because disk is full");
+                    return Ok(true);
+                }
+                return Err(error);
+            }
             return Ok(true);
         }
     }
@@ -708,9 +766,7 @@ mod windows_tests {
         let private = dir.path().join("private");
         maka_event_log::root::private_directory(&private).unwrap();
         let log_path = private.join("host.stderr.log");
-        let initial_payload = "initial-host-log-line
-"
-        .repeat(512);
+        let initial_payload = "initial-host-log-line\n".repeat(512);
         {
             let mut file = capture_with_limit(&log_path, crate::logs::MAX_CAPTURE_BYTES).unwrap();
             file.write_all(initial_payload.as_bytes()).unwrap();
@@ -725,22 +781,12 @@ mod windows_tests {
 
         {
             let mut file = capture_with_limit(&log_path, crate::logs::MAX_CAPTURE_BYTES).unwrap();
-            file.write_all(
-                b"appended-tail
-",
-            )
-            .unwrap();
+            file.write_all(b"appended-tail\n").unwrap();
         }
         let mut reader = read(&log_path).unwrap().unwrap();
         let mut content = String::new();
         reader.read_to_string(&mut content).unwrap();
-        assert_eq!(
-            content,
-            format!(
-                "{initial_payload}appended-tail
-"
-            )
-        );
+        assert_eq!(content, format!("{initial_payload}appended-tail\n"));
 
         let other = private.join("other.log");
         std::fs::write(&other, b"other").unwrap();
@@ -755,12 +801,7 @@ mod windows_tests {
                 | windows_sys::Win32::Storage::FileSystem::FILE_APPEND_DATA,
         )
         .unwrap();
-        reopened
-            .write_all(
-                b"reopened-tail
-",
-            )
-            .unwrap();
+        reopened.write_all(b"reopened-tail\n").unwrap();
         assert_eq!(
             reopen_existing_without_reparse_flag(
                 &other_wide,
