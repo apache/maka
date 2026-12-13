@@ -219,6 +219,25 @@ fn native_changes_can_outrun_the_formatted_time() {
 }
 
 #[test]
+fn a_digit_after_correction_starts_a_new_edit() {
+    for paste in [true, false] {
+        let mut app = start(props());
+        app.press("text:30").unwrap();
+        see(&mut app, "30^");
+        if paste {
+            app.paste("label:Start time", &nsh_core::PasteEvent::new("30"))
+                .unwrap();
+        } else {
+            app.press_keys(&["3", "0"]).unwrap();
+        }
+        assert!(app.settle());
+        app.press_key("3").unwrap();
+        assert!(app.settle());
+        assert_eq!(log(&app), "09:03:00 09:30:00 09:03:00");
+    }
+}
+
+#[test]
 fn identical_native_text_after_correction_still_edits_the_next_segment() {
     let mut app = start(props());
     app.press("text:09").unwrap();

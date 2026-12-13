@@ -593,14 +593,17 @@ pub(crate) fn field(
                 }
                 return;
             }
-            // Native edits may already be queued against the previous buffer
-            // when we send the formatted time back. Identical reports are
-            // repeated input against the corrected time, not an empty edit.
+            // A queued append extends the raw buffer. A shorter report that
+            // adds text to the formatted time is fresh input, not a backspace
+            // through an earlier paste (09:3030 -> 09:30 -> 09:303).
             let previous = last_native.replace(text.to_owned());
             let formatted = untracked(shown);
+            let queued_append = text.starts_with(&previous);
+            let fresh_append = text.len() > formatted.len() && text.starts_with(&formatted);
+            let queued_delete = previous.starts_with(text) && !fresh_append;
             let before = if previous.len() > formatted.len()
                 && text != previous
-                && (text.starts_with(&previous) || previous.starts_with(text))
+                && (queued_append || queued_delete)
             {
                 &previous
             } else {
