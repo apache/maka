@@ -4607,5 +4607,9 @@
   "composer.hint.makabot.notes": "Sieh meine persönlichen Notizen durch und ordne sie",
   "composer.hint.workspace.overview": "Gib mir einen kurzen Überblick über diesen Arbeitsbereich",
   "composer.hint.workspace.changes": "Prüfe meine nicht committeten Änderungen und fasse sie zusammen",
-  "composer.hint.workspace.nextSteps": "Sieh dir die letzten Änderungen an und schlage nächste Schritte vor"
+  "composer.hint.workspace.nextSteps": "Sieh dir die letzten Änderungen an und schlage nächste Schritte vor",
+  "Copy expanded": "Erweiterten Text kopieren",
+  "Copy raw template": "Rohvorlage kopieren",
+  "Placeholders": "Platzhalter",
+  "Use {placeholders} to insert dynamic values when copied.": "Verwende {placeholders}, um beim Kopieren dynamische Werte einzufügen."
 }

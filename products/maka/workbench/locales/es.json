@@ -4607,5 +4607,9 @@
   "composer.hint.makabot.notes": "Revisa y organiza mis notas personales",
   "composer.hint.workspace.overview": "Dame un resumen rápido de la estructura de este espacio de trabajo",
   "composer.hint.workspace.changes": "Revisa mis cambios sin confirmar y resume qué cambió",
-  "composer.hint.workspace.nextSteps": "Revisa los cambios recientes y sugiere qué abordar después"
+  "composer.hint.workspace.nextSteps": "Revisa los cambios recientes y sugiere qué abordar después",
+  "Copy expanded": "Copiar expandido",
+  "Copy raw template": "Copiar plantilla sin expandir",
+  "Placeholders": "Marcadores de posición",
+  "Use {placeholders} to insert dynamic values when copied.": "Usa {placeholders} para insertar valores dinámicos al copiar."
 }

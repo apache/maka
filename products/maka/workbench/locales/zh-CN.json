@@ -4607,5 +4607,9 @@
   "composer.hint.makabot.notes": "帮我查看并整理一下个人笔记",
   "composer.hint.workspace.overview": "帮我概览一下当前工作区的目录结构",
   "composer.hint.workspace.changes": "检查一下当前未提交的改动并帮我总结",
-  "composer.hint.workspace.nextSteps": "看看最近的改动，帮我梳理接下来可以做什么"
+  "composer.hint.workspace.nextSteps": "看看最近的改动，帮我梳理接下来可以做什么",
+  "Copy expanded": "复制展开内容",
+  "Copy raw template": "复制原始模板",
+  "Placeholders": "占位符",
+  "Use {placeholders} to insert dynamic values when copied.": "使用 {placeholders} 在复制时插入动态值。"
 }
