@@ -371,7 +371,7 @@ impl Owner {
                 .map(|route| route.backend.preference());
         }
         let selection = selection.ok_or(CaptureError::ModelUnavailable)?;
-        let (model, executor) = match selection {
+        let (model, executor, input_modalities) = match selection {
             BackendPreference::Model {
                 connection_id,
                 model_id,
@@ -397,14 +397,14 @@ impl Owner {
                     RunError::AuthenticationRequired => CaptureError::AuthenticationRequired,
                     error => CaptureError::Other(public_error(error)),
                 })?;
-                (Some(source.accepted), None)
+                (Some(source.accepted), None, source.input_modalities)
             }
             BackendPreference::Executor { selection } => {
                 if self.store.checkpoint_execution().is_some() {
                     return Err("execution_grant_requires_native_model_backend".into());
                 }
                 let backend = self.executors.select(selection)?;
-                (None, Some(backend.accepted))
+                (None, Some(backend.accepted), None)
             }
         };
         let external = executor.is_some();
@@ -527,6 +527,7 @@ impl Owner {
                 &snapshot,
                 language,
                 prompt_tools.as_deref(),
+                input_modalities,
             )
             .await?;
         let memory = match pinned {
