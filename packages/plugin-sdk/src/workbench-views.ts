@@ -422,7 +422,7 @@ export interface RoomWorkspaceInput<Element = unknown> {
   sidebarWidth(): number;
   setSidebarWidth(width: number): void;
   openSession(sessionId: string): void;
-  openSettings(): void;
+  openSettings(model?: ModelSelection, page?: string): void;
   modeSwitch(): Element;
   attach(handle: RoomWorkspaceHandle): void;
   flushSessionDraft?(sessionId: string): Promise<boolean>;
