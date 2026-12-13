@@ -160,7 +160,9 @@ impl Picture {
         let mut writer = encoder.write_header().map_err(|error| error.to_string())?;
         let rgb: Vec<u8> = self
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|pixel| [pixel[2], pixel[1], pixel[0]])
             .collect();
         writer
@@ -248,7 +250,7 @@ fn snapshot() -> Result<(Picture, i32, i32), String> {
             {
                 return Err(last_error("GetDIBits"));
             }
-            for pixel in picture.pixels.chunks_exact_mut(4) {
+            for pixel in picture.pixels.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
             }
             Ok((picture, left, top))

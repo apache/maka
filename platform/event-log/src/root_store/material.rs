@@ -119,9 +119,10 @@ async fn reclaim_step(log: &EventLog, stop: &CancellationToken) -> Result<bool, 
                     return Ok(StepAction::Continue);
                 }
             }
-            match fetch_recompress_candidates(connection, RECOMPRESS_DEFAULT_BATCH_BYTES)? {
-                Some(candidates) => return Ok(StepAction::Recompress(candidates)),
-                None => {}
+            if let Some(candidates) =
+                fetch_recompress_candidates(connection, RECOMPRESS_DEFAULT_BATCH_BYTES)?
+            {
+                return Ok(StepAction::Recompress(candidates));
             }
             let orphan_ids = crate::content::packs::list_orphan_pack_ids(connection, 256)?;
             if !orphan_ids.is_empty() {

@@ -1237,7 +1237,7 @@ async fn run_case(crash: bool) {
 
 #[cfg(windows)]
 #[path = "support/windows_sandbox.rs"]
-mod windows_sandbox;
+pub(crate) mod windows_sandbox;
 #[cfg(windows)]
 use windows_sandbox::WindowsSandboxGuard;
 

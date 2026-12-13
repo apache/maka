@@ -280,8 +280,8 @@ pub(crate) fn read_note_sync(notes_dir: &Path, input: &ReadInput) -> Result<Read
         }
     } else {
         (
-            Some(1).filter(|_| total_lines > 0),
-            Some(total_lines).filter(|&n| n > 0),
+            (total_lines > 0).then_some(1),
+            (total_lines > 0).then_some(total_lines),
         )
     };
 

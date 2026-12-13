@@ -444,18 +444,19 @@ pub(crate) fn slim_namespace_for_stale_archive(
         let mut repointed_refs: Vec<(i64, usize)> = Vec::new();
         let mut raw_bytes = 0usize;
 
+        type RecallBlockRow = (
+            i64,
+            String,
+            String,
+            String,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+        );
         loop {
-            let page: Vec<(
-                i64,
-                String,
-                String,
-                String,
-                Option<i64>,
-                Option<i64>,
-                Option<i64>,
-                Option<i64>,
-                Option<i64>,
-            )> = {
+            let page: Vec<RecallBlockRow> = {
                 let mut stmt = c.prepare_cached(
                     r#"SELECT id,
                               maka_content_text(body, body_encoding),

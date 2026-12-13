@@ -555,18 +555,19 @@ pub(crate) fn fetch_pack_candidates(
          LEFT JOIN loose_contents l ON l.id = c.loose_id
          WHERE c.id = ?1 AND c.pack_id IS NULL",
     )?;
+    type SelectedContentRow = (
+        i64,
+        String,
+        i64,
+        Option<i64>,
+        Vec<u8>,
+        Option<i64>,
+        Option<Vec<u8>>,
+        Option<i64>,
+    );
     let mut rows = Vec::with_capacity(selected_ids.len());
     for id in selected_ids {
-        let fetched: Option<(
-            i64,
-            String,
-            i64,
-            Option<i64>,
-            Vec<u8>,
-            Option<i64>,
-            Option<Vec<u8>>,
-            Option<i64>,
-        )> = fetch_row
+        let fetched: Option<SelectedContentRow> = fetch_row
             .query_row([id], |r| {
                 Ok((
                     r.get(0)?,
@@ -1275,7 +1276,8 @@ pub(crate) fn fetch_app_pack_candidates(
         }));
     }
 
-    let intent_rows: Vec<(i64, Vec<u8>, i64, Vec<u8>, i64)> = {
+    type IntentContentRow = (i64, Vec<u8>, i64, Vec<u8>, i64);
+    let intent_rows: Vec<IntentContentRow> = {
         let mut stmt = conn.prepare_cached(
             "SELECT cursor, reference_json, reference_encoding, recovery_json, recovery_encoding
              FROM application_intents
