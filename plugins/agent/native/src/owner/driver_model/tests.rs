@@ -176,7 +176,10 @@ async fn open_host(
                         "create",
                         "send",
                         "work",
-                        "workReadiness"
+                        "workReadiness",
+                        "execution",
+                        "stop",
+                        "continueRun"
                     ],
                     "recovery": false
                 }
@@ -391,11 +394,65 @@ async fn wait_run(services: &NativeServices, session_id: &str, message_id: &str)
     }
 }
 
+async fn wait_run_id(services: &NativeServices, session_id: &str, message_id: &str) -> RunId {
+    let target = json!({"kind": "message", "messageId": message_id});
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timeout waiting for run id"
+        );
+        let work = query(
+            services,
+            "work",
+            json!({"sessionId": session_id, "target": target}),
+        )
+        .await;
+        if work["kind"] == "delivered"
+            && let Some(run_id) = work["execution"]["runId"].as_str()
+        {
+            let uuid = Uuid::parse_str(run_id).expect("run id uuid");
+            return RunId::try_from(uuid).expect("non-nil run id");
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn wait_run_terminal(
+    services: &NativeServices,
+    session_id: &str,
+    run: RunId,
+) -> (String, u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timeout waiting for run terminal state"
+        );
+        let execution = query(
+            services,
+            "execution",
+            json!({"sessionId": session_id, "runId": run.to_string()}),
+        )
+        .await;
+        if let Some(state) = execution["execution"]["state"]["kind"].as_str()
+            && matches!(state, "completed" | "failed" | "cancelled")
+        {
+            let high_water = execution["execution"]["highWater"]
+                .as_u64()
+                .expect("run high water");
+            return (state.to_owned(), high_water);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 async fn setup_connection(
     dir: &std::path::Path,
     base_url: &str,
     context_window: u64,
     code_mode: bool,
+    compaction_threshold: Option<u64>,
 ) -> String {
     let root = Arc::new(
         RootOwner::create(
@@ -408,6 +465,15 @@ async fn setup_connection(
         .expect("create root"),
     );
     let config = Arc::new(ConfigurationStore::for_root(root).await.expect("open cfg"));
+    let mut model_overrides = json!({
+        "contextWindow": context_window,
+        "codeMode": code_mode,
+        "codeModeLanguage": "javascript",
+        "apiProtocol": "openai-chat-completions"
+    });
+    if let Some(threshold) = compaction_threshold {
+        model_overrides["compactionThreshold"] = json!(threshold);
+    }
     let provider = json!({
         "packageId": "maka.providers",
         "entryId": "maka.providers",
@@ -429,12 +495,7 @@ async fn setup_connection(
                     "enabled": true,
                     "enabledModelIds": ["fixture-default"],
                     "modelOverrides": {
-                        "fixture-default": {
-                            "contextWindow": context_window,
-                            "codeMode": code_mode,
-                            "codeModeLanguage": "javascript",
-                            "apiProtocol": "openai-chat-completions"
-                        }
+                        "fixture-default": model_overrides
                     }
                 }
             }))
@@ -1272,7 +1333,7 @@ async fn active_background_cell_and_compacted_baseline_prefix_match_cold_reopen(
     let dir = tempfile::tempdir().unwrap();
     let ws_dir = dir.path().join("ws");
     std::fs::create_dir_all(&ws_dir).unwrap();
-    let conn_id = setup_connection(dir.path(), &mock.base_url(), 12_000, true).await;
+    let conn_id = setup_connection(dir.path(), &mock.base_url(), 12_000, true, None).await;
 
     let (opened, deployment) = open_host(dir.path(), &ws_dir, None).await;
     let created = mutate(
@@ -1521,7 +1582,7 @@ async fn parallel_tool_images_retain_chat_wire_prefix_end_to_end() {
         .await
         .expect("start mock");
 
-    let conn_id = setup_connection(dir.path(), &mock.base_url(), 2_000_000, false).await;
+    let conn_id = setup_connection(dir.path(), &mock.base_url(), 2_000_000, false, None).await;
 
     let root = Arc::new(
         RootOwner::open(
@@ -1773,4 +1834,164 @@ async fn parallel_tool_images_retain_chat_wire_prefix_end_to_end() {
     host.shutdown().await.unwrap();
     drop(host);
     Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
+}
+
+#[tokio::test]
+async fn continuation_recompacts_history_that_outgrew_the_threshold_after_resume() {
+    let requests = Arc::new(StdMutex::new(Vec::<(bool, String)>::new()));
+    let requests_c = requests.clone();
+    let post_tool_mains = Arc::new(AtomicUsize::new(0));
+    let post_tool_c = post_tool_mains.clone();
+    let big_issued = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let big_issued_c = big_issued.clone();
+    let mock: MockAiServer = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("fixture-default")],
+            ..Default::default()
+        })
+        .handler_fn(move |req: &NormalizedRequest, _ctx| {
+            let is_summary = req.tools.is_empty();
+            let body = req.raw_body.to_string();
+            requests_c.lock().unwrap().push((is_summary, body.clone()));
+            if is_summary {
+                return TurnPlan::new()
+                    .push_text("CONTINUED_SUMMARY")
+                    .with_usage(Usage::new(500, 100))
+                    .finish(FinishReason::Stop);
+            }
+            let has_tool_result = body.contains("\"role\":\"tool\"");
+            if !has_tool_result {
+                return TurnPlan::new()
+                    .push_tool_call(
+                        "small-output",
+                        "exec",
+                        json!({
+                            "code": "text('small');",
+                            "yield_time_ms": 50,
+                            "max_output_tokens": 1000
+                        }),
+                    )
+                    .with_usage(Usage::new(100, 20))
+                    .finish(FinishReason::ToolCalls);
+            }
+            if big_issued_c.load(Ordering::SeqCst) {
+                return TurnPlan::new()
+                    .push_text("RESUMED_DONE")
+                    .with_usage(Usage::new(800, 20))
+                    .finish(FinishReason::Stop);
+            }
+            if post_tool_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                // The source run finishes below the compaction threshold.
+                return TurnPlan::new()
+                    .push_text("SOURCE_DONE")
+                    .with_usage(Usage::new(200, 20))
+                    .finish(FinishReason::Stop);
+            }
+            big_issued_c.store(true, Ordering::SeqCst);
+            TurnPlan::new()
+                .push_tool_call(
+                    "big-output",
+                    "exec",
+                    json!({
+                        "code": "text('BIG_' + 'x'.repeat(40000));",
+                        "yield_time_ms": 50,
+                        "max_output_tokens": 20000
+                    }),
+                )
+                .with_usage(Usage::new(200, 20))
+                .finish(FinishReason::ToolCalls)
+        })
+        .start()
+        .await
+        .expect("start mock");
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws_dir = dir.path().join("ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let conn_id = setup_connection(dir.path(), &mock.base_url(), 100_000, true, Some(8_000)).await;
+
+    let (opened, _deployment) = open_host(dir.path(), &ws_dir, None).await;
+    let created = mutate(
+        &opened.services,
+        "create",
+        json!({
+            "title": "Continuation Compaction Test",
+            "automaticTitle": false,
+            "labels": [],
+            "tools": [],
+            "workspace": { "kind": "directory", "path": ws_dir.to_string_lossy() },
+            "backend": {
+                "kind": "model",
+                "connectionId": conn_id,
+                "modelId": "fixture-default"
+            }
+        }),
+    )
+    .await;
+    let session_id = created["session"]["id"].as_str().unwrap().to_owned();
+    let sent = mutate(
+        &opened.services,
+        "send",
+        json!({"sessionId": session_id, "message": "start a task, then continue it"}),
+    )
+    .await;
+    let message_id = sent["messageId"].as_str().unwrap().to_owned();
+    let run_a = wait_run_id(&opened.services, &session_id, &message_id).await;
+    wait_run(&opened.services, &session_id, &message_id).await;
+
+    let before_continue = requests.lock().unwrap().len();
+    let mut started = None;
+    for _ in 0..50 {
+        let (_, high_water) = wait_run_terminal(&opened.services, &session_id, run_a).await;
+        let reply = mutate(
+            &opened.services,
+            "continueRun",
+            json!({
+                "sessionId": session_id,
+                "sourceRunId": run_a.to_string(),
+                "sourceHighWater": high_water,
+                "model": {"connectionId": conn_id, "modelId": "fixture-default"}
+            }),
+        )
+        .await;
+        match reply["kind"].as_str() {
+            Some("started") => {
+                started = Some(reply);
+                break;
+            }
+            Some("rejected")
+                if matches!(
+                    reply["reason"].as_str(),
+                    Some("source_changed" | "busy" | "source_not_terminal")
+                ) =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => panic!("continuation was rejected: {reply} ({other:?})"),
+        }
+    }
+    let started = started.expect("continuation started");
+    let run_b: RunId =
+        serde_json::from_value(started["execution"]["runId"].clone()).expect("resumed run id");
+    let (resumed_state, _) = wait_run_terminal(&opened.services, &session_id, run_b).await;
+    assert_eq!(
+        resumed_state, "completed",
+        "the resumed run must finish after re-compacting"
+    );
+
+    let log = requests.lock().unwrap();
+    let after: Vec<_> = log.iter().skip(before_continue).collect();
+    let summary = after
+        .iter()
+        .position(|(is_summary, _)| *is_summary)
+        .expect("the resumed run must prepare a fresh summary for the over-limit history");
+    let main = after
+        .iter()
+        .skip(summary + 1)
+        .find(|(is_summary, _)| !*is_summary)
+        .expect("a main request must follow the adopted summary");
+    assert!(
+        main.1.contains("CONTINUED_SUMMARY"),
+        "the main request must carry the adopted compaction checkpoint"
+    );
 }
