@@ -47,6 +47,7 @@ test('browser mouse coordinates follow nested transforms and rendering emits no 
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    console.log(html.match(/^READAHEAD [0-9]+ [0-9]+/)[0]);
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], "passed");
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
@@ -59,7 +60,18 @@ function diag() {
 }
 function observed(...args) {
   const before=diag();
-  try {return execFileSync(...args)}
+  const [bin, flags, options] = args;
+  try {return execFileSync('python3', ['-c', `
+import os, shutil, sys, time
+start = time.monotonic_ns()
+exe = shutil.which(sys.argv[1])
+with open(exe, "rb") as f:
+    size = os.fstat(f.fileno()).st_size
+    for offset in range(0, size, 1048576):
+        os.posix_fadvise(f.fileno(), offset, min(1048576, size-offset), os.POSIX_FADV_WILLNEED)
+print("READAHEAD", size, (time.monotonic_ns()-start)//1000000, flush=True)
+os.execvp(sys.argv[1], sys.argv[1:])
+`,bin,...flags], options)}
   finally {
     const after=diag();
     console.log('BROWSER_COST',import.meta.url.split('/').pop(),Date.now(),JSON.stringify(Object.fromEntries(Object.keys(after).map(k=>[k,Math.round(after[k]-before[k])]))));
