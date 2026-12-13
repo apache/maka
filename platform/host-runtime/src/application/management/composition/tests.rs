@@ -853,3 +853,27 @@ async fn removable_is_false_without_baseline_and_for_nested_composition_children
         .unwrap();
     assert!(!nested_child.removable);
 }
+
+#[tokio::test]
+async fn replacing_source_without_required_packages_preserves_the_revision() {
+    let (_dir, manager, ..) = setup_manager_with_baseline().await;
+    let source = manager.metadata().await.unwrap().source;
+    let rejected = manager
+        .replace_source(json!({
+            "expectedRevision": source.reference.revision,
+            "document": {"input": source.input, "remoteExports": [], "packages": []}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(rejected["status"], "rejected", "{rejected}");
+    assert_eq!(rejected["reason"], "invalid_source");
+    assert!(
+        rejected["diagnostic"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert_eq!(
+        manager.metadata().await.unwrap().source.reference,
+        source.reference
+    );
+}
