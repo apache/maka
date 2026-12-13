@@ -98,7 +98,6 @@ function ReplyImage(
   );
   return (
     <View
-      accessible={false}
       style={{
         maxWidth: '100%',
         alignItems: 'flex-start',
@@ -114,11 +113,9 @@ function ReplyImage(
             alignItems: 'flex-start',
           }}
           onPress={() =>
-            props.onPreviewImage(
-              loaded()?.request() ?? {
-                location: { kind: 'remote', source: { kind: 'artifact', id: props.id } },
-              },
-            )
+            props.onPreviewImage({
+              location: { kind: 'remote', source: { kind: 'artifact', id: props.id } },
+            })
           }
         >
           {content()}

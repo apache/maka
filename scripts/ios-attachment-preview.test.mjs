@@ -1,0 +1,218 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { setImmediate } from 'node:timers/promises';
+import { compileFunction } from 'node:vm';
+import { transformSync } from 'esbuild';
+
+const file = new URL('../products/maka/ios-shell/app/state/attachmentPreview.ts', import.meta.url);
+const { code } = transformSync(readFileSync(file, 'utf8'), { loader: 'ts', format: 'cjs' });
+const run = compileFunction(code, ['module', 'require', 'crypto']);
+const request = (id) => ({ location: { kind: 'remote', source: { kind: 'artifact', id } } });
+
+function chat(t, bytes, intercept) {
+  const cleanups = [];
+  const effects = [];
+  let epoch = 1;
+  const data = Buffer.alloc(bytes, 7);
+  const digest = 'sha256:' + crypto.createHash('sha256').update(data).digest('hex');
+  const reads = [];
+  const modules = {
+    nsh: {
+      signal: (value) =>
+        Object.assign(() => value, {
+          set: (next) => {
+            value = next;
+          },
+        }),
+      effect: (fn) => {
+        effects.push(fn);
+        fn();
+      },
+      untracked: (fn) => fn(),
+      cleanup: (fn) => cleanups.push(fn),
+      Image: { getSize: async () => ({ width: 100, height: 80 }) },
+    },
+    './chat': {},
+    './attachments': { isPreviewableImage: (mime) => mime === 'image/png' },
+    '../bridge': {
+      async hostQuery(endpoint, method, { source, offset }) {
+        assert.equal(endpoint, 'agent');
+        assert.equal(method, 'attachmentImage');
+        reads.push([source.id, offset]);
+        const page = {
+          kind: 'ready',
+          source,
+          offset,
+          digest,
+          mimeType: 'image/png',
+          totalBytes: bytes,
+          data: data.subarray(offset, offset + 32768).toString('base64'),
+        };
+        await intercept?.(page);
+        return page;
+      },
+    },
+  };
+  const mod = { exports: {} };
+  run(mod, (name) => modules[name], crypto);
+  const preview = mod.exports.createAttachmentPreview(
+    'root',
+    'chat',
+    () => true,
+    () => epoch,
+  );
+  const refresh = effects.pop();
+  t.after(cleanups.pop());
+  function reconnect() {
+    epoch++;
+    refresh();
+  }
+  function mount(id) {
+    const image = preview.inlineImage(() => id);
+    const render = effects.pop();
+    let release = cleanups.pop();
+    return {
+      image,
+      unmount: () => release(),
+      refresh() {
+        release();
+        render();
+        release = cleanups.pop();
+      },
+    };
+  }
+  return { preview, mount, reads, data, reconnect };
+}
+
+test('rows and a tap share one verified paged read across recycling', async (t) => {
+  const gate = Promise.withResolvers();
+  const { preview, mount, reads, data } = chat(t, 65537, () => gate.promise);
+  const first = mount('shot');
+  const second = mount('shot');
+  const opened = preview.open(request('shot'));
+  first.unmount();
+  gate.resolve();
+  await opened;
+  assert.equal(first.image(), undefined);
+  const url = second.image().url;
+  assert.equal(preview.state().url, url);
+  second.unmount();
+  assert.deepEqual(Buffer.from(await preview.replyImage().blob.arrayBuffer()), data);
+  preview.close();
+  const again = mount('shot');
+  await setImmediate();
+  assert.equal(again.image().url, url);
+  assert.deepEqual(reads, [
+    ['shot', 0],
+    ['shot', 32768],
+    ['shot', 65536],
+  ]);
+});
+
+test('a full cache defers a mounted row until the last owner releases the bytes', async (t) => {
+  const { preview, mount, reads } = chat(t, 25 * 1024 * 1024);
+  const first = mount('first');
+  const waiting = mount('waiting');
+  await preview.open(request('first'));
+  await setImmediate();
+  const url = first.image().url;
+  assert.equal(waiting.image(), undefined);
+  first.unmount();
+  await setImmediate();
+  assert.equal(preview.state().url, url);
+  assert.equal(waiting.image(), undefined);
+  assert.ok(reads.every(([id, offset]) => id === 'first' || offset === 0));
+  preview.close();
+  await setImmediate();
+  assert.ok(waiting.image());
+  await assert.rejects(fetch(url));
+});
+
+test('a corrupt final page cannot populate either the row or preview cache', async (t) => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const { preview, mount, reads } = chat(t, 32769, (page) => {
+    if (page.offset) page.data = 'AA==';
+  });
+  const row = mount('bad');
+  await preview.open(request('bad'));
+  assert.match(warn.mock.calls[0].arguments[1].message, /digest mismatch/);
+  assert.equal(preview.state().kind, 'failed');
+  assert.equal(preview.replyImage(), undefined);
+  assert.equal(row.image(), undefined);
+  assert.deepEqual(reads, [
+    ['bad', 0],
+    ['bad', 32768],
+  ]);
+});
+
+test('reconnecting discards late pages without replacing the new preview', async (t) => {
+  const gate = Promise.withResolvers();
+  let count = 0;
+  const { preview, mount, reconnect, reads } = chat(t, 32769, () => {
+    if (++count === 1) return gate.promise;
+  });
+  const row = mount('shot');
+  const stale = preview.open(request('shot'));
+  reconnect();
+  row.refresh();
+  await preview.open(request('shot'));
+  const url = row.image().url;
+  gate.resolve();
+  await stale;
+  assert.equal(preview.state().url, url);
+  assert.equal(preview.replyImage().generation, 2);
+  assert.equal(reads.length, 3);
+});
+
+test('a tap can displace a mounted thumbnail and unmount wakes it again', async (t) => {
+  const { preview, mount } = chat(t, 25 * 1024 * 1024);
+  const first = mount('first');
+  await setImmediate();
+  assert.ok(first.image());
+  const other = mount('other');
+  await preview.open(request('other'));
+  assert.equal(first.image(), undefined);
+  assert.equal(other.image().url, preview.state().url);
+  preview.close();
+  other.unmount();
+  await setImmediate();
+  assert.ok(first.image());
+});
+
+test('recycling during a suspended Host call drops obsolete rows instead of queuing more reads', async (t) => {
+  const gate = Promise.withResolvers();
+  const { mount, reads } = chat(t, 32769, () => gate.promise);
+  mount('old').unmount();
+  mount('skipped').unmount();
+  const visible = mount('visible');
+  assert.deepEqual(reads, [['old', 0]]);
+  gate.resolve();
+  await setImmediate();
+  assert.ok(visible.image());
+  assert.deepEqual(reads, [
+    ['old', 0],
+    ['visible', 0],
+    ['visible', 32768],
+  ]);
+});
