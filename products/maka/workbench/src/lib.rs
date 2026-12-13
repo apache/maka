@@ -226,7 +226,7 @@ mod tests {
         ] {
             let source = bundle_source(bytes);
             assert!(
-                !source.contains("maka.agent.Agent"),
+                !source.contains("maka.agent.ToolProvider"),
                 "{name} UI bundle unexpectedly pulled in the authoring-only plugin-sdk contracts catalog ({} bytes)",
                 source.len()
             );

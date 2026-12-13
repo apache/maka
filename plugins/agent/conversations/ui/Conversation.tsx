@@ -163,6 +163,7 @@ import {
   isReplyWithActions,
   stableRowId,
   replaceHistoryMetadata,
+  pruneConversationWindowStates,
 } from '../../../../products/maka/workbench/app/history';
 import type { Row, Subscription } from '../../../../products/maka/workbench/app/history';
 import { sessionIdFromLink } from '../../../../products/maka/workbench/app/skillTokenText';
@@ -2799,40 +2800,21 @@ export function Conversation(props: ConversationProps) {
       });
       untracked(() => {
         indexedSections();
-        const history = historyRows();
-        const live = liveRows();
-        const pendingIds = new Set(shownPending().map((row) => stableRowId(row)));
-        for (const [id, state] of rowStates) {
-          if (
-            !history.byId.has(id) &&
-            !history.byKey.has(id) &&
-            !live.byId.has(id) &&
-            !live.byKey.has(id) &&
-            !pendingIds.has(id) &&
-            !entriesByKey.has(id) &&
-            !state.expanded() &&
-            !state.sourceMode() &&
-            state.edit() === null
-          ) {
-            rowStates.delete(id);
-          }
+        const projectedTurns = new Set<string>();
+        for (const section of projectionSections()) {
+          for (const key of section.turns.keys()) projectedTurns.add(key);
         }
-        for (const [key, state] of turnStates) {
-          if (!history.byTurn.has(key) && !live.byTurn.has(key) && state.expanded() === null) {
-            turnStates.delete(key);
-          }
-        }
-        for (const [key, state] of groupStates) {
-          if (
-            !entriesByKey.has(key) &&
-            !state.open() &&
-            !state.following() &&
-            state.revealRow === undefined &&
-            !state.list
-          ) {
-            groupStates.delete(key);
-          }
-        }
+        pruneConversationWindowStates({
+          rowStates,
+          turnStates,
+          groupStates,
+          history: historyRows(),
+          liveById: liveRows().byId,
+          liveRows: live(),
+          pendingIds: new Set(shownPending().map((row) => stableRowId(row))),
+          entriesByKey,
+          projectedTurns,
+        });
       });
       for (const [key, state] of turnStates) {
         if (
