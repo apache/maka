@@ -23,14 +23,14 @@ use maka_remote_client::{
     DeviceIdentity, FleetRouter, HostProfile, MirrorRequest, PairingNameError,
     PendingOperationJournal, PendingPairing, RelayAuthorization, RemoteCallHandle,
     RemoteClientError, RemoteHostConnection, RemoteSubscription, RootId, SavedHosts,
-    ServerConnectFailure, ServerConnection, ServerDirectory, ServerEnrollment, ServerHostEntry,
-    TlsTrust, validate_pairing_name,
+    ServerConnectFailure, ServerConnection, ServerDeviceDenial, ServerDirectory, ServerEnrollment,
+    ServerHostEntry, TlsTrust, validate_pairing_name,
 };
 use nsh_engine::{HostCall, HostChannel, HostSender};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::ErrorKind,
     path::PathBuf,
     sync::{
@@ -182,8 +182,14 @@ struct Attempt {
     cancel: CancellationToken,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Authority {
+    Independent,
+    Server,
+}
+
 enum Admission {
-    Connecting(Attempt),
+    Connecting(Attempt, Authority),
     Error {
         reason: String,
         can_retry: bool,
@@ -217,6 +223,7 @@ struct Pending {
 }
 
 struct ActiveHost {
+    authority: Authority,
     image_slots: Arc<Semaphore>,
     receipt_scope: Option<ReceiptScope>,
     id: u64,
@@ -352,7 +359,7 @@ struct JoinedServer {
     connection: ServerConnection,
     generation: u64,
     sync: DirectorySync,
-    directory: Option<Arc<ServerDirectory>>,
+    revoked: BTreeSet<String>,
 }
 
 impl JoinedServer {
@@ -361,18 +368,32 @@ impl JoinedServer {
             connection,
             generation,
             sync: DirectorySync::Loading,
-            directory: None,
+            revoked: BTreeSet::new(),
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
 enum DirectorySync {
     Loading,
-    Ready,
-    Unavailable,
+    Ready(Arc<ServerDirectory>),
+    Unavailable(Option<Arc<ServerDirectory>>),
     AccessDenied,
+    DeviceDenied(ServerDeviceDenial, Vec<RootId>),
+}
+
+impl DirectorySync {
+    fn denied(&self) -> bool {
+        matches!(self, Self::AccessDenied | Self::DeviceDenied(..))
+    }
+
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Loading => "loading",
+            Self::Ready(_) => "ready",
+            Self::Unavailable(_) => "unavailable",
+            Self::AccessDenied | Self::DeviceDenied(..) => "accessDenied",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -399,9 +420,7 @@ impl State {
     fn mirror_server(&self, generation: u64) -> Result<&ServerConnection, String> {
         self.server
             .as_ref()
-            .filter(|server| {
-                server.generation == generation && server.sync != DirectorySync::AccessDenied
-            })
+            .filter(|server| server.generation == generation && !server.sync.denied())
             .map(|server| &server.connection)
             .ok_or_else(|| "Maka Server access changed".into())
     }
@@ -413,30 +432,42 @@ impl State {
         self.pending = None;
     }
 
-    fn start_admission(&mut self, root: &str, cancel: CancellationToken) -> u64 {
+    fn start_admission(
+        &mut self,
+        root: &str,
+        cancel: CancellationToken,
+        authority: Authority,
+    ) -> u64 {
         self.clear_admission(root);
         let id = self.next_generation();
-        self.admissions
-            .insert(root.into(), Admission::Connecting(Attempt { id, cancel }));
+        self.admissions.insert(
+            root.into(),
+            Admission::Connecting(Attempt { id, cancel }, authority),
+        );
         id
     }
 
     fn clear_admission(&mut self, root: &str) {
-        if let Some(Admission::Connecting(attempt)) = self.admissions.remove(root) {
+        if let Some(Admission::Connecting(attempt, _)) = self.admissions.remove(root) {
             attempt.cancel.cancel();
         }
     }
 
     fn admitting(&self, root: &str, id: u64) -> bool {
-        matches!(self.admissions.get(root), Some(Admission::Connecting(attempt)) if attempt.id == id)
+        matches!(self.admissions.get(root), Some(Admission::Connecting(attempt, _)) if attempt.id == id)
     }
 
     fn current(&self, root: &str, id: u64) -> Option<&ActiveHost> {
         self.connections.get(root).filter(|active| active.id == id)
     }
 
-    fn directory(&self) -> Option<&ServerDirectory> {
-        self.server.as_ref()?.directory.as_deref()
+    fn directory(&self) -> Option<&Arc<ServerDirectory>> {
+        match &self.server.as_ref()?.sync {
+            DirectorySync::Ready(directory) | DirectorySync::Unavailable(Some(directory)) => {
+                Some(directory)
+            }
+            _ => None,
+        }
     }
 
     fn directory_host(&self, root: &str) -> Option<&ServerHostEntry> {
@@ -447,8 +478,9 @@ impl State {
     }
 
     fn revoked(&self, root: &str) -> bool {
-        self.directory()
-            .is_some_and(|directory| directory.revoked.iter().any(|id| id.as_str() == root))
+        self.server
+            .as_ref()
+            .is_some_and(|server| server.revoked.contains(root))
     }
 
     fn peer(&self, root: &str) -> Option<&str> {
@@ -727,7 +759,7 @@ impl Bridge {
         let mut connections = BTreeMap::new();
         for (root, admission) in &state.admissions {
             let info = match admission {
-                Admission::Connecting(_) => json!({"status": "connecting"}),
+                Admission::Connecting(..) => json!({"status": "connecting"}),
                 Admission::Error {
                     reason,
                     can_retry,
@@ -788,6 +820,17 @@ impl Bridge {
                 }));
             }
         }
+        if let Some(DirectorySync::DeviceDenied(denial, roots)) =
+            state.server.as_ref().map(|s| &s.sync)
+        {
+            let reason = RemoteClientError::ServerDeviceDenied(*denial);
+            for root in roots {
+                connections.entry(root.as_str().to_owned()).or_insert_with(|| json!({
+                    "status": "error", "error": reason.to_string(),
+                    "serverConnectFailure": reason.server_connect_failure().code(), "autoReconnect": false,
+                }));
+            }
+        }
         hosts.extend(
             state
                 .connections
@@ -812,7 +855,7 @@ impl Bridge {
             "server": state.server.as_ref().map(|server| json!({
                 "origin": server.connection.server_url().trim_end_matches('/'),
                 "generation": server.generation,
-                "sync": server.sync,
+                "sync": server.sync.code(),
             })),
             "hosts": hosts,
             "connections": connections,
@@ -838,7 +881,7 @@ impl Bridge {
                 if let Some(root) = decode::<Option<RootId>>(data["rootId"].clone())? {
                     if matches!(
                         state.admissions.get(root.as_str()),
-                        Some(Admission::Connecting(_))
+                        Some(Admission::Connecting(..))
                     ) {
                         state.clear_admission(root.as_str());
                         self.emit("ios.hostState", self.snapshot(&state));
@@ -1106,7 +1149,7 @@ impl Bridge {
                 .expect("pending pairing has an attempt")
                 .cancel
                 .child_token();
-            let id = state.start_admission(&root, cancel.clone());
+            let id = state.start_admission(&root, cancel.clone(), Authority::Independent);
             state.redeeming.insert(
                 id,
                 Redeeming {
@@ -1300,12 +1343,45 @@ impl Bridge {
     }
 
     fn retire_directory(&self, state: &mut State) {
-        if let Some(directory) = state.server.as_mut().and_then(|s| s.directory.take()) {
-            for host in &directory.hosts {
-                state.clear_admission(host.root_id.as_str());
-                self.remove_connection(state, &host.root_id.clone().into());
-            }
+        let Some(directory) = state.directory() else {
+            return;
+        };
+        let directory = Arc::clone(directory);
+        for host in &directory.hosts {
+            self.retire_server_host(state, &host.root_id.clone().into());
         }
+    }
+
+    fn retire_server_host(&self, state: &mut State, root: &RootId) {
+        if matches!(
+            state.admissions.get(root.as_str()),
+            Some(
+                Admission::Connecting(_, Authority::Server)
+                    | Admission::Error {
+                        server_failure: Some(_),
+                        ..
+                    }
+            )
+        ) {
+            state.clear_admission(root.as_str());
+        }
+        if state
+            .connections
+            .get(root.as_str())
+            .is_some_and(|active| active.authority == Authority::Server)
+        {
+            self.remove_connection(state, root);
+        }
+    }
+
+    fn deny_server(&self, state: &mut State, denial: DirectorySync) {
+        self.retire_directory(state);
+        // Fence reads already in flight even if access recovers before they return.
+        if !state.server.as_ref().unwrap().sync.denied() {
+            let generation = state.next_generation();
+            state.server.as_mut().unwrap().generation = generation;
+        }
+        state.server.as_mut().unwrap().sync = denial;
     }
 
     async fn refresh_directory(
@@ -1313,7 +1389,7 @@ impl Bridge {
         generation: u64,
         manual_root: Option<&str>,
     ) -> Result<Value, String> {
-        let _update = self.server_update.lock().await;
+        let update = self.server_update.lock().await;
         let server = {
             let state = self.state.lock().await;
             let server = state
@@ -1323,33 +1399,67 @@ impl Bridge {
                 .ok_or("Maka Server membership changed")?;
             server.connection.clone()
         };
-        let directory = match server.directory().await {
-            Ok(directory) => Arc::new(directory),
-            Err(cause) => {
-                let mut state = self.state.lock().await;
-                let server = state.server.as_mut().unwrap();
-                if cause.is_auth_rejected() {
-                    server.sync = DirectorySync::AccessDenied;
-                    self.retire_directory(&mut state);
-                } else if server.sync != DirectorySync::AccessDenied {
-                    server.sync = DirectorySync::Unavailable;
+        let response = server.directory().await;
+        let (directory, admissions) = {
+            // As in enrollment, serialize publication with profile edits, never the network I/O.
+            let _edit = self.profile_edits.lock().await;
+            let mut state = self.state.lock().await;
+            let mut directory = match response {
+                Ok(directory) => directory,
+                Err(cause) => {
+                    if cause.is_auth_rejected() {
+                        self.deny_server(&mut state, DirectorySync::AccessDenied);
+                    } else if !state.server.as_ref().unwrap().sync.denied() {
+                        let last = state.directory().cloned();
+                        state.server.as_mut().unwrap().sync = DirectorySync::Unavailable(last);
+                    }
+                    let snapshot = self.snapshot(&state);
+                    self.emit("ios.hostState", snapshot.clone());
+                    return if manual_root.is_some() {
+                        Err(error(cause))
+                    } else {
+                        Ok(snapshot)
+                    };
                 }
+            };
+            let device_denial = directory.device_denial(&self.identity);
+            if device_denial.is_none() {
+                state.server.as_mut().unwrap().revoked.clear();
+            }
+            for root in directory.revoked.drain(..) {
+                state.clear_admission(root.as_str());
+                self.remove_connection(&mut state, &root);
+                state
+                    .server
+                    .as_mut()
+                    .unwrap()
+                    .revoked
+                    .insert(root.as_str().to_owned());
+            }
+            if let Some(denial) = device_denial {
+                let roots = directory
+                    .hosts
+                    .into_iter()
+                    .map(|host| host.root_id.into())
+                    .collect();
+                self.deny_server(&mut state, DirectorySync::DeviceDenied(denial, roots));
                 let snapshot = self.snapshot(&state);
                 self.emit("ios.hostState", snapshot.clone());
                 return if manual_root.is_some() {
-                    Err(error(cause))
+                    Err(error(denial))
                 } else {
                     Ok(snapshot)
                 };
             }
-        };
-        let device_denial = directory.device_denial(&self.identity);
-        let admissions = {
-            let mut state = self.state.lock().await;
-            let mut retired = directory.revoked.clone();
+            let directory = Arc::new(directory);
+            let mut retired = Vec::new();
             for host in &directory.hosts {
                 let previous = state.peer(host.root_id.as_str());
-                if !host.online || previous != Some(host.peer_id.as_str()) {
+                if previous != Some(host.peer_id.as_str()) {
+                    // A connection to a different peer must never back the new directory entry.
+                    state.clear_admission(host.root_id.as_str());
+                    self.remove_connection(&mut state, &host.root_id.clone().into());
+                } else if !host.online {
                     retired.push(host.root_id.clone().into());
                 }
             }
@@ -1368,12 +1478,8 @@ impl Bridge {
                 );
             }
             for root in retired {
-                state.clear_admission(root.as_str());
-                self.remove_connection(&mut state, &root);
+                self.retire_server_host(&mut state, &root);
             }
-            let access_changed = state
-                .directory()
-                .is_some_and(|previous| previous.device_denial(&self.identity) != device_denial);
             let mut admissions = Vec::new();
             for host in &directory.hosts {
                 let root = host.root_id.as_str();
@@ -1381,24 +1487,24 @@ impl Bridge {
                     && !state.reconnect_paused(root, host.peer_id.as_str())
                     && !state.connections.contains_key(root)
                     && match state.admissions.get(root) {
-                        Some(Admission::Connecting(_)) => false,
+                        Some(Admission::Connecting(..)) => false,
                         Some(Admission::Error {
                             can_retry: false, ..
-                        }) => manual_root == Some(root) || access_changed,
+                        }) => manual_root == Some(root),
                         _ => true,
                     }
                 {
                     let cancel = self.shutdown.child_token();
-                    let id = state.start_admission(root, cancel.clone());
+                    let id = state.start_admission(root, cancel.clone(), Authority::Server);
                     admissions.push((host.clone(), id, cancel));
                 }
             }
-            let server = state.server.as_mut().unwrap();
-            server.sync = DirectorySync::Ready;
-            server.directory = Some(directory.clone());
+            state.server.as_mut().unwrap().sync = DirectorySync::Ready(directory.clone());
             self.emit("ios.hostState", self.snapshot(&state));
-            admissions
+            (directory, admissions)
         };
+        // Admissions are now fenced by id; a slow dial must not delay the next revocation.
+        drop(update);
         let mut dials = tokio::task::JoinSet::new();
         for (host, id, cancel) in admissions {
             let bridge = self.clone();
@@ -1408,14 +1514,8 @@ impl Bridge {
                 let mut can_retry = true;
                 let mut server_failure = ServerConnectFailure::Unknown;
                 let result = async {
-                    let dial = async {
-                        match device_denial {
-                            Some(denial) => Err(denial.into()),
-                            None => directory.connect(&bridge.identity, &host).await,
-                        }
-                    };
                     let connection = cancel
-                        .run_until_cancelled(dial)
+                        .run_until_cancelled(directory.connect(&bridge.identity, &host))
                         .await
                         .ok_or("connection cancelled")?
                         .map_err(|cause| {
@@ -1506,7 +1606,7 @@ impl Bridge {
                     (state, profile)
                 };
             let credential = supplied.or_else(|| state.credentials.get(root).cloned());
-            let id = state.start_admission(root, cancel.clone());
+            let id = state.start_admission(root, cancel.clone(), Authority::Independent);
             self.emit("ios.hostState", self.snapshot(&state));
             (id, profile, credential)
         };
@@ -1536,7 +1636,7 @@ impl Bridge {
         let cancel = CancellationToken::new();
         let id = {
             let mut state = self.state.lock().await;
-            let id = state.start_admission(root, cancel.clone());
+            let id = state.start_admission(root, cancel.clone(), Authority::Independent);
             self.emit("ios.hostState", self.snapshot(&state));
             id
         };
@@ -1662,12 +1762,17 @@ impl Bridge {
         let can_recover = endpoints.iter().any(|endpoint| endpoint == "receipts");
         let (snapshot, uploads) = {
             let mut state = self.state.lock().await;
-            if retired.is_cancelled()
-                || state.revoked(root)
-                || !matches!(state.admissions.get(root), Some(Admission::Connecting(attempt)) if attempt.id == id && !attempt.cancel.is_cancelled())
-            {
-                return Err("connection was superseded".into());
-            }
+            let authority = match state.admissions.get(root) {
+                Some(Admission::Connecting(attempt, authority))
+                    if attempt.id == id
+                        && !attempt.cancel.is_cancelled()
+                        && !retired.is_cancelled()
+                        && !state.revoked(root) =>
+                {
+                    *authority
+                }
+                _ => return Err("connection was superseded".into()),
+            };
             self.fleet
                 .register(root_id.clone(), Arc::new(calls.clone()))
                 .map_err(error)?;
@@ -1704,6 +1809,7 @@ impl Bridge {
             state.connections.insert(
                 root.into(),
                 ActiveHost {
+                    authority,
                     image_slots: Arc::new(Semaphore::new(4)),
                     receipt_scope,
                     id,
@@ -1853,9 +1959,9 @@ impl Bridge {
                     }
                     disconnected = &mut disconnected => {
                         let mut state = self.state.lock().await;
-                        if state.current(root, id).is_some() {
+                        if let Some(active) = state.current(root, id) {
+                            let mirrored = active.authority == Authority::Server;
                             self.remove_connection(&mut state, &root_id);
-                            let mirrored = state.directory_host(root).is_some();
                             if let Err(cause) = disconnected
                                 && (mirrored || state.profiles.contains_key(root))
                             {
