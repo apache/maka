@@ -395,17 +395,20 @@ async fn status_command(
 
 /// Encodes the Windows `statusLine` PowerShell script as UTF-16LE Base64 for
 /// `-EncodedCommand` so it executes identically under `cmd.exe` and Git Bash
-/// without shell-quoting hazards, and reads/writes UTF-8 without a BOM.
+/// without shell-quoting hazards. Copies raw stdin bytes directly instead of
+/// setting `[Console]::InputEncoding` (`SetConsoleCP`), which would fail without
+/// an attached console or mutate shared ConPTY state.
 #[cfg(windows)]
 fn windows_status_line_command() -> String {
     use base64::Engine;
     const SCRIPT: &str = concat!(
-        "$u=[System.Text.UTF8Encoding]::new($false);",
-        "[Console]::InputEncoding=$u;",
+        "$ProgressPreference='SilentlyContinue';",
         "$p=$env:MAKA_CLAUDE_STATUS;",
         "if([string]::IsNullOrEmpty($p)){exit 0};",
         "$t=\"$p.$PID.tmp\";",
-        "[System.IO.File]::WriteAllText($t,[Console]::In.ReadToEnd(),$u);",
+        "$i=[Console]::OpenStandardInput();",
+        "$o=[System.IO.File]::Create($t);",
+        "try{$i.CopyTo($o)}finally{$o.Dispose();$i.Dispose()};",
         "Move-Item -LiteralPath $t -Destination $p -Force"
     );
     let utf16le: Vec<u8> = SCRIPT.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -1194,6 +1197,9 @@ mod windows_tests {
 
     #[tokio::test]
     async fn status_line_command_executes_under_cmd_and_writes_utf8_context_usage() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
         let cmdline = windows_status_line_command();
         assert!(!cmdline.contains(['\'', '"', '$', '%', ';']));
 
@@ -1215,6 +1221,7 @@ mod windows_tests {
 
         let mut child = StdCommand::new("cmd.exe")
             .args(["/d", "/c", &cmdline])
+            .creation_flags(CREATE_NO_WINDOW)
             .env("MAKA_CLAUDE_STATUS", &status_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1238,12 +1245,14 @@ mod windows_tests {
             output.stdout.is_empty(),
             "statusLine should produce no stdout"
         );
+        assert!(
+            output.stderr.is_empty(),
+            "statusLine should produce no stderr: {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
 
         let raw = std::fs::read(&status_path).unwrap();
-        assert!(
-            !raw.starts_with(b"\xEF\xBB\xBF"),
-            "must write UTF-8 without BOM"
-        );
+        assert_eq!(raw, payload.to_string().as_bytes());
 
         let row = serde_json::json!({"type": "system"});
         let usage = context_usage(&status_path, "sess-中文-1", &row)

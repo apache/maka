@@ -43,8 +43,11 @@ pub struct ResolvedCmdShim {
 }
 
 /// Parses a standard Windows npm/npx `.cmd`/`.bat` shim without executing `cmd.exe`.
-/// Returns `None` for any batch script with custom environment mutations, extra
-/// commands, or unsafe target paths.
+///
+/// Fails closed (returns `None`) on any custom environment mutations, unknown
+/// commands, or unsafe target paths. Standard Node-installer `npm.cmd` / `npx.cmd`
+/// templates are explicitly allowlisted and unwrap directly to their sibling
+/// `npm-cli.js` / `npx-cli.js` entrypoint.
 pub fn parse_cmd_shim(shim_path: &Path, contents: &str) -> Option<ParsedCmdShim> {
     let shim_dir = shim_path.parent()?;
     match parse_shim_contents(contents)? {
@@ -148,95 +151,112 @@ fn parse_shim_contents(contents: &str) -> Option<ParsedTarget> {
     let mut node_exe_is_node = false;
     let mut node_exe_non_node = false;
     let mut candidate: Option<ShimCandidate> = None;
+    let mut bare_node_fallback: Option<(Vec<String>, String)> = None;
     let mut has_non_boilerplate_for_direct_exe = false;
-    let mut direct_exe_lines = 0usize;
+    let mut launch_lines = 0usize;
 
     for raw_line in contents.lines() {
         let line = raw_line.trim();
         if is_batch_comment_or_empty(line) {
             continue;
         }
-        match parse_set_statement(line) {
-            SetStatement::Dynamic => return None,
-            SetStatement::Assignment(name, value) => {
-                if !record_shim_set(
-                    name,
-                    value,
-                    &mut installer_vars,
-                    &mut prog_is_node,
-                    &mut prog_non_node,
-                    &mut node_exe_is_node,
-                    &mut node_exe_non_node,
-                ) {
-                    return None;
+        let effective_line = strip_cmd_shim_launch_prefix(line).unwrap_or(line);
+        let stripped_v3_prefix = effective_line.len() != line.len();
+        if !stripped_v3_prefix {
+            match parse_set_statement(line) {
+                SetStatement::Dynamic => return None,
+                SetStatement::Assignment(name, value) => {
+                    if !record_shim_set(
+                        name,
+                        value,
+                        &mut installer_vars,
+                        &mut prog_is_node,
+                        &mut prog_non_node,
+                        &mut node_exe_is_node,
+                        &mut node_exe_non_node,
+                    ) {
+                        return None;
+                    }
+                    if !name.eq_ignore_ascii_case("dp0") {
+                        has_non_boilerplate_for_direct_exe = true;
+                    }
+                    continue;
                 }
-                if !name.eq_ignore_ascii_case("dp0") {
-                    has_non_boilerplate_for_direct_exe = true;
-                }
-                continue;
-            }
-            SetStatement::None => {
-                if contains_inline_set(line) {
-                    return None;
-                }
-            }
-        }
-        let mut matched_node_line = false;
-        if candidate.is_none() {
-            if let Some(index) = find_ascii_ignore_case(line, "\"%_prog%\"") {
-                let tail = line[index + "\"%_prog%\"".len()..].trim();
-                if let Some((flags, relative)) = parse_shim_tail(tail) {
-                    candidate = Some(ShimCandidate::Prog(flags, relative));
-                    matched_node_line = true;
-                }
-            } else if let Some(index) = find_ascii_ignore_case(line, "\"%~dp0\\node.exe\"") {
-                let tail = line[index + "\"%~dp0\\node.exe\"".len()..].trim();
-                if let Some((flags, relative)) = parse_shim_tail(tail) {
-                    candidate = Some(ShimCandidate::DirectNode(flags, relative));
-                    matched_node_line = true;
-                }
-            } else if let Some(index) = find_ascii_ignore_case(line, "\"%NODE_EXE%\"") {
-                let tail = line[index + "\"%NODE_EXE%\"".len()..].trim();
-                if let Some(body) = tail.strip_suffix("%*").map(str::trim)
-                    && body.starts_with("\"%")
-                    && body.ends_with("%\"")
-                    && body.len() > 4
-                {
-                    let var_name = &body[2..body.len() - 2];
-                    candidate = Some(ShimCandidate::NodeExeVar(var_name.to_owned()));
-                    matched_node_line = true;
-                }
+                SetStatement::None => {}
             }
         }
-        if matched_node_line {
+        if contains_inline_set(effective_line) {
+            return None;
+        }
+
+        if let Some(node_candidate) = parse_node_launch_line(effective_line) {
+            launch_lines += 1;
+            has_non_boilerplate_for_direct_exe = true;
+            if candidate.is_some() {
+                return None;
+            }
+            candidate = Some(node_candidate);
+            continue;
+        }
+
+        if !stripped_v3_prefix && let Some(fallback) = parse_bare_node_fallback_line(line) {
+            has_non_boilerplate_for_direct_exe = true;
+            if bare_node_fallback.is_some() {
+                return None;
+            }
+            bare_node_fallback = Some(fallback);
+            continue;
+        }
+
+        if let Some(relative_exe) = parse_direct_exe_line(effective_line) {
+            launch_lines += 1;
+            if candidate.is_some() {
+                return None;
+            }
+            candidate = Some(ShimCandidate::DirectExe(relative_exe));
+            continue;
+        }
+
+        if !stripped_v3_prefix && is_common_boilerplate(line) {
+            continue;
+        }
+        if !stripped_v3_prefix && is_node_shim_boilerplate(line) {
             has_non_boilerplate_for_direct_exe = true;
             continue;
         }
-        if let Some(relative_exe) = parse_direct_exe_line(line) {
-            direct_exe_lines += 1;
-            if candidate.is_none() {
-                candidate = Some(ShimCandidate::DirectExe(relative_exe));
-            }
-            continue;
-        }
-        if !is_direct_exe_boilerplate(line) {
-            has_non_boilerplate_for_direct_exe = true;
-        }
+        return None;
+    }
+
+    if launch_lines != 1 {
+        return None;
     }
 
     match candidate? {
-        ShimCandidate::Prog(flags, relative) if prog_is_node && !prog_non_node => {
+        ShimCandidate::Prog(flags, relative)
+            if prog_is_node && !prog_non_node && bare_node_fallback.is_none() =>
+        {
             Some(ParsedTarget::Node(flags, relative))
         }
-        ShimCandidate::DirectNode(flags, relative) => Some(ParsedTarget::Node(flags, relative)),
-        ShimCandidate::NodeExeVar(var_name) if node_exe_is_node && !node_exe_non_node => {
+        ShimCandidate::DirectNode(flags, relative) => {
+            if let Some((fb_flags, fb_relative)) = bare_node_fallback
+                && (fb_flags != flags
+                    || normalize_relative_for_compare(&fb_relative)
+                        != normalize_relative_for_compare(&relative))
+            {
+                return None;
+            }
+            Some(ParsedTarget::Node(flags, relative))
+        }
+        ShimCandidate::NodeExeVar(var_name)
+            if node_exe_is_node && !node_exe_non_node && bare_node_fallback.is_none() =>
+        {
             installer_vars
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case(&var_name))
                 .map(|(_, target)| ParsedTarget::Node(Vec::new(), target.clone()))
         }
         ShimCandidate::DirectExe(relative)
-            if !has_non_boilerplate_for_direct_exe && direct_exe_lines == 1 =>
+            if !has_non_boilerplate_for_direct_exe && bare_node_fallback.is_none() =>
         {
             Some(ParsedTarget::Executable(relative))
         }
@@ -244,9 +264,41 @@ fn parse_shim_contents(contents: &str) -> Option<ParsedTarget> {
     }
 }
 
+fn normalize_relative_for_compare(value: &str) -> PathBuf {
+    Path::new(&value.replace('/', "\\")).components().collect()
+}
+
+fn parse_node_launch_line(line: &str) -> Option<ShimCandidate> {
+    let trimmed = line.trim_start_matches('@').trim();
+    if let Some(tail) = strip_prefix_ignore_case(trimmed, "\"%_prog%\"") {
+        let (flags, relative) = parse_shim_tail(tail.trim())?;
+        return Some(ShimCandidate::Prog(flags, relative));
+    }
+    if let Some(tail) = strip_prefix_ignore_case(trimmed, "\"%~dp0\\node.exe\"")
+        .or_else(|| strip_prefix_ignore_case(trimmed, "\"%dp0%\\node.exe\""))
+    {
+        let (flags, relative) = parse_shim_tail(tail.trim())?;
+        return Some(ShimCandidate::DirectNode(flags, relative));
+    }
+    if let Some(tail) = strip_prefix_ignore_case(trimmed, "\"%NODE_EXE%\"") {
+        let body = tail.trim().strip_suffix("%*").map(str::trim)?;
+        if body.starts_with("\"%") && body.ends_with("%\"") && body.len() > 4 {
+            let var_name = &body[2..body.len() - 2];
+            return Some(ShimCandidate::NodeExeVar(var_name.to_owned()));
+        }
+    }
+    None
+}
+
+fn parse_bare_node_fallback_line(line: &str) -> Option<(Vec<String>, String)> {
+    let trimmed = line.trim_start_matches('@').trim();
+    let tail = strip_prefix_ignore_case(trimmed, "node")
+        .filter(|rest| rest.starts_with(|ch: char| ch.is_ascii_whitespace()))?;
+    parse_shim_tail(tail.trim())
+}
+
 fn parse_direct_exe_line(line: &str) -> Option<String> {
     let trimmed = line.trim_start_matches('@').trim();
-    let trimmed = strip_cmd_shim_v3_prefix(trimmed).unwrap_or(trimmed);
     let body = trimmed.strip_suffix("%*")?.trim();
     let tokens = split_cmd_tokens(body)?;
     if tokens.len() != 1 {
@@ -262,14 +314,21 @@ fn parse_direct_exe_line(line: &str) -> Option<String> {
         .then(|| relative.to_owned())
 }
 
-fn strip_cmd_shim_v3_prefix(line: &str) -> Option<&str> {
-    const PREFIX: &str = "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% &";
-    line.get(..PREFIX.len())
-        .filter(|head| head.eq_ignore_ascii_case(PREFIX))
-        .map(|_| line[PREFIX.len()..].trim_start())
+/// Strips the fixed `cmd-shim` v3 / v9.0.2 (npm 12+) launch prefix:
+/// `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% &`
+/// optionally followed by `set PATHEXT=%PATHEXT:;.JS;=;% &`.
+fn strip_cmd_shim_launch_prefix(line: &str) -> Option<&str> {
+    const BASE: &str = "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% &";
+    const PATHEXT_9_0_2: &str = "set PATHEXT=%PATHEXT:;.JS;=;% &";
+    let after_base = strip_prefix_ignore_case(line, BASE)?.trim_start();
+    if let Some(after_pathext) = strip_prefix_ignore_case(after_base, PATHEXT_9_0_2) {
+        Some(after_pathext.trim_start())
+    } else {
+        Some(after_base)
+    }
 }
 
-fn is_direct_exe_boilerplate(line: &str) -> bool {
+fn is_common_boilerplate(line: &str) -> bool {
     let trimmed = line.trim_start_matches('@').trim();
     if trimmed.eq_ignore_ascii_case("SETLOCAL")
         || trimmed.eq_ignore_ascii_case("ENDLOCAL")
@@ -300,6 +359,28 @@ fn is_direct_exe_boilerplate(line: &str) -> bool {
         return arg.strip_prefix(':').is_some_and(is_safe_label_name);
     }
     false
+}
+
+/// Allowlist for standard `cmd-shim` v2/v3/v9.0.2 and Node-installer `npm.cmd` / `npx.cmd`
+/// control-flow lines. Any other command fails closed.
+fn is_node_shim_boilerplate(line: &str) -> bool {
+    let trimmed = line.trim_start_matches('@').trim();
+    let collapsed: String = trimmed
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    [
+        ")",
+        ") ELSE (",
+        "IF EXIST \"%dp0%\\node.exe\" (",
+        "IF EXIST \"%~dp0\\node.exe\" (",
+        "IF NOT EXIST \"%NODE_EXE%\" (",
+        "IF EXIST \"%NPM_PREFIX_NPX_CLI_JS%\" (",
+        "IF EXIST \"%NPM_PREFIX_NPM_CLI_JS%\" (",
+        "FOR /F \"delims=\" %%F IN ('CALL \"%NODE_EXE%\" \"%NPM_CLI_JS%\" prefix -g') DO (",
+    ]
+    .iter()
+    .any(|allowed| collapsed.eq_ignore_ascii_case(allowed))
 }
 
 fn is_safe_label_def(line: &str) -> bool {
@@ -499,15 +580,19 @@ fn split_cmd_tokens(input: &str) -> Option<Vec<String>> {
 
 fn strip_dp0_prefix(value: &str) -> Option<&str> {
     for prefix in ["%dp0%", "%~dp0"] {
-        if value
-            .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-        {
-            let rest = value[prefix.len()..].trim_start_matches(['\\', '/']);
+        if let Some(rest) = strip_prefix_ignore_case(value, prefix) {
+            let rest = rest.trim_start_matches(['\\', '/']);
             return (!rest.is_empty()).then_some(rest);
         }
     }
     None
+}
+
+fn strip_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    value
+        .get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &value[prefix.len()..])
 }
 
 fn is_safe_relative_script(value: &str) -> bool {
@@ -519,24 +604,53 @@ fn is_safe_relative_script(value: &str) -> bool {
         .any(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
 }
 
-fn find_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn unwraps_native_exe_shim_and_rejects_extra_commands() {
+    fn unwraps_native_exe_shim_and_cmd_shim_9_0_2_and_rejects_extra_commands() {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path();
+        let node = bin.join("node.exe");
+        let target_js = bin.join(r"node_modules\@openai\codex\bin\codex.js");
         let target_exe = bin.join(r"node_modules\@anthropic-ai\claude-code\bin\claude.exe");
+        fs::create_dir_all(target_js.parent().unwrap()).unwrap();
         fs::create_dir_all(target_exe.parent().unwrap()).unwrap();
+        fs::write(&node, b"").unwrap();
+        fs::write(&target_js, b"console.log('ok');\n").unwrap();
         fs::write(&target_exe, b"").unwrap();
+
+        // npm 12+ / cmd-shim 9.0.2 template with inline `set PATHEXT=...` on the final line.
+        let npm12_shim = bin.join("codex-902.cmd");
+        fs::write(
+            &npm12_shim,
+            "@ECHO off\r\n\
+             GOTO start\r\n\
+             :find_dp0\r\n\
+             SET dp0=%~dp0\r\n\
+             EXIT /b\r\n\
+             :start\r\n\
+             SETLOCAL\r\n\
+             CALL :find_dp0\r\n\
+             IF EXIST \"%dp0%\\node.exe\" (\r\n\
+               SET \"_prog=%dp0%\\node.exe\"\r\n\
+             ) ELSE (\r\n\
+               SET \"_prog=node\"\r\n\
+             )\r\n\
+             endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & \"%_prog%\" --no-deprecation \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n",
+        )
+        .unwrap();
+        let resolved_902 = resolve_cmd_shim(&npm12_shim, || None).expect("cmd-shim 9.0.2");
+        assert_eq!(resolved_902.executable, node);
+        assert_eq!(resolved_902.target, target_js);
+        assert_eq!(
+            resolved_902.prefix_args,
+            vec![
+                OsString::from("--no-deprecation"),
+                target_js.as_os_str().to_owned()
+            ]
+        );
 
         let claude_shim = bin.join("claude.cmd");
         fs::write(
@@ -568,16 +682,58 @@ mod tests {
         let resolved_simple = resolve_cmd_shim(&simple_shim, || None).expect("simple.cmd");
         assert_eq!(resolved_simple.executable, target_exe);
 
-        // Arbitrary extra commands before the .exe invocation must be rejected.
-        let side_effect_shim = bin.join("side-effect.cmd");
-        fs::write(
-            &side_effect_shim,
-            "@ECHO off\r\n\
-             echo running\r\n\
-             \"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\" %*\r\n",
-        )
-        .unwrap();
-        assert!(resolve_cmd_shim(&side_effect_shim, || None).is_none());
+        // Arbitrary extra non-SET commands must be rejected on both Node and DirectExe branches.
+        for (name, content) in [
+            (
+                "node-cd.cmd",
+                "@ECHO off\r\n\
+                 SET \"_prog=node\"\r\n\
+                 cd /d \"%~dp0\"\r\n\
+                 \"%_prog%\" \"%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n",
+            ),
+            (
+                "node-call-script.cmd",
+                "@ECHO off\r\n\
+                 SET \"_prog=node\"\r\n\
+                 call setup.cmd\r\n\
+                 \"%_prog%\" \"%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n",
+            ),
+            (
+                "node-if-arg.cmd",
+                "@ECHO off\r\n\
+                 SET \"_prog=node\"\r\n\
+                 if \"%1\"==\"--special\" echo special\r\n\
+                 \"%_prog%\" \"%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n",
+            ),
+            (
+                "node-echo.cmd",
+                "@ECHO off\r\n\
+                 SET \"_prog=node\"\r\n\
+                 echo launching\r\n\
+                 \"%_prog%\" \"%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n",
+            ),
+            (
+                "node-v2-mismatched-else.cmd",
+                "@IF EXIST \"%~dp0\\node.exe\" (\r\n\
+                   \"%~dp0\\node.exe\" \"%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n\
+                 ) ELSE (\r\n\
+                   node --inspect \"%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n\
+                 )\r\n",
+            ),
+            (
+                "exe-side-effect.cmd",
+                "@ECHO off\r\n\
+                 echo running\r\n\
+                 \"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\" %*\r\n",
+            ),
+        ] {
+            let path = bin.join(name);
+            fs::write(&path, content).unwrap();
+            assert!(
+                resolve_cmd_shim(&path, || None).is_none(),
+                "expected {name} to fail closed"
+            );
+        }
 
         // Non-.exe direct target (.bat/.cmd) must be rejected.
         let nested_bat = bin.join("nested.bat");

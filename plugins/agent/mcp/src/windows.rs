@@ -38,7 +38,7 @@ pub(crate) fn build_stdio_command(
         return Ok(plan);
     }
 
-    if let Some(shim) = resolve_node_cmd_shim(&executable, cwd, env) {
+    if let Some(shim) = resolve_cmd_shim(&executable, cwd, env) {
         let mut plan = maka_process::Command::new(shim.executable, cwd);
         for arg in shim.prefix_args {
             plan.arg(arg);
@@ -108,7 +108,7 @@ fn quote_cmd_token(value: &str, always_quote: bool, subject: &str) -> Result<Str
     Ok(quoted)
 }
 
-fn resolve_node_cmd_shim(
+fn resolve_cmd_shim(
     shim_path: &Path,
     cwd: &str,
     env: &BTreeMap<String, String>,
@@ -192,6 +192,25 @@ mod tests {
                 &script,
             ),
             (
+                "v9.0.2.cmd",
+                "@ECHO off\r\n\
+                 GOTO start\r\n\
+                 :find_dp0\r\n\
+                 SET dp0=%~dp0\r\n\
+                 EXIT /b\r\n\
+                 :start\r\n\
+                 SETLOCAL\r\n\
+                 CALL :find_dp0\r\n\
+                 IF EXIST \"%dp0%\\node.exe\" (\r\n\
+                   SET \"_prog=%dp0%\\node.exe\"\r\n\
+                 ) ELSE (\r\n\
+                   SET \"_prog=node\"\r\n\
+                 )\r\n\
+                 endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & \"%_prog%\" --no-deprecation \"%dp0%/node_modules/pkg/cli.js\" %*\r\n",
+                vec!["--no-deprecation"],
+                &script,
+            ),
+            (
                 "v2.cmd",
                 "@IF EXIST \"%~dp0\\node.exe\" (\r\n\
                    \"%~dp0\\node.exe\"  \"%~dp0\\\\node_modules\\pkg\\cli.js\" %*\r\n\
@@ -230,7 +249,7 @@ mod tests {
             let path = bin.join(name);
             fs::write(&path, content).unwrap();
             let resolved =
-                resolve_node_cmd_shim(&path, bin.to_str().unwrap(), &BTreeMap::new()).expect(name);
+                resolve_cmd_shim(&path, bin.to_str().unwrap(), &BTreeMap::new()).expect(name);
             assert_eq!(resolved.executable, node, "{name}");
             assert_eq!(resolved.target, *expected_script, "{name}");
             let mut expected_prefix: Vec<OsString> =
@@ -257,7 +276,7 @@ mod tests {
         )
         .unwrap();
         let resolved_native =
-            resolve_node_cmd_shim(&native_shim, bin.to_str().unwrap(), &BTreeMap::new())
+            resolve_cmd_shim(&native_shim, bin.to_str().unwrap(), &BTreeMap::new())
                 .expect("native.cmd");
         assert_eq!(resolved_native.executable, native_target);
         assert!(resolved_native.prefix_args.is_empty());
@@ -303,13 +322,20 @@ mod tests {
                  IF EXIST \"%~dp0\\中文目录\" SET \"NODE_PATH=%~dp0\\deps\"\r\n\
                  \"%~dp0\\node.exe\" \"%~dp0\\node_modules\\pkg\\cli.js\" %*\r\n",
             ),
+            (
+                "custom-cd-wrapper.cmd",
+                "@ECHO off\r\n\
+                 SET \"_prog=node\"\r\n\
+                 cd /d \"%~dp0\"\r\n\
+                 \"%_prog%\" \"%~dp0\\node_modules\\pkg\\cli.js\" %*\r\n",
+            ),
         ];
 
         for (name, content) in fallback_shims {
             let path = bin.join(name);
             fs::write(&path, content).unwrap();
             assert!(
-                resolve_node_cmd_shim(&path, bin.to_str().unwrap(), &BTreeMap::new()).is_none(),
+                resolve_cmd_shim(&path, bin.to_str().unwrap(), &BTreeMap::new()).is_none(),
                 "expected {name} to fall back to cmd.exe"
             );
         }
@@ -325,7 +351,7 @@ mod tests {
         .unwrap();
         let empty_path_env = BTreeMap::from([("PATH".to_owned(), String::new())]);
         assert!(
-            resolve_node_cmd_shim(
+            resolve_cmd_shim(
                 &missing_shim,
                 missing_node_dir.path().to_str().unwrap(),
                 &empty_path_env

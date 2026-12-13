@@ -425,6 +425,9 @@ pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolut
             return Resolution::Missing;
         };
         for directory in std::env::split_paths(&search) {
+            if directory.as_os_str().is_empty() {
+                continue;
+            }
             let directory = if directory.is_absolute() {
                 directory
             } else {
@@ -443,6 +446,7 @@ async fn resolve_candidates<'a>(
 ) -> Resolution<'a> {
     #[cfg(not(windows))]
     let _ = cwd;
+    #[cfg(windows)]
     let mut saw_unsupported_batch = false;
     for candidate in candidates {
         match candidate {
@@ -488,11 +492,11 @@ async fn resolve_candidates<'a>(
             }
         }
     }
+    #[cfg(windows)]
     if saw_unsupported_batch {
-        Resolution::UnsupportedBatch
-    } else {
-        Resolution::Missing
+        return Resolution::UnsupportedBatch;
     }
+    Resolution::Missing
 }
 
 #[cfg(windows)]
@@ -562,6 +566,9 @@ async fn resolve_windows_node_exe(
     }
     let search = configured_search_path(config)?;
     for directory in std::env::split_paths(&search) {
+        if directory.as_os_str().is_empty() {
+            continue;
+        }
         let directory = if directory.is_absolute() {
             directory
         } else {
@@ -1912,5 +1919,47 @@ mod tests {
             resolve(&codex_no_node, cwd).await,
             Resolution::UnsupportedBatch
         ));
+
+        // Empty PATH segments (PATH="", ";;", trailing ";") must never fall back to `<cwd>\node.exe`
+        // or `<cwd>\<tool>.exe` in an untrusted workspace.
+        let decoy_cwd_node = dir.path().join("node.exe");
+        let decoy_cwd_tool = dir.path().join("decoy.exe");
+        std::fs::write(&decoy_cwd_node, b"").unwrap();
+        std::fs::write(&decoy_cwd_tool, b"").unwrap();
+
+        let empty_path_tool = command(
+            "decoy",
+            BTreeMap::from([("PATH".to_owned(), String::new())]),
+        );
+        assert!(matches!(
+            resolve(&empty_path_tool, cwd).await,
+            Resolution::Missing
+        ));
+
+        let codex_trailing_empty = command(
+            "codex",
+            BTreeMap::from([("PATH".to_owned(), format!("{};;", bin.to_str().unwrap()))]),
+        );
+        assert!(matches!(
+            resolve(&codex_trailing_empty, cwd).await,
+            Resolution::UnsupportedBatch
+        ));
+
+        let codex_leading_empty_then_node = command(
+            "codex",
+            BTreeMap::from([(
+                "PATH".to_owned(),
+                format!(
+                    ";;{};{};",
+                    bin.to_str().unwrap(),
+                    node_dir.to_str().unwrap()
+                ),
+            )]),
+        );
+        let resolved_skip_empty = resolve(&codex_leading_empty_then_node, cwd)
+            .await
+            .require()
+            .unwrap();
+        assert_eq!(resolved_skip_empty.executable, node_exe);
     }
 }
