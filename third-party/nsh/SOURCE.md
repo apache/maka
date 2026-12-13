@@ -119,7 +119,9 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   and reload ordering. Subtree-scoped key bindings use upstream
   `onFocusIn`/`onFocusOut` with conditional `keymap.bind` (and `forFocus` /
   `overFocused`); the former `within`/`fallback`/`focusedWithin` vendor patch
-  is retired.
+  is retired. The local macOS patch fences native editor focus even without
+  a direct `onFocus` listener, so queued shortcuts wait for ancestor
+  `onFocusIn` bindings to reach the platform.
   Upstreamed and retired from the local patch set: `ReadonlyListSource`
   (#4272), list scroll replay refinements (#4257), RichEditor runtime Tab
   fall-through and read-only hidden input (#4225), conceal/replacement

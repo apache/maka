@@ -904,14 +904,13 @@ impl Ctx {
         } else {
             input.focus_click.set(false);
         }
-        let kind = if focused {
-            EventKind::Focus
-        } else {
-            EventKind::Blur
-        };
-        self.send(kind, || EventPayload::None);
         if focused {
+            // Even without onFocus, an ancestor's onFocusIn can install key
+            // bindings. Give the focus fence a receipt for that state change.
+            surface.event(view.id(), EventKind::Focus, EventPayload::None);
             self.selection_changed();
+        } else {
+            self.send(EventKind::Blur, || EventPayload::None);
         }
         leave_changing(&surface);
         if focused {
