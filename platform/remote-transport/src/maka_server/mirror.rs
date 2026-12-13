@@ -2084,6 +2084,60 @@ PRAGMA user_version = 2;
         assert_eq!(all_messages.last().unwrap().message_id, "m-after");
         assert_eq!(all_messages.last().unwrap().body_text, "after");
 
+        // A final 2-part message that fits without a cursor must succeed even when part1 + cursor would exceed byte_limit.
+        push(
+            &mut db,
+            MirrorDelta {
+                sessions: vec![MirrorSession {
+                    session_id: "sess-tight-final".into(),
+                    project_id: None,
+                    title: "Tight".into(),
+                    kind: MirrorSessionKind::Agent,
+                    activity: MirrorActivity::Idle,
+                    archived: false,
+                    pending_approvals_count: 0,
+                    updated_at_ms: 1_000,
+                }],
+                history: Some(MirrorHistory {
+                    session_id: "sess-tight-final".into(),
+                    messages: vec![
+                        part("m-tight", 1, 0, "a".repeat(300)),
+                        part("m-tight", 2, 300, "b".into()),
+                    ],
+                    truncate_after: Some(2),
+                    source_digest: Some("d3".into()),
+                }),
+                ..Default::default()
+            },
+        );
+        let full_tight = transcript::get_session_transcript(
+            &db,
+            root_id.clone(),
+            "sess-tight-final",
+            true,
+            None,
+            None,
+            limits.clone(),
+        )
+        .unwrap();
+        let exact_tight_bytes = serde_json::to_vec(&full_tight).unwrap().len();
+        let mut tight_limits = limits.clone();
+        tight_limits.mirror_transcript_bytes =
+            std::num::NonZeroUsize::new(exact_tight_bytes + 5).unwrap();
+        let tight_page = transcript::get_session_transcript(
+            &db,
+            root_id.clone(),
+            "sess-tight-final",
+            true,
+            None,
+            None,
+            tight_limits,
+        )
+        .unwrap();
+        assert_eq!(tight_page.messages.len(), 1);
+        assert_eq!(tight_page.messages[0].body_text.len(), 301);
+        assert!(tight_page.next_cursor.is_none());
+
         // A single part that cannot fit on an empty page still returns TooLarge (HTTP 413).
         let err = transcript::get_session_transcript(
             &db,

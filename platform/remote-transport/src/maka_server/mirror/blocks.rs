@@ -105,6 +105,10 @@ fn encode_block(parts: &[StoredPart]) -> DbResult<(i64, Option<i64>, Vec<u8>)> {
     ))
 }
 
+const FIRST_OVERLAPPING_BLOCK_SQL: &str = "SELECT first_seq FROM mirror_message_blocks
+             WHERE session_row_id=?1 AND last_seq>=?2
+             ORDER BY last_seq LIMIT 1";
+
 pub(super) fn upsert_history_parts(
     db: &Connection,
     session_row_id: i64,
@@ -124,11 +128,7 @@ pub(super) fn upsert_history_parts(
         .map_err(|_| Error::Invalid("mirror message sequence out of range"))?;
 
     let mut start_first_seq: Option<i64> = db
-        .prepare_cached(
-            "SELECT first_seq FROM mirror_message_blocks
-             WHERE session_row_id=?1 AND last_seq>=?2
-             ORDER BY last_seq LIMIT 1",
-        )?
+        .prepare_cached(FIRST_OVERLAPPING_BLOCK_SQL)?
         .query_row(params![session_row_id, min_touched_i64], |r| r.get(0))
         .optional()?;
 
@@ -889,11 +889,12 @@ mod tests {
             .unwrap();
         assert_eq!(cross_message_hit, 0);
 
-        for sql in [
-            "EXPLAIN QUERY PLAN SELECT encoding, logical_bytes, payload FROM mirror_message_blocks WHERE session_row_id=?1 AND last_seq>?2 ORDER BY last_seq",
-            "EXPLAIN QUERY PLAN SELECT first_seq FROM mirror_message_blocks WHERE session_row_id=?1 AND last_seq>=?2 ORDER BY last_seq LIMIT 1",
+        for query in [
+            super::super::transcript::TRANSCRIPT_BLOCKS_SQL,
+            FIRST_OVERLAPPING_BLOCK_SQL,
         ] {
-            let mut stmt = db.prepare(sql).unwrap();
+            let sql = format!("EXPLAIN QUERY PLAN {query}");
+            let mut stmt = db.prepare(&sql).unwrap();
             let details: Vec<String> = stmt
                 .query_map(params![sid, 0i64], |r| r.get::<_, String>(3))
                 .unwrap()

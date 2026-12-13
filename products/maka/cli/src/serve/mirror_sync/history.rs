@@ -680,57 +680,70 @@ impl Query for AgentSyncPlan {
 }
 
 fn mirror_body_text(chunk: &HistoryChunk) -> String {
-    match chunk.role {
-        Role::ToolCall => {
-            if let Some(call) = chunk.tool.as_ref().and_then(|tool| tool.call.as_ref()) {
-                if let Some(title) = call
-                    .title
-                    .as_deref()
-                    .map(|title| title.fallback.trim())
-                    .filter(|title| !title.is_empty())
-                {
-                    format!("{}: {title}", call.name)
-                } else {
-                    call.name.clone()
-                }
-            } else {
-                "Tool call".to_owned()
-            }
-        }
-        Role::ToolResult => {
-            let tool = chunk.tool.as_ref();
-            let name = tool
-                .and_then(|tool| tool.call.as_ref())
-                .map(|call| call.name.as_str())
-                .filter(|name| !name.is_empty());
-            let outcome = match tool.and_then(|tool| tool.result.as_ref()) {
-                Some(result) if result.is_error => match result.settlement {
-                    Some(ToolSettlement::Rejected) => "rejected",
-                    Some(ToolSettlement::Unknown) => "outcome unknown",
-                    _ => "failed",
-                },
-                Some(result) => match result.settlement {
-                    Some(ToolSettlement::Rejected) => "rejected",
-                    Some(ToolSettlement::Unknown) => "outcome unknown",
-                    Some(ToolSettlement::Failed) => "failed",
-                    Some(ToolSettlement::Returned) | None => "completed",
-                },
-                None => "completed",
-            };
-            match name {
-                Some(name) => format!("{name} ({outcome})"),
-                None => format!("Tool result ({outcome})"),
-            }
-        }
-        Role::Compaction => match chunk.compaction.as_ref() {
+    if chunk.role == Role::Compaction {
+        return match chunk.compaction.as_ref() {
             Some(compaction) if compaction.duration_ms > 0 => format!(
                 "Compacted conversation ({:.1}s)",
                 compaction.duration_ms as f64 / 1000.0
             ),
             _ => "Compacted conversation".to_owned(),
-        },
-        _ => chunk.text.clone(),
+        };
     }
+    let tool = chunk.tool.as_ref();
+    let own_call = tool
+        .and_then(|tool| tool.call.as_ref())
+        .filter(|call| call.position == chunk.position);
+    let own_result = tool
+        .and_then(|tool| tool.result.as_ref())
+        .filter(|result| result.position == chunk.position);
+
+    if chunk.role == Role::ToolCall || (chunk.text.is_empty() && own_call.is_some()) {
+        if let Some(call) = own_call.or_else(|| tool.and_then(|tool| tool.call.as_ref())) {
+            if let Some(title) = call
+                .title
+                .as_deref()
+                .map(|title| title.fallback.trim())
+                .filter(|title| !title.is_empty())
+            {
+                return format!("{}: {title}", call.name);
+            }
+            return call.name.clone();
+        }
+        return "Tool call".to_owned();
+    }
+
+    if chunk.role == Role::ToolResult || (chunk.text.is_empty() && own_result.is_some()) {
+        let name = tool
+            .and_then(|tool| tool.call.as_ref())
+            .map(|call| call.name.as_str())
+            .filter(|name| !name.is_empty());
+        let Some(result) = own_result else {
+            return match name {
+                Some(name) => format!("{name} (in progress)"),
+                None => "Tool progress".to_owned(),
+            };
+        };
+        let outcome = if result.is_error {
+            match result.settlement {
+                Some(ToolSettlement::Rejected) => "rejected",
+                Some(ToolSettlement::Unknown) => "outcome unknown",
+                _ => "failed",
+            }
+        } else {
+            match result.settlement {
+                Some(ToolSettlement::Rejected) => "rejected",
+                Some(ToolSettlement::Unknown) => "outcome unknown",
+                Some(ToolSettlement::Failed) => "failed",
+                Some(ToolSettlement::Returned) | None => "completed",
+            }
+        };
+        return match name {
+            Some(name) => format!("{name} ({outcome})"),
+            None => format!("Tool result ({outcome})"),
+        };
+    }
+
+    chunk.text.clone()
 }
 
 fn role(role: Role) -> &'static str {

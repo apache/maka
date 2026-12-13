@@ -28,6 +28,11 @@ use serde::Serialize;
 use std::collections::VecDeque;
 use uuid::Uuid;
 
+pub(super) const TRANSCRIPT_BLOCKS_SQL: &str = "SELECT encoding, logical_bytes, payload
+         FROM mirror_message_blocks
+         WHERE session_row_id=?1 AND last_seq>?2
+         ORDER BY last_seq";
+
 pub(in crate::maka_server) fn get_session_transcript(
     db: &Connection,
     root_id: RegisteredRootId,
@@ -111,12 +116,7 @@ pub(in crate::maka_server) fn get_session_transcript(
 
     let row_limit = limits.mirror_transcript_rows.get();
     let message_limit = limit.unwrap_or(row_limit).clamp(1, row_limit) as usize;
-    let mut block_stmt = db.prepare_cached(
-        "SELECT encoding, logical_bytes, payload
-         FROM mirror_message_blocks
-         WHERE session_row_id=?1 AND last_seq>?2
-         ORDER BY last_seq",
-    )?;
+    let mut block_stmt = db.prepare_cached(TRANSCRIPT_BLOCKS_SQL)?;
     let mut block_rows = block_stmt.query(params![session_row_id, after])?;
     let mut buffered = VecDeque::<StoredPart>::new();
     let after_u64 = if after < 0 { None } else { Some(after as u64) };
@@ -138,13 +138,7 @@ pub(in crate::maka_server) fn get_session_transcript(
         let mut message_bytes = json_len(&message)?;
         remaining_rows -= 1;
 
-        let has_more_after_first = peek_part(&mut buffered, &mut block_rows, after_u64)?.is_some();
-        let first_cursor_bytes = if has_more_after_first {
-            cursor_extra_bytes(revision, sequence)?
-        } else {
-            0
-        };
-        if page_bytes + comma + message_bytes + first_cursor_bytes > byte_limit {
+        if page_bytes + comma + message_bytes > byte_limit {
             break 'page;
         }
 
@@ -193,6 +187,14 @@ pub(in crate::maka_server) fn get_session_transcript(
         }
 
         let has_more = peek_part(&mut buffered, &mut block_rows, after_u64)?.is_some();
+        let cursor_bytes = if has_more {
+            cursor_extra_bytes(revision, sequence)?
+        } else {
+            0
+        };
+        if page_bytes + comma + message_bytes + cursor_bytes > byte_limit {
+            break 'page;
+        }
         let next_cursor = has_more.then_some(MirrorTranscriptCursor { revision, sequence });
         page_bytes += comma + message_bytes;
         transcript.messages.push(message);
