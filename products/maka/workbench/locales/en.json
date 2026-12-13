@@ -4611,5 +4611,8 @@
   "Copy expanded": "Copy expanded",
   "Copy raw template": "Copy raw template",
   "Placeholders": "Placeholders",
-  "Use {placeholders} to insert dynamic values when copied.": "Use {placeholders} to insert dynamic values when copied."
+  "Use {placeholders} to insert dynamic values when copied.": "Use {placeholders} to insert dynamic values when copied.",
+  "Fetching exchange rates…": "Fetching exchange rates…",
+  "Exchange rates unavailable": "Exchange rates unavailable",
+  "Press Enter to retry": "Press Enter to retry"
 }

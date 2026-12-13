@@ -4611,5 +4611,8 @@
   "Copy expanded": "複製展開內容",
   "Copy raw template": "複製原始範本",
   "Placeholders": "預留位置",
-  "Use {placeholders} to insert dynamic values when copied.": "使用 {placeholders} 在複製時插入動態值。"
+  "Use {placeholders} to insert dynamic values when copied.": "使用 {placeholders} 在複製時插入動態值。",
+  "Fetching exchange rates…": "正在取得匯率…",
+  "Exchange rates unavailable": "無法取得匯率",
+  "Press Enter to retry": "按 Enter 重試"
 }

@@ -4611,5 +4611,8 @@
   "Copy expanded": "확장된 내용 복사",
   "Copy raw template": "원본 템플릿 복사",
   "Placeholders": "플레이스홀더",
-  "Use {placeholders} to insert dynamic values when copied.": "복사할 때 동적 값을 삽입하려면 {placeholders}을(를) 사용하세요."
+  "Use {placeholders} to insert dynamic values when copied.": "복사할 때 동적 값을 삽입하려면 {placeholders}을(를) 사용하세요.",
+  "Fetching exchange rates…": "환율 정보를 불러오는 중…",
+  "Exchange rates unavailable": "환율 정보를 불러올 수 없음",
+  "Press Enter to retry": "Enter 키를 눌러 다시 시도"
 }

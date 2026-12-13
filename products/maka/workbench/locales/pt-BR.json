@@ -4611,5 +4611,8 @@
   "Copy expanded": "Copiar expandido",
   "Copy raw template": "Copiar modelo bruto",
   "Placeholders": "Espaços reservados",
-  "Use {placeholders} to insert dynamic values when copied.": "Use {placeholders} para inserir valores dinâmicos ao copiar."
+  "Use {placeholders} to insert dynamic values when copied.": "Use {placeholders} para inserir valores dinâmicos ao copiar.",
+  "Fetching exchange rates…": "Buscando taxas de câmbio…",
+  "Exchange rates unavailable": "Taxas de câmbio indisponíveis",
+  "Press Enter to retry": "Pressione Enter para tentar novamente"
 }

@@ -4611,5 +4611,8 @@
   "Copy expanded": "Copiar expandido",
   "Copy raw template": "Copiar plantilla sin expandir",
   "Placeholders": "Marcadores de posición",
-  "Use {placeholders} to insert dynamic values when copied.": "Usa {placeholders} para insertar valores dinámicos al copiar."
+  "Use {placeholders} to insert dynamic values when copied.": "Usa {placeholders} para insertar valores dinámicos al copiar.",
+  "Fetching exchange rates…": "Obteniendo tipos de cambio…",
+  "Exchange rates unavailable": "Tipos de cambio no disponibles",
+  "Press Enter to retry": "Pulsa Intro para reintentar"
 }

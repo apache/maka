@@ -4611,5 +4611,8 @@
   "Copy expanded": "展開してコピー",
   "Copy raw template": "元のテンプレートをコピー",
   "Placeholders": "プレースホルダー",
-  "Use {placeholders} to insert dynamic values when copied.": "コピー時に動的な値を挿入するには {placeholders} を使用します。"
+  "Use {placeholders} to insert dynamic values when copied.": "コピー時に動的な値を挿入するには {placeholders} を使用します。",
+  "Fetching exchange rates…": "為替レートを取得中…",
+  "Exchange rates unavailable": "為替レートを取得できません",
+  "Press Enter to retry": "Enter キーで再試行"
 }

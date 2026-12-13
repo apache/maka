@@ -25,6 +25,7 @@ mod browser_export;
 mod community;
 mod diagrams;
 mod dictation;
+mod exchange_rates;
 mod file_search;
 mod files;
 mod links;
@@ -1256,6 +1257,14 @@ impl ApplicationHost {
         let owner = this.with(|host| host.owner.clone());
         drop(this);
         execute(owner, community::inspect(repo, locale)).await
+    }
+
+    pub async fn exchange_rates(
+        this: Instance<Self>,
+    ) -> Result<exchange_rates::ExchangeRates, String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        execute(owner, exchange_rates::fetch()).await
     }
 
     pub async fn installed_applications(

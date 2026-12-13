@@ -4611,5 +4611,8 @@
   "Copy expanded": "Copia testo espanso",
   "Copy raw template": "Copia modello originale",
   "Placeholders": "Segnaposto",
-  "Use {placeholders} to insert dynamic values when copied.": "Usa {placeholders} per inserire valori dinamici durante la copia."
+  "Use {placeholders} to insert dynamic values when copied.": "Usa {placeholders} per inserire valori dinamici durante la copia.",
+  "Fetching exchange rates…": "Recupero dei tassi di cambio…",
+  "Exchange rates unavailable": "Tassi di cambio non disponibili",
+  "Press Enter to retry": "Premi Invio per riprovare"
 }

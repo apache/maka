@@ -300,10 +300,8 @@ function evaluate(source: string): { value: number; active: boolean } {
   return { value: at === tokens.length ? value : NaN, active };
 }
 
-/** The result of arithmetic, math functions, or unit/temperature/radix conversion; null for anything else. */
-export function calculate(input: string): string | null {
-  if (input.length > MAX_LENGTH) return null;
-  const source = input
+function normalizeSource(input: string): string {
+  return input
     .trim()
     .toLowerCase()
     .replaceAll('×', '*')
@@ -315,6 +313,21 @@ export function calculate(input: string): string | null {
     .replaceAll('℃', '°c')
     .replaceAll('℉', '°f')
     .replaceAll('π', 'pi');
+}
+
+/** Evaluates a numeric expression (including literals, arithmetic, functions, and percentages); null if invalid or non-finite. */
+export function evaluateNumericExpression(input: string): number | null {
+  if (input.length > MAX_LENGTH) return null;
+  const source = normalizeSource(input);
+  if (source === '') return null;
+  const { value } = evaluate(source);
+  return Number.isFinite(value) ? value : null;
+}
+
+/** The result of arithmetic, math functions, or unit/temperature/radix conversion; null for anything else. */
+export function calculate(input: string): string | null {
+  if (input.length > MAX_LENGTH) return null;
+  const source = normalizeSource(input);
   if (source === '') return null;
 
   const radixConversion = source.match(

@@ -4611,5 +4611,8 @@
   "Copy expanded": "Скопировать раскрытый текст",
   "Copy raw template": "Скопировать исходный шаблон",
   "Placeholders": "Подстановки",
-  "Use {placeholders} to insert dynamic values when copied.": "Используйте {placeholders}, чтобы вставлять динамические значения при копировании."
+  "Use {placeholders} to insert dynamic values when copied.": "Используйте {placeholders}, чтобы вставлять динамические значения при копировании.",
+  "Fetching exchange rates…": "Загрузка курсов валют…",
+  "Exchange rates unavailable": "Курсы валют недоступны",
+  "Press Enter to retry": "Нажмите Enter, чтобы повторить"
 }
