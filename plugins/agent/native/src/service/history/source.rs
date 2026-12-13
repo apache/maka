@@ -1671,43 +1671,61 @@ pub(super) fn excerpt_ref(
         }
         _ => return Err("agent_history_unresolved_content".into()),
     };
-    let (format, total) = match value {
-        ValueRef::Text(body) => (SourceFormat::Text, body.len_bytes() as u64),
-        ValueRef::String(text) => (SourceFormat::Text, text.len() as u64),
-        ValueRef::Json(value) => {
-            let mut count = Window::new(0, 0);
-            serde_json::to_writer(&mut count, value).map_err(|error| error.to_string())?;
-            (SourceFormat::Json, count.total)
-        }
-    };
-    let (start, end) = match position {
-        SourcePosition::Start => (0, total.min(limit as u64)),
-        SourcePosition::Tail => (total.saturating_sub(limit as u64), total),
-        SourcePosition::After { offset } => {
-            (offset, total.min(offset.saturating_add(limit as u64)))
-        }
-        SourcePosition::Before { offset } => (offset.saturating_sub(limit as u64), offset),
-    };
-    if start > end || end > total {
-        return Err("agent_cursor_invalid".into());
-    }
-    let mut window = Window::new(start, end);
     match value {
+        ValueRef::Json(value) => match position {
+            SourcePosition::Tail => {
+                let mut tail = TailWindow::new(limit);
+                serde_json::to_writer(&mut tail, value).map_err(|error| error.to_string())?;
+                let total = tail.total;
+                let start = total.saturating_sub(limit as u64);
+                finish(
+                    SourceFormat::Json,
+                    start,
+                    total,
+                    tail.into_bytes(),
+                    position,
+                )
+            }
+            SourcePosition::Start
+            | SourcePosition::After { .. }
+            | SourcePosition::Before { .. } => {
+                let (start, end, check_offset) = match position {
+                    SourcePosition::Start => (0, limit as u64, None),
+                    SourcePosition::After { offset } => {
+                        (offset, offset.saturating_add(limit as u64), Some(offset))
+                    }
+                    SourcePosition::Before { offset } => {
+                        (offset.saturating_sub(limit as u64), offset, Some(offset))
+                    }
+                    SourcePosition::Tail => unreachable!(),
+                };
+                let mut window = Window::new(start, end);
+                serde_json::to_writer(&mut window, value).map_err(|error| error.to_string())?;
+                let total = window.total;
+                if check_offset.is_some_and(|offset| offset > total) {
+                    return Err("agent_cursor_invalid".into());
+                }
+                finish(SourceFormat::Json, start, total, window.bytes, position)
+            }
+        },
         ValueRef::Text(body) => {
+            let total = body.len_bytes() as u64;
+            let (start, end) = resolve_range(position, total, limit)?;
+            let mut window = Window::new(start, end);
             for chunk in body.chunks() {
                 window
                     .write_all(chunk.as_bytes())
                     .map_err(|error| error.to_string())?;
             }
+            finish(SourceFormat::Text, start, total, window.bytes, position)
         }
-        ValueRef::String(text) => window
-            .write_all(text.as_bytes())
-            .map_err(|error| error.to_string())?,
-        ValueRef::Json(value) => {
-            serde_json::to_writer(&mut window, value).map_err(|error| error.to_string())?
+        ValueRef::String(text) => {
+            let total = text.len() as u64;
+            let (start, end) = resolve_range(position, total, limit)?;
+            let bytes = text.as_bytes()[start as usize..end as usize].to_vec();
+            finish(SourceFormat::Text, start, total, bytes, position)
         }
     }
-    finish(format, start, total, window.bytes, position)
 }
 
 pub(super) fn finish(
@@ -1746,6 +1764,125 @@ pub(super) fn finish(
         text: String::from_utf8(bytes).map_err(|_| "agent_cursor_invalid")?,
     })
 }
+pub(super) fn resolve_range(
+    position: SourcePosition,
+    total: u64,
+    limit: usize,
+) -> Result<(u64, u64), String> {
+    let (start, end) = match position {
+        SourcePosition::Start => (0, total.min(limit as u64)),
+        SourcePosition::Tail => (total.saturating_sub(limit as u64), total),
+        SourcePosition::After { offset } => {
+            (offset, total.min(offset.saturating_add(limit as u64)))
+        }
+        SourcePosition::Before { offset } => (offset.saturating_sub(limit as u64), offset),
+    };
+    if start > end || end > total {
+        return Err("agent_cursor_invalid".into());
+    }
+    Ok((start, end))
+}
+
+pub(super) async fn stream_display(
+    selected: &Selected,
+    view: wire::HistoryView,
+    chunk_limit: usize,
+    stop: &tokio_util::sync::CancellationToken,
+    mut on_piece: impl AsyncFnMut(u64, u64, String) -> Result<(), String>,
+) -> Result<(), String> {
+    let row = &selected.row;
+    if view != wire::HistoryView::Text && row.chunk.role == wire::Role::Compaction {
+        return on_piece(0, 0, String::new()).await;
+    }
+    if let Some(field) = display_field(row, view) {
+        let value = &row
+            .fields
+            .iter()
+            .find(|(kind, _)| *kind == field)
+            .ok_or("agent_history_display_field_missing")?
+            .1;
+        return match value {
+            Field::Text(body) => emit_text_body(body, chunk_limit, &mut on_piece).await,
+            Field::Json(json) => {
+                let encoded = serde_json::to_string(json).map_err(|error| error.to_string())?;
+                emit_str(&encoded, chunk_limit, &mut on_piece).await
+            }
+            _ => {
+                stream::stream_field(
+                    &selected.data,
+                    &selected.item,
+                    value,
+                    chunk_limit,
+                    stop,
+                    on_piece,
+                )
+                .await
+            }
+        };
+    }
+    match &row.body {
+        projection::Body::Text(body) => emit_text_body(body, chunk_limit, &mut on_piece).await,
+        projection::Body::Empty => on_piece(0, 0, String::new()).await,
+        projection::Body::Field(_) => Err("agent_history_display_field_missing".into()),
+    }
+}
+
+async fn emit_str(
+    text: &str,
+    chunk_limit: usize,
+    on_piece: &mut impl AsyncFnMut(u64, u64, String) -> Result<(), String>,
+) -> Result<(), String> {
+    let total = text.len() as u64;
+    if total == 0 {
+        return on_piece(0, 0, String::new()).await;
+    }
+    let mut pos = 0;
+    while pos < text.len() {
+        let end = text.floor_char_boundary((pos + chunk_limit).min(text.len()));
+        on_piece(pos as u64, total, text[pos..end].to_owned()).await?;
+        pos = end;
+    }
+    Ok(())
+}
+
+async fn emit_text_body(
+    body: &TextBody,
+    chunk_limit: usize,
+    on_piece: &mut impl AsyncFnMut(u64, u64, String) -> Result<(), String>,
+) -> Result<(), String> {
+    let total = body.len_bytes() as u64;
+    if total == 0 {
+        return on_piece(0, 0, String::new()).await;
+    }
+    let mut offset = 0u64;
+    let mut pending = String::new();
+    for piece in body.chunks() {
+        let mut rest = piece;
+        while !rest.is_empty() {
+            let space = chunk_limit.saturating_sub(pending.len());
+            if space == 0 {
+                let len = pending.len() as u64;
+                on_piece(offset, total, std::mem::take(&mut pending)).await?;
+                offset += len;
+                continue;
+            }
+            let take = rest.floor_char_boundary(space.min(rest.len()));
+            if take == 0 {
+                let len = pending.len() as u64;
+                on_piece(offset, total, std::mem::take(&mut pending)).await?;
+                offset += len;
+                continue;
+            }
+            pending.push_str(&rest[..take]);
+            rest = &rest[take..];
+        }
+    }
+    if !pending.is_empty() {
+        on_piece(offset, total, pending).await?;
+    }
+    Ok(())
+}
+
 pub(super) struct Window {
     start: u64,
     end: u64,
@@ -1777,5 +1914,113 @@ impl Write for Window {
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+pub(super) struct TailWindow {
+    limit: usize,
+    pub(super) total: u64,
+    bytes: std::collections::VecDeque<u8>,
+}
+impl TailWindow {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            total: 0,
+            bytes: std::collections::VecDeque::with_capacity(limit.min(32 * 1024)),
+        }
+    }
+    pub(super) fn into_bytes(self) -> Vec<u8> {
+        self.bytes.into()
+    }
+}
+impl Write for TailWindow {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.total += bytes.len() as u64;
+        if self.limit == 0 || bytes.is_empty() {
+            return Ok(bytes.len());
+        }
+        if bytes.len() >= self.limit {
+            self.bytes.clear();
+            self.bytes.extend(&bytes[bytes.len() - self.limit..]);
+        } else {
+            let overflow = (self.bytes.len() + bytes.len()).saturating_sub(self.limit);
+            if overflow > 0 {
+                self.bytes.drain(..overflow);
+            }
+            self.bytes.extend(bytes);
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excerpt_ref_json_single_pass_matches_all_positions_and_errors() {
+        let value = serde_json::json!({
+            "prefix": "a".repeat(120),
+            "utf8": "你好世界🚀尾端",
+            "nested": [1, 2, 3],
+        });
+        let encoded = serde_json::to_string(&value).unwrap();
+        let total = encoded.len() as u64;
+        let field = Field::Json(value);
+
+        let start = excerpt_ref(&field, None, SourcePosition::Start, 40).unwrap();
+        assert_eq!(start.format, SourceFormat::Json);
+        assert_eq!(start.offset, 0);
+        assert_eq!(start.total, total);
+        assert_eq!(start.text, &encoded[..40]);
+
+        let after = excerpt_ref(&field, None, SourcePosition::After { offset: 40 }, 100).unwrap();
+        assert_eq!(after.offset, 40);
+        assert_eq!(after.total, total);
+        assert!(encoded[40..].starts_with(&after.text));
+
+        let tail = excerpt_ref(&field, None, SourcePosition::Tail, 20).unwrap();
+        assert_eq!(tail.total, total);
+        assert_eq!(tail.offset + tail.text.len() as u64, total);
+        assert!(encoded.ends_with(&tail.text));
+
+        let before =
+            excerpt_ref(&field, None, SourcePosition::Before { offset: total }, 20).unwrap();
+        assert_eq!(before.offset, tail.offset);
+        assert_eq!(before.text, tail.text);
+
+        let at_end =
+            excerpt_ref(&field, None, SourcePosition::After { offset: total }, 10).unwrap();
+        assert_eq!(at_end.offset, total);
+        assert!(at_end.text.is_empty());
+
+        assert!(
+            excerpt_ref(
+                &field,
+                None,
+                SourcePosition::After { offset: total + 1 },
+                10
+            )
+            .is_err()
+        );
+        assert!(
+            excerpt_ref(
+                &field,
+                None,
+                SourcePosition::Before { offset: total + 1 },
+                10
+            )
+            .is_err()
+        );
+
+        // Nested string path slices directly as SourceFormat::Text.
+        let path = [SourceSegment::Key("utf8".into())];
+        let nested = excerpt_ref(&field, Some(&path), SourcePosition::Tail, 10).unwrap();
+        assert_eq!(nested.format, SourceFormat::Text);
+        assert!("你好世界🚀尾端".ends_with(&nested.text));
     }
 }

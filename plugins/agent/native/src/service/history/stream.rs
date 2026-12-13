@@ -318,19 +318,8 @@ async fn read_window(
     limit: usize,
     budget: &Arc<dyn SourceBudget>,
 ) -> Result<source::RenderedExcerpt, String> {
-    let total = measure(&bytes, budget).await?;
-    let (start, end) = match position {
-        wire::SourcePosition::Start => (0, total.min(limit as u64)),
-        wire::SourcePosition::Tail => (total.saturating_sub(limit as u64), total),
-        wire::SourcePosition::After { offset } => {
-            (offset, total.min(offset.saturating_add(limit as u64)))
-        }
-        wire::SourcePosition::Before { offset } => (offset.saturating_sub(limit as u64), offset),
-    };
-    if start > end || end > total {
-        return Err("agent_cursor_invalid".into());
-    }
-    if bytes.len().is_some() {
+    if let Some(total) = bytes.len() {
+        let (start, end) = super::source::resolve_range(position, total, limit)?;
         let slice = bytes.slice(start..end).map_err(|e| e.to_string())?;
         let selected = collect(slice, budget, limit).await?;
         return super::source::finish(format, start, total, selected, position);
@@ -340,19 +329,54 @@ async fn read_window(
         .allocate(32 * 1024)
         .await
         .map_err(|e| e.to_string())?;
-    let mut window = super::source::Window::new(start, end);
     use std::io::Write;
-    loop {
-        let read = cursor.read_chunk(buffer).await.map_err(|e| e.to_string())?;
-        window
-            .write_all(&read.buffer.as_ref()[..read.bytes_read])
-            .map_err(|e| e.to_string())?;
-        buffer = read.buffer;
-        if read.eof || window.total >= end {
-            break;
+    match position {
+        wire::SourcePosition::Tail => {
+            let mut tail = super::source::TailWindow::new(limit);
+            loop {
+                let read = cursor.read_chunk(buffer).await.map_err(|e| e.to_string())?;
+                tail.write_all(&read.buffer.as_ref()[..read.bytes_read])
+                    .map_err(|e| e.to_string())?;
+                buffer = read.buffer;
+                if read.eof {
+                    break;
+                }
+            }
+            let total = tail.total;
+            let start = total.saturating_sub(limit as u64);
+            super::source::finish(format, start, total, tail.into_bytes(), position)
+        }
+        wire::SourcePosition::Start
+        | wire::SourcePosition::After { .. }
+        | wire::SourcePosition::Before { .. } => {
+            let (start, end, check_offset) = match position {
+                wire::SourcePosition::Start => (0, limit as u64, None),
+                wire::SourcePosition::After { offset } => {
+                    (offset, offset.saturating_add(limit as u64), Some(offset))
+                }
+                wire::SourcePosition::Before { offset } => {
+                    (offset.saturating_sub(limit as u64), offset, Some(offset))
+                }
+                wire::SourcePosition::Tail => unreachable!(),
+            };
+            let mut window = super::source::Window::new(start, end);
+            loop {
+                let read = cursor.read_chunk(buffer).await.map_err(|e| e.to_string())?;
+                window
+                    .write_all(&read.buffer.as_ref()[..read.bytes_read])
+                    .map_err(|e| e.to_string())?;
+                buffer = read.buffer;
+                if read.eof {
+                    break;
+                }
+            }
+            let total = window.total;
+            if check_offset.is_some_and(|offset| offset > total) {
+                return Err("agent_cursor_invalid".into());
+            }
+            super::source::finish(format, start, total, window.bytes, position)
         }
     }
-    super::source::finish(format, start, total, window.bytes, position)
 }
 async fn measure(source: &SourceBytes, budget: &Arc<dyn SourceBudget>) -> Result<u64, String> {
     if let Some(length) = source.len() {
@@ -713,6 +737,62 @@ pub(super) async fn field_excerpt(
     let source = field_source(data, item, field, path, display, raw, stop, &budget).await?;
     read_window(source.bytes, source.format, position, limit, &budget).await
 }
+pub(super) async fn stream_field(
+    data: &data::DataSource,
+    item: &maka_agent_state::session_history::source_tree::SourceItem,
+    field: &projection::Field,
+    chunk_limit: usize,
+    stop: &CancellationToken,
+    mut on_piece: impl AsyncFnMut(u64, u64, String) -> Result<(), String>,
+) -> Result<(), String> {
+    let budget = budget();
+    let source = field_source(data, item, field, None, true, false, stop, &budget).await?;
+    let total = measure(&source.bytes, &budget).await?;
+    if total == 0 {
+        return on_piece(0, 0, String::new()).await;
+    }
+    let mut cursor = source.bytes.open(budget.clone());
+    let mut buffer = budget
+        .allocate(32 * 1024)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut pending = Vec::<u8>::with_capacity(chunk_limit + 4);
+    let mut offset = 0u64;
+    loop {
+        if stop.is_cancelled() {
+            return Err("agent_observation_cancelled".into());
+        }
+        let read = cursor.read_chunk(buffer).await.map_err(|e| e.to_string())?;
+        pending.extend_from_slice(&read.buffer.as_ref()[..read.bytes_read]);
+        buffer = read.buffer;
+        while pending.len() >= chunk_limit || (read.eof && !pending.is_empty()) {
+            let take = pending.len().min(chunk_limit);
+            let slice = &pending[..take];
+            let valid = match std::str::from_utf8(slice) {
+                Ok(_) => take,
+                Err(err) if err.error_len().is_none() && (take < pending.len() || !read.eof) => {
+                    err.valid_up_to()
+                }
+                Err(_) => return Err("agent_cursor_invalid".into()),
+            };
+            if valid == 0 {
+                if read.eof {
+                    return Err("agent_cursor_invalid".into());
+                }
+                break;
+            }
+            let text = String::from_utf8(pending.drain(..valid).collect())
+                .map_err(|_| "agent_cursor_invalid".to_owned())?;
+            on_piece(offset, total, text).await?;
+            offset += valid as u64;
+        }
+        if read.eof {
+            break;
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn write_field(
     data: &data::DataSource,
     item: &maka_agent_state::session_history::source_tree::SourceItem,
@@ -836,5 +916,88 @@ pub(super) async fn selected_image(
             image_reference_value(&source, index, &budget).await
         }
         _ => Err("agent_image_source_invalid".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::model::prompt_source::source::{ByteCursor, ByteSource};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_util::bytes::Bytes;
+
+    struct CountingUnknownLen {
+        inner: SourceBytes,
+        opens: Arc<AtomicUsize>,
+    }
+
+    impl ByteSource for CountingUnknownLen {
+        fn len(&self) -> Option<u64> {
+            None
+        }
+        fn open(&self, budget: Arc<dyn SourceBudget>) -> Box<dyn ByteCursor> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            self.inner.open(budget)
+        }
+    }
+
+    #[tokio::test]
+    async fn read_window_scans_unknown_length_streams_once_across_all_positions() {
+        // Build > 64 KiB payload with multi-byte UTF-8 straddling 32 KiB read buffers.
+        let mut payload = "a".repeat(32 * 1024 - 2);
+        payload.push_str("你好世界😀");
+        payload.push_str(&"b".repeat(32 * 1024));
+        payload.push_str("尾端🚀");
+        let total = payload.len() as u64;
+        let budget = budget();
+
+        let run = |position: wire::SourcePosition, limit: usize| {
+            let bytes = Bytes::from(payload.clone().into_bytes());
+            let budget = budget.clone();
+            async move {
+                let opens = Arc::new(AtomicUsize::new(0));
+                let unknown = SourceBytes::Source(Arc::new(CountingUnknownLen {
+                    inner: SourceBytes::Inline(bytes.clone()),
+                    opens: opens.clone(),
+                }));
+                let known = SourceBytes::Inline(bytes);
+                let got =
+                    read_window(unknown, wire::SourceFormat::Text, position, limit, &budget).await;
+                let expected =
+                    read_window(known, wire::SourceFormat::Text, position, limit, &budget).await;
+                assert_eq!(
+                    opens.load(Ordering::SeqCst),
+                    1,
+                    "unknown-length stream must be opened once for {position:?}"
+                );
+                assert_eq!(got.is_ok(), expected.is_ok(), "mismatch for {position:?}");
+                if let (Ok(g), Ok(e)) = (got, expected) {
+                    assert_eq!(g.offset, e.offset);
+                    assert_eq!(g.total, e.total);
+                    assert_eq!(g.text, e.text);
+                }
+            }
+        };
+
+        run(wire::SourcePosition::Start, 32 * 1024).await;
+        run(
+            wire::SourcePosition::After {
+                offset: 32 * 1024 - 2,
+            },
+            16,
+        )
+        .await;
+        run(wire::SourcePosition::After { offset: total }, 16).await;
+        run(wire::SourcePosition::After { offset: total + 1 }, 16).await;
+        run(
+            wire::SourcePosition::Before {
+                offset: 32 * 1024 + 5,
+            },
+            20,
+        )
+        .await;
+        run(wire::SourcePosition::Before { offset: total + 1 }, 20).await;
+        run(wire::SourcePosition::Tail, 15).await;
+        run(wire::SourcePosition::Tail, 0).await;
     }
 }

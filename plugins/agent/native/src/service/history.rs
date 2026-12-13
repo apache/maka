@@ -368,6 +368,114 @@ pub async fn snapshot_page(
         .map_err(|error| error.to_string())?;
     tree_window(&tree, through, position, None, include_thinking, view, stop).await
 }
+
+pub async fn stream_snapshot_chunks<E: From<String>>(
+    snapshot: &maka_agent_state::session_history::snapshot::Snapshot,
+    include_thinking: bool,
+    view: wire::HistoryView,
+    stop: &tokio_util::sync::CancellationToken,
+    mut on_chunk: impl AsyncFnMut(wire::Chunk) -> Result<(), E>,
+) -> Result<(), E> {
+    if !matches!(
+        view,
+        wire::HistoryView::Text | wire::HistoryView::Conversation
+    ) {
+        return Err(E::from("agent_cursor_invalid".into()));
+    }
+    let tree = maka_agent_state::session_history::source_tree::SourceTree::snapshot(snapshot)
+        .await
+        .map_err(|error| E::from(error.to_string()))?;
+    let mut cache = source::Cache::default();
+    let mut after_position: Option<wire::HistoryRowAddress> = None;
+    loop {
+        if stop.is_cancelled() {
+            return Err(E::from("agent_observation_cancelled".into()));
+        }
+        let rows = source::window(
+            &tree,
+            after_position.clone(),
+            false,
+            include_thinking,
+            64,
+            &mut cache,
+            None,
+            source::Shape::Rows,
+            stop,
+        )
+        .await
+        .map_err(E::from)?;
+        let mut advanced = false;
+        for mut selected in rows {
+            if after_position.as_ref() == Some(&selected.row.chunk.position) {
+                continue;
+            }
+            if stop.is_cancelled() {
+                return Err(E::from("agent_observation_cancelled".into()));
+            }
+            advanced = true;
+            after_position = Some(selected.row.chunk.position.clone());
+            source::pair(&tree, &mut selected, &mut cache, stop)
+                .await
+                .map_err(E::from)?;
+            let base_chunk = selected.row.chunk.clone();
+            let mut emit_error: Option<E> = None;
+            let stream_res = source::stream_display(
+                &selected,
+                view,
+                32 * 1024,
+                stop,
+                async |offset: u64, total: u64, text: String| {
+                    if emit_error.is_some() {
+                        return Ok(());
+                    }
+                    let mut pos = 0usize;
+                    loop {
+                        let mut end = text.len();
+                        let chunk = loop {
+                            let mut chunk = base_chunk.clone();
+                            chunk.offset = offset + pos as u64;
+                            chunk.total_bytes = total;
+                            chunk.text = text[pos..end].to_owned();
+                            fragment_metadata(&mut chunk);
+                            let encoded_len = serde_json::to_vec(&chunk)
+                                .map_err(|error| error.to_string())?
+                                .len();
+                            if encoded_len <= 60 * 1024 {
+                                break chunk;
+                            }
+                            if end == pos {
+                                return Err("agent_history_metadata_exceeds_page".into());
+                            }
+                            let next_end = text.floor_char_boundary(pos + (end - pos) / 2);
+                            if next_end == pos {
+                                return Err("agent_history_metadata_exceeds_page".into());
+                            }
+                            end = next_end;
+                        };
+                        if let Err(err) = on_chunk(chunk).await {
+                            emit_error = Some(err);
+                            return Err("agent_history_sink_stopped".into());
+                        }
+                        pos = end;
+                        if pos >= text.len() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .await;
+            if let Some(err) = emit_error {
+                return Err(err);
+            }
+            stream_res.map_err(E::from)?;
+        }
+        if !advanced {
+            break;
+        }
+    }
+    Ok(())
+}
 async fn tree_window(
     tree: &maka_agent_state::session_history::source_tree::SourceTree,
     through: Option<u64>,

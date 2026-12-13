@@ -22,7 +22,7 @@ use maka_agent_facts::{
     durable::RunOwner,
     history_snapshot::{Entry, Origin},
 };
-use maka_agent_ports::session::history::{HistoryView, Page, Position};
+use maka_agent_ports::session::history::HistoryView;
 use maka_agent_state::{DriverDomain, Store, session_history::snapshot::Snapshot};
 use maka_event_log::{
     RootStore,
@@ -181,30 +181,18 @@ async fn open(archive: PathBuf, output: PathBuf, max_bytes: u64) -> Result<(), H
                 stop.clone(),
             )
             .await?;
-        let mut position = Position::Start;
         let mut transcript = tokio::io::BufWriter::new(
             tokio::fs::File::create_new(stage.path().join("history.jsonl")).await?,
         );
         use tokio::io::AsyncWriteExt;
-        loop {
-            let Page::Ready { chunks, after, .. } = maka_agent_native::checkpoint_history_page(
-                &snapshot,
-                position.clone(),
-                true,
-                HistoryView::Text,
-                &stop,
-            )
-            .await?;
-            for chunk in chunks {
-                write_record(&mut transcript, &chunk, &mut remaining_bytes).await?;
-            }
-            let Some(cursor) = after else { break };
-            let next = Position::After { cursor };
-            if position == next {
-                return Err("checkpoint history cursor did not advance".into());
-            }
-            position = next;
-        }
+        maka_agent_native::stream_checkpoint_history(
+            &snapshot,
+            true,
+            HistoryView::Text,
+            &stop,
+            async |chunk| write_record(&mut transcript, &chunk, &mut remaining_bytes).await,
+        )
+        .await?;
         transcript.flush().await?;
         transcript.get_ref().sync_all().await?;
         write_artifacts(&snapshot, stage.path(), &mut remaining_bytes).await?;

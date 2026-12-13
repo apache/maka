@@ -17,15 +17,24 @@
  * under the License.
  */
 
-import type { HistoryRowAddress } from '../../../../packages/plugin-sdk/src/index.js';
-import { createText, UiError, errorText } from './text';
-import { tr } from './locale';
-import { cleanup, Clipboard, computed, inputAction, platform, signal, Text, View } from 'nsh';
-import type { AgentHistorySourceRead } from '../../../../packages/plugin-sdk/src/index.js';
-import { sameValue } from '../../../../plugins/shared/value';
-import type { Host } from './host';
-import { messageBytes } from './history';
-import { Icon } from './Icon';
+import type { HistoryRowAddress } from "../../../../packages/plugin-sdk/src/index.js";
+import { createText, UiError, errorText } from "./text";
+import { tr } from "./locale";
+import {
+  cleanup,
+  Clipboard,
+  computed,
+  inputAction,
+  platform,
+  signal,
+  Text,
+  View,
+} from "nsh";
+import type { AgentHistorySourceRead } from "../../../../packages/plugin-sdk/src/index.js";
+import { sameValue } from "../../../../plugins/shared/value";
+import type { Host } from "./host";
+import { messageBytes } from "./history";
+import { Icon } from "./Icon";
 import {
   Button,
   C,
@@ -35,11 +44,11 @@ import {
   quietFocusStyle,
   stateLayer,
   textTooltip,
-} from './ui';
+} from "./ui";
 
 export type ToolSourceRef = {
   key: string;
-  field: 'arguments' | 'result';
+  field: "arguments" | "result";
   toolUseId: string;
   position: HistoryRowAddress;
   name?: string;
@@ -55,48 +64,54 @@ export function createToolSource(
   reference: ToolSourceRef,
   sessionId: string,
   through: number,
-  path: NonNullable<AgentHistorySourceRead['path']> | null = null,
+  path: NonNullable<AgentHistorySourceRead["path"]> | null = null,
 ) {
   const original = {
     ...reference,
     position: { ...reference.position },
     callPosition: reference.callPosition ? { ...reference.callPosition } : null,
-    resultPosition: reference.resultPosition ? { ...reference.resultPosition } : null,
+    resultPosition: reference.resultPosition
+      ? { ...reference.resultPosition }
+      : null,
     sessionId,
     through,
-    path: path === null ? null : (path.slice() as NonNullable<AgentHistorySourceRead['path']>),
+    path:
+      path === null
+        ? null
+        : (path.slice() as NonNullable<AgentHistorySourceRead["path"]>),
   };
-  const content = signal(''),
+  const content = signal(""),
+    loadedBytes = signal(0),
     total = signal<number | null>(null),
-    format = signal('');
+    format = signal("");
   const busy = signal(false),
     error = createText();
   let alive = true;
   cleanup(() => {
     alive = false;
   });
-  const complete = () => total() !== null && messageBytes(content()) === total();
+  const complete = () => total() !== null && loadedBytes() === total();
   const read = async () => {
     if (!alive || busy() || complete()) return;
-    const offset = messageBytes(content());
+    const offset = loadedBytes();
     busy.set(true);
-    error.set('');
+    error.set("");
     try {
-      const page = await host.query('agent', 'source', {
+      const page = await host.query("agent", "source", {
         sessionId: original.sessionId,
         through: original.through,
-        source: { kind: 'row', position: original.position },
+        source: { kind: "row", position: original.position },
         field: original.field,
         ...(original.path === null ? {} : { path: original.path }),
-        position: offset === 0 ? { kind: 'start' } : { kind: 'after', offset },
+        position: offset === 0 ? { kind: "start" } : { kind: "after", offset },
       });
       if (!alive) return;
       const source = page.source,
         tool = source?.tool;
-      const owned = original.field === 'arguments' ? tool?.call : tool?.result;
-      const end = offset + messageBytes(source?.text ?? '');
+      const owned = original.field === "arguments" ? tool?.call : tool?.result;
+      const end = offset + messageBytes(source?.text ?? "");
       if (
-        page.kind !== 'ready' ||
+        page.kind !== "ready" ||
         page.through !== original.through ||
         source?.field !== original.field ||
         !sameValue(source.path ?? null, original.path) ||
@@ -109,25 +124,27 @@ export function createToolSource(
         (original.presentation !== undefined &&
           tool?.call?.presentation !== original.presentation) ||
         source.offset !== offset ||
-        messageBytes(content()) !== offset ||
+        loadedBytes() !== offset ||
         !Number.isSafeInteger(source.totalBytes) ||
         source.totalBytes < 0 ||
         end > source.totalBytes ||
         (total() !== null && source.totalBytes !== total()) ||
         (end === offset && end !== source.totalBytes) ||
-        (format() !== '' && source.format !== format()) ||
+        (format() !== "" && source.format !== format()) ||
         !(
-          source.format === 'text' ||
-          source.format === 'json' ||
-          (original.field === 'result' && source.format === 'image_descriptor')
+          source.format === "text" ||
+          source.format === "json" ||
+          (original.field === "result" && source.format === "image_descriptor")
         )
       )
-        throw new UiError('The original tool source could not be verified.');
+        throw new UiError("The original tool source could not be verified.");
       total.set(source.totalBytes);
       format.set(source.format);
+      loadedBytes.set(end);
       content.set(content() + source.text);
     } catch (reason) {
-      if (alive) error.set(errorText(reason, 'Could not read the tool details.'));
+      if (alive)
+        error.set(errorText(reason, "Could not read the tool details."));
     } finally {
       if (alive) {
         busy.set(false);
@@ -137,29 +154,47 @@ export function createToolSource(
   };
   void Promise.resolve().then(read);
   const json = (): unknown => {
-    if (!complete() || error() || format() !== 'json') return undefined;
+    if (!complete() || error() || format() !== "json") return undefined;
     try {
       return JSON.parse(content());
     } catch {
       return undefined;
     }
   };
-  return { original, content, total, format, busy, error, complete, read, json };
+  return {
+    original,
+    content,
+    bytes: loadedBytes,
+    total,
+    format,
+    busy,
+    error,
+    complete,
+    read,
+    json,
+  };
 }
 export type ToolSource = ReturnType<typeof createToolSource>;
 
 export function ToolFieldDivider() {
   return (
-    <If when={platform.idiom !== 'terminal'}>
+    <If when={platform.idiom !== "terminal"}>
       <View
         accessibilityElementsHidden
-        style={[{ height: 1, backgroundColor: C.lineSoft }, { pointerEvents: 'none' }]}
+        style={[
+          { height: 1, backgroundColor: C.lineSoft },
+          { pointerEvents: "none" },
+        ]}
       />
     </If>
   );
 }
 
-export function ToolCopyButton(props: { text(): string; label: string; source: ToolSource }) {
+export function ToolCopyButton(props: {
+  text(): string;
+  label: string;
+  source: ToolSource;
+}) {
   const feedback = signal<{ text: string; error: string } | null>(null);
   let alive = true;
   let pending = false;
@@ -169,13 +204,16 @@ export function ToolCopyButton(props: { text(): string; label: string; source: T
   const action = computed(() => {
     const originalText = props.text();
     const owns = () =>
-      alive && props.source.complete() && !props.source.error() && props.text() === originalText;
+      alive &&
+      props.source.complete() &&
+      !props.source.error() &&
+      props.text() === originalText;
     return inputAction(async () => {
       if (!owns() || pending) return;
       pending = true;
       try {
         await Clipboard.writeText(originalText);
-        if (owns()) feedback.set({ text: originalText, error: '' });
+        if (owns()) feedback.set({ text: originalText, error: "" });
       } catch (reason) {
         if (owns())
           feedback.set({
@@ -190,25 +228,40 @@ export function ToolCopyButton(props: { text(): string; label: string; source: T
   const current = () => (feedback()?.text === props.text() ? feedback() : null);
   const copied = () => current() !== null && !current()!.error;
   return (
-    <View style={{ alignItems: 'flex-end', minWidth: 32, flexShrink: 1 }}>
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-        <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'none' }]}>
-          {copied() ? tr('Copied') : ''}
+    <View style={{ alignItems: "flex-end", minWidth: 32, flexShrink: 1 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <Text
+          style={[
+            { ...captionTextStyle, color: C.muted },
+            { userSelect: "none" },
+          ]}
+        >
+          {copied() ? tr("Copied") : ""}
         </Text>
         <Button
           accessibilityLabel={props.label}
-          tooltip={textTooltip(() => (copied() ? tr('Copied') : props.label))}
+          tooltip={textTooltip(() => (copied() ? tr("Copied") : props.label))}
           onPress={action()}
-          style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
-          hoverStyle={{ backgroundColor: stateLayer('hover') }}
+          style={{
+            ...controlStyle(),
+            width: 32,
+            paddingHorizontal: 8,
+            alignItems: "center",
+          }}
+          hoverStyle={{ backgroundColor: stateLayer("hover") }}
           activeStyle={{ opacity: 0.72 }}
           focusStyle={quietFocusStyle()}
         >
-          <Icon name={copied() ? 'check' : 'copy'} color={C.secondary} />
+          <Icon name={copied() ? "check" : "copy"} color={C.secondary} />
         </Button>
       </View>
       <If when={current()?.error}>
-        <Text style={[{ ...captionTextStyle, color: C.danger }, { userSelect: 'text' }]}>
+        <Text
+          style={[
+            { ...captionTextStyle, color: C.danger },
+            { userSelect: "text" },
+          ]}
+        >
           {current()!.error}
         </Text>
       </If>
@@ -216,30 +269,43 @@ export function ToolCopyButton(props: { text(): string; label: string; source: T
   );
 }
 
-export function OriginalToolSource(props: { source: ToolSource; label: string; tone?: 'output' }) {
+export function OriginalToolSource(props: {
+  source: ToolSource;
+  label: string;
+  tone?: "output";
+}) {
   const source = props.source;
   const textColor = () =>
-    props.tone === 'output' && platform.idiom !== 'terminal' ? C.secondary : C.text;
+    props.tone === "output" && platform.idiom !== "terminal"
+      ? C.secondary
+      : C.text;
   return (
     <View style={{ minWidth: 0 }}>
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
         <Text
           style={[
             { ...captionTextStyle, color: C.muted, flex: 1, minWidth: 0 },
-            { numberOfLines: 1, textOverflow: 'ellipsis', userSelect: 'none' },
+            { numberOfLines: 1, textOverflow: "ellipsis", userSelect: "none" },
           ]}
         >
           {props.label}
         </Text>
-        <If when={source.complete() && !source.error() && source.content() !== ''}>
+        <If
+          when={source.complete() && !source.error() && source.content() !== ""}
+        >
           <ToolCopyButton
-            label={tr('Copy {label}', { label: props.label })}
+            label={tr("Copy {label}", { label: props.label })}
             text={source.content}
             source={source}
           />
         </If>
       </View>
-      <Text style={[{ color: textColor(), ...codeTextStyle }, { userSelect: 'text' }]}>
+      <Text
+        style={[
+          { color: textColor(), ...codeTextStyle },
+          { userSelect: "text" },
+        ]}
+      >
         {source.content()}
       </Text>
       <If when={source.error()}>
@@ -257,8 +323,8 @@ export function OriginalToolSource(props: { source: ToolSource; label: string; t
           })}
         >
           <Text style={{ color: C.muted }}>
-            {source.error() ? tr('Retry original source') : tr('Reading…')} ·{' '}
-            {messageBytes(source.content())}/{source.total() ?? '?'} {tr('bytes')}
+            {source.error() ? tr("Retry original source") : tr("Reading…")} ·{" "}
+            {source.bytes()}/{source.total() ?? "?"} {tr("bytes")}
           </Text>
         </Button>
       </If>
