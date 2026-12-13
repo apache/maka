@@ -124,7 +124,7 @@ impl InlineFrame {
 
         let sixel_align = protocol == InlineProtocol::Sixel;
         let dirty_tiles = if same_viewport_flushed && opaque {
-            wire::dirty_cell_rects(width, height, columns, rows, damage, sixel_align)
+            wire::dirty_fixed_tiles(width, height, columns, rows, damage, sixel_align)
         } else {
             None
         };
@@ -491,7 +491,150 @@ mod tests {
         .unwrap();
         let ib = std::str::from_utf8(iterm.bytes()).unwrap();
         assert!(ib.starts_with("\x1b[?2026h\x1b[3;3H\x1b]1337;File=inline=1;"));
-        assert!(ib.contains("width=1;height=1;preserveAspectRatio=0:"));
+        assert!(ib.contains("width=2;height=1;preserveAspectRatio=0:"));
         assert!(!ib.contains("\x1b[2J"));
+    }
+
+    #[test]
+    fn inline_fixed_grid_prevents_partially_occluded_image_accumulation_and_aligns_sixel() {
+        // Model a cell-referenced inline terminal (WezTerm / iTerm2): each cell
+        // stores an image handle and an image is only freed when every cell
+        // referencing it has been overwritten.
+        let cols: usize = 80;
+        let rows: usize = 24;
+        let cell_w: u32 = 14;
+        let cell_h: u32 = 35;
+        let mut source = frame();
+        source.size = crate::size(
+            crate::DevicePixels((cols as u32 * cell_w) as i32),
+            crate::DevicePixels((rows as u32 * cell_h) as i32),
+        );
+        source.pixels = crate::PixelBuffer::owned(
+            [40, 50, 60, 255].repeat(cols * cell_w as usize * rows * cell_h as usize),
+        );
+
+        let mut grid = vec![0usize; cols * rows];
+        let mut next_id = 1usize;
+
+        for step in 0..200u32 {
+            let dirty_col = (step % 40) as usize;
+            let dirty_row = ((step / 40) % 10) as usize;
+            let damage = FrameDamage::Rects(vec![crate::PixelRect::new(
+                dirty_col as u32 * cell_w,
+                dirty_row as u32 * cell_h,
+                cell_w * 3,
+                cell_h * 2,
+            )]);
+            let iterm = InlineFrame::encode_with_damage(
+                &source,
+                InlineProtocol::Iterm2,
+                cols as u16,
+                rows as u16,
+                true,
+                true,
+                &damage,
+            )
+            .unwrap();
+            let text = std::str::from_utf8(iterm.bytes()).unwrap();
+            assert!(!text.contains("\x1b[2J"));
+            let step_start_id = next_id;
+            for part in text.split("\x1b[").skip(2) {
+                let Some((pos, rest)) = part.split_once('H') else {
+                    continue;
+                };
+                let Some((r_str, c_str)) = pos.split_once(';') else {
+                    continue;
+                };
+                if !rest.starts_with("\x1b]1337;File=inline=1;") {
+                    continue;
+                }
+                let row0 = r_str.parse::<usize>().unwrap() - 1;
+                let col0 = c_str.parse::<usize>().unwrap() - 1;
+                let w = rest
+                    .split_once("width=")
+                    .unwrap()
+                    .1
+                    .split_once(';')
+                    .unwrap()
+                    .0
+                    .parse::<usize>()
+                    .unwrap();
+                let h = rest
+                    .split_once("height=")
+                    .unwrap()
+                    .1
+                    .split_once(';')
+                    .unwrap()
+                    .0
+                    .parse::<usize>()
+                    .unwrap();
+                let id = next_id;
+                next_id += 1;
+                for r in row0..row0 + h {
+                    for c in col0..col0 + w {
+                        grid[r * cols + c] = id;
+                    }
+                }
+            }
+            for r in dirty_row..dirty_row + 2 {
+                for c in dirty_col..dirty_col + 3 {
+                    assert!(
+                        grid[r * cols + c] >= step_start_id,
+                        "dirty cell ({c}, {r}) missed update at step {step}"
+                    );
+                }
+            }
+        }
+        let mut live: Vec<usize> = grid.clone();
+        live.sort_unstable();
+        live.dedup();
+        assert!(
+            live.len() <= 31,
+            "expected bounded live inline images across fixed grid, got {}",
+            live.len()
+        );
+
+        let mid = FrameDamage::Rects(vec![crate::PixelRect::new(0, cell_h * 2, cell_w, cell_h)]);
+        let sixel_mid = InlineFrame::encode_with_damage(
+            &source,
+            InlineProtocol::Sixel,
+            cols as u16,
+            rows as u16,
+            true,
+            true,
+            &mid,
+        )
+        .unwrap();
+        let sm = std::str::from_utf8(sixel_mid.bytes()).unwrap();
+        assert!(sm.contains("\x1b[?80l\x1b[1;1H\x1bP"));
+        let dcs = sm
+            .split("\x1bP")
+            .nth(1)
+            .unwrap()
+            .split("\x1b\\")
+            .next()
+            .unwrap();
+        let decoded =
+            icy_sixel::SixelImage::decode(format!("\x1bP{dcs}\x1b\\").as_bytes()).unwrap();
+        assert_eq!(decoded.height, 6 * cell_h as usize);
+        assert_eq!(decoded.height % 6, 0);
+
+        let bottom =
+            FrameDamage::Rects(vec![crate::PixelRect::new(0, cell_h * 19, cell_w, cell_h)]);
+        let sixel_bottom = InlineFrame::encode_with_damage(
+            &source,
+            InlineProtocol::Sixel,
+            cols as u16,
+            rows as u16,
+            true,
+            true,
+            &bottom,
+        )
+        .unwrap();
+        let sb = std::str::from_utf8(sixel_bottom.bytes()).unwrap();
+        assert!(
+            !sb.contains("\x1b[?80l"),
+            "bottom Sixel band must fall back to full DECSDM"
+        );
     }
 }
