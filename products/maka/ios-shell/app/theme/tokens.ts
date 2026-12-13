@@ -18,6 +18,7 @@
  */
 
 import { setTheme } from 'nsh';
+import canvas from './canvas.json' with { type: 'json' };
 
 const imageViewer = {
   'image-viewer-bg': '#000000',
@@ -35,7 +36,7 @@ const light = {
   ...imageViewer,
   background: '#F2F2F7',
   'grouped-bg': '#F2F2F7',
-  canvas: '#FFFFFF',
+  canvas: canvas.light,
   'inline-card': '#F2F2F7',
   'inline-command': '#FFFFFF',
   surface: '#FFFFFF',
@@ -107,7 +108,7 @@ export function installTheme() {
         ...imageViewer,
         background: '#000000',
         'grouped-bg': '#000000',
-        canvas: '#000000',
+        canvas: canvas.dark,
         'inline-card': '#1C1C1E',
         'inline-command': '#2C2C2E',
         surface: '#1C1C1E',

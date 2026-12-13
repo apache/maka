@@ -985,7 +985,7 @@ function QuickToolGroupList(props: {
                     })
                   }
                   focusable
-                  onFocus={() => subList.select(item().key)}
+                  onFocus={() => subList.onRowFocus(item().key)}
                   style={{
                     backgroundColor:
                       subList.active() === item().key ? stateLayer('selected') : undefined,
@@ -1376,7 +1376,7 @@ export function QuickToolsSettings(props: {
                         })
                       }
                       focusable
-                      onFocus={() => list.select(item().key)}
+                      onFocus={() => list.onRowFocus(item().key)}
                       style={{
                         backgroundColor:
                           list.active() === item().key ? stateLayer('selected') : undefined,

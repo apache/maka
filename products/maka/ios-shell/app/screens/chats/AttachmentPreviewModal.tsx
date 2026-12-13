@@ -23,6 +23,7 @@ import {
   createAnimatedValue,
   effect,
   Image,
+  inputAction,
   List,
   reduceMotion,
   Scroll,
@@ -49,10 +50,13 @@ function previewGlass(interactive = false) {
   };
 }
 
-export function AttachmentPreviewModal(props: {
+type PreviewProps = {
   preview: AttachmentPreview;
   onRemove?: () => void;
-}) {
+  draftAction?: { issue?: string; add(): void };
+};
+
+export function AttachmentPreviewModal(props: PreviewProps) {
   return (
     <Dialog
       presentation="fullScreen"
@@ -64,13 +68,18 @@ export function AttachmentPreviewModal(props: {
       }}
       style={{ flex: 1, backgroundColor: token('image-viewer-bg') }}
     >
-      <PreviewBody preview={props.preview} onRemove={props.onRemove} />
+      <PreviewBody {...props} />
     </Dialog>
   );
 }
 
-function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void }) {
+function PreviewBody(props: PreviewProps) {
   const info = () => props.preview.state()?.request.info;
+  const replyImage = () => {
+    const location = props.preview.state()?.request.location;
+    return location?.kind === 'remote' && location.source.kind === 'artifact';
+  };
+  const shareLabel = () => (replyImage() ? tr('Save to Photos or share…') : tr('Share or save'));
   const gallery = () => props.preview.state()?.request.gallery;
   const zoomed = signal(false);
   const image = () => isPreviewableImage(info()?.mimeType ?? '');
@@ -82,14 +91,16 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
     const state = props.preview.state();
     return state?.kind === 'ready' ? state.url : null;
   };
-  const share = async () => {
-    const source = url();
-    const file = info();
-    if (!source || !file || sharing()) return;
+  const addToDraft = (source: string | null) => {
+    if (source && source === url() && !sharing()) props.draftAction?.add();
+  };
+  const share = async (source: string | null) => {
+    const state = props.preview.state();
+    if (state?.kind !== 'ready' || state.url !== source || sharing()) return;
     sharing.set(true);
     shareFailed.set(false);
     try {
-      await iosAttachments.share(source, file.name);
+      await iosAttachments.share(source, state.request.info.name);
     } catch (cause) {
       console.warn('Could not share attachment', cause);
       if (url() === source) shareFailed.set(true);
@@ -259,12 +270,16 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
               textOverflow: 'ellipsis',
             }}
           >
-            {info()?.name}
+            {replyImage() ? tr('Original image') : info()?.name}
           </Text>
-          <Text style={{ ...type.caption, color: token('image-viewer-muted') }}>
-            {gallery() ? gallery()!.index + 1 + ' / ' + gallery()!.items.length + ' · ' : ''}
-            {sizeLabel(info()?.bytes ?? 0)}
-          </Text>
+          <If when={info()}>
+            {(file) => (
+              <Text style={{ ...type.caption, color: token('image-viewer-muted') }}>
+                {gallery() ? gallery()!.index + 1 + ' / ' + gallery()!.items.length + ' · ' : ''}
+                {sizeLabel(file().bytes)}
+              </Text>
+            )}
+          </If>
         </View>
         <If when={props.onRemove}>
           <PreviewButton
@@ -322,34 +337,68 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
         </If>
       </View>
       <If when={url() || gallery()}>
-        <View style={{ alignItems: 'center', gap: 8, paddingBottom: 8 }}>
+        <View style={{ alignItems: 'center', gap: 8, paddingHorizontal: 12, paddingBottom: 8 }}>
           <If when={shareFailed()}>
             <Text style={{ ...type.footnote, color: token('image-viewer-destructive') }}>
               {tr('Could not share attachment')}
             </Text>
           </If>
-          <Button
+          <If when={props.draftAction}>
+            {(draft) => (
+              <PreviewAction
+                icon="plus"
+                label={draft().issue ?? tr('Add to draft for editing')}
+                disabled={sharing() || !!draft().issue}
+                onPress={inputAction(addToDraft, url())}
+              />
+            )}
+          </If>
+          <PreviewAction
+            icon="share"
+            label={shareLabel()}
             disabled={sharing() || !url()}
-            accessibilityLabel={tr('Share or save')}
-            onPress={() => void share()}
-            activeStyle={{ backgroundColor: token('image-viewer-pressed') }}
-            style={{
-              ...previewGlass(true),
-              minHeight: spacing.rowMinHeight,
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 8,
-              paddingHorizontal: 20,
-            }}
-          >
-            <Icon name="share" size={20} color={token('image-viewer-foreground')} />
-            <Text style={{ ...type.subheadlineMedium, color: token('image-viewer-foreground') }}>
-              {tr('Share or save')}
-            </Text>
-          </Button>
+            onPress={inputAction(share, url())}
+          />
         </View>
       </If>
     </View>
+  );
+}
+
+function PreviewAction(props: {
+  label: string;
+  icon: 'plus' | 'share';
+  disabled: boolean;
+  onPress: () => void;
+}) {
+  return (
+    <Button
+      disabled={props.disabled}
+      accessibilityLabel={props.label}
+      onPress={props.onPress}
+      activeStyle={{ backgroundColor: token('image-viewer-pressed') }}
+      style={{
+        ...previewGlass(true),
+        minHeight: spacing.rowMinHeight,
+        maxWidth: '100%',
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 8,
+        paddingHorizontal: 20,
+      }}
+    >
+      <Icon name={props.icon} size={20} color={token('image-viewer-foreground')} />
+      <Text
+        style={{
+          ...type.subheadlineMedium,
+          color: token('image-viewer-foreground'),
+          flexShrink: 1,
+          textAlign: 'center',
+        }}
+      >
+        {props.label}
+      </Text>
+    </Button>
   );
 }
 
@@ -378,7 +427,7 @@ function Movie(props: { url: string; mime: string; name: string }) {
   });
   return (
     <If
-      when={!failed() && path()}
+      when={failed() ? null : path()}
       else={
         <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
           <Text style={{ ...type.body, color: token('image-viewer-foreground') }}>

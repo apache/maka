@@ -23,8 +23,7 @@ use super::session_tools::qualify_resource_uri;
 use super::*;
 use maka_agent_api::contract::cross_root::{Action, CrossRootAttachment, MAX_HOPS, Operation};
 use maka_agent_facts::{
-    artifact::ArtifactSource,
-    attachment::{AttachmentKind, AttachmentRef, StorageRef},
+    attachment::{AttachmentRef, StorageRef},
     durable::{RequestSpec, RunOwner, UnixMillis},
     input::{RunInput, SessionReferenceKind, extract_room_session_references},
     message::RootSourceMessage,
@@ -421,6 +420,7 @@ impl Owner {
         Ok(latest_hop)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn resolve_room_attachments(
         &self,
         room_id: &str,
@@ -429,6 +429,7 @@ impl Owner {
         at: u64,
         scope: &maka_capabilities::call::Scope,
         artifacts: &ArtifactStore,
+        forbid_incognito_sources: bool,
     ) -> Result<
         (
             Option<Vec<AttachmentRef>>,
@@ -437,91 +438,17 @@ impl Owner {
         ),
         String,
     > {
-        if ids.is_empty() {
-            return Ok((None, Vec::new(), Vec::new()));
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        let mut refs = Vec::with_capacity(ids.len());
-        let mut sources = Vec::with_capacity(ids.len());
-        let mut room_copies = Vec::new();
-        let caller_session = scope.identity.agent().map(|e| e.session_id.as_str());
-        let op_id = self.operation_id(operation);
-
-        for (index, id) in ids.iter().enumerate() {
-            if maka_agent_facts::interaction::entity_id(id).is_err() || !seen.insert(id.clone()) {
-                return Err("agent_attachments_invalid".into());
-            }
-            // Prefer an upload already stored on the Room; for Agent callers, also accept
-            // attachments from the caller's own Session and copy them into the Room.
-            let room_scope = SessionScope {
-                owner: self.run_owner(),
-                session: room_id.to_owned(),
-            };
-            if let Some(source) = artifacts
-                .copy_source(room_scope.clone(), id.clone())
-                .await
-                .map_err(|error| error.to_string())?
-                .filter(|s| s.record().artifact.source == ArtifactSource::UserUpload)
-            {
-                let art = &source.record().artifact;
-                let mime_type = art
-                    .mime_type
-                    .clone()
-                    .ok_or("agent_attachment_unavailable")?;
-                let attachment = AttachmentRef {
-                    kind: AttachmentKind::from_metadata(&mime_type, &art.name),
-                    name: art.name.clone(),
-                    mime_type,
-                    bytes: art.size_bytes,
-                    storage_ref: StorageRef::SessionFile {
-                        session_id: room_id.to_owned(),
-                        relative_path: id.clone(),
-                    },
-                };
-                art.validate_attachment(&attachment)
-                    .map_err(|_| "agent_attachment_invalid")?;
-                refs.push(attachment);
-                sources.push(source);
-                continue;
-            }
-            let Some(caller_id) = caller_session else {
-                return Err("agent_attachment_unavailable".into());
-            };
-            let caller_scope = SessionScope {
-                owner: self.run_owner(),
-                session: caller_id.to_owned(),
-            };
-            let source = artifacts
-                .copy_source(caller_scope, id.clone())
-                .await
-                .map_err(|error| error.to_string())?
-                .filter(|s| s.record().artifact.source == ArtifactSource::UserUpload)
-                .ok_or("agent_attachment_unavailable")?;
-            let art = &source.record().artifact;
-            let mime_type = art
-                .mime_type
-                .clone()
-                .ok_or("agent_attachment_unavailable")?;
-            let room_copy_key = format!("{op_id}_room_att_{index}");
-            let copy = CopyArtifact::new(source.clone(), room_scope, room_copy_key, at);
-            let attachment = AttachmentRef {
-                kind: AttachmentKind::from_metadata(&mime_type, &art.name),
-                name: art.name.clone(),
-                mime_type,
-                bytes: art.size_bytes,
-                storage_ref: StorageRef::SessionFile {
-                    session_id: room_id.to_owned(),
-                    relative_path: copy.artifact().id.clone(),
-                },
-            };
-            copy.artifact()
-                .validate_attachment(&attachment)
-                .map_err(|_| "agent_attachment_invalid")?;
-            refs.push(attachment);
-            sources.push(source);
-            room_copies.push(copy);
-        }
-        Ok((Some(refs), sources, room_copies))
+        let copy_prefix = format!("{}_room_att", self.operation_id(operation));
+        self.prepare_message_attachments(
+            room_id,
+            ids.to_vec(),
+            scope,
+            &copy_prefix,
+            at,
+            artifacts,
+            forbid_incognito_sources,
+        )
+        .await
     }
 
     pub(super) async fn send_room(
@@ -623,6 +550,7 @@ impl Owner {
                         at,
                         scope,
                         &artifacts,
+                        !remote.is_empty(),
                     )
                     .await?;
                 let digests: Vec<String> = sources
@@ -1076,10 +1004,18 @@ impl Owner {
                     target_session_id: target.clone(),
                     author: remote_author.clone(),
                     message: wake_message,
-                    evidence: published_evidence.clone(),
+                    evidence: if is_incognito {
+                        Vec::new()
+                    } else {
+                        published_evidence.clone()
+                    },
                     context_envelope,
                     delivery: Some(effective_delivery),
-                    attachments: remote_attachments.clone(),
+                    attachments: if is_incognito {
+                        Vec::new()
+                    } else {
+                        remote_attachments.clone()
+                    },
                 },
             })?;
             let member = room

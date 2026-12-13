@@ -849,7 +849,7 @@ export function RoomEmptySeating(props: {
 export function RoomMembersModal(props: {
   sessionId: string;
   workspacePath: string | undefined;
-  host: Pick<Host, 'query' | 'control'> & Partial<Pick<Host, 'subscribe'>>;
+  host: Pick<Host, 'query' | 'control'> & Partial<Pick<Host, 'subscribe' | 'rootId'>>;
   directory?: RoomDirectory;
   name(id: string): string;
   members(): readonly AgentRoomMember[];

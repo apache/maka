@@ -94,6 +94,8 @@ type PendingFence = (mpsc::Receiver<()>, Box<dyn FnOnce(Result<(), String>)>);
 pub struct TerminalSurface {
     view: Rc<AppView>,
     frames: RefCell<FrameClock>,
+    readback: RefCell<crate::render::Readback>,
+    accumulator: RefCell<nsh_terminal::FrameAccumulator>,
     admissions: RefCell<InputAdmissions>,
     on_frame: RefCell<Box<dyn FnMut(PreparedFrame)>>,
     error: Rc<RefCell<Option<String>>>,
@@ -133,6 +135,8 @@ impl TerminalSurface {
         let result = Self {
             view,
             frames: RefCell::new(frames),
+            readback: RefCell::default(),
+            accumulator: RefCell::default(),
             admissions: RefCell::default(),
             on_frame: RefCell::new(on_frame),
             error,
@@ -281,6 +285,11 @@ impl NativeSurface for TerminalSurface {
         }
         self.frames.borrow_mut().set_viewport(size, scale)?;
         self.cancel_pointer();
+        {
+            let mut acc = self.accumulator.borrow_mut();
+            acc.invalidate();
+            acc.resize(size.width.0 as u32, size.height.0 as u32);
+        }
         self.view
             .surface()
             .resized((size.width.0 as u32, size.height.0 as u32), scale);
@@ -369,29 +378,31 @@ impl NativeSurface for TerminalSurface {
             return false;
         }
         let scale = self.frames.borrow().scale();
-        let capture = crate::render::snapshot(surface, scale, None)
+        let mut readback = self.readback.borrow_mut();
+        let capture = crate::render::snapshot_into(&mut readback, surface, scale)
             .map_err(|e| e.to_string())
             .and_then(|pixels| {
-                let mut rgba = pixels.data;
-                for px in rgba.as_chunks_mut::<4>().0 {
-                    let a = px[3] as u32;
-                    let un = |v: u8| {
-                        (v as u32 * 255 + a / 2)
-                            .checked_div(a)
-                            .map_or(0, |q| q.min(255) as u8)
-                    };
-                    let (r, g, b) = (un(px[2]), un(px[1]), un(px[0]));
-                    px[0] = r;
-                    px[1] = g;
-                    px[2] = b;
-                }
-                self.frames.borrow_mut().prepare(rgba)
+                let mut acc = self.accumulator.borrow_mut();
+                let full = nsh_terminal::PixelRect::new(0, 0, pixels.width, pixels.height);
+                let Some((rgba, damage, opaque)) =
+                    acc.commit_bgra_premul(full, &pixels.data, pixels.width as usize * 4)
+                else {
+                    return Ok(None);
+                };
+                self.frames
+                    .borrow_mut()
+                    .prepare_damaged(rgba, damage, opaque)
+                    .map(Some)
             });
         match capture {
-            Ok(frame) => {
+            Ok(Some(frame)) => {
                 self.stamp.set(stamp);
                 (self.on_frame.borrow_mut())(frame);
                 true
+            }
+            Ok(None) => {
+                self.stamp.set(stamp);
+                false
             }
             Err(e) => {
                 *self.error.borrow_mut() = Some(e);
@@ -507,6 +518,7 @@ impl NativeSurface for TerminalSurface {
         self.error.borrow_mut().take();
         self.admissions.borrow_mut().focus(None);
         self.frames.borrow_mut().revoke();
+        self.accumulator.borrow_mut().invalidate();
         self.cancel_pointer();
         let appearance = match config.environment.color_scheme {
             nsh_engine::ColorScheme::Light => crate::Appearance::Light,

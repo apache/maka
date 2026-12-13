@@ -20,6 +20,8 @@
 mod attachments;
 pub mod bridge;
 mod identity;
+#[cfg(target_os = "ios")]
+mod launch;
 mod media;
 #[cfg(any(target_os = "ios", test))]
 mod scanner;
@@ -113,6 +115,7 @@ pub fn run() {
     }
     nsh_platform_ios::set_ui_sets(ui_sets(Some(&bridge)));
     nsh_platform_ios::set_components(|components| {
+        launch::register(components);
         scanner::register(components);
         // Match the composer’s remaining slots, including a full draft.
         for slots in 0..=4 {

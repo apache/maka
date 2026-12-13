@@ -147,7 +147,6 @@ mount(() => {
           isContinuation={() => false}
           showDateDivider={() => false}
           dayLabel={() => ({ short: '10:32', long: 'Dec 11' })}
-          timeLabel="12:00"
           isLive={() => false}
           isHighlighted={() => false}
           highlightTick={() => 0}

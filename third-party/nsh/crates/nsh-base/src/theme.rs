@@ -1755,7 +1755,10 @@ mod tests {
         assert_eq!(theme.number("font-weight-strong"), Some(600.0));
         assert_eq!(theme.number("label-font-weight"), Some(500.0));
         assert_eq!(theme.font("font-weight-medium"), None);
-        assert_eq!(theme.font("font-sans").as_deref(), Some("Inter"));
+        assert_eq!(
+            theme.font("font-sans").as_deref(),
+            Some("Inter, sans-serif")
+        );
     }
 
     #[test]

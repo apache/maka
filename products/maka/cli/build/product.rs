@@ -17,7 +17,6 @@
  * under the License.
  */
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, env, fs, path::Path, path::PathBuf, process::Command};
 
 #[derive(Deserialize)]
@@ -90,8 +89,8 @@ pub fn bundle() {
     let compiler = maka_ui_build::compiler_identity().expect("UI build script identity");
     let mut index = serde_json::Map::new();
     let mut retained = BTreeSet::new();
-    for entry in &discovered.entries {
-        let key = hex::encode(Sha256::digest(entry.as_os_str().as_encoded_bytes()));
+    for (slot, entry) in discovered.entries.iter().enumerate() {
+        let key = std::ffi::OsString::from(slot.to_string());
         let directory = ui_bundles.join(&key);
         retained.insert(key);
         let manifest = maka_ui_build::compile_cached(entry, &directory, Some(repo), &compiler)
@@ -105,7 +104,7 @@ pub fn bundle() {
     for entry in fs::read_dir(&ui_bundles).expect("compiled UI output directory") {
         let entry = entry.expect("compiled UI output entry");
         if entry.file_type().expect("compiled UI output type").is_dir()
-            && !retained.contains(&entry.file_name().to_string_lossy().into_owned())
+            && !retained.contains(&entry.file_name())
         {
             fs::remove_dir_all(entry.path()).expect("remove retired UI entry output");
         }

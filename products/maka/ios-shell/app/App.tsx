@@ -20,8 +20,11 @@
 import { hasAgentEndpoint, hostQuery, type AgentObservation, type AgentSession } from './bridge';
 import {
   cleanup,
+  createMotion,
   effect,
+  nativeComponent,
   Overlay,
+  platform,
   reduceMotion,
   safeAreaInsets,
   signal,
@@ -53,6 +56,7 @@ import { AdvancedConnectSheet } from './screens/onboarding/AdvancedConnectSheet'
 import { ConfirmDeviceScreen } from './screens/onboarding/ConfirmDeviceScreen';
 import { ScanScreen } from './screens/onboarding/ScanScreen';
 import { WelcomeScreen } from './screens/onboarding/WelcomeScreen';
+import { ChannelsSettingsScreen } from './screens/settings/ChannelsSettingsScreen';
 import { ComputerSettingsScreen } from './screens/settings/ComputerSettingsScreen';
 import { DeviceDetailScreen } from './screens/settings/DeviceDetailScreen';
 import type { HostSettingDomain } from './screens/settings/hostSettingDomains';
@@ -116,7 +120,7 @@ import {
   startSessionsStore,
   type ScopedSession,
 } from './state/sessions';
-import { type } from './theme/tokens';
+import { motion, type } from './theme/tokens';
 import { BannerNotice, ScreenHeader } from './ui';
 
 type OnboardingRoute =
@@ -710,6 +714,7 @@ function MainTabShell() {
             if (route.name === 'review') {
               return (
                 <ReviewDetailScreen
+                  active={() => activeTab() === 1 && inboxNav.routes().at(-1) === route}
                   item={route.item}
                   onBack={() => inboxNav.remove(route)}
                   onOpenConversation={(rootId, sessionId, hostName) =>
@@ -896,6 +901,15 @@ function MainTabShell() {
                       open={(target) =>
                         settingsNav.push({ name: 'role', rootId: route.rootId, target })
                       }
+                    />
+                  );
+                case 'channels':
+                  return (
+                    <ChannelsSettingsScreen
+                      rootId={route.rootId}
+                      active={active}
+                      onBack={back}
+                      backLabel={backLabel}
                     />
                   );
                 case 'plugins':
@@ -1135,6 +1149,34 @@ function MirrorPage(props: {
   );
 }
 
+const LaunchMark = nativeComponent('MakaLaunchMark', { props: [] });
+
+function LaunchSurface() {
+  const visible = signal(true);
+  const fade = createMotion();
+  effect(() => {
+    if (!isBootstrapped()) return;
+    void fade.play('fadeOut', { duration: motion.fast }).then(() => visible.set(false));
+  });
+  return (
+    <If when={visible()}>
+      <LaunchMark
+        accessibilityElementsHidden
+        style={{
+          position: 'absolute',
+          top: 0,
+          right: 0,
+          bottom: 0,
+          left: 0,
+          pointerEvents: 'none',
+          backgroundColor: token('canvas'),
+          ...fade.style,
+        }}
+      />
+    </If>
+  );
+}
+
 export function App() {
   const insets = safeAreaInsets();
   const pairingModalPresented = signal(false);
@@ -1147,10 +1189,7 @@ export function App() {
 
   return (
     <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
-      <If
-        when={isBootstrapped()}
-        else={<View style={{ flex: 1, backgroundColor: token('canvas') }} />}
-      >
+      <If when={isBootstrapped()}>
         <View style={{ flex: 1 }}>
           <If when={hostBootstrapError()}>
             <View style={{ paddingTop: insets().top + 16 }}>
@@ -1188,6 +1227,10 @@ export function App() {
             </Dialog>
           </If>
         </View>
+      </If>
+
+      <If when={platform.os === 'ios'}>
+        <LaunchSurface />
       </If>
 
       <If when={!(hasPairedHosts() && isPairingModalOpen())}>

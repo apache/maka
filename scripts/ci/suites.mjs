@@ -123,9 +123,10 @@ const distributionConsumers = [
 ];
 
 // Device packaging has its own macOS workflow. The Rust crates also run in
-// the normal root workspace suite, and the Node test in tooling-tests.
+// the normal root workspace suite, and the Node tests in tooling-tests.
 export const iosValidation = {
   scriptTest: 'scripts/rust/package-ios.test.mjs',
+  appTests: 'products/maka/ios-shell/tests/*.test.ts',
   packages: ['maka-remote-client', 'maka-ios-shell'],
   simulator: 'aarch64-apple-ios-sim',
 };
@@ -160,6 +161,14 @@ export const suites = {
           'plugins/agent/conversations/navigationTriggers.ts',
           'plugins/agent/composer/ui/composerCompletionSyntax.ts',
           'products/maka/workbench/app/composerCommands.ts',
+          'products/maka/workbench/app/history.ts',
+          'products/maka/workbench/app/promptHistory.ts',
+          'products/maka/workbench/app/promptTemplatesCore.ts',
+          'products/maka/workbench/app/roomMessage.ts',
+          'products/maka/workbench/app/scopedRoots.ts',
+          'products/maka/workbench/app/skillMessageCore.ts',
+          'products/maka/workbench/app/skillTokenText.ts',
+          'products/maka/workbench/app/timelineMarksCore.ts',
         ],
         packages: ['maka-ios-shell'],
       },
@@ -517,7 +526,7 @@ export const suites = {
       '(package(=maka-external-agent) & test(install::archive::tests::))',
       '(package(=maka-fs-tools) & test(write_target::windows::tests::))',
       '(package(=maka-mcp) & kind(lib) & test(windows::tests::))',
-      '(package(=maka-host-runtime) & (test(sandbox::windows::guards::tests::) | test(sandbox::windows::policy::tests::)))',
+      '(package(=maka-host-runtime) & (test(sandbox::windows::guards::tests::) | test(sandbox::windows::policy::tests::) | test(ipc::windows::tests::)))',
       '(package(=maka-sandbox) & kind(lib) & test(native_task_namespace_can_be_denied_by_policy))',
     ].join(' | '),
   },
