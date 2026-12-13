@@ -615,6 +615,7 @@ export function executor(
         '--no-tests=fail',
         '--test-threads',
         '1',
+        ...(id === 'agent-execution' ? ['--success-output', 'immediate'] : []),
         ...extra,
       ]);
     } else if (id === 'macos-host') {
