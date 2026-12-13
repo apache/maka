@@ -518,7 +518,7 @@ export const suites = {
       '(package(=maka-external-agent) & test(install::archive::tests::))',
       '(package(=maka-fs-tools) & test(write_target::windows::tests::))',
       '(package(=maka-mcp) & kind(lib) & test(windows::tests::))',
-      '(package(=maka-host-runtime) & (test(sandbox::windows::guards::tests::) | test(sandbox::windows::policy::tests::)))',
+      '(package(=maka-host-runtime) & (test(sandbox::windows::guards::tests::) | test(sandbox::windows::policy::tests::) | test(ipc::windows::tests::)))',
       '(package(=maka-sandbox) & kind(lib) & test(native_task_namespace_can_be_denied_by_policy))',
     ].join(' | '),
   },

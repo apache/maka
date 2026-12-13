@@ -152,6 +152,7 @@ export interface QuickAction {
     | QuickIcon
     | 'folder'
     | 'copy'
+    | 'edit'
     | 'minus'
     | 'refresh'
     | 'close'

@@ -399,6 +399,8 @@ fn local_exec_context(owner: &Arc<Owner>) -> Result<local::LocalExecContext, Too
                 root.canonical_path(),
                 &owner.helper,
             ))),
+            state_root: Some(root.canonical_path().to_path_buf()),
+            helper: Some(owner.helper.clone()),
         });
     }
     #[cfg(not(windows))]
