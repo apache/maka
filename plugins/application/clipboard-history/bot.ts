@@ -67,8 +67,9 @@ async function drainIntake(stream: BotIntakeStream): Promise<string | undefined>
 }
 
 /**
- * Sends a clipboard history entry to Maka Bot using the same Host openBot + launcher
- * openSession bridge as quick-chat, and stages binary images/PDFs/files via ScopedHost intake.
+ * Stages a clipboard history entry into Maka Bot's composer draft (never auto-sending to the LLM):
+ * text and directory paths are appended via `draftMessage`, while binary images, PDFs, and files
+ * are uploaded via ScopedHost `beginIntake` before opening Maka Bot in QuickLauncher.
  */
 export async function sendClipboardEntryToBot(
   entry: HistoryEntry,
@@ -83,8 +84,7 @@ export async function sendClipboardEntryToBot(
   if (payload.kind === 'text') {
     return await deps.openSession(sessionId, {
       target: 'launcher',
-      initialMessage: payload.text,
-      preserveDraft: true,
+      draftMessage: payload.text,
     });
   }
 
@@ -101,6 +101,6 @@ export async function sendClipboardEntryToBot(
 
   return await deps.openSession(sessionId, {
     target: 'launcher',
-    ...(fallbackText ? { initialMessage: fallbackText, preserveDraft: true } : {}),
+    ...(fallbackText ? { draftMessage: fallbackText } : {}),
   });
 }

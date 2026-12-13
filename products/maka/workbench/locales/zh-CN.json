@@ -4609,5 +4609,11 @@
   "composer.hint.workspace.changes": "检查一下当前未提交的改动并帮我总结",
   "composer.hint.workspace.nextSteps": "看看最近的改动，帮我梳理接下来可以做什么",
   "Send to Maka Bot": "发送到 Maka Bot",
-  "No clipboard history yet.": "暂无剪贴板历史。"
+  "No clipboard history yet.": "暂无剪贴板历史。",
+  "Unpinned history stays in memory until Maka quits. Pinned items are saved locally. Copies marked private are skipped.": "未置顶历史只保存在内存中，退出 Maka 后清空；已置顶条目保存在本地；不记录标记为私密的内容。",
+  "{count} pinned": "已置顶 {count} 条",
+  "Delete pinned clipboard item?": "删除已置顶的剪贴板条目？",
+  "You can pin up to {count} clipboard items.": "最多可置顶 {count} 条剪贴板条目。",
+  "This clipboard item is too large to pin.": "此剪贴板条目过大，无法置顶。",
+  "Pinned clipboard storage is full. Unpin an item first.": "已置顶剪贴板存储空间已满，请先取消置顶其他条目。"
 }

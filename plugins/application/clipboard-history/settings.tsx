@@ -29,7 +29,7 @@ import {
 } from '../../../products/maka/workbench/app/SettingsPage';
 import { tr } from '../../../products/maka/workbench/app/locale';
 import { errorText, renderText } from '../../../products/maka/workbench/app/text';
-import { LIMITS, type HistoryEntry, type Limit } from './history';
+import { isPinned, LIMITS, type HistoryEntry, type Limit } from './history';
 
 export type History = {
   entries: Signal<readonly HistoryEntry[]>;
@@ -45,10 +45,19 @@ export type History = {
 export function HistorySettings(props: { history: History }): JSX.Element {
   const { history } = props;
   const armed = signal(false);
+  const pinnedCount = () => history.entries().filter(isPinned).length;
+  const unpinnedCount = () => history.entries().length - pinnedCount();
+  const clearDescription = () => {
+    const base = tr('{count} entries', { count: unpinnedCount() });
+    const pinned = pinnedCount();
+    return pinned > 0 ? `${base} · ${tr('{count} pinned', { count: pinned })}` : base;
+  };
   return (
     <SettingsBody>
       <SettingsSection
-        note={tr('History stays in memory until Maka quits. Copies marked private are skipped.')}
+        note={tr(
+          'Unpinned history stays in memory until Maka quits. Pinned items are saved locally. Copies marked private are skipped.',
+        )}
       >
         <SettingsAnchor id="entries-kept">
           <SettingsSegmented
@@ -61,12 +70,12 @@ export function HistorySettings(props: { history: History }): JSX.Element {
         <SettingsAnchor id="clear-history">
           <SettingsRow
             label={tr('Clear history')}
-            description={tr('{count} entries', { count: history.entries().length })}
+            description={clearDescription()}
             trailing={
               <SettingsButton
                 label={armed() ? tr('Confirm clear') : tr('Clear')}
                 tone={armed() ? 'danger' : undefined}
-                disabled={history.entries().length === 0}
+                disabled={unpinnedCount() === 0}
                 onPress={() => {
                   if (!armed()) return armed.set(true);
                   armed.set(false);

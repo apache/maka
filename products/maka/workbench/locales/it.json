@@ -4609,5 +4609,11 @@
   "composer.hint.workspace.changes": "Controlla le modifiche non ancora confermate e riassumile",
   "composer.hint.workspace.nextSteps": "Esamina le modifiche recenti e suggerisci i prossimi passi",
   "Send to Maka Bot": "Invia a Maka Bot",
-  "No clipboard history yet.": "Nessuna cronologia degli appunti al momento."
+  "No clipboard history yet.": "Nessuna cronologia degli appunti al momento.",
+  "Unpinned history stays in memory until Maka quits. Pinned items are saved locally. Copies marked private are skipped.": "La cronologia non fissata resta in memoria finché Maka non viene chiuso. Gli elementi fissati sono salvati localmente. Le copie contrassegnate come private vengono ignorate.",
+  "{count} pinned": "{count} fissati",
+  "Delete pinned clipboard item?": "Eliminare l’elemento fissato negli appunti?",
+  "You can pin up to {count} clipboard items.": "Puoi fissare fino a {count} elementi negli appunti.",
+  "This clipboard item is too large to pin.": "Questo elemento degli appunti è troppo grande per essere fissato.",
+  "Pinned clipboard storage is full. Unpin an item first.": "Lo spazio per gli elementi fissati è pieno. Rimuovi prima un elemento fissato."
 }

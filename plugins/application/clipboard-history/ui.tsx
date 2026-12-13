@@ -29,6 +29,7 @@ import {
 import { createHost, type Host, type Output } from '../../../products/maka/workbench/app/host';
 import { currentLocale, localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
 import { roomResult } from '../../../products/maka/workbench/app/roomMessage';
+import { UiError } from '../../../products/maka/workbench/app/text';
 import { search } from '../../shared/quick-search';
 import {
   notifyQuickToolsLocalChange,
@@ -36,96 +37,54 @@ import {
 } from '../../../products/maka/workbench/app/quickToolsSettingsBus';
 import { sendClipboardEntryToBot } from './bot';
 import {
-  botPayloadForEntry,
+  canSendEntryToBot,
   DEFAULT_LIMIT,
-  deleteEntry,
   isPinned,
-  LIMITS,
   makeEntryId,
-  mergePinnedEntries,
-  parsePinnedEntries,
   PDF_FORMAT,
-  PINNED_STORAGE_KEY,
-  remember,
-  serializePinnedEntries,
   TEXT_FORMAT,
-  togglePin,
-  trimHistory,
   type HistoryEntry,
   type Limit,
+  type PinBudgetError,
+  type PinnedBudget,
 } from './history';
+import { createClipboardStore } from './store';
 import { HistorySettings, type History } from './settings';
 
 const keywords = () => localizedKeywords(['cb', 'clipboard'], 'launcher.keywords.clipboard');
 const POLL_MS = 1000;
-const LIMIT_KEY = 'maka.clipboard-history.limit';
 const UNPINNED_MATCH_OFFSET = 1000;
+
+function pinBudgetUiError(reason: PinBudgetError, budget: PinnedBudget): UiError {
+  if (reason === 'count') {
+    return new UiError('You can pin up to {count} clipboard items.', { count: budget.maxEntries });
+  }
+  if (reason === 'entry_too_large') {
+    return new UiError('This clipboard item is too large to pin.');
+  }
+  return new UiError('Pinned clipboard storage is full. Unpin an item first.');
+}
 
 /**
  * Unpinned history stays in memory only (clipboard text may be private).
- * Explicitly pinned entries are persisted in Storage so they survive restarts.
+ * Explicitly pinned entries are persisted in Storage within a bounded budget.
  */
 function createHistory(): History {
   const entries = signal<readonly HistoryEntry[]>([]);
   const failure = signal<unknown>(null);
   const limit = signal<Limit>(DEFAULT_LIMIT);
-  // A limit chosen before the stored one arrives wins over it.
-  let chosen = false;
-  let pinnedLoaded = false;
-  let clearedBeforeLoad = false;
-  let dirtyBeforeLoad = false;
-  const skippedBeforeLoad = new Set<string>();
-  let saving: Promise<void> = Promise.resolve();
 
-  const persistPinned = () => {
-    if (!pinnedLoaded) {
-      dirtyBeforeLoad = true;
-      return;
-    }
-    const serialized = serializePinnedEntries(entries());
-    saving = saving
-      .then(() => Storage.setItem(PINNED_STORAGE_KEY, serialized))
-      .catch((reason) => failure.set(reason));
-  };
-
-  Storage.getItem(LIMIT_KEY).then(
-    (stored) => {
-      const value = Number(stored);
-      if (!chosen && LIMITS.includes(value as Limit)) {
-        limit.set(value as Limit);
-        entries.set(trimHistory(entries(), value as Limit));
-      }
-    },
-    (reason) => failure.set(reason),
-  );
-
-  Storage.getItem(PINNED_STORAGE_KEY).then(
-    (stored) => {
-      pinnedLoaded = true;
-      if (clearedBeforeLoad) {
-        if (dirtyBeforeLoad) persistPinned();
-        return;
-      }
-      try {
-        const loaded = parsePinnedEntries(stored);
-        if (loaded.length > 0) {
-          entries.set(mergePinnedEntries(entries(), loaded, limit(), skippedBeforeLoad));
-        }
-        if (dirtyBeforeLoad) persistPinned();
-      } catch (reason) {
-        failure.set(reason);
-      }
-    },
-    (reason) => {
-      pinnedLoaded = true;
-      failure.set(reason);
-    },
-  );
+  const store = createClipboardStore({
+    storage: Storage,
+    onEntriesChange: (next) => entries.set(next),
+    onLimitChange: (next) => limit.set(next),
+    onFailureChange: (reason) => failure.set(reason),
+    onBudgetExceeded: pinBudgetUiError,
+    onLimitSaved: () => notifyQuickToolsLocalChange('clipboardHistoryLimit'),
+  });
 
   const stopExternal = subscribeQuickToolsExternalApply((next) => {
-    chosen = true;
-    limit.set(next.clipboardHistoryLimit);
-    entries.set(trimHistory(entries(), next.clipboardHistoryLimit));
+    store.applyExternalLimit(next.clipboardHistoryLimit);
   });
   cleanup(stopExternal);
 
@@ -133,51 +92,13 @@ function createHistory(): History {
     entries,
     limit,
     failure,
-    rememberEntry(entry) {
-      const before = entries();
-      const next = remember(before, entry, limit());
-      entries.set(next);
-      // Persist if an already-pinned entry was refreshed with updated timestamp/metadata.
-      if (serializePinnedEntries(before) !== serializePinnedEntries(next)) {
-        persistPinned();
-      }
+    rememberEntry: (entry) => store.rememberEntry(entry),
+    setLimit: (next) => store.setLimit(next),
+    togglePin: (id) => {
+      store.togglePin(id);
     },
-    setLimit(next) {
-      chosen = true;
-      limit.set(next);
-      entries.set(trimHistory(entries(), next));
-      const value = String(next);
-      saving = saving
-        .then(async () => {
-          await Storage.setItem(LIMIT_KEY, value);
-          notifyQuickToolsLocalChange('clipboardHistoryLimit');
-        })
-        .catch((reason) => failure.set(reason));
-    },
-    togglePin(id) {
-      const before = entries();
-      const target = before.find((item) => item.id === id);
-      if (!target) return;
-      if (!pinnedLoaded && isPinned(target)) skippedBeforeLoad.add(id);
-      const next = togglePin(before, id, Date.now(), limit());
-      entries.set(next);
-      persistPinned();
-    },
-    remove(id) {
-      const before = entries();
-      const target = before.find((item) => item.id === id);
-      if (!target) return;
-      if (!pinnedLoaded) skippedBeforeLoad.add(id);
-      const next = deleteEntry(before, id);
-      entries.set(next);
-      if (isPinned(target)) persistPinned();
-    },
-    clear() {
-      if (!pinnedLoaded) clearedBeforeLoad = true;
-      const hadPinned = entries().some(isPinned);
-      entries.set([]);
-      if (hadPinned || clearedBeforeLoad) persistPinned();
-    },
+    remove: (id) => store.remove(id),
+    clear: () => store.clear(),
   };
 }
 
@@ -294,6 +215,7 @@ function ClipboardHistory(props: {
           ? [entry.data]
           : [entryTitle(entry)],
     );
+    const scoped = input.activeEntry() !== null;
     const hasPinned = found.some(({ item }) => isPinned(item));
     return found.map(({ item: entry, match }): QuickItem => {
       const pinned = isPinned(entry);
@@ -304,7 +226,7 @@ function ClipboardHistory(props: {
           shortcut: 'mod+shift+p',
           run: () => history.togglePin(entry.id),
         },
-        ...(botPayloadForEntry(entry) !== null
+        ...(canSendEntryToBot(entry)
           ? [
               {
                 icon: 'bot' as const,
@@ -320,6 +242,7 @@ function ClipboardHistory(props: {
           destructive: true,
           title: tr('Delete'),
           shortcut: 'mod+shift+backspace',
+          ...(pinned ? { confirm: tr('Delete pinned clipboard item?') } : {}),
           run: () => history.remove(entry.id),
         },
       ];
@@ -338,7 +261,7 @@ function ClipboardHistory(props: {
               : 'camera',
         source: tr('Clipboard'),
         action: tr('Copy and close'),
-        match: pinned ? match : match + UNPINNED_MATCH_OFFSET,
+        match: scoped && hasPinned && !pinned ? match + UNPINNED_MATCH_OFFSET : match,
         actions,
         run: () => void props.host.restoreClipboardEntry(entry).then(input.close, input.report),
       };

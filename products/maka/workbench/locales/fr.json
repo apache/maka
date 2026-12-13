@@ -4609,5 +4609,11 @@
   "composer.hint.workspace.changes": "Vérifie mes modifications non validées et résume les changements",
   "composer.hint.workspace.nextSteps": "Examine les modifications récentes et propose la suite",
   "Send to Maka Bot": "Envoyer à Maka Bot",
-  "No clipboard history yet.": "Aucun historique du presse-papiers pour l’instant."
+  "No clipboard history yet.": "Aucun historique du presse-papiers pour l’instant.",
+  "Unpinned history stays in memory until Maka quits. Pinned items are saved locally. Copies marked private are skipped.": "L’historique non épinglé reste en mémoire jusqu’à la fermeture de Maka. Les éléments épinglés sont enregistrés localement. Les copies marquées comme privées sont ignorées.",
+  "{count} pinned": "{count} épinglés",
+  "Delete pinned clipboard item?": "Supprimer cet élément épinglé du presse-papiers ?",
+  "You can pin up to {count} clipboard items.": "Vous pouvez épingler jusqu’à {count} éléments du presse-papiers.",
+  "This clipboard item is too large to pin.": "Cet élément du presse-papiers est trop volumineux pour être épinglé.",
+  "Pinned clipboard storage is full. Unpin an item first.": "Le stockage des éléments épinglés est plein. Désépinglez d’abord un élément."
 }

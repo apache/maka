@@ -4609,5 +4609,11 @@
   "composer.hint.workspace.changes": "Prüfe meine nicht committeten Änderungen und fasse sie zusammen",
   "composer.hint.workspace.nextSteps": "Sieh dir die letzten Änderungen an und schlage nächste Schritte vor",
   "Send to Maka Bot": "An Maka Bot senden",
-  "No clipboard history yet.": "Noch kein Zwischenablageverlauf."
+  "No clipboard history yet.": "Noch kein Zwischenablageverlauf.",
+  "Unpinned history stays in memory until Maka quits. Pinned items are saved locally. Copies marked private are skipped.": "Nicht angepinnter Verlauf bleibt im Arbeitsspeicher, bis Maka beendet wird. Angepinnte Einträge werden lokal gespeichert. Als privat markierte Kopien werden übersprungen.",
+  "{count} pinned": "{count} angepinnt",
+  "Delete pinned clipboard item?": "Angepinnten Zwischenablage-Eintrag löschen?",
+  "You can pin up to {count} clipboard items.": "Sie können bis zu {count} Zwischenablage-Einträge anpinnen.",
+  "This clipboard item is too large to pin.": "Dieser Zwischenablage-Eintrag ist zum Anpinnen zu groß.",
+  "Pinned clipboard storage is full. Unpin an item first.": "Der Speicher für angepinnte Zwischenablage-Einträge ist voll. Lösen Sie zuerst einen Eintrag."
 }

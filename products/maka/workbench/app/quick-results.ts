@@ -505,8 +505,9 @@ export function selectedRowIndex(rows: readonly { key: string }[], selection: Ro
 }
 
 /**
- * Reconciles row selection immediately after an item action executes (for example deleting an item).
- * Returns `undefined` when the previously selected item still exists so tracking stays unchanged.
+ * Reconciles row selection immediately after an item action executes (for example deleting or
+ * reordering an item via Pin/Unpin). Returns `undefined` when the previously selected item stayed
+ * at the same index so existing selection state remains untouched.
  */
 export function selectionAfterAction(
   rows: readonly { key: string }[],
@@ -514,9 +515,11 @@ export function selectionAfterAction(
   previousIndex: number,
 ): RowSelection | undefined {
   if (!rows.length) return null;
-  if (previousKey !== undefined && !rows.some((row) => row.key === previousKey)) {
-    const nextIndex = Math.min(Math.max(previousIndex, 0), rows.length - 1);
-    return { key: rows[nextIndex]!.key, index: nextIndex };
+  if (previousKey === undefined) return undefined;
+  const currentIndex = rows.findIndex((row) => row.key === previousKey);
+  if (currentIndex >= 0) {
+    return currentIndex === previousIndex ? undefined : { key: previousKey, index: currentIndex };
   }
-  return undefined;
+  const nextIndex = Math.min(Math.max(previousIndex, 0), rows.length - 1);
+  return { key: rows[nextIndex]!.key, index: nextIndex };
 }

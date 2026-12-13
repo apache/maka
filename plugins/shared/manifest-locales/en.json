@@ -53,7 +53,7 @@
   "pkg.maka.channel.telegram.displayName": "Telegram Bot",
   "pkg.maka.channel.wechat.description": "Connect WeChat accounts via iLink QR sign-in for messaging and sender pairing.",
   "pkg.maka.channel.wechat.displayName": "WeChat iLink",
-  "pkg.maka.clipboard-history.description": "Type \"cb\" in the quick launcher on macOS or Windows to copy recent text, images, PDFs and files again. History stays in memory and skips copies marked private.",
+  "pkg.maka.clipboard-history.description": "Type \"cb\" in the quick launcher on macOS or Windows to copy recent text, images, PDFs and files again. Unpinned history stays in memory, pinned items are saved locally, and copies marked private are skipped.",
   "pkg.maka.clipboard-history.displayName": "Clipboard History",
   "pkg.maka.composer.description": "Compose messages with skills, files, images and session controls.",
   "pkg.maka.composer.displayName": "Composer",

@@ -528,11 +528,15 @@ test('selectionAfterAction clamps focus on single-item deletion and preserves tr
   assert.equal(afterEmpty, null);
   assert.equal(selectedRowIndex([], afterEmpty), -1);
 
-  // Pinning or unpinning keeps the acted-on row present so selection tracking stays intact.
+  // Pinning or unpinning moves the acted-on row: selection follows its new index consistently even from initial row 0.
   const afterPin = selectionAfterAction([{ key: 'c' }, { key: 'a' }, { key: 'b' }], 'c', 2);
-  assert.equal(afterPin, undefined);
-  assert.equal(
-    selectedRowIndex([{ key: 'c' }, { key: 'a' }, { key: 'b' }], { key: 'c', index: 2 }),
-    0,
-  );
+  assert.deepEqual(afterPin, { key: 'c', index: 0 });
+  assert.equal(selectedRowIndex([{ key: 'c' }, { key: 'a' }, { key: 'b' }], afterPin), 0);
+
+  const afterUnpinTop = selectionAfterAction([{ key: 'b' }, { key: 'c' }, { key: 'a' }], 'a', 0);
+  assert.deepEqual(afterUnpinTop, { key: 'a', index: 2 });
+  assert.equal(selectedRowIndex([{ key: 'b' }, { key: 'c' }, { key: 'a' }], afterUnpinTop), 2);
+
+  // When an action leaves the row at the exact same index, selection state stays untouched.
+  assert.equal(selectionAfterAction([{ key: 'a' }, { key: 'b' }], 'a', 0), undefined);
 });

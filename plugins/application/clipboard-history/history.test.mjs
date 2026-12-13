@@ -21,18 +21,25 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   botPayloadForEntry,
+  canSendEntryToBot,
+  checkPinnedBudget,
+  clearUnpinned,
   decodeBase64,
   deleteEntry,
   isPinned,
   mergePinnedEntries,
   parsePinnedEntries,
   PDF_FORMAT,
+  PINNED_STORAGE_KEY,
   remember,
   serializePinnedEntries,
   TEXT_FORMAT,
   togglePin,
+  touchesPinnedEntry,
   trimHistory,
+  utf8ByteLength,
 } from './history.ts';
+import { createClipboardStore } from './store.ts';
 import { sendClipboardEntryToBot } from './bot.ts';
 
 function textEntry(id, text, copiedAt, extra = {}) {
@@ -45,6 +52,16 @@ function textEntry(id, text, copiedAt, extra = {}) {
     paths: [],
     ...extra,
   };
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
 test('togglePin places pinned entries ahead of normal history and unpinning restores chronological order', () => {
@@ -85,7 +102,7 @@ test('togglePin places pinned entries ahead of normal history and unpinning rest
   );
 });
 
-test('automatic eviction by count, byte budget, and limit reduction never deletes pinned entries', () => {
+test('automatic eviction by count, byte budget, and limit reduction never deletes pinned entries while enforcing pinned upper bounds', () => {
   let history = [
     textEntry('p1', 'pinned-alpha', 10, { pinnedAt: 500 }),
     textEntry('p2', 'pinned-beta', 20, { pinnedAt: 600 }),
@@ -104,7 +121,7 @@ test('automatic eviction by count, byte budget, and limit reduction never delete
   assert.equal(history[2].id, 'u25');
   assert.equal(history.at(-1).id, 'u6');
 
-  // Byte-cap eviction drops old unpinned entries but preserves large pinned entries.
+  // Byte-cap eviction drops old unpinned entries but preserves pinned entries within pinned budget.
   const largePinned = textEntry('p-big', 'X'.repeat(500), 1, { pinnedAt: 900 });
   const byteTrimmed = trimHistory(
     [largePinned, textEntry('u-new', 'A'.repeat(20), 200), textEntry('u-old', 'B'.repeat(20), 100)],
@@ -116,16 +133,49 @@ test('automatic eviction by count, byte budget, and limit reduction never delete
     ['p-big', 'u-new'],
   );
 
-  // Lowering configured limit from 50 to 20 keeps pinned items intact.
-  const lowered = trimHistory(history, 20);
+  // Explicit pinned budget bounds pinned entries by count, entry size, and total UTF-8 size.
+  const tightBudget = { maxEntries: 2, maxEntryBytes: 220, maxTotalBytes: 380 };
+  assert.equal(
+    checkPinnedBudget(
+      [
+        textEntry('a', '1', 1, { pinnedAt: 1 }),
+        textEntry('b', '2', 2, { pinnedAt: 2 }),
+        textEntry('c', '3', 3, { pinnedAt: 3 }),
+      ],
+      'c',
+      tightBudget,
+    ).reason,
+    'count',
+  );
+  assert.equal(
+    checkPinnedBudget([textEntry('big', '中'.repeat(100), 1, { pinnedAt: 1 })], 'big', tightBudget)
+      .reason,
+    'entry_too_large',
+  );
+  assert.equal(utf8ByteLength('中'), 3);
+  assert.equal(utf8ByteLength('😀'), 4);
+
+  const boundedPinned = trimHistory(
+    [
+      textEntry('p-newest', 'ok-1', 1, { pinnedAt: 300 }),
+      textEntry('p-mid', 'ok-2', 2, { pinnedAt: 200 }),
+      textEntry('p-oldest', 'ok-3', 3, { pinnedAt: 100 }),
+    ],
+    20,
+    undefined,
+    tightBudget,
+  );
   assert.deepEqual(
-    lowered.filter(isPinned).map((e) => e.id),
-    ['p2', 'p1'],
+    boundedPinned.map((e) => e.id),
+    ['p-newest', 'p-mid'],
   );
 });
 
-test('re-copying an already-pinned entry preserves pin state and stable id', () => {
+test('re-copying an already-pinned entry preserves pin state, stable id, and skips serialization on unpinned copies', () => {
   let history = [textEntry('p1', 'reusable snippet', 100, { pinnedAt: 500 })];
+  assert.equal(touchesPinnedEntry(history, textEntry('x', 'reusable snippet', 900)), true);
+  assert.equal(touchesPinnedEntry(history, textEntry('y', 'other unpinned', 901)), false);
+
   history = remember(history, textEntry('new-copy', 'reusable snippet', 900), 20);
   assert.equal(history.length, 1);
   assert.equal(history[0].id, 'p1');
@@ -133,7 +183,137 @@ test('re-copying an already-pinned entry preserves pin state and stable id', () 
   assert.equal(history[0].copiedAt, 900);
 });
 
-test('pinned persistence serializes only pinned entries, rejects damaged JSON, and honors pre-load tombstones', () => {
+test('pinned storage budget enforcement and Storage.setItem quota rollback keep subsequent saves healthy', async () => {
+  const saved = new Map();
+  let failNextSet = false;
+  let setCalls = 0;
+
+  const store = createClipboardStore({
+    storage: {
+      getItem: async (key) => saved.get(key) ?? null,
+      setItem: async (key, value) => {
+        setCalls += 1;
+        if (failNextSet) {
+          failNextSet = false;
+          throw new Error('ERR_NSH_QUOTA_EXCEEDED');
+        }
+        saved.set(key, value);
+      },
+    },
+    budget: { maxEntries: 2, maxEntryBytes: 240, maxTotalBytes: 420 },
+    now: () => 1000,
+  });
+  await store.ready();
+
+  // Normal unpinned copies never touch Storage.setItem.
+  store.rememberEntry(textEntry('small-1', 'alpha', 10));
+  store.rememberEntry(textEntry('small-2', 'beta', 20));
+  store.rememberEntry(textEntry('huge', 'Z'.repeat(300), 30));
+  await store.flush();
+  assert.equal(setCalls, 0);
+
+  // Oversized entry is rejected before mutating state or calling Storage.setItem.
+  assert.equal(store.togglePin('huge'), false);
+  assert.equal(isPinned(store.entries().find((e) => e.id === 'huge')), false);
+  assert.ok(store.failure() instanceof Error);
+  assert.equal(setCalls, 0);
+
+  // Runtime Storage.setItem quota failure rolls back the failed pin and does not poison later pins.
+  failNextSet = true;
+  assert.equal(store.togglePin('small-1'), true);
+  await store.flush();
+  assert.equal(isPinned(store.entries().find((e) => e.id === 'small-1')), false);
+  assert.match(String(store.failure()), /ERR_NSH_QUOTA_EXCEEDED/);
+
+  // Subsequent small pin succeeds cleanly after rollback.
+  assert.equal(store.togglePin('small-2'), true);
+  await store.flush();
+  assert.equal(isPinned(store.entries().find((e) => e.id === 'small-2')), true);
+  assert.equal(parsePinnedEntries(saved.get(PINNED_STORAGE_KEY)).map((e) => e.id)[0], 'small-2');
+});
+
+test('corrupted or unreadable persisted pinned storage enters failed state and is never silently overwritten', async () => {
+  const writes = [];
+  const corruptStore = createClipboardStore({
+    storage: {
+      getItem: async (key) => (key === PINNED_STORAGE_KEY ? '{"corrupt":true}' : null),
+      setItem: async (key, value) => {
+        writes.push({ key, value });
+      },
+    },
+  });
+  await corruptStore.ready();
+  assert.equal(corruptStore.pinnedState(), 'failed');
+  assert.ok(corruptStore.failure() instanceof Error);
+
+  // Later pin/unpin/remove/clear operations must NOT overwrite damaged storage on disk.
+  corruptStore.rememberEntry(textEntry('e1', 'hello', 100));
+  corruptStore.togglePin('e1');
+  corruptStore.rememberEntry(textEntry('e1-dup', 'hello', 200));
+  corruptStore.remove('e1');
+  corruptStore.clear();
+  await corruptStore.flush();
+  assert.deepEqual(
+    writes.filter((w) => w.key === PINNED_STORAGE_KEY),
+    [],
+  );
+
+  // Same protection when Storage.getItem rejects outright.
+  const rejectedWrites = [];
+  const rejectedStore = createClipboardStore({
+    storage: {
+      getItem: async () => {
+        throw new Error('disk io error');
+      },
+      setItem: async (key, value) => {
+        rejectedWrites.push({ key, value });
+      },
+    },
+  });
+  await rejectedStore.ready();
+  assert.equal(rejectedStore.pinnedState(), 'failed');
+  rejectedStore.rememberEntry(textEntry('e2', 'world', 300));
+  rejectedStore.togglePin('e2');
+  await rejectedStore.flush();
+  assert.deepEqual(
+    rejectedWrites.filter((w) => w.key === PINNED_STORAGE_KEY),
+    [],
+  );
+});
+
+test('pre-load copy and delete tombstones match by content so persisted pinned items cannot resurrect', async () => {
+  const pinnedGate = deferred();
+  const saved = new Map();
+
+  const store = createClipboardStore({
+    storage: {
+      getItem: (key) => (key === PINNED_STORAGE_KEY ? pinnedGate.promise : Promise.resolve(null)),
+      setItem: async (key, value) => {
+        saved.set(key, value);
+      },
+    },
+  });
+
+  // Before hydrate completes, user copies and deletes an item with the same content as disk p-old.
+  store.rememberEntry(textEntry('live-new-id', 'secret-token', 500));
+  store.remove('live-new-id');
+
+  // Disk hydrate resolves with old id 'disk-old-id' and the same content, plus another pinned item.
+  pinnedGate.resolve(
+    JSON.stringify([
+      textEntry('disk-old-id', 'secret-token', 100, { pinnedAt: 200 }),
+      textEntry('disk-keep-id', 'keep-me', 110, { pinnedAt: 250 }),
+    ]),
+  );
+  await store.flush();
+
+  assert.deepEqual(
+    store.entries().map((e) => e.id),
+    ['disk-keep-id'],
+  );
+});
+
+test('pinned persistence serializes only pinned entries and clearUnpinned preserves pinned items', async () => {
   const history = [
     textEntry('p1', 'keep me', 100, { pinnedAt: 500 }),
     textEntry('u1', 'private transient secret', 200),
@@ -144,21 +324,53 @@ test('pinned persistence serializes only pinned entries, rejects damaged JSON, a
   assert.ok(!serialized.includes('private transient secret'));
 
   const parsed = parsePinnedEntries(serialized);
-  assert.equal(parsed.length, 1);
-  assert.equal(parsed[0].id, 'p1');
-  assert.equal(parsed[0].pinnedAt, 500);
+  assert.deepEqual(
+    parsed.map((e) => e.id),
+    ['p1'],
+  );
 
-  assert.throws(() => parsePinnedEntries('{"not":"an-array"}'));
-  assert.throws(() => parsePinnedEntries('not valid json'));
+  assert.deepEqual(
+    clearUnpinned(history).map((e) => e.id),
+    ['p1'],
+  );
 
-  // Merging respects pre-load delete/unpin tombstones and promotes matching live copies.
+  // Store clear() clears only unpinned items and leaves persisted pinned storage untouched.
+  const saved = new Map([[PINNED_STORAGE_KEY, serialized]]);
+  let pinnedWrites = 0;
+  const store = createClipboardStore({
+    storage: {
+      getItem: async (key) => saved.get(key) ?? null,
+      setItem: async (key, value) => {
+        if (key === PINNED_STORAGE_KEY) pinnedWrites += 1;
+        saved.set(key, value);
+      },
+    },
+  });
+  await store.ready();
+  store.rememberEntry(textEntry('u2', 'transient', 300));
+  assert.equal(store.entries().length, 2);
+
+  store.clear();
+  await store.flush();
+  assert.deepEqual(
+    store.entries().map((e) => e.id),
+    ['p1'],
+  );
+  assert.equal(pinnedWrites, 0);
+});
+
+test('mergePinnedEntries honors both id and content tombstones and promotes matching live copies', () => {
   const loaded = [
     textEntry('p1', 'keep me', 100, { pinnedAt: 500 }),
-    textEntry('p2', 'deleted before load', 110, { pinnedAt: 600 }),
-    textEntry('p3', 'copied again before load', 120, { pinnedAt: 700 }),
+    textEntry('p2', 'deleted by id', 110, { pinnedAt: 600 }),
+    textEntry('p3', 'deleted by content', 115, { pinnedAt: 650 }),
+    textEntry('p4', 'copied again before load', 120, { pinnedAt: 700 }),
   ];
-  const live = [textEntry('live-3', 'copied again before load', 900)];
-  const merged = mergePinnedEntries(live, loaded, 20, new Set(['p2']));
+  const live = [textEntry('live-4', 'copied again before load', 900)];
+  const merged = mergePinnedEntries(live, loaded, 20, {
+    ids: new Set(['p2']),
+    entries: [textEntry('other-id', 'deleted by content', 800)],
+  });
   assert.deepEqual(
     merged.map((e) => ({ data: e.data, pinned: isPinned(e) })),
     [
@@ -185,11 +397,35 @@ test('deleteEntry removes single entries cleanly including the final remaining i
   assert.deepEqual(afterLast, []);
 });
 
-test('botPayloadForEntry and sendClipboardEntryToBot reuse standard openBot + launcher session and intake bridges', async () => {
-  // Whitespace-only text is not eligible to send.
+test('canSendEntryToBot avoids base64 decoding on hot path while sendClipboardEntryToBot always stages drafts without auto-sending', async () => {
+  // Lightweight predicate matches eligible formats without decoding binary payloads.
+  assert.equal(canSendEntryToBot(textEntry('blank', '   \n\t  ', 1)), false);
+  assert.equal(canSendEntryToBot(textEntry('ok', 'hello', 2)), true);
+  assert.equal(
+    canSendEntryToBot({
+      id: 'bad-b64',
+      change: 3,
+      copiedAt: 3,
+      format: 'public.png',
+      data: 'not-base64',
+      paths: [],
+    }),
+    true,
+  );
+  assert.equal(
+    canSendEntryToBot({
+      id: 'unsupported',
+      change: 4,
+      copiedAt: 4,
+      format: 'public.rtf',
+      data: 'abc',
+      paths: [],
+    }),
+    false,
+  );
   assert.equal(botPayloadForEntry(textEntry('blank', '   \n\t  ', 1)), null);
 
-  // Text entry opens Maka Bot in launcher with preserveDraft: true (matching quick-chat bot alias).
+  // Text entry opens Maka Bot with draftMessage (never initialMessage -> never auto-sends to LLM).
   const opened = [];
   const textOk = await sendClipboardEntryToBot(textEntry('t1', '  explain this error  ', 10), {
     isActive: () => true,
@@ -208,8 +444,7 @@ test('botPayloadForEntry and sendClipboardEntryToBot reuse standard openBot + la
       sessionId: 'bot-session-1',
       options: {
         target: 'launcher',
-        initialMessage: 'explain this error',
-        preserveDraft: true,
+        draftMessage: 'explain this error',
       },
     },
   ]);
@@ -261,7 +496,7 @@ test('botPayloadForEntry and sendClipboardEntryToBot reuse standard openBot + la
   assert.deepEqual(intakes[0].input.files[0].data, pngBytes);
   assert.deepEqual(opened, [{ sessionId: 'bot-session-1', options: { target: 'launcher' } }]);
 
-  // Directory file paste that yields text fallback forwards it via initialMessage + preserveDraft.
+  // Directory file paste that yields text fallback also stages into draftMessage (never auto-sends).
   opened.length = 0;
   const dirEntry = {
     id: 'dir1',
@@ -291,8 +526,7 @@ test('botPayloadForEntry and sendClipboardEntryToBot reuse standard openBot + la
       sessionId: 'bot-session-1',
       options: {
         target: 'launcher',
-        initialMessage: '/tmp/my-folder',
-        preserveDraft: true,
+        draftMessage: '/tmp/my-folder',
       },
     },
   ]);

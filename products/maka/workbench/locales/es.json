@@ -4609,5 +4609,11 @@
   "composer.hint.workspace.changes": "Revisa mis cambios sin confirmar y resume qué cambió",
   "composer.hint.workspace.nextSteps": "Revisa los cambios recientes y sugiere qué abordar después",
   "Send to Maka Bot": "Enviar a Maka Bot",
-  "No clipboard history yet.": "Todavía no hay historial del portapapeles."
+  "No clipboard history yet.": "Todavía no hay historial del portapapeles.",
+  "Unpinned history stays in memory until Maka quits. Pinned items are saved locally. Copies marked private are skipped.": "El historial sin fijar permanece en memoria hasta que Maka se cierra. Los elementos fijados se guardan localmente. Se omiten las copias marcadas como privadas.",
+  "{count} pinned": "{count} fijados",
+  "Delete pinned clipboard item?": "¿Eliminar el elemento fijado del portapapeles?",
+  "You can pin up to {count} clipboard items.": "Puedes fijar hasta {count} elementos del portapapeles.",
+  "This clipboard item is too large to pin.": "Este elemento del portapapeles es demasiado grande para fijarlo.",
+  "Pinned clipboard storage is full. Unpin an item first.": "El almacenamiento de elementos fijados está lleno. Desfija un elemento primero."
 }

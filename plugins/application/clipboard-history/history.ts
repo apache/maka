@@ -23,6 +23,37 @@ export type Limit = (typeof LIMITS)[number];
 export const DEFAULT_LIMIT: Limit = 50;
 export const PINNED_STORAGE_KEY = 'maka.clipboard-history.pinned';
 
+/**
+ * Dedicated pinned storage budget inside nsh.Storage's 5 MiB shared quota so pinned
+ * clipboard items can never starve themes, shortcuts, quick library, or settings.
+ */
+const MAX_PINNED_ENTRIES = 50;
+const MAX_PINNED_ENTRY_BYTES = 512 * 1024;
+const MAX_PINNED_STORAGE_BYTES = 1024 * 1024;
+
+export interface PinnedBudget {
+  readonly maxEntries: number;
+  readonly maxEntryBytes: number;
+  readonly maxTotalBytes: number;
+}
+
+export const DEFAULT_PINNED_BUDGET: PinnedBudget = {
+  maxEntries: MAX_PINNED_ENTRIES,
+  maxEntryBytes: MAX_PINNED_ENTRY_BYTES,
+  maxTotalBytes: MAX_PINNED_STORAGE_BYTES,
+};
+
+export type PinBudgetError = 'count' | 'entry_too_large' | 'total_too_large';
+
+export type PinBudgetCheck =
+  | { readonly ok: true; readonly serialized: string; readonly bytes: number }
+  | { readonly ok: false; readonly reason: PinBudgetError };
+
+export type PinnedTombstones = {
+  readonly ids: ReadonlySet<string>;
+  readonly entries: readonly HistoryEntry[];
+};
+
 export type HistoryEntry = {
   id: string;
   change: number;
@@ -74,6 +105,30 @@ function sameEntry(a: HistoryEntry, b: HistoryEntry): boolean {
   );
 }
 
+/** Exact UTF-8 byte length matching nsh.Storage quota accounting without allocating buffers. */
+export function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
 function entryBytes(item: HistoryEntry): number {
   return (
     item.data.length * (item.format === TEXT_FORMAT ? 2 : 1) +
@@ -99,29 +154,64 @@ function sortHistory(entries: readonly HistoryEntry[]): HistoryEntry[] {
   });
 }
 
+export function checkPinnedBudget(
+  entries: readonly HistoryEntry[],
+  candidateId?: string,
+  budget: PinnedBudget = DEFAULT_PINNED_BUDGET,
+): PinBudgetCheck {
+  const pinned = sortHistory(entries).filter(isPinned);
+  if (pinned.length > budget.maxEntries) {
+    return { ok: false, reason: 'count' };
+  }
+  if (candidateId !== undefined) {
+    const candidate = pinned.find((item) => item.id === candidateId);
+    if (candidate && utf8ByteLength(JSON.stringify(candidate)) > budget.maxEntryBytes) {
+      return { ok: false, reason: 'entry_too_large' };
+    }
+  }
+  const serialized = JSON.stringify(pinned);
+  const bytes = utf8ByteLength(serialized);
+  if (bytes > budget.maxTotalBytes) {
+    return { ok: false, reason: 'total_too_large' };
+  }
+  return { ok: true, serialized, bytes };
+}
+
 /**
- * Keeps every pinned entry unconditionally and bounds unpinned history by `limit`
- * and `MAX_HISTORY_BYTES`, so automatic eviction never removes pinned items.
+ * Bounds unpinned history by `limit` and `MAX_HISTORY_BYTES` while keeping pinned entries
+ * protected from automatic unpinned eviction and bounded by their own explicit storage budget.
  */
 export function trimHistory(
   entries: readonly HistoryEntry[],
   limit: Limit,
   maxBytes = MAX_HISTORY_BYTES,
+  pinnedBudget: PinnedBudget = DEFAULT_PINNED_BUDGET,
 ): HistoryEntry[] {
   const ordered = sortHistory(entries);
   const pinned: HistoryEntry[] = [];
   const unpinned: HistoryEntry[] = [];
-  let used = 0;
+  let pinnedBytes = 2; // "[]"
+  let unpinnedBytes = 0;
   for (const item of ordered) {
     if (isPinned(item)) {
+      if (pinned.length >= pinnedBudget.maxEntries) continue;
+      const itemBytes = utf8ByteLength(JSON.stringify(item));
+      if (itemBytes > pinnedBudget.maxEntryBytes) continue;
+      const separator = pinned.length > 0 ? 1 : 0;
+      if (pinnedBytes + separator + itemBytes > pinnedBudget.maxTotalBytes) continue;
+      pinnedBytes += separator + itemBytes;
       pinned.push(item);
       continue;
     }
-    used += entryBytes(item);
-    if (used > maxBytes || unpinned.length === limit) break;
+    unpinnedBytes += entryBytes(item);
+    if (unpinnedBytes > maxBytes || unpinned.length === limit) break;
     unpinned.push(item);
   }
   return [...pinned, ...unpinned];
+}
+
+export function touchesPinnedEntry(history: readonly HistoryEntry[], entry: HistoryEntry): boolean {
+  return history.some((older) => isPinned(older) && sameEntry(older, entry));
 }
 
 /** Adds or refreshes an entry while preserving pin state across deduplicated copies. */
@@ -130,9 +220,10 @@ export function remember(
   entry: HistoryEntry,
   limit: Limit,
   maxBytes = MAX_HISTORY_BYTES,
+  pinnedBudget: PinnedBudget = DEFAULT_PINNED_BUDGET,
 ): readonly HistoryEntry[] {
   const existing = history.find((older) => sameEntry(older, entry));
-  const merged: HistoryEntry = existing
+  let merged: HistoryEntry = existing
     ? {
         ...entry,
         id: existing.id,
@@ -142,8 +233,19 @@ export function remember(
         dimensions: entry.dimensions ?? existing.dimensions,
       }
     : entry;
+  // Never let larger fresh preview/thumbnail metadata push an already-pinned item over budget.
+  if (existing && isPinned(existing)) {
+    const candidate = [merged, ...history.filter((older) => !sameEntry(older, entry))];
+    if (!checkPinnedBudget(candidate, merged.id, pinnedBudget).ok) {
+      merged = {
+        ...existing,
+        change: entry.change,
+        copiedAt: entry.copiedAt,
+      };
+    }
+  }
   const remaining = history.filter((older) => !sameEntry(older, entry));
-  return trimHistory([merged, ...remaining], limit, maxBytes);
+  return trimHistory([merged, ...remaining], limit, maxBytes, pinnedBudget);
 }
 
 export function togglePin(
@@ -152,6 +254,7 @@ export function togglePin(
   now: number,
   limit: Limit,
   maxBytes = MAX_HISTORY_BYTES,
+  pinnedBudget: PinnedBudget = DEFAULT_PINNED_BUDGET,
 ): readonly HistoryEntry[] {
   let found = false;
   const updated = history.map((entry) => {
@@ -163,11 +266,36 @@ export function togglePin(
     }
     return { ...entry, pinnedAt: now };
   });
-  return found ? trimHistory(updated, limit, maxBytes) : history;
+  return found ? trimHistory(updated, limit, maxBytes, pinnedBudget) : history;
+}
+
+/** Reverts a failed pin write only if the entry still holds the exact `pinnedAt` from that attempt. */
+export function rollbackPin(
+  history: readonly HistoryEntry[],
+  id: string,
+  expectedPinnedAt: number,
+  limit: Limit,
+  maxBytes = MAX_HISTORY_BYTES,
+  pinnedBudget: PinnedBudget = DEFAULT_PINNED_BUDGET,
+): readonly HistoryEntry[] {
+  let changed = false;
+  const updated = history.map((entry) => {
+    if (entry.id !== id || entry.pinnedAt !== expectedPinnedAt) return entry;
+    changed = true;
+    const { pinnedAt: _removed, ...rest } = entry;
+    return rest;
+  });
+  return changed ? trimHistory(updated, limit, maxBytes, pinnedBudget) : history;
 }
 
 export function deleteEntry(history: readonly HistoryEntry[], id: string): readonly HistoryEntry[] {
   const next = history.filter((entry) => entry.id !== id);
+  return next.length === history.length ? history : next;
+}
+
+/** Clears transient unpinned history while preserving user-pinned entries. */
+export function clearUnpinned(history: readonly HistoryEntry[]): readonly HistoryEntry[] {
+  const next = history.filter(isPinned);
   return next.length === history.length ? history : next;
 }
 
@@ -228,32 +356,41 @@ export function parsePinnedEntries(stored: string | null): HistoryEntry[] {
   return sortHistory(entries);
 }
 
+const EMPTY_TOMBSTONES: PinnedTombstones = { ids: new Set(), entries: [] };
+
+function isTombstoned(item: HistoryEntry, tombstones: PinnedTombstones): boolean {
+  return (
+    tombstones.ids.has(item.id) || tombstones.entries.some((removed) => sameEntry(removed, item))
+  );
+}
+
 /**
  * Merges asynchronously loaded pinned entries with live in-memory history while respecting
- * entries deleted or unpinned before storage finished loading.
+ * entries deleted or unpinned before storage finished loading (matched by both id and content).
  */
 export function mergePinnedEntries(
   current: readonly HistoryEntry[],
   loaded: readonly HistoryEntry[],
   limit: Limit,
-  skippedIds: ReadonlySet<string> = new Set(),
+  tombstones: PinnedTombstones = EMPTY_TOMBSTONES,
   maxBytes = MAX_HISTORY_BYTES,
+  pinnedBudget: PinnedBudget = DEFAULT_PINNED_BUDGET,
 ): readonly HistoryEntry[] {
   if (loaded.length === 0) return current;
   const next = [...current];
   for (const item of loaded) {
-    if (skippedIds.has(item.id)) continue;
+    if (isTombstoned(item, tombstones)) continue;
     const matchIndex = next.findIndex((existing) => sameEntry(existing, item));
     if (matchIndex >= 0) {
       const existing = next[matchIndex]!;
-      if (!isPinned(existing) && !skippedIds.has(existing.id)) {
+      if (!isPinned(existing) && !isTombstoned(existing, tombstones)) {
         next[matchIndex] = { ...existing, pinnedAt: item.pinnedAt };
       }
       continue;
     }
     next.push(item);
   }
-  return trimHistory(next, limit, maxBytes);
+  return trimHistory(next, limit, maxBytes, pinnedBudget);
 }
 
 const BASE64_TABLE = new Int16Array(128).fill(-1);
@@ -302,6 +439,13 @@ export type BotClipboardPayload =
       readonly mime: string;
       readonly data: Uint8Array;
     };
+
+/** Lightweight hot-path predicate for UI menu availability without base64 decoding. */
+export function canSendEntryToBot(entry: HistoryEntry): boolean {
+  if (entry.paths.length > 0) return true;
+  if (entry.format === TEXT_FORMAT) return entry.data.trim().length > 0;
+  return Object.hasOwn(BINARY_MIME_FORMATS, entry.format) && entry.data.length > 0;
+}
 
 export function botPayloadForEntry(entry: HistoryEntry): BotClipboardPayload | null {
   if (entry.paths.length > 0) {

@@ -297,6 +297,11 @@ export interface QuickOpenSessionOptions {
    * by appending to the draft instead of sending immediately.
    */
   readonly preserveDraft?: boolean | undefined;
+  /**
+   * Optional text to stage into the session's composer draft without sending immediately.
+   * Appends to any existing saved draft with a blank line separator.
+   */
+  readonly draftMessage?: string | undefined;
 }
 
 export interface QuickPanelInput {

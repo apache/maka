@@ -1034,11 +1034,17 @@ export function Launcher(props: {
     else runAction(action);
   };
   effect(() => {
-    if (props.page() || menuOpen() || confirm() || composing()) return;
-    const row = rows()[selected()];
-    if (!Array.isArray(row?.actions)) return;
-    for (const action of row.actions) {
-      if (!action.shortcut) continue;
+    if (props.page() || confirm() || composing() || actionComposing()) return;
+    const inMenu = menuOpen();
+    const list = inMenu
+      ? choices()
+      : (() => {
+          const row = rows()[selected()];
+          return Array.isArray(row?.actions) ? row.actions : [];
+        })();
+    for (const action of list) {
+      // In the open menu, only bind modifier shortcuts so plain letters still filter Search actions.
+      if (!action.shortcut || (inMenu && !action.shortcut.includes('+'))) continue;
       cleanup(
         keymap.bind(
           action.shortcut,
@@ -1899,7 +1905,21 @@ export function QuickLauncher(
       if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
         return false;
       let message = options?.initialMessage;
-      if (message && options?.preserveDraft) {
+      const draftText = options?.draftMessage;
+      if (draftText) {
+        const session = host.session(id);
+        const draft = await loadDraft(session);
+        if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
+          return false;
+        await saveDraft(session, draft.revision, {
+          text: draft.text.trim() ? `${draft.text}\n\n${draftText}` : draftText,
+          attachments: draft.attachments,
+          quotes: draft.quotes,
+        });
+        message = undefined;
+        if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
+          return false;
+      } else if (message && options?.preserveDraft) {
         const session = host.session(id);
         const draft = await loadDraft(session);
         if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
