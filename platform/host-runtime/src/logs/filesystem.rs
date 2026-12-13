@@ -36,7 +36,10 @@ fn denied() -> io::Error {
 }
 
 fn is_storage_full(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::StorageFull
+    matches!(
+        error.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
 }
 
 fn sibling_path(path: &Path, name: &str) -> io::Result<PathBuf> {
