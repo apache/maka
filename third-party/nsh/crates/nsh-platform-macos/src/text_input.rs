@@ -4909,14 +4909,16 @@ fn set_hidden(input: &InputState, hidden: bool) {
 /// for autofocus if the new window shows before the next sync.
 pub(crate) fn left(view: &NshView) {
     // Hiding reaches AppKit, which may end the edit before it returns.
-    let lifted = view
-        .state()
-        .input
-        .as_ref()
-        .filter(|input| input.lift.borrow().is_some())
-        .cloned();
-    if let Some(input) = lifted {
-        set_hidden(&input, true);
+    let input = view.state().input.clone();
+    if let Some(input) = input {
+        let lifted = input.lift.borrow().is_some();
+        if lifted {
+            set_hidden(&input, true);
+        } else {
+            // AppKit can detach a multiline editor without calling its
+            // resign handler, which commits any marked text and clears focus.
+            input.cx.unfocus();
+        }
     }
     if view.state().input_count == 0 {
         return;
