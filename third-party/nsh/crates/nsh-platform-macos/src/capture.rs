@@ -76,11 +76,12 @@ enum TerminalBackend {
 
 #[cfg(feature = "terminal")]
 struct MetalCapture {
-    device: Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>>,
-    queue: Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLCommandQueue>>,
-    texture: Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>,
+    // Drop renderer before its backing texture, queue, and device.
     renderer: Retained<objc2_quartz_core::CARenderer>,
     host_layer: Retained<objc2_quartz_core::CALayer>,
+    texture: Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>,
+    queue: Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLCommandQueue>>,
+    device: Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>>,
     attached_root: Retained<objc2_quartz_core::CALayer>,
     width: u32,
     height: u32,
@@ -146,6 +147,7 @@ impl TerminalCapture {
                 let root_layer = view.layer().ok_or("the content view has no layer")?;
                 let resized = metal.ensure_ready(&root_layer, width, height, scale)?;
                 if resized {
+                    self.accumulator.invalidate();
                     self.accumulator.resize(width, height);
                 }
                 let hidden = crate::shader::hide_masked(window);
@@ -255,6 +257,11 @@ impl MetalCapture {
         };
 
         let device = MTLCreateSystemDefaultDevice()?;
+        // MTLStorageModeShared 2D textures require unified memory; fall back to
+        // SoftwareCapture on discrete-GPU Macs.
+        if !device.hasUnifiedMemory() {
+            return None;
+        }
         let queue = device.newCommandQueue()?;
         let texture = Self::make_texture(&device, width, height)?;
         let cs = unsafe { CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) }?;

@@ -91,7 +91,7 @@ pub(crate) fn crop_rgba(src: &[u8], src_width: u32, rect: PixelRect) -> Result<V
     Ok(out)
 }
 
-/// Maps pixel damage onto a deterministic <= 64-tile cell-aligned grid.
+/// Maps pixel damage onto a deterministic 8x16 cell-aligned grid.
 /// Returns None when full-frame replacement is required or cheaper.
 pub(crate) fn dirty_fixed_tiles(
     width: u32,

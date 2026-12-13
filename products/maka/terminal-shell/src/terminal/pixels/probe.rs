@@ -138,6 +138,7 @@ pub(crate) struct Capabilities {
     pub sixel_geometry: SixelGeometry,
     pub kitty_transport: nsh_terminal::kitty::KittyTransport,
     pub is_otty: bool,
+    pub sixel_incremental: bool,
 }
 
 impl Capabilities {
@@ -200,6 +201,11 @@ impl Capabilities {
                 && f32::from(position.y) < f32::from(viewport.height)
         })
     }
+
+    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    pub fn sixel_allows_incremental(self) -> bool {
+        self.sixel_incremental && self.viewport() == self.pixel_size()
+    }
 }
 
 #[derive(Default)]
@@ -210,7 +216,7 @@ pub(crate) struct Probe {
     kitty_temp: Option<(bool, Instant)>,
     temp_probe_files: Option<nsh_terminal::kitty::TempFiles>,
     mouse: Option<(bool, Instant)>,
-    identity: Option<(Option<PixelOrigin>, bool, Instant)>,
+    identity: Option<(Option<PixelOrigin>, bool, bool, Instant)>,
     sixel: Option<(bool, Instant)>,
     sixel_mode: Option<(DecModeSetting, Instant)>,
     inline: Option<(Features, Instant)>,
@@ -269,7 +275,7 @@ impl Probe {
         self.kitty = self.kitty.filter(|(_, at)| *at <= deadline);
         self.kitty_temp = self.kitty_temp.filter(|(_, at)| *at <= deadline);
         self.mouse = self.mouse.filter(|(_, at)| *at <= deadline);
-        self.identity = self.identity.filter(|(_, _, at)| *at <= deadline);
+        self.identity = self.identity.filter(|(_, _, _, at)| *at <= deadline);
         self.sixel = self.sixel.filter(|(_, at)| *at <= deadline);
         self.sixel_mode = self.sixel_mode.filter(|(_, at)| *at <= deadline);
         self.inline = self.inline.filter(|(_, at)| *at <= deadline);
@@ -323,8 +329,9 @@ impl Probe {
             }
             Event::Dcs(Dcs::TerminalNameAndVersion(identity)) => {
                 let is_otty = identity.starts_with("otty(");
+                let is_xterm = identity.starts_with("XTerm(");
                 self.identity
-                    .get_or_insert((pixel_origin(identity), is_otty, now));
+                    .get_or_insert((pixel_origin(identity), is_otty, is_xterm, now));
             }
             Event::Iterm2Capabilities(features) => {
                 self.inline.get_or_insert((Features::parse(features), now));
@@ -336,6 +343,10 @@ impl Probe {
 
     pub fn needs_static_sixel(&self) -> bool {
         matches!(self.sixel_mode, Some((DecModeSetting::Reset, _)))
+    }
+
+    pub fn clear_temp_probe(&mut self) {
+        self.temp_probe_files = None;
     }
 
     /// Image support, real geometry and pointer coordinates are independent.
@@ -376,7 +387,7 @@ impl Probe {
         }
         let mouse = if self.mouse.is_some_and(|(supported, _)| supported) {
             self.identity
-                .and_then(|(origin, _, _)| origin)
+                .and_then(|(origin, _, _, _)| origin)
                 .map(MouseCoordinates::Pixels)
                 .unwrap_or(MouseCoordinates::Cells)
         } else {
@@ -389,7 +400,17 @@ impl Probe {
         } else {
             nsh_terminal::kitty::KittyTransport::Direct
         };
-        let is_otty = self.identity.is_some_and(|(_, otty, _)| otty);
+        let is_otty = self.identity.is_some_and(|(_, otty, _, _)| otty);
+        let is_xterm = self.identity.is_some_and(|(_, _, xterm, _)| xterm);
+        // Incremental Sixel patches require toggling DECSDM (?80l/?80h) so cursor
+        // addressing is honored, and must be disabled on xterm (16-graphic cap
+        // evicts the lowest-row full-screen base image after 16 patches).
+        let sixel_incremental = protocol == Protocol::Sixel
+            && !is_xterm
+            && matches!(
+                self.sixel_mode,
+                Some((DecModeSetting::Set | DecModeSetting::Reset, _))
+            );
         let capabilities = Capabilities {
             size,
             mouse,
@@ -400,6 +421,7 @@ impl Probe {
             ui_scale: 1.0,
             kitty_transport,
             is_otty,
+            sixel_incremental,
         };
         if protocol == Protocol::Sixel && capabilities.pixel_size() != capabilities.viewport() {
             // No app exists yet: use the original Unicode path instead of

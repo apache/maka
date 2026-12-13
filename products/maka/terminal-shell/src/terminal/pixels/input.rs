@@ -237,6 +237,12 @@ impl Inbox {
         };
         let candidate = frame.into_candidate();
         if geometry == self.geometry {
+            const MAX_DAMAGE_HISTORY: usize = 64;
+            if self.damage_history.len() >= MAX_DAMAGE_HISTORY {
+                // Bound memory/scan time under writer backpressure; incomplete
+                // history falls back cleanly to FrameDamage::Full.
+                self.damage_history.clear();
+            }
             self.damage_history
                 .push_back((candidate.token().sequence(), candidate.damage().clone()));
         }
@@ -632,7 +638,8 @@ impl Inbox {
         self.resize = Some(self.capabilities.size);
         self.published = None;
         self.last_fully_written_sequence = None;
-        self.active_kitty_tiles = nsh_terminal::kitty::TileMask::EMPTY;
+        // Keep active_kitty_tiles intact across geometry invalidations: the z=2
+        // placements remain live in the terminal until a full frame deletes them.
         #[cfg(any(test, target_os = "macos", target_os = "windows"))]
         self.damage_history.clear();
         self.cursor = super::cursor::Cursor::default();

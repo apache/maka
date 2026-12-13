@@ -648,19 +648,27 @@ fn encode_pending(presentation: &Presentation, background: &tokio::runtime::Hand
                     &effective_damage,
                 )
                 .map(WireFrame::Kitty),
-                protocol @ (Protocol::Sixel | Protocol::Iterm2) => InlineFrame::encode_with_damage(
-                    &frame,
-                    match protocol {
-                        Protocol::Sixel => InlineProtocol::Sixel,
-                        _ => InlineProtocol::Iterm2,
-                    },
-                    size.cols,
-                    size.rows,
-                    caps.synchronized,
-                    same_viewport_flushed,
-                    &effective_damage,
-                )
-                .map(WireFrame::Inline),
+                protocol @ (Protocol::Sixel | Protocol::Iterm2) => {
+                    let inline_damage =
+                        if protocol == Protocol::Sixel && !caps.sixel_allows_incremental() {
+                            &nsh_terminal::FrameDamage::Full
+                        } else {
+                            &effective_damage
+                        };
+                    InlineFrame::encode_with_damage(
+                        &frame,
+                        match protocol {
+                            Protocol::Sixel => InlineProtocol::Sixel,
+                            _ => InlineProtocol::Iterm2,
+                        },
+                        size.cols,
+                        size.rows,
+                        caps.synchronized,
+                        same_viewport_flushed,
+                        inline_damage,
+                    )
+                    .map(WireFrame::Inline)
+                }
             }
             .map(|frame| super::input::Encoded { frame, geometry })
             .map_err(|error| format!("{error:#}"));

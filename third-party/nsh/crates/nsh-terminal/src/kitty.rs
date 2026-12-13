@@ -461,7 +461,10 @@ fn write_temp_file(tag: &str, bytes: &[u8]) -> Result<PathBuf> {
         .write(true)
         .create_new(true)
         .open(&path)?;
-    file.write_all(bytes)?;
+    if let Err(err) = file.write_all(bytes) {
+        let _ = fs::remove_file(&path);
+        return Err(err.into());
+    }
     Ok(path)
 }
 

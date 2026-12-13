@@ -228,6 +228,7 @@ fn prepare_setup(
                     ui_scale: 1.0,
                     kitty_transport: Default::default(),
                     is_otty: false,
+                    sixel_incremental: false,
                 },
                 tracing,
             ));

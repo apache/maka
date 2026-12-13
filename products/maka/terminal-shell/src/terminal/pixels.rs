@@ -68,6 +68,7 @@ pub(super) fn select(
             state.pixel_probe.flushed(flushed);
         }
         if let Some(decision) = state.pixel_probe.decision(Instant::now(), size) {
+            state.pixel_probe.clear_temp_probe();
             if let Some(capabilities) = decision {
                 state.pixels.as_mut().unwrap().capabilities = capabilities;
                 if let Some(trace) = &mut state.trace {
@@ -111,6 +112,7 @@ struct KittyCommit {
     ack_image: u32,
     full_image: Option<u32>,
     tiles_mask: nsh_terminal::kitty::TileMask,
+    temp_files: nsh_terminal::kitty::TempFiles,
 }
 
 enum Phase {
@@ -257,7 +259,8 @@ pub(super) fn run(
                         phase = next;
                         submitted_cursor = cursor.or(submitted_cursor);
                     }
-                    Phase::AwaitImage { offer, commit } => {
+                    Phase::AwaitImage { offer, mut commit } => {
+                        commit.temp_files.disarm();
                         presentation
                             .state
                             .lock()
@@ -415,7 +418,7 @@ fn publish(
     let cursor = inbox.cursor;
     let nonce = inbox.text_input.ready_nonce();
     drop(state);
-    let (bytes, commit, mut temp_files) = match encoded.frame {
+    let (bytes, commit) = match encoded.frame {
         input::WireFrame::Kitty(frame) => {
             let tx = frame
                 .into_wire_transaction(next_full_slot, previous, slots.tile_base, clear_tiles)
@@ -424,15 +427,12 @@ fn publish(
                 ack_image: tx.ack_image,
                 full_image: tx.full_image,
                 tiles_mask: tx.tiles_mask,
+                temp_files: tx.temp_files,
             };
-            (tx.bytes, Some(commit), tx.temp_files)
+            (tx.bytes, Some(commit))
         }
         // Inline protocols have no image ACK; their whole flush publishes the draw.
-        input::WireFrame::Inline(frame) => (
-            frame.into_bytes(),
-            None,
-            nsh_terminal::kitty::TempFiles::default(),
-        ),
+        input::WireFrame::Inline(frame) => (frame.into_bytes(), None),
     };
     let parts = cursor.frame_parts(bytes, nonce);
     let wire_bytes = parts.iter().map(Vec::len).sum();
@@ -455,7 +455,11 @@ fn publish(
     // Submission is a nonblocking channel send. Commit it under the same lock
     // as resize/reload so a revoked waiting snapshot cannot start writing.
     output.submit(parts)?;
-    temp_files.disarm();
+    if let Some(commit) = &commit {
+        // Record submitted overlay tiles immediately so cleanup_all and the next
+        // full frame delete them even if exit or resize races before ACK.
+        inbox.active_kitty_tiles.merge(commit.tiles_mask);
+    }
     if let (Some(at), Some(trace)) = (submitted, &mut state.trace) {
         let sample = trace.record(&offer.token, offer.geometry, "upload_submit_begin", at, at);
         sample.bytes = Some(wire_bytes);

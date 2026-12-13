@@ -285,9 +285,11 @@ impl NativeSurface for TerminalSurface {
         }
         self.frames.borrow_mut().set_viewport(size, scale)?;
         self.cancel_pointer();
-        self.accumulator
-            .borrow_mut()
-            .resize(size.width.0 as u32, size.height.0 as u32);
+        {
+            let mut acc = self.accumulator.borrow_mut();
+            acc.invalidate();
+            acc.resize(size.width.0 as u32, size.height.0 as u32);
+        }
         self.view
             .surface()
             .resized((size.width.0 as u32, size.height.0 as u32), scale);

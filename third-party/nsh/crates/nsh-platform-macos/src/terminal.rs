@@ -344,6 +344,7 @@ impl NativeSurface for TerminalSurface {
     }
     fn set_viewport(&self, size: Size<DevicePixels>, scale: f32) -> Result<(), String> {
         self.frames.borrow_mut().set_viewport(size, scale)?;
+        self.capture.borrow_mut().invalidate();
         self.cancel_pointer();
         self.view.surface().terminal_scale.set(scale);
         let mut environment = self.view.surface().environment.get();

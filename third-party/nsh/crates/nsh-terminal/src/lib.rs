@@ -166,11 +166,6 @@ impl FramePool {
         Self::default()
     }
 
-    /// Copies src into a recycled pre-faulted buffer when available.
-    pub fn take_copy(&self, src: &[u8]) -> PixelBuffer {
-        self.take_synced(src, 0, 0, None)
-    }
-
     fn take_synced(
         &self,
         src: &[u8],
@@ -633,9 +628,10 @@ impl FrameAccumulator {
         self.prev.clear();
         self.prev.resize(pixels * 4, 0);
         self.non_opaque_count = pixels;
-        self.pool.clear();
+        // Replace the pool so in-flight PixelBuffers from the prior viewport
+        // drop into the orphaned pool instead of colliding across resizes.
+        self.pool = FramePool::new();
         self.has_frame = false;
-        self.version = 0;
         self.history.clear();
         let tx = width.div_ceil(Self::TILE_SIZE) as usize;
         let ty = height.div_ceil(Self::TILE_SIZE) as usize;
@@ -647,7 +643,7 @@ impl FrameAccumulator {
     pub fn invalidate(&mut self) {
         self.has_frame = false;
         self.history.clear();
-        self.pool.clear();
+        self.pool = FramePool::new();
     }
 
     /// Whether a complete initial frame has been committed for this viewport.
@@ -1012,5 +1008,27 @@ mod tests {
             FrameDamage::Rects(vec![PixelRect::new(64, 0, 64, 64)])
         );
         assert_eq!(&buf3[p_off..p_off + 4], &[58, 20, 10, 255]);
+        drop(buf3);
+
+        // Same-byte-length resize (128x64 -> 64x128) while an old buffer is still
+        // in flight must isolate the old buffer from the new pool and monotonic version.
+        let in_flight_old = acc
+            .commit_bgra_premul(PixelRect::new(0, 0, 1, 1), &[1u8, 2, 3, 255], 4)
+            .unwrap()
+            .0;
+        acc.resize(64, 128);
+        let new_full = [99u8, 99, 99, 255].repeat(64 * 128);
+        let (nb1, nd1, _) = acc
+            .commit_bgra_premul(PixelRect::new(0, 0, 64, 128), &new_full, 64 * 4)
+            .unwrap();
+        assert_eq!(nd1, FrameDamage::Full);
+        drop(nb1);
+        drop(in_flight_old);
+        let (nb2, nd2, _) = acc
+            .commit_bgra_premul(PixelRect::new(0, 0, 1, 1), &[200u8, 150, 100, 255], 4)
+            .unwrap();
+        assert_eq!(nd2, FrameDamage::Rects(vec![PixelRect::new(0, 0, 64, 64)]));
+        assert_eq!(&nb2[0..4], &[100, 150, 200, 255]);
+        assert_eq!(&nb2[4..8], &[99, 99, 99, 255]);
     }
 }
