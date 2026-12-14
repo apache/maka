@@ -508,11 +508,12 @@ export function DraftQuoteStrip(props: {
   onAskSide?: () => void;
 }) {
   const width = signal(0);
-  const index = () =>
+  const index = computed(() =>
     Math.max(
       0,
       props.items.findIndex((item) => item.id === props.selected),
-    );
+    ),
+  );
   const pageLabel = () => formatCount(index() + 1) + '/' + formatCount(props.items.length);
   const count = () => props.items.filter((item) => 'reference' in item).length;
   const row = (item: DraftItem) => {
@@ -666,31 +667,28 @@ export function DraftQuoteStrip(props: {
       >
         <If when={width() > 0}>
           <Each of={[layout()]} key={(key) => key}>
-            {() => {
-              const initialOffset = { x: index() * width() };
-              return (
-                <Scroll
-                  testID="chat-draft-quote-scroll"
-                  horizontal
-                  pagingEnabled
-                  scrollable={props.items.length > 1}
-                  bounces={false}
-                  scrollsToTop={false}
-                  scrollbar={false}
-                  keyboardShouldPersistTaps="handled"
-                  style={{ flex: 1 }}
-                  contentOffset={initialOffset}
-                  onScrollEnd={({ offset }) => {
-                    const item = props.items[Math.round(offset.x / width())];
-                    if (item) props.onSelect(item.id);
-                  }}
-                >
-                  <Each of={props.items} key={(item) => item.id}>
-                    {(item) => row(item())}
-                  </Each>
-                </Scroll>
-              );
-            }}
+            {() => (
+              <Scroll
+                testID="chat-draft-quote-scroll"
+                horizontal
+                pagingEnabled
+                scrollable={props.items.length > 1}
+                bounces={false}
+                scrollsToTop={false}
+                scrollbar={false}
+                keyboardShouldPersistTaps="handled"
+                style={{ flex: 1 }}
+                contentOffset={{ x: index() * width() }}
+                onScrollEnd={({ offset }) => {
+                  const item = props.items[Math.round(offset.x / width())];
+                  if (item) props.onSelect(item.id);
+                }}
+              >
+                <Each of={props.items} key={(item) => item.id}>
+                  {(item) => row(item())}
+                </Each>
+              </Scroll>
+            )}
           </Each>
         </If>
       </View>
