@@ -335,6 +335,24 @@ jobs:
           # exact PREV_COMMIT and PREV_VERSION live in prev-meta.json and prev-notes.md.
           gh release create nightly-previous "${prev_files[@]}"             --repo "$GITHUB_REPOSITORY"             --target main             --prerelease             --latest=false             --title "Maka Nightly (Previous: ${PREV_VERSION})"             --notes-file prev-notes.md
 
+      - name: Generate automated nightly release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          NIGHTLY_NOTES: ${{ inputs.notes }}
+        run: |
+          notes_args=(
+            --channel nightly
+            --repo "$GITHUB_REPOSITORY"
+            --head-commit "$COMMIT"
+            --notes-env NIGHTLY_NOTES
+            --output auto-notes.md
+          )
+          if [[ -f prev-meta.json ]]; then
+            notes_args+=(--previous-meta prev-meta.json)
+          fi
+          node scripts/rust/release-notes.mjs "${notes_args[@]}" || true
+
       - name: Generate checksums, signed updater manifest, and release notes
         env:
           MAKA_UPDATE_SIGNING_KEY: ${{ secrets.MAKA_UPDATE_SIGNING_KEY }}
@@ -356,7 +374,9 @@ jobs:
             --require-signature
             --expected-public-key "$MAKA_UPDATE_PUBLIC_KEY"
           )
-          if [[ -n "$NIGHTLY_NOTES" ]]; then
+          if [[ -s auto-notes.md ]]; then
+            args+=(--notes-file auto-notes.md)
+          elif [[ -n "$NIGHTLY_NOTES" ]]; then
             args+=(--notes "$NIGHTLY_NOTES")
           fi
           if [[ "$NPM_PUBLISHED" == "true" ]]; then

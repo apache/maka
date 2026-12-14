@@ -30,6 +30,7 @@ import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { DEFAULT_MAX_HIGHLIGHTS_BYTES, truncateMarkdownBytes } from './release-notes.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 
@@ -374,7 +375,7 @@ export async function generateNightlyMetadata({
   }
 
   const tag = channel === 'release' ? releaseTag || 'v' + version + '-incubating' : 'nightly';
-  const trimmedHighlights = extraNotes && extraNotes.trim() ? extraNotes.trim() : '';
+  const trimmedHighlights = truncateMarkdownBytes(extraNotes ?? '', DEFAULT_MAX_HIGHLIGHTS_BYTES);
   const manifest = {
     id: 'org.apache.maka.desktop',
     version,
@@ -470,6 +471,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
         channel: { type: 'string' },
         tag: { type: 'string' },
         notes: { type: 'string' },
+        'notes-file': { type: 'string' },
         'notes-out': { type: 'string' },
         'previous-meta': { type: 'string' },
         'expected-public-key': { type: 'string' },
@@ -490,6 +492,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
         previous = null;
       }
     }
+    let extraNotes = values.notes ?? '';
+    if (values['notes-file']) {
+      try {
+        const fileNotes = await readFile(resolve(values['notes-file']), 'utf8');
+        if (fileNotes.trim()) extraNotes = fileNotes;
+      } catch {
+        // Degrade gracefully to inline --notes if notes file is missing.
+      }
+    }
     const result = await generateNightlyMetadata({
       directory: values.dir,
       version: values.version,
@@ -498,7 +509,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       repo: values.repo ?? 'apache/maka',
       channel: values.channel ?? 'nightly',
       releaseTag: values.tag ?? null,
-      extraNotes: values.notes ?? '',
+      extraNotes,
       notesOutput: values['notes-out'] ?? null,
       expectedPublicKey: values['expected-public-key'] ?? process.env.MAKA_UPDATE_PUBLIC_KEY,
       requireSignature: Boolean(values['require-signature']),
