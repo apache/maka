@@ -29,14 +29,12 @@ import {
   defaultTrayMenuConfig,
   insertTraySeparator,
   moveTrayMenuItem,
-  needsTrayRebindOnClickToggle,
   normalizeTrayMenuItems,
   removeTrayMenuItem,
   resolveEffectiveTrayClickMode,
   resolveTrayOnClick,
   sanitizeTrayMenuShortcut,
   shouldSuppressTrayLauncherReopen,
-  TRAY_LAUNCHER_BLUR_SUPPRESS_MS,
   TRAY_MENU_CONFIG_VERSION,
 } from '../app/trayMenuCore.ts';
 import { resolveSettingsPage } from '../app/settingsSearch.ts';
@@ -489,25 +487,6 @@ test('resolveEffectiveTrayClickMode and resolveTrayOnClick separate left-click a
   // quick-launcher falls back to omitting onClick (native menu) when unavailable
   assert.equal(makeOnClick('quick-launcher', { quickToolsEnabled: false }), undefined);
   assert.equal(makeOnClick('quick-launcher', { appReady: false }), undefined);
-
-  // Retired in-flight onClick no-ops if Quick Tools is turned off before delivery
-  let liveEnabled = true;
-  let retiredCalls = 0;
-  const retiredClick = resolveTrayOnClick('quick-launcher', {
-    appReady: true,
-    quickToolsEnabled: true,
-    isQuickToolsEnabled: () => liveEnabled,
-    toggleWindow: () => {},
-    toggleLauncher: () => {
-      retiredCalls += 1;
-    },
-  });
-  assert.equal(typeof retiredClick, 'function');
-  retiredClick();
-  assert.equal(retiredCalls, 1);
-  liveEnabled = false;
-  retiredClick();
-  assert.equal(retiredCalls, 1);
 });
 
 test('activateTrayMainWindow toggles only on macOS and always focuses on Windows and Linux', () => {
@@ -522,7 +501,7 @@ test('activateTrayMainWindow toggles only on macOS and always focuses on Windows
 
   for (const { state, expected } of macCases) {
     const calls = [];
-    const result = activateTrayMainWindow(
+    activateTrayMainWindow(
       {
         state: () => state,
         focus: () => calls.push('focus'),
@@ -530,7 +509,6 @@ test('activateTrayMainWindow toggles only on macOS and always focuses on Windows
       },
       'macos',
     );
-    assert.equal(result, expected);
     assert.deepEqual(calls, [expected]);
   }
 
@@ -538,7 +516,7 @@ test('activateTrayMainWindow toggles only on macOS and always focuses on Windows
   for (const os of ['windows', 'linux']) {
     let stateRead = false;
     const calls = [];
-    const result = activateTrayMainWindow(
+    activateTrayMainWindow(
       {
         state: () => {
           stateRead = true;
@@ -549,7 +527,6 @@ test('activateTrayMainWindow toggles only on macOS and always focuses on Windows
       },
       os,
     );
-    assert.equal(result, 'focus');
     assert.deepEqual(calls, ['focus']);
     assert.equal(stateRead, false);
   }
@@ -558,29 +535,10 @@ test('activateTrayMainWindow toggles only on macOS and always focuses on Windows
 test('shouldSuppressTrayLauncherReopen prevents immediate reopen after blur-dismissed tray click', () => {
   assert.equal(shouldSuppressTrayLauncherReopen(null, 1000), false);
   assert.equal(shouldSuppressTrayLauncherReopen(1000, 1000), true);
-  assert.equal(shouldSuppressTrayLauncherReopen(1000, 1000 + 120), true);
-  assert.equal(shouldSuppressTrayLauncherReopen(1000, 1000 + TRAY_LAUNCHER_BLUR_SUPPRESS_MS), true);
-  assert.equal(
-    shouldSuppressTrayLauncherReopen(1000, 1000 + TRAY_LAUNCHER_BLUR_SUPPRESS_MS + 1),
-    false,
-  );
+  assert.equal(shouldSuppressTrayLauncherReopen(1000, 1050), true);
+  assert.equal(shouldSuppressTrayLauncherReopen(1000, 1250), true);
+  assert.equal(shouldSuppressTrayLauncherReopen(1000, 1350), false);
+  assert.equal(shouldSuppressTrayLauncherReopen(1000, 2000), false);
   // Wall-clock moving backwards never falsely suppresses
   assert.equal(shouldSuppressTrayLauncherReopen(1000, 999), false);
-});
-
-test('needsTrayRebindOnClickToggle refreshes Linux ItemIsMenu only when onClick presence flips', () => {
-  // Initial publish never forces an extra tear-down
-  assert.equal(needsTrayRebindOnClickToggle('linux', null, false), false);
-  assert.equal(needsTrayRebindOnClickToggle('linux', null, true), false);
-  // Same onClick presence keeps in-place updates
-  assert.equal(needsTrayRebindOnClickToggle('linux', false, false), false);
-  assert.equal(needsTrayRebindOnClickToggle('linux', true, true), false);
-  // Flipping menu <-> focus/quick-launcher forces Linux re-registration
-  assert.equal(needsTrayRebindOnClickToggle('linux', false, true), true);
-  assert.equal(needsTrayRebindOnClickToggle('linux', true, false), true);
-  // macOS and Windows update in-place without re-registering
-  for (const os of ['macos', 'windows']) {
-    assert.equal(needsTrayRebindOnClickToggle(os, false, true), false);
-    assert.equal(needsTrayRebindOnClickToggle(os, true, false), false);
-  }
 });

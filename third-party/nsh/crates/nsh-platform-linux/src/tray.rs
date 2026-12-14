@@ -49,6 +49,7 @@ const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 const WATCHER_PATH: &str = "/StatusNotifierWatcher";
 const ITEM_INTERFACE: &str = "org.kde.StatusNotifierItem";
 const MENU_INTERFACE: &str = "com.canonical.dbusmenu";
+const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 /// The sizes the icon is sent at, in pixels: panels pick the nearest.
 const SIDES: [u32; 3] = [16, 24, 32];
 
@@ -170,12 +171,47 @@ struct Shown {
 }
 
 /// Where the item stands with the watcher. A pending attempt is forgotten when
-/// its watcher goes, so that watcher's late reply can't count.
-#[derive(Clone, Copy, PartialEq)]
+/// its watcher goes, so that watcher's late reply can't count. A refresh after
+/// an accepted registration keeps [`tray_registered`] true until the watcher
+/// refuses or leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Registration {
     Absent,
-    Pending(u64),
+    Pending { attempt: u64, was_accepted: bool },
     Accepted,
+}
+
+impl Registration {
+    fn is_registered(self) -> bool {
+        matches!(
+            self,
+            Self::Accepted
+                | Self::Pending {
+                    was_accepted: true,
+                    ..
+                }
+        )
+    }
+
+    fn begin(self, attempt: u64) -> Self {
+        Self::Pending {
+            attempt,
+            was_accepted: self.is_registered(),
+        }
+    }
+
+    fn finish(self, attempt: u64, accepted: bool) -> Option<Self> {
+        match self {
+            Self::Pending {
+                attempt: current, ..
+            } if current == attempt => Some(if accepted {
+                Self::Accepted
+            } else {
+                Self::Absent
+            }),
+            _ => None,
+        }
+    }
 }
 
 thread_local! {
@@ -190,7 +226,7 @@ pub fn tray_registered() -> bool {
     TRAY.with(|t| {
         t.borrow()
             .as_ref()
-            .is_some_and(|shown| shown.registration == Registration::Accepted)
+            .is_some_and(|shown| shown.registration.is_registered())
     })
 }
 
@@ -200,15 +236,19 @@ pub fn on_tray_lost(callback: impl Fn() + 'static) {
     ON_LOST.with(|slot| *slot.borrow_mut() = Some(Box::new(callback)));
 }
 
-/// Starts a registration with a watcher that just appeared.
-fn begin_registration() -> Option<u64> {
-    let attempt = ATTEMPT.with(|a| {
+fn next_attempt() -> u64 {
+    ATTEMPT.with(|a| {
         a.set(a.get() + 1);
         a.get()
-    });
+    })
+}
+
+/// Starts a registration with a watcher that just appeared.
+fn begin_registration() -> Option<u64> {
+    let attempt = next_attempt();
     TRAY.with(|t| {
         t.borrow_mut().as_mut().map(|shown| {
-            shown.registration = Registration::Pending(attempt);
+            shown.registration = shown.registration.begin(attempt);
             attempt
         })
     })
@@ -218,17 +258,13 @@ fn begin_registration() -> Option<u64> {
 fn finish_registration(attempt: u64, accepted: bool) {
     let refused = TRAY.with(|t| {
         let mut tray = t.borrow_mut();
-        let Some(shown) = tray
-            .as_mut()
-            .filter(|shown| shown.registration == Registration::Pending(attempt))
-        else {
+        let Some(shown) = tray.as_mut() else {
             return false;
         };
-        shown.registration = if accepted {
-            Registration::Accepted
-        } else {
-            Registration::Absent
+        let Some(next) = shown.registration.finish(attempt, accepted) else {
+            return false;
         };
+        shown.registration = next;
         !accepted
     });
     if refused {
@@ -267,13 +303,21 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
         remove();
         return;
     };
+    struct Update {
+        item_is_menu: Option<bool>,
+        label: String,
+        revision: u32,
+        reregister: Option<(gio::DBusConnection, String, u64)>,
+    }
+
     let (app_id, app_name) = crate::notifications::app();
     let mut entries = Some(number(&tray.menu));
-    let changed = TRAY.with(|t| {
+    let update = TRAY.with(|t| {
         let mut t = t.borrow_mut();
         let Some(shown) = t.as_mut() else {
-            return false;
+            return None;
         };
+        let item_is_menu = ((shown.click == 0) != (tray.click == 0)).then_some(tray.click == 0);
         shown.surface = std::rc::Rc::downgrade(surface);
         shown.tooltip = tray.tooltip.clone();
         shown.label = label(tray);
@@ -281,23 +325,43 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
         shown.entries = entries.take().unwrap_or_default();
         shown.revision += 1;
         shown.generation = generation;
-        true
+        let reregister = (item_is_menu.is_some() && shown.registration != Registration::Absent)
+            .then(|| {
+                let attempt = next_attempt();
+                shown.registration = shown.registration.begin(attempt);
+                (shown.bus.clone(), shown.name.clone(), attempt)
+            });
+        Some(Update {
+            item_is_menu,
+            label: shown.label.clone(),
+            revision: shown.revision,
+            reregister,
+        })
     });
-    if changed {
+    if let Some(update) = update {
         emit(ITEM_PATH, ITEM_INTERFACE, "NewToolTip", None);
-        let label = TRAY.with(|t| t.borrow().as_ref().map(|s| s.label.clone()));
         emit(
             ITEM_PATH,
             ITEM_INTERFACE,
             "XAyatanaNewLabel",
-            Some((label.unwrap_or_default(), "").to_variant()),
+            Some((update.label, "").to_variant()),
         );
-        let revision = TRAY.with(|t| t.borrow().as_ref().map_or(0, |s| s.revision));
+        if let Some(item_is_menu) = update.item_is_menu {
+            emit(
+                ITEM_PATH,
+                PROPERTIES_INTERFACE,
+                "PropertiesChanged",
+                Some(item_is_menu_changed_args(item_is_menu)),
+            );
+        }
+        if let Some((bus, name, attempt)) = update.reregister {
+            register(&bus, &name, attempt);
+        }
         emit(
             MENU_PATH,
             MENU_INTERFACE,
             "LayoutUpdated",
-            Some((revision, 0i32).to_variant()),
+            Some((update.revision, 0i32).to_variant()),
         );
     } else {
         let bus = if sandboxed() {
@@ -624,6 +688,18 @@ fn emit(path: &str, interface: &str, signal: &str, args: Option<glib::Variant>) 
     if let Some(bus) = bus {
         let _ = bus.emit_signal(None, path, interface, signal, args.as_ref());
     }
+}
+
+/// `org.freedesktop.DBus.Properties.PropertiesChanged` arguments for
+/// `ItemIsMenu` (`(sa{sv}as)`).
+fn item_is_menu_changed_args(item_is_menu: bool) -> glib::Variant {
+    let changed = glib::VariantDict::new(None);
+    changed.insert("ItemIsMenu", item_is_menu);
+    glib::Variant::tuple_from_iter([
+        ITEM_INTERFACE.to_variant(),
+        changed.end(),
+        Vec::<String>::new().to_variant(),
+    ])
 }
 
 // --- StatusNotifierItem -------------------------------------------------------------------
@@ -985,6 +1061,48 @@ mod tests {
         let shallow = layout(&entries, 0, 1);
         let sub = shallow.child_value(2).child_value(2).as_variant().unwrap();
         assert_eq!(sub.child_value(2).n_children(), 0);
+    }
+
+    #[test]
+    fn item_is_menu_properties_changed_obeys_dbus_signature() {
+        for expected in [true, false] {
+            let args = item_is_menu_changed_args(expected);
+            assert_eq!(args.type_().as_str(), "(sa{sv}as)");
+            assert_eq!(
+                args.child_value(0).get::<String>().as_deref(),
+                Some(ITEM_INTERFACE)
+            );
+            let value = glib::VariantDict::new(Some(&args.child_value(1)))
+                .lookup_value("ItemIsMenu", None)
+                .expect("ItemIsMenu entry");
+            assert_eq!(value.get::<bool>(), Some(expected));
+            assert_eq!(args.child_value(2).n_children(), 0);
+        }
+    }
+
+    #[test]
+    fn registration_preserves_registered_state_during_refresh() {
+        let initial = Registration::Absent;
+        assert!(!initial.is_registered());
+
+        let first = initial.begin(1);
+        assert!(!first.is_registered());
+        let accepted = first.finish(1, true).expect("matching attempt");
+        assert_eq!(accepted, Registration::Accepted);
+        assert!(accepted.is_registered());
+
+        // Refreshing after acceptance keeps tray_registered() true across overlapping attempts.
+        let refresh = accepted.begin(2);
+        assert!(refresh.is_registered());
+        let superseded = refresh.begin(3);
+        assert!(superseded.is_registered());
+        assert_eq!(superseded.finish(2, false), None);
+        assert!(superseded.is_registered());
+
+        assert_eq!(superseded.finish(3, true), Some(Registration::Accepted));
+        let refused = superseded.finish(3, false).expect("matching attempt");
+        assert_eq!(refused, Registration::Absent);
+        assert!(!refused.is_registered());
     }
 }
 

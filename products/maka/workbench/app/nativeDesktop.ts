@@ -25,7 +25,6 @@ import { currentLocale, tr } from './locale';
 import {
   activateTrayMainWindow,
   buildNativeTrayMenu,
-  needsTrayRebindOnClickToggle,
   resolveTrayOnClick,
   type TraySystemActionId,
   type TrayUpdateMenuState,
@@ -79,13 +78,9 @@ export function nativeDesktop() {
   if ((host.params as { startHidden?: boolean }).startHidden === true) {
     main.hide();
   }
-  let previousHasOnClick: boolean | null = null;
   cleanup(main.on('closePress', () => main.hide()));
   cleanup(Application.on('reopen', () => main.focus()));
-  cleanup(() => {
-    previousHasOnClick = null;
-    Tray.set(null);
-  });
+  cleanup(() => Tray.set(null));
 
   // Memoize only the menu-relevant status so download progress ticks do not rebuild NSMenu.
   const updateMenuState = computed((): TrayUpdateMenuState => {
@@ -110,7 +105,6 @@ export function nativeDesktop() {
     currentLocale();
     const icon = appearance.trayIcon();
     if (!appearance.trayIconKnown() || icon === 'none') {
-      previousHasOnClick = null;
       Tray.set(null);
       return;
     }
@@ -186,10 +180,6 @@ export function nativeDesktop() {
     const onClick = resolveTrayOnClick(config.clickMode, {
       appReady: actions !== null,
       quickToolsEnabled,
-      isQuickToolsEnabled: () => {
-        const current = untracked(trayActions);
-        return current !== null && untracked(() => current.quickToolsEnabled());
-      },
       toggleWindow: () => {
         activateTrayMainWindow(
           {
@@ -206,13 +196,6 @@ export function nativeDesktop() {
         current.toggleLauncher({ fromTrayClick: true });
       },
     });
-
-    const nextHasOnClick = Boolean(onClick);
-    if (needsTrayRebindOnClickToggle(platform.os, previousHasOnClick, nextHasOnClick)) {
-      // Linux StatusNotifierItem updates do not emit ItemIsMenu PropertiesChanged; re-register to refresh panel caches.
-      Tray.set(null);
-    }
-    previousHasOnClick = nextHasOnClick;
 
     // Omitting onClick binds NSMenu directly to NSStatusItem on macOS, enabling native press-drag-release.
     Tray.set({
