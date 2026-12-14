@@ -67,6 +67,10 @@ function zoomSource(preview: AttachmentPreview) {
 
 export function AttachmentPreviewModal(props: PreviewProps) {
   const zoomed = signal(false);
+  const nativeZoom = signal<boolean | undefined>(undefined);
+  // `onOpen` is empty on other platforms; iOS reports what it installed.
+  const opened = (event?: { iosZoomTransition?: boolean }) =>
+    nativeZoom.set(event?.iosZoomTransition === true);
   return (
     <Dialog
       presentation="fullScreen"
@@ -75,17 +79,20 @@ export function AttachmentPreviewModal(props: PreviewProps) {
       animation={reduceMotion() ? 'none' : 'fade'}
       accessibilityLabel={tr('Attachment preview')}
       statusBar={{ foreground: 'light' }}
+      onOpen={opened}
       onOpenChange={({ open }) => {
         if (!open) props.preview.close();
       }}
       style={{ flex: 1, backgroundColor: token('image-viewer-bg') }}
     >
-      <PreviewBody {...props} zoomed={zoomed} />
+      <PreviewBody {...props} zoomed={zoomed} nativeZoom={nativeZoom} />
     </Dialog>
   );
 }
 
-function PreviewBody(props: PreviewProps & { zoomed: Signal<boolean> }) {
+function PreviewBody(
+  props: PreviewProps & { zoomed: Signal<boolean>; nativeZoom: Signal<boolean | undefined> },
+) {
   const info = () => props.preview.state()?.request.info;
   const replyImage = () => {
     const location = props.preview.state()?.request.location;
@@ -257,17 +264,17 @@ function PreviewBody(props: PreviewProps & { zoomed: Signal<boolean> }) {
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, gap: 8 }}>
         <View
-          pan={zoomSource(props.preview) ? undefined : { y: drag }}
+          pan={props.nativeZoom() === false ? { y: drag } : undefined}
           panActivation={{ direction: 'down' }}
           onPanEnd={
-            zoomSource(props.preview)
-              ? undefined
-              : (event) => {
+            props.nativeZoom() === false
+              ? (event) => {
                   if (!event.cancelled && (event.value?.y ?? 0) + event.velocity.y * 0.15 > 100)
                     props.preview.close();
                   else if (reduceMotion()) drag.set(0);
                   else drag.spring(0, { velocity: event.velocity.y });
                 }
+              : undefined
           }
           style={{
             ...previewGlass(),
