@@ -30,6 +30,7 @@ export interface BotChoiceResolutionLike {
   readonly selectedLabels: readonly string[];
   readonly note?: string | null;
   readonly resolvedAt: number;
+  readonly messageId?: string | null;
   readonly turnId?: string | null;
 }
 
@@ -57,12 +58,14 @@ export type BotChoiceRespondResultLike =
       readonly choiceId: string;
       readonly resolution: BotChoiceResolutionLike;
       readonly messageId: string;
+      readonly choiceResolutionRevision: number;
     }
   | {
       readonly kind: 'already_resolved';
       readonly sequence: number;
       readonly choiceId: string;
       readonly resolution: BotChoiceResolutionLike;
+      readonly choiceResolutionRevision?: number | null;
     }
   | {
       readonly kind: 'rejected';
@@ -162,9 +165,24 @@ export function formatChoiceResolutionSummary(resolution: BotChoiceResolutionLik
  * When `resolution` is present, appends the recorded decision so copies and exports
  * preserve the settled outcome.
  */
-export function formatBotChoicePlainText(prompt: BotChoicePromptLike): string {
+function choiceAnchor(
+  prompt: BotChoicePromptLike,
+  sequence?: number,
+): {
+  anchor: string;
+  code: string;
+} {
+  if (typeof sequence === 'number' && Number.isSafeInteger(sequence) && sequence >= 1) {
+    const code = `D${sequence}`;
+    return { anchor: prompt.id === code ? code : `${code} / ${prompt.id}`, code };
+  }
+  return { anchor: prompt.id, code: prompt.id };
+}
+
+export function formatBotChoicePlainText(prompt: BotChoicePromptLike, sequence?: number): string {
   const modeHint = prompt.mode === 'single' ? 'Single choice' : 'Multiple choice';
-  const lines = [`[Decision #${prompt.id}] ${collapseSingleLine(prompt.prompt)} (${modeHint})`];
+  const { anchor, code } = choiceAnchor(prompt, sequence);
+  const lines = [`[Decision ${anchor}] ${collapseSingleLine(prompt.prompt)} (${modeHint})`];
   for (let i = 0; i < prompt.options.length; i += 1) {
     const option = prompt.options[i]!;
     const label = collapseSingleLine(option.label);
@@ -181,26 +199,27 @@ export function formatBotChoicePlainText(prompt: BotChoicePromptLike): string {
   } else if (prompt.mode === 'single') {
     lines.push(
       prompt.allowOther
-        ? 'Reply with the option number, label, or your own note.'
-        : 'Reply with the option number or label.',
+        ? `Reply "${code} <number>" (e.g. "${code} 1") or "${code} <number> <note>".`
+        : `Reply "${code} <number>" (e.g. "${code} 1").`,
     );
   } else {
     lines.push(
       prompt.allowOther
-        ? 'Reply with one or more option numbers, labels, or your own note.'
-        : 'Reply with one or more option numbers or labels.',
+        ? `Reply "${code} <numbers>" (e.g. "${code} 1,2") or "${code} <numbers> <note>".`
+        : `Reply "${code} <numbers>" (e.g. "${code} 1,2").`,
     );
   }
   return lines.join('\n');
 }
 
 export function formatBotMessagePlainText(message: {
+  readonly sequence?: number;
   readonly text: string;
   readonly choices?: BotChoicePromptLike | null;
 }): string {
   const trimmed = message.text.trim();
   if (!message.choices) return message.text;
-  const formattedChoices = formatBotChoicePlainText(message.choices);
+  const formattedChoices = formatBotChoicePlainText(message.choices, message.sequence);
   return trimmed ? `${trimmed}\n\n${formattedChoices}` : formattedChoices;
 }
 

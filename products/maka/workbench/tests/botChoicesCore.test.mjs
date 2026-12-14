@@ -69,7 +69,6 @@ test('single choice draft supports selection switch, optional deselect with allo
   draft = toggleChoiceOption(singlePrompt, draft, 'full');
   assert.deepEqual(draft.selectedIds, ['full']);
 
-  // Deselect when allowOther is true so user can submit a note alone
   draft = toggleChoiceOption(singlePrompt, draft, 'full');
   assert.deepEqual(draft.selectedIds, []);
   assert.equal(canSubmitChoice(singlePrompt, draft), false);
@@ -84,7 +83,6 @@ test('single choice draft supports selection switch, optional deselect with allo
     note: 'Wait until tomorrow morning',
   });
 
-  // Unknown option id is ignored
   const afterBad = toggleChoiceOption(singlePrompt, draft, 'unknown');
   assert.deepEqual(afterBad, draft);
 });
@@ -118,6 +116,7 @@ test('resolved prompt blocks further selection and formats compact summary', () 
       selectedLabels: ['Canary 10%'],
       note: 'Watch p99',
       resolvedAt: 1700000000000,
+      messageId: 'msg-1',
       turnId: 'turn-2',
     },
   };
@@ -136,49 +135,60 @@ test('resolved prompt blocks further selection and formats compact summary', () 
   );
 });
 
-test('plain-text export projection matches channel fallback and preserves settled resolution', () => {
-  const singleText = formatBotChoicePlainText(singlePrompt);
+test('plain-text export projection matches explicit D<seq> channel fallback and preserves settled resolution', () => {
+  const singleText = formatBotChoicePlainText(singlePrompt, 12);
   assert.equal(
     singleText,
     [
-      '[Decision #D12] How should we roll out v2? (Single choice)',
+      '[Decision D12] How should we roll out v2? (Single choice)',
       '1. Canary 10% — Bake for 30 minutes first',
       '2. Full rollout',
-      'Reply with the option number, label, or your own note.',
+      'Reply "D12 <number>" (e.g. "D12 1") or "D12 <number> <note>".',
     ].join('\n'),
   );
 
-  const multiText = formatBotChoicePlainText(multiPrompt);
+  const multiText = formatBotChoicePlainText(multiPrompt, 2);
   assert.equal(
     multiText,
     [
-      '[Decision #qa_targets] Which test suites should run? (Multiple choice)',
+      '[Decision D2 / qa_targets] Which test suites should run? (Multiple choice)',
       '1. Unit tests',
       '2. End-to-end tests',
       '3. Lint & format',
-      'Reply with one or more option numbers or labels.',
+      'Reply "D2 <numbers>" (e.g. "D2 1,2").',
     ].join('\n'),
   );
 
-  const combined = formatBotMessagePlainText({ text: 'Checklist ready.', choices: singlePrompt });
-  assert.ok(combined.startsWith('Checklist ready.\n\n[Decision #D12]'));
-
-  const choiceOnly = formatBotMessagePlainText({ text: '   ', choices: multiPrompt });
-  assert.ok(choiceOnly.startsWith('[Decision #qa_targets]'));
-
-  const resolvedText = formatBotChoicePlainText({
-    ...singlePrompt,
-    resolution: {
-      selectedOptionIds: ['canary'],
-      selectedLabels: ['Canary 10%'],
-      note: 'Check alerts',
-      resolvedAt: 1700000000000,
-    },
+  const combined = formatBotMessagePlainText({
+    sequence: 12,
+    text: 'Checklist ready.',
+    choices: singlePrompt,
   });
+  assert.ok(combined.startsWith('Checklist ready.\n\n[Decision D12]'));
+
+  const choiceOnly = formatBotMessagePlainText({
+    sequence: 2,
+    text: '   ',
+    choices: multiPrompt,
+  });
+  assert.ok(choiceOnly.startsWith('[Decision D2 / qa_targets]'));
+
+  const resolvedText = formatBotChoicePlainText(
+    {
+      ...singlePrompt,
+      resolution: {
+        selectedOptionIds: ['canary'],
+        selectedLabels: ['Canary 10%'],
+        note: 'Check alerts',
+        resolvedAt: 1700000000000,
+      },
+    },
+    12,
+  );
   assert.ok(resolvedText.includes('Selected: Canary 10%'));
   assert.ok(resolvedText.includes('Note: Check alerts'));
+  assert.ok(!resolvedText.includes('Reply '));
 
-  // Export & preview helpers treat choice-only messages as exportable and previewable
   const msg = {
     sequence: 2,
     messageId: 'm-2',
@@ -194,16 +204,19 @@ test('plain-text export projection matches channel fallback and preserves settle
   assert.equal(exported.markdown, multiText);
 
   // Embedded newlines in prompt/label/description are collapsed cleanly
-  const mlText = formatBotChoicePlainText({
-    ...singlePrompt,
-    prompt: 'How should we\nroll out v2?',
-    options: [
-      { id: 'canary', label: 'Canary\r\n10%', description: 'Bake\n30 min' },
-      { id: 'full', label: 'Full rollout' },
-    ],
-  });
+  const mlText = formatBotChoicePlainText(
+    {
+      ...singlePrompt,
+      prompt: 'How should we\nroll out v2?',
+      options: [
+        { id: 'canary', label: 'Canary\r\n10%', description: 'Bake\n30 min' },
+        { id: 'full', label: 'Full rollout' },
+      ],
+    },
+    12,
+  );
   assert.equal(mlText.split('\n').length, 4);
-  assert.ok(mlText.includes('[Decision #D12] How should we roll out v2? (Single choice)'));
+  assert.ok(mlText.includes('[Decision D12] How should we roll out v2? (Single choice)'));
   assert.ok(mlText.includes('1. Canary 10% — Bake 30 min'));
 });
 
@@ -230,20 +243,13 @@ test('mapBotChoiceErrorKey maps known backend and rejection reasons cleanly', ()
   );
 });
 
-test('botTranscriptCore syncs in-place choiceResolution updates and missed-revision rebuilds', async () => {
+function createMockBotHost(initialMessages) {
+  let storedMessages = initialMessages.map((m) => structuredClone(m));
   let headResolution = null;
-  let storedMessages = [
-    {
-      sequence: 1,
-      messageId: 'm-1',
-      index: 0,
-      text: 'Choose deploy strategy',
-      choices: { ...singlePrompt, resolution: null },
-      at: 1000,
-      turnId: 'turn-1',
-    },
-  ];
+  let headResolutions = [];
+  let pageQueries = 0;
   let emitWatch = null;
+
   const host = {
     async query(_ep, _method, input) {
       if (input.limit === 0) {
@@ -252,14 +258,17 @@ test('botTranscriptCore syncs in-place choiceResolution updates and missed-revis
           isBot: true,
           through: storedMessages.length,
           choiceResolution: headResolution,
+          choiceResolutions: headResolutions,
           messages: [],
         };
       }
+      pageQueries += 1;
       return {
         sessionId: 'bot-1',
         isBot: true,
         through: storedMessages.length,
         choiceResolution: headResolution,
+        choiceResolutions: headResolutions,
         nextAfter: null,
         messages: storedMessages
           .filter((m) => m.sequence > (input.after ?? 0))
@@ -278,84 +287,170 @@ test('botTranscriptCore syncs in-place choiceResolution updates and missed-revis
     },
   };
 
-  let changes = 0;
-  const core = createBotTranscriptCore(host, 'bot-1', () => {
-    changes += 1;
-  });
+  return {
+    host,
+    getPageQueries: () => pageQueries,
+    setStoredMessages: (next) => {
+      storedMessages = next.map((m) => structuredClone(m));
+    },
+    setHeadResolutions: (ring) => {
+      headResolutions = ring.map((u) => structuredClone(u));
+      headResolution = headResolutions.at(-1) ?? null;
+    },
+    emit: () => emitWatch?.({ sessionId: 'bot-1' }),
+  };
+}
+
+test('botTranscriptCore applies coalesced multi-card ring buffer updates without full page rescan', async () => {
+  const card2 = { ...singlePrompt, id: 'D2', resolution: null };
+  const card3 = { ...multiPrompt, id: 'qa_targets', resolution: null };
+  const mock = createMockBotHost([
+    { sequence: 1, messageId: 'm-1', index: 0, text: 'Intro', at: 1000, turnId: 'turn-1' },
+    {
+      sequence: 2,
+      messageId: 'm-2',
+      index: 0,
+      text: 'Card 2',
+      choices: card2,
+      at: 1100,
+      turnId: 'turn-1',
+    },
+    {
+      sequence: 3,
+      messageId: 'm-3',
+      index: 0,
+      text: 'Card 3',
+      choices: card3,
+      at: 1200,
+      turnId: 'turn-2',
+    },
+  ]);
+
+  const core = createBotTranscriptCore(mock.host, 'bot-1', () => {});
   await core.started;
-  await new Promise((r) => setTimeout(r, 10));
-
-  assert.equal(core.forTurn('turn-1')[0].choices.resolution, null);
-
-  // 1. In-place incremental revision=1 updates cached message without advancing through
-  const res1 = {
-    selectedOptionIds: ['canary'],
-    selectedLabels: ['Canary 10%'],
-    note: 'gradual',
-    resolvedAt: 2000,
-    turnId: 'turn-2',
-  };
-  storedMessages[0] = {
-    ...storedMessages[0],
-    choices: { ...singlePrompt, resolution: res1 },
-  };
-  headResolution = {
-    revision: 1,
-    sequence: 1,
-    turnId: 'turn-1',
-    choiceId: 'D12',
-    resolution: res1,
-  };
-  emitWatch({ sessionId: 'bot-1' });
   await new Promise((r) => setTimeout(r, 15));
 
-  assert.deepEqual(core.forTurn('turn-1')[0].choices.resolution, res1);
-  assert.ok(changes > 0);
-
-  // 2. Local applyChoiceResolution immediately patches cached transcript
-  const msg2 = {
-    sequence: 2,
-    messageId: 'm-2',
-    index: 0,
-    text: '',
-    choices: { ...multiPrompt, resolution: null },
-    at: 3000,
-    turnId: 'turn-2',
-  };
-  storedMessages = [...storedMessages, msg2];
-  emitWatch({ sessionId: 'bot-1' });
-  await new Promise((r) => setTimeout(r, 15));
+  const queriesAfterBoot = mock.getPageQueries();
+  assert.equal(core.forTurn('turn-1')[1].choices.resolution, null);
   assert.equal(core.forTurn('turn-2')[0].choices.resolution, null);
 
+  // Two DIFFERENT cards (seq=2 and seq=3) settle before the watch delivers a single coalesced
+  // wake carrying rev 1 and rev 2 in the bounded ring buffer (head.choiceResolution only holds rev 2).
   const res2 = {
-    selectedOptionIds: ['unit'],
-    selectedLabels: ['Unit tests'],
-    resolvedAt: 4000,
-    turnId: 'turn-3',
+    selectedOptionIds: ['canary'],
+    selectedLabels: ['Canary 10%'],
+    note: 'watch p99',
+    resolvedAt: 2000,
+    messageId: 'u-2',
+    turnId: 't-u2',
   };
-  assert.equal(core.applyChoiceResolution(2, 'qa_targets', res2, 'turn-2'), true);
-  assert.deepEqual(core.forTurn('turn-2')[0].choices.resolution, res2);
-
-  // 3. Missed revision jump (1 -> 3) triggers clean rebuild from outbox
-  const res2Updated = {
-    ...res2,
+  const res3 = {
     selectedOptionIds: ['unit', 'e2e'],
     selectedLabels: ['Unit tests', 'End-to-end tests'],
+    resolvedAt: 2100,
+    messageId: 'u-3',
+    turnId: null,
   };
-  storedMessages[1] = {
-    ...storedMessages[1],
-    choices: { ...multiPrompt, resolution: res2Updated },
-  };
-  headResolution = {
-    revision: 3,
-    sequence: 2,
-    turnId: 'turn-2',
-    choiceId: 'qa_targets',
-    resolution: res2Updated,
-  };
-  emitWatch({ sessionId: 'bot-1' });
+  mock.setHeadResolutions([
+    { revision: 1, sequence: 2, turnId: 'turn-1', choiceId: 'D2', resolution: res2 },
+    { revision: 2, sequence: 3, turnId: 'turn-2', choiceId: 'qa_targets', resolution: res3 },
+  ]);
+  mock.emit();
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Both distinct cards MUST be updated losslessly from the ring buffer with ZERO page rescans.
+  assert.deepEqual(core.forTurn('turn-1')[1].choices.resolution, res2);
+  assert.deepEqual(core.forTurn('turn-2')[0].choices.resolution, res3);
+  assert.equal(
+    mock.getPageQueries(),
+    queriesAfterBoot,
+    'ring buffer recovery must not trigger a full page catchUp',
+  );
+
+  core.close();
+});
+
+test('botTranscriptCore advances local revision on applyChoiceResolution and falls back to full catchUp when gap exceeds 16', async () => {
+  const card2 = { ...singlePrompt, id: 'D2', resolution: null };
+  const card3 = { ...multiPrompt, id: 'qa_targets', resolution: null };
+  const initial = [
+    { sequence: 1, messageId: 'm-1', index: 0, text: 'Intro', at: 1000, turnId: 'turn-1' },
+    {
+      sequence: 2,
+      messageId: 'm-2',
+      index: 0,
+      text: 'Card 2',
+      choices: card2,
+      at: 1100,
+      turnId: 'turn-1',
+    },
+    {
+      sequence: 3,
+      messageId: 'm-3',
+      index: 0,
+      text: 'Card 3',
+      choices: card3,
+      at: 1200,
+      turnId: 'turn-2',
+    },
+  ];
+  const mock = createMockBotHost(initial);
+
+  const core = createBotTranscriptCore(mock.host, 'bot-1', () => {});
+  await core.started;
   await new Promise((r) => setTimeout(r, 15));
-  assert.deepEqual(core.forTurn('turn-2')[0].choices.resolution, res2Updated);
+  const queriesAfterBoot = mock.getPageQueries();
+
+  // 1. Local rapid multi-card clicks pass choiceResolutionRevision -> watch echo triggers ZERO rescan.
+  const localRes2 = {
+    selectedOptionIds: ['full'],
+    selectedLabels: ['Full rollout'],
+    resolvedAt: 3000,
+    messageId: 'u-local-2',
+    turnId: 't-local-2',
+  };
+  assert.equal(core.applyChoiceResolution(2, 'D2', localRes2, 'turn-1', 1), true);
+  mock.setHeadResolutions([
+    { revision: 1, sequence: 2, turnId: 'turn-1', choiceId: 'D2', resolution: localRes2 },
+  ]);
+  mock.emit();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(mock.getPageQueries(), queriesAfterBoot);
+
+  // 2. Gap exceeding the 16-entry ring buffer (local rev=1, ring starts at rev=4..19, so rev 2 & 3
+  //    were evicted): card 3 settled at evicted rev=2 -> MUST fall back to full catchUp rebuild.
+  const evictedRes3 = {
+    selectedOptionIds: ['lint'],
+    selectedLabels: ['Lint & format'],
+    resolvedAt: 4000,
+    messageId: 'u-evicted-3',
+    turnId: 't-evicted-3',
+  };
+  mock.setStoredMessages([
+    initial[0],
+    { ...initial[1], choices: { ...card2, resolution: localRes2 } },
+    { ...initial[2], choices: { ...card3, resolution: evictedRes3 } },
+  ]);
+  const overflowRing = Array.from({ length: 16 }, (_, idx) => ({
+    revision: 4 + idx,
+    sequence: 99 + idx,
+    turnId: 'turn-other',
+    choiceId: `D${99 + idx}`,
+    resolution: localRes2,
+  }));
+  mock.setHeadResolutions(overflowRing);
+  mock.emit();
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.ok(
+    mock.getPageQueries() > queriesAfterBoot,
+    'gap beyond 16-entry ring buffer must trigger full catchUp rebuild',
+  );
+  assert.deepEqual(
+    core.forTurn('turn-2')[0].choices.resolution,
+    evictedRes3,
+    'evicted card 3 resolution must be recovered via full catchUp',
+  );
 
   core.close();
 });

@@ -4821,6 +4821,11 @@ export interface ServiceMethods {
          */
         choiceResolution?: AgentBotOutboxOutput_AgentBotChoiceResolutionUpdate | null;
         /**
+         * Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice
+         * resolutions so watch coalescing applies multiple cards losslessly without full page rescans.
+         */
+        choiceResolutions?: AgentBotOutboxOutput_AgentBotChoiceResolutionUpdate[];
+        /**
          * @maxItems 100
          */
         messages: AgentBotOutboxOutput_AgentBotMessage[];
@@ -5813,6 +5818,11 @@ export interface ServiceMethods {
          */
         choiceResolution?: AgentMarkBotReadOutput_AgentBotChoiceResolutionUpdate | null;
         /**
+         * Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice
+         * resolutions so watch coalescing applies multiple cards losslessly without full page rescans.
+         */
+        choiceResolutions?: AgentMarkBotReadOutput_AgentBotChoiceResolutionUpdate[];
+        /**
          * @maxItems 100
          */
         messages: AgentMarkBotReadOutput_AgentBotMessage[];
@@ -6473,12 +6483,14 @@ export interface ServiceMethods {
             choiceId: string;
             resolution: AgentRespondBotChoiceOutput_AgentBotChoiceResolution;
             messageId: string;
+            choiceResolutionRevision: number;
           }
         | {
             kind: 'already_resolved';
             sequence: number;
             choiceId: string;
             resolution: AgentRespondBotChoiceOutput_AgentBotChoiceResolution;
+            choiceResolutionRevision?: number | null;
           }
         | {
             kind: 'rejected';
@@ -7214,6 +7226,11 @@ export interface ServiceMethods {
          * Updates an existing message's inline choice resolution without advancing the unread cursor.
          */
         choiceResolution?: AgentWatchBotOutboxOutput_AgentBotChoiceResolutionUpdate | null;
+        /**
+         * Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice
+         * resolutions so watch coalescing applies multiple cards losslessly without full page rescans.
+         */
+        choiceResolutions?: AgentWatchBotOutboxOutput_AgentBotChoiceResolutionUpdate[];
         /**
          * @maxItems 100
          */
@@ -9104,6 +9121,14 @@ export interface AgentBotOutboxOutput_AgentBotChoiceResolution {
   selectedLabels: string[];
   note?: string | null;
   resolvedAt: number;
+  /**
+   * Stable user message id enqueued for this decision (always present for both Followup and Steering).
+   */
+  messageId?: string | null;
+  /**
+   * Turn id created for this decision when delivered as a standalone Followup/new Turn;
+   * omitted when steered into an already-active Run step.
+   */
   turnId?: string | null;
 }
 /**
@@ -10121,6 +10146,14 @@ export interface AgentMarkBotReadOutput_AgentBotChoiceResolution {
   selectedLabels: string[];
   note?: string | null;
   resolvedAt: number;
+  /**
+   * Stable user message id enqueued for this decision (always present for both Followup and Steering).
+   */
+  messageId?: string | null;
+  /**
+   * Turn id created for this decision when delivered as a standalone Followup/new Turn;
+   * omitted when steered into an already-active Run step.
+   */
   turnId?: string | null;
 }
 /**
@@ -10522,6 +10555,14 @@ export interface AgentRespondBotChoiceOutput_AgentBotChoiceResolution {
   selectedLabels: string[];
   note?: string | null;
   resolvedAt: number;
+  /**
+   * Stable user message id enqueued for this decision (always present for both Followup and Steering).
+   */
+  messageId?: string | null;
+  /**
+   * Turn id created for this decision when delivered as a standalone Followup/new Turn;
+   * omitted when steered into an already-active Run step.
+   */
   turnId?: string | null;
 }
 export interface AgentRestoreSessionCheckpointInput_AgentHistoryCheckpointRead {
@@ -11424,6 +11465,14 @@ export interface AgentWatchBotOutboxOutput_AgentBotChoiceResolution {
   selectedLabels: string[];
   note?: string | null;
   resolvedAt: number;
+  /**
+   * Stable user message id enqueued for this decision (always present for both Followup and Steering).
+   */
+  messageId?: string | null;
+  /**
+   * Turn id created for this decision when delivered as a standalone Followup/new Turn;
+   * omitted when steered into an already-active Run step.
+   */
   turnId?: string | null;
 }
 /**

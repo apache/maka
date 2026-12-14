@@ -3006,6 +3006,14 @@ export const contracts: {
                   },
                 ],
               },
+              choiceResolutions: {
+                description:
+                  'Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice\nresolutions so watch coalescing applies multiple cards losslessly without full page rescans.',
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                },
+              },
               messages: {
                 type: 'array',
                 items: {
@@ -3127,7 +3135,14 @@ export const contracts: {
                     type: 'integer',
                     format: 'int64',
                   },
+                  messageId: {
+                    description:
+                      'Stable user message id enqueued for this decision (always present for both Followup and Steering).',
+                    type: ['string', 'null'],
+                  },
                   turnId: {
+                    description:
+                      'Turn id created for this decision when delivered as a standalone Followup/new Turn;\nomitted when steered into an already-active Run step.',
                     type: ['string', 'null'],
                   },
                 },
@@ -35204,6 +35219,14 @@ export const contracts: {
                   },
                 ],
               },
+              choiceResolutions: {
+                description:
+                  'Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice\nresolutions so watch coalescing applies multiple cards losslessly without full page rescans.',
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                },
+              },
               messages: {
                 type: 'array',
                 items: {
@@ -35325,7 +35348,14 @@ export const contracts: {
                     type: 'integer',
                     format: 'int64',
                   },
+                  messageId: {
+                    description:
+                      'Stable user message id enqueued for this decision (always present for both Followup and Steering).',
+                    type: ['string', 'null'],
+                  },
                   turnId: {
+                    description:
+                      'Turn id created for this decision when delivered as a standalone Followup/new Turn;\nomitted when steered into an already-active Run step.',
                     type: ['string', 'null'],
                   },
                 },
@@ -49034,9 +49064,21 @@ export const contracts: {
                   messageId: {
                     type: 'string',
                   },
+                  choiceResolutionRevision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
                 },
                 additionalProperties: false,
-                required: ['kind', 'sequence', 'choiceId', 'resolution', 'messageId'],
+                required: [
+                  'kind',
+                  'sequence',
+                  'choiceId',
+                  'resolution',
+                  'messageId',
+                  'choiceResolutionRevision',
+                ],
               },
               {
                 description:
@@ -49057,6 +49099,11 @@ export const contracts: {
                   },
                   resolution: {
                     $ref: '#/$defs/AgentBotChoiceResolution',
+                  },
+                  choiceResolutionRevision: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
                   },
                 },
                 additionalProperties: false,
@@ -49104,7 +49151,14 @@ export const contracts: {
                     type: 'integer',
                     format: 'int64',
                   },
+                  messageId: {
+                    description:
+                      'Stable user message id enqueued for this decision (always present for both Followup and Steering).',
+                    type: ['string', 'null'],
+                  },
                   turnId: {
+                    description:
+                      'Turn id created for this decision when delivered as a standalone Followup/new Turn;\nomitted when steered into an already-active Run step.',
                     type: ['string', 'null'],
                   },
                 },
@@ -71519,6 +71573,14 @@ export const contracts: {
                   },
                 ],
               },
+              choiceResolutions: {
+                description:
+                  'Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice\nresolutions so watch coalescing applies multiple cards losslessly without full page rescans.',
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                },
+              },
               messages: {
                 type: 'array',
                 items: {
@@ -71640,7 +71702,14 @@ export const contracts: {
                     type: 'integer',
                     format: 'int64',
                   },
+                  messageId: {
+                    description:
+                      'Stable user message id enqueued for this decision (always present for both Followup and Steering).',
+                    type: ['string', 'null'],
+                  },
                   turnId: {
+                    description:
+                      'Turn id created for this decision when delivered as a standalone Followup/new Turn;\nomitted when steered into an already-active Run step.',
                     type: ['string', 'null'],
                   },
                 },

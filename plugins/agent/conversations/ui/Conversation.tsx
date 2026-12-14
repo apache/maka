@@ -7112,9 +7112,11 @@ export function Conversation(props: ConversationProps) {
                               selectedLabels: [...result.resolution.selectedLabels],
                               note: result.resolution.note ?? undefined,
                               resolvedAt: result.resolution.resolvedAt,
+                              messageId: result.resolution.messageId ?? undefined,
                               turnId: result.resolution.turnId ?? undefined,
                             },
                             initial.turnId,
+                            result.choiceResolutionRevision ?? undefined,
                           );
                         }
                         return result;

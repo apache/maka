@@ -112,6 +112,8 @@ struct Head {
     discovery_link: Option<BotDiscoveryLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     choice_resolution: Option<BotChoiceResolutionUpdate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    choice_resolutions: Vec<BotChoiceResolutionUpdate>,
 }
 /// One `SendUser` call. Calls are never evicted, so a reused `messageId` is always
 /// recognized.
@@ -349,7 +351,11 @@ mod choices;
 mod publication;
 mod wake;
 
-pub(in crate::owner) use choices::combine_bot_message_text_and_choices;
+pub(in crate::owner) use choices::{
+    combine_bot_message_text_and_choices, format_bot_choice_im_already_resolved,
+    format_bot_choice_im_confirmation, format_bot_choice_im_invalid,
+    format_bot_choice_im_not_found, parse_bot_choice_im_command, parse_bot_choice_im_selection,
+};
 
 #[derive(Clone)]
 struct LandmarkLabelCache {
@@ -1600,6 +1606,11 @@ impl Owner {
             }
             None => (0, String::new()),
         };
+        let choice_resolutions = if !head.choice_resolutions.is_empty() {
+            head.choice_resolutions
+        } else {
+            head.choice_resolution.clone().into_iter().collect()
+        };
         Ok(BotOutbox {
             enabled: self.settings.bot,
             session_id,
@@ -1609,6 +1620,7 @@ impl Owner {
             through,
             discovery_link: head.discovery_link,
             choice_resolution: head.choice_resolution,
+            choice_resolutions,
             messages,
             next_after,
         })
@@ -2873,6 +2885,7 @@ mod prompt_tests {
                             through: 1,
                             discovery_link: None,
                             choice_resolution: None,
+                            choice_resolutions: Vec::new(),
                         })
                         .unwrap(),
                     ),
@@ -3042,6 +3055,7 @@ mod prompt_tests {
                             through: 1,
                             discovery_link: None,
                             choice_resolution: None,
+                            choice_resolutions: Vec::new(),
                         })
                         .unwrap(),
                     ),
@@ -3090,6 +3104,7 @@ mod prompt_tests {
                             through: 2,
                             discovery_link: None,
                             choice_resolution: None,
+                            choice_resolutions: Vec::new(),
                         })
                         .unwrap(),
                     ),
@@ -3149,6 +3164,7 @@ mod prompt_tests {
                             through: 1,
                             discovery_link: None,
                             choice_resolution: None,
+                            choice_resolutions: Vec::new(),
                         })
                         .unwrap(),
                     ),

@@ -190,7 +190,7 @@ export function BotChoiceCard(props: {
             </Each>
           </View>
 
-          <If when={Boolean(props.choices().allowOther)}>
+          <If when={Boolean(props.choices().allowOther) && !readOnly()}>
             <Input
               value={draft().note}
               placeholder={tr('Add a note (optional)')}
@@ -219,45 +219,47 @@ export function BotChoiceCard(props: {
             />
           </If>
 
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 8,
-            }}
-          >
-            <View style={{ flex: 1, flexShrink: 1 }}>
-              <If when={errorKey() !== null}>
-                <Text style={{ ...captionTextStyle, color: C.danger }}>{tr(errorKey()!)}</Text>
-              </If>
-            </View>
-            <Button
-              accessibilityLabel={tr('Submit decision')}
-              disabled={!canConfirm()}
-              onPress={() => void onConfirm()}
+          <If when={!readOnly()}>
+            <View
               style={{
-                ...controlStyle(),
-                paddingHorizontal: 12,
-                backgroundColor: canConfirm() ? C.action : C.card,
-                borderWidth: lineWidth(),
-                borderColor: canConfirm() ? C.action : C.line,
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
               }}
-              surface={canConfirm() ? 'action' : 'filled'}
-              fill={canConfirm() ? C.action : C.card}
-              focusVisibleStyle={canConfirm() ? actionFocusStyle() : cardFocusStyle()}
             >
-              <Text
+              <View style={{ flex: 1, flexShrink: 1 }}>
+                <If when={errorKey() !== null}>
+                  <Text style={{ ...captionTextStyle, color: C.danger }}>{tr(errorKey()!)}</Text>
+                </If>
+              </View>
+              <Button
+                accessibilityLabel={tr('Submit decision')}
+                disabled={!canConfirm()}
+                onPress={() => void onConfirm()}
                 style={{
-                  ...captionTextStyle,
-                  fontWeight: fontWeights.semibold,
-                  color: canConfirm() ? C.onAction : C.muted,
+                  ...controlStyle(),
+                  paddingHorizontal: 12,
+                  backgroundColor: canConfirm() ? C.action : C.card,
+                  borderWidth: lineWidth(),
+                  borderColor: canConfirm() ? C.action : C.line,
                 }}
+                surface={canConfirm() ? 'action' : 'filled'}
+                fill={canConfirm() ? C.action : C.card}
+                focusVisibleStyle={canConfirm() ? actionFocusStyle() : cardFocusStyle()}
               >
-                {submitting() ? tr('Submitting…') : tr('Confirm')}
-              </Text>
-            </Button>
-          </View>
+                <Text
+                  style={{
+                    ...captionTextStyle,
+                    fontWeight: fontWeights.semibold,
+                    color: canConfirm() ? C.onAction : C.muted,
+                  }}
+                >
+                  {submitting() ? tr('Submitting…') : tr('Confirm')}
+                </Text>
+              </Button>
+            </View>
+          </If>
         </View>
       }
     >

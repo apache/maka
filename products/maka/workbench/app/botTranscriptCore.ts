@@ -37,6 +37,7 @@ type Query = (
   through: number;
   discoveryLink?: ServiceMethods['agent']['botOutbox']['output']['discoveryLink'];
   choiceResolution?: ServiceMethods['agent']['botOutbox']['output']['choiceResolution'];
+  choiceResolutions?: ServiceMethods['agent']['botOutbox']['output']['choiceResolutions'];
   nextAfter?: number | null;
   messages: BotTranscriptMessage[];
 }>;
@@ -199,21 +200,49 @@ export function createBotTranscriptCore(
     const head = await host.query('agent', 'botOutbox', { limit: 0, sessionId });
     if (!alive || !head.isBot) return;
     const link = head.discoveryLink;
-    const choiceUpdate = head.choiceResolution;
+    const ring =
+      head.choiceResolutions && head.choiceResolutions.length > 0
+        ? head.choiceResolutions
+        : head.choiceResolution
+          ? [head.choiceResolution]
+          : [];
+    const latestChoice = ring.at(-1) ?? head.choiceResolution ?? null;
+    const latestChoiceRev = latestChoice?.revision ?? 0;
+
     const missedLink = Boolean(
       link && link.revision !== linkRevision && cursor && link.revision !== linkRevision + 1,
     );
-    const missedChoice = Boolean(
-      choiceUpdate &&
-        choiceUpdate.revision !== choiceResolutionRevision &&
-        cursor &&
-        choiceUpdate.revision !== choiceResolutionRevision + 1,
-    );
+
+    let pendingChoices: typeof ring = [];
+    let missedChoice = false;
+    if (latestChoice && latestChoiceRev > choiceResolutionRevision && cursor) {
+      pendingChoices = ring
+        .filter((entry) => entry.revision > choiceResolutionRevision)
+        .sort((a, b) => a.revision - b.revision);
+      let contiguous =
+        pendingChoices.length > 0 && pendingChoices[0]!.revision === choiceResolutionRevision + 1;
+      if (contiguous) {
+        for (let i = 1; i < pendingChoices.length; i += 1) {
+          if (pendingChoices[i]!.revision !== pendingChoices[i - 1]!.revision + 1) {
+            contiguous = false;
+            break;
+          }
+        }
+        if (pendingChoices.at(-1)!.revision !== latestChoiceRev) {
+          contiguous = false;
+        }
+      }
+      if (!contiguous) {
+        missedChoice = true;
+      }
+    }
+
     if (missedLink || missedChoice) {
-      // After missed in-place edits, keep the old transcript visible until all replacement pages arrive.
+      // After missed edits beyond the head ring buffer, keep the old transcript visible until
+      // all replacement pages arrive.
       if (await catchUp(head.through, true)) {
         if (link) linkRevision = link.revision;
-        if (choiceUpdate) choiceResolutionRevision = choiceUpdate.revision;
+        if (latestChoiceRev > choiceResolutionRevision) choiceResolutionRevision = latestChoiceRev;
       }
       return;
     }
@@ -228,16 +257,15 @@ export function createBotTranscriptCore(
       }
       linkRevision = link.revision;
     }
-    if (choiceUpdate && choiceUpdate.revision !== choiceResolutionRevision) {
-      patchChoiceResolution(
-        choiceUpdate.sequence,
-        choiceUpdate.choiceId,
-        choiceUpdate.resolution,
-        choiceUpdate.turnId,
-      );
-      choiceResolutionRevision = choiceUpdate.revision;
+    if (pendingChoices.length > 0) {
+      for (const entry of pendingChoices) {
+        patchChoiceResolution(entry.sequence, entry.choiceId, entry.resolution, entry.turnId);
+      }
+      choiceResolutionRevision = latestChoiceRev;
     }
-    await catchUp(head.through);
+    if (await catchUp(head.through)) {
+      if (latestChoiceRev > choiceResolutionRevision) choiceResolutionRevision = latestChoiceRev;
+    }
   };
 
   let ready: () => void = () => {};
@@ -367,7 +395,13 @@ export function createBotTranscriptCore(
       choiceId: string,
       resolution: BotTranscriptChoiceResolution,
       turnId?: string | null,
-    ) => patchChoiceResolution(sequence, choiceId, resolution, turnId),
+      revision?: number | null,
+    ) => {
+      if (typeof revision === 'number' && revision > choiceResolutionRevision) {
+        choiceResolutionRevision = revision;
+      }
+      return patchChoiceResolution(sequence, choiceId, resolution, turnId);
+    },
     close() {
       alive = false;
       resolveIdentified();

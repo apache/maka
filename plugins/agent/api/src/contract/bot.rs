@@ -135,6 +135,11 @@ pub struct BotChoiceResolution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     pub resolved_at: i64,
+    /// Stable user message id enqueued for this decision (always present for both Followup and Steering).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// Turn id created for this decision when delivered as a standalone Followup/new Turn;
+    /// omitted when steered into an already-active Run step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
 }
@@ -233,6 +238,10 @@ pub struct BotOutbox {
     /// Updates an existing message's inline choice resolution without advancing the unread cursor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice_resolution: Option<BotChoiceResolutionUpdate>,
+    /// Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice
+    /// resolutions so watch coalescing applies multiple cards losslessly without full page rescans.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choice_resolutions: Vec<BotChoiceResolutionUpdate>,
     #[schemars(length(max = 100))]
     pub messages: Vec<BotMessage>,
     /// Durable, monotonic acknowledgement of messages actually shown to the user.
@@ -287,12 +296,15 @@ pub enum BotChoiceRespondResult {
         choice_id: String,
         resolution: BotChoiceResolution,
         message_id: String,
+        choice_resolution_revision: u64,
     },
     /// Choice was already resolved earlier; no duplicate user message was sent.
     AlreadyResolved {
         sequence: u64,
         choice_id: String,
         resolution: BotChoiceResolution,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        choice_resolution_revision: Option<u64>,
     },
     /// Underlying message dispatch could not be accepted; card stays unresolved for retry.
     Rejected { reason: SendRejection },
