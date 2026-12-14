@@ -22,9 +22,13 @@ import test from 'node:test';
 import { botOutlineSources } from '../app/botTranscriptCore.ts';
 import { HistoryRows } from '../app/history.ts';
 import {
+  applyLandmarkResponse,
+  beginLandmarkRequest,
   botNavigationCardReply,
   botReplyNavigationLabel,
   buildTurnNavigationItems,
+  createLandmarkRefreshState,
+  failLandmarkRequest,
   navigationHistoryPosition,
   resolveLoadedNavigationAnchorKey,
   resolveNavigationPreviewSync,
@@ -700,4 +704,36 @@ test('cold-history Bot report landmark stays navigable when historyRows resets t
     position: livePos(12),
     field: 'body',
   });
+});
+
+test('landmark refresh allows same-through refetch on Bot eligibility change and rejects stale in-flight responses', () => {
+  const state = createLandmarkRefreshState('bot');
+
+  // Initial fetch at through=200 under archived former-Bot view ('bot').
+  const botTicket = beginLandmarkRequest(state, 200, 'bot');
+  assert.deepEqual(botTicket, { generation: 0, eligibility: 'bot', through: 200 });
+  // Duplicate request at the same through and eligibility is suppressed.
+  assert.equal(beginLandmarkRequest(state, 200, 'bot'), null);
+
+  // User restores archived former Bot A in place -> eligibility flips 'bot' -> 'ordinary'
+  // without advancing through (still 200). Must issue a fresh request with bumped generation.
+  const restoredTicket = beginLandmarkRequest(state, 200, 'ordinary');
+  assert.deepEqual(restoredTicket, { generation: 1, eligibility: 'ordinary', through: 200 });
+
+  // Stale in-flight response from the old 'bot' generation must NOT overwrite restored landmarks.
+  assert.equal(applyLandmarkResponse(state, botTicket), false);
+  // Stale failure from the old generation must NOT reset freshness or report an error.
+  assert.equal(failLandmarkRequest(state, botTicket), false);
+
+  // Fresh human-only response for generation 1 applies cleanly.
+  assert.equal(applyLandmarkResponse(state, restoredTicket), true);
+  assert.equal(beginLandmarkRequest(state, 200, 'ordinary'), null);
+
+  // If a newer request fails, freshness rolls back so the same through can retry.
+  const newerTicket = beginLandmarkRequest(state, 210, 'ordinary');
+  assert.deepEqual(newerTicket, { generation: 1, eligibility: 'ordinary', through: 210 });
+  assert.equal(failLandmarkRequest(state, newerTicket), true);
+  const retryTicket = beginLandmarkRequest(state, 210, 'ordinary');
+  assert.deepEqual(retryTicket, { generation: 1, eligibility: 'ordinary', through: 210 });
+  assert.equal(applyLandmarkResponse(state, retryTicket), true);
 });

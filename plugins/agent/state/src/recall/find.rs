@@ -534,6 +534,7 @@ pub(crate) fn landmarks_selected_index(
         ranks_json,
         extra_turns_json,
     ])?;
+    let has_extra = extra_turns_json.is_some();
     let unsealed =
         index::unsealed_external_segment_headers(c, ns_id, cut.through_sequence, min_admission)?;
     let mut out = vec![];
@@ -542,18 +543,16 @@ pub(crate) fn landmarks_selected_index(
         let turn: String = row.get(0)?;
         let first: i64 = row.get(1)?;
         let last: i64 = row.get(2)?;
-        let detail_sql = r#"SELECT ordinal,substr(maka_content_text(body,body_encoding),1,96),origin_json,block_id,block_slot FROM agent_recall_messages WHERE namespace_id=?1 AND turn=?2 AND sequence=?3 AND internal=0 AND role='"user"' AND (origin_json IS NULL OR ?4 IS NOT NULL) ORDER BY (origin_json IS NULL) DESC, ordinal LIMIT 1"#;
+        let detail_sql = r#"SELECT ordinal,substr(maka_content_text(body,body_encoding),1,96),origin_json,block_id,block_slot FROM agent_recall_messages WHERE namespace_id=?1 AND turn=?2 AND sequence=?3 AND internal=0 AND role='"user"' AND (origin_json IS NULL OR ?4) ORDER BY (origin_json IS NULL) DESC, ordinal LIMIT 1"#;
         let (ordinal, inline_body, origin_raw, block_id, block_slot): (
             i64,
             String,
             Option<String>,
             Option<i64>,
             Option<i64>,
-        ) = c.query_row(
-            detail_sql,
-            params![ns_id, turn, first, extra_turns_json],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
+        ) = c.query_row(detail_sql, params![ns_id, turn, first, has_extra], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
         let origin: Option<maka_agent_facts::message::MessageOrigin> =
             origin_raw.map(|s| serde_json::from_str(&s)).transpose()?;
         let label = if origin.is_some() {

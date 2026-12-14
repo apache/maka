@@ -289,3 +289,78 @@ export function resolveNavigationPreviewSync(
   if (item.anchor.kind !== 'landmark') return item.label;
   return null;
 }
+
+export type LandmarkEligibility = 'bot' | 'ordinary';
+
+export type LandmarkRefreshState = {
+  generation: number;
+  eligibility: LandmarkEligibility;
+  requestedThrough: number;
+  settledThrough: number;
+};
+
+export type LandmarkRequestTicket = {
+  readonly generation: number;
+  readonly eligibility: LandmarkEligibility;
+  readonly through: number;
+};
+
+export function createLandmarkRefreshState(eligibility: LandmarkEligibility): LandmarkRefreshState {
+  return {
+    generation: 0,
+    eligibility,
+    requestedThrough: -1,
+    settledThrough: -1,
+  };
+}
+
+/**
+ * Decide whether a `historyLandmarks` fetch should be issued for `(through, eligibility)`.
+ * Changing `eligibility` (e.g. restoring an archived former Bot on the same page without
+ * advancing `through`) bumps the generation and resets freshness so same-`through` refetches
+ * run immediately and stale in-flight responses from the previous eligibility are rejected.
+ */
+export function beginLandmarkRequest(
+  state: LandmarkRefreshState,
+  through: number,
+  eligibility: LandmarkEligibility,
+): LandmarkRequestTicket | null {
+  if (eligibility !== state.eligibility) {
+    state.generation += 1;
+    state.eligibility = eligibility;
+    state.requestedThrough = -1;
+    state.settledThrough = -1;
+  }
+  if (through <= state.requestedThrough) return null;
+  state.requestedThrough = through;
+  return { generation: state.generation, eligibility, through };
+}
+
+/** Accept a settled landmark response only if it matches the active eligibility generation. */
+export function applyLandmarkResponse(
+  state: LandmarkRefreshState,
+  ticket: LandmarkRequestTicket,
+): boolean {
+  if (ticket.generation !== state.generation || ticket.through < state.settledThrough) {
+    return false;
+  }
+  state.settledThrough = ticket.through;
+  return true;
+}
+
+/**
+ * Roll back in-flight freshness on failure so the same `through` can be retried,
+ * ignoring stale failures from superseded eligibility generations.
+ */
+export function failLandmarkRequest(
+  state: LandmarkRefreshState,
+  ticket: LandmarkRequestTicket,
+): boolean {
+  if (ticket.generation !== state.generation || ticket.through < state.settledThrough) {
+    return false;
+  }
+  if (state.requestedThrough === ticket.through) {
+    state.requestedThrough = state.settledThrough;
+  }
+  return true;
+}

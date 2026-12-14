@@ -345,10 +345,22 @@ fn message_key(session: &str, sequence: u64) -> String {
 mod publication;
 mod wake;
 
+#[derive(Clone)]
+struct LandmarkLabelCache {
+    session_id: String,
+    through: u64,
+    labels: HashMap<String, String>,
+}
+
 pub(super) struct Bot {
     storage: Arc<maka_host_runtime::storage::Storage>,
     owner: OnceLock<Weak<Owner>>,
     current: RwLock<Registration>,
+    /// Disposable in-memory derived `turn_id -> <=96B label` cache for the active Bot.
+    /// Never held across storage I/O; cleared when Bot identity changes.
+    landmark_cache: RwLock<Option<LandmarkLabelCache>>,
+    #[cfg(test)]
+    landmark_scan_count: std::sync::atomic::AtomicU64,
     creation: Arc<Mutex<()>>,
     changed: tokio::sync::watch::Sender<()>,
 }
@@ -363,6 +375,9 @@ impl Bot {
             )),
             owner: OnceLock::new(),
             current: RwLock::new(Registration::default()),
+            landmark_cache: RwLock::new(None),
+            #[cfg(test)]
+            landmark_scan_count: std::sync::atomic::AtomicU64::new(0),
             creation: Arc::new(Mutex::new(())),
             changed: tokio::sync::watch::channel(()).0,
         }
@@ -434,6 +449,7 @@ impl Bot {
         *current = registration;
         drop(current);
         if changed {
+            *self.landmark_cache.write().expect("bot landmark cache") = None;
             self.changed.send_replace(());
         }
     }
@@ -686,18 +702,65 @@ impl Bot {
 
     /// Fold outbox pages directly into `turn_id -> <=96B preview` without buffering
     /// full `BotMessage` payloads across pages, honoring request cancellation.
+    /// For the active Bot, reuses an in-memory incremental cache keyed by `Head.through`
+    /// so unchanged reads are O(1) (zero outbox scans) and new messages fold only the delta.
     async fn landmark_labels(
         &self,
         session: &str,
         stop: &tokio_util::sync::CancellationToken,
     ) -> Result<HashMap<String, String>, String> {
+        if stop.is_cancelled() {
+            return Err("bot landmark scan cancelled".into());
+        }
+        let head_storage_key = head_key(session);
+        let head = tokio::select! {
+            biased;
+            _ = stop.cancelled() => {
+                return Err("bot landmark scan cancelled".into());
+            }
+            head = self.read::<Head>(&head_storage_key) => {
+                head.map_err(|error| error.to_string())?.1.unwrap_or_default()
+            }
+        };
+        let is_active = self.is(session);
+        if head.through == 0 {
+            if is_active {
+                let mut guard = self.landmark_cache.write().expect("bot landmark cache");
+                if self.is(session) {
+                    *guard = Some(LandmarkLabelCache {
+                        session_id: session.to_owned(),
+                        through: 0,
+                        labels: HashMap::new(),
+                    });
+                }
+            }
+            return Ok(HashMap::new());
+        }
+        let (base_through, mut labels) = if is_active {
+            let guard = self.landmark_cache.read().expect("bot landmark cache");
+            match guard.as_ref() {
+                Some(cached) if cached.session_id == session && cached.through == head.through => {
+                    return Ok(cached.labels.clone());
+                }
+                Some(cached) if cached.session_id == session && cached.through < head.through => {
+                    (cached.through, cached.labels.clone())
+                }
+                _ => (0, HashMap::new()),
+            }
+        } else {
+            (0, HashMap::new())
+        };
+
         let prefix = messages_prefix(session);
-        let mut cursor = None;
-        let mut labels = HashMap::new();
+        let mut cursor = (base_through > 0).then(|| message_key(session, base_through));
+        let mut reached_head = false;
         loop {
             if stop.is_cancelled() {
                 return Err("bot landmark scan cancelled".into());
             }
+            #[cfg(test)]
+            self.landmark_scan_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let page = tokio::select! {
                 biased;
                 _ = stop.cancelled() => {
@@ -717,6 +780,10 @@ impl Bot {
                 };
                 let message: BotLandmarkEntry =
                     serde_json::from_value(value).map_err(|error| error.to_string())?;
+                if message.sequence > head.through {
+                    reached_head = true;
+                    break;
+                }
                 let Some(turn_id) = message.turn_id.filter(|id| !id.is_empty()) else {
                     continue;
                 };
@@ -727,10 +794,29 @@ impl Bot {
                     labels.entry(turn_id).or_default();
                 }
             }
-            if page.next_after.is_none() {
+            if reached_head || page.next_after.is_none() {
                 break;
             }
             cursor = page.next_after;
+        }
+
+        if is_active && self.is(session) {
+            let mut guard = self.landmark_cache.write().expect("bot landmark cache");
+            if self.is(session) {
+                let should_update = match guard.as_ref() {
+                    Some(existing) if existing.session_id == session => {
+                        head.through > existing.through
+                    }
+                    _ => true,
+                };
+                if should_update {
+                    *guard = Some(LandmarkLabelCache {
+                        session_id: session.to_owned(),
+                        through: head.through,
+                        labels: labels.clone(),
+                    });
+                }
+            }
         }
         Ok(labels)
     }
@@ -1523,6 +1609,8 @@ struct BotLandmarkAttachment {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BotLandmarkEntry {
+    #[serde(default)]
+    sequence: u64,
     text: String,
     #[serde(default)]
     attachments: Vec<BotLandmarkAttachment>,
@@ -2570,26 +2658,39 @@ mod prompt_tests {
         )
         .await;
 
-        // Record a visible SendUser outbox entry for t-async.
+        // Record a visible SendUser outbox entry + Head for t-async (matching Bot::append).
         bot_helper
             .storage
-            .batch(vec![Mutation {
-                key: message_key(&bot_a, 1),
-                expected_revision: None,
-                data: Data::Present(
-                    serde_json::to_value(BotMessage {
-                        discovery: None,
-                        sequence: 1,
-                        message_id: "su-1".into(),
-                        index: 0,
-                        text: "Async report ready".into(),
-                        attachments: Vec::new(),
-                        at: 3_010,
-                        turn_id: Some("t-async".into()),
-                    })
-                    .unwrap(),
-                ),
-            }])
+            .batch(vec![
+                Mutation {
+                    key: message_key(&bot_a, 1),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 1,
+                            message_id: "su-1".into(),
+                            index: 0,
+                            text: "Async report ready".into(),
+                            attachments: Vec::new(),
+                            at: 3_010,
+                            turn_id: Some("t-async".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: head_key(&bot_a),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(Head {
+                            through: 1,
+                            discovery_link: None,
+                        })
+                        .unwrap(),
+                    ),
+                },
+            ])
             .await
             .expect("commit outbox message");
 
@@ -2689,5 +2790,191 @@ mod prompt_tests {
         while !host.retire(false, true, false).await.expect("retire host") {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn bot_landmark_cache_hits_at_same_head_folds_deltas_and_resets_on_bot_switch() {
+        use maka_event_log::{
+            ROOT_MIGRATIONS, RootStore,
+            root::{RootNamespaces, RootOwner},
+        };
+        use std::sync::atomic::Ordering;
+        use tokio_util::sync::CancellationToken;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root_owner = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let root_store = Arc::new(
+            RootStore::open(root_owner, ROOT_MIGRATIONS)
+                .await
+                .expect("open root store"),
+        );
+        let bot = Bot::new(root_store, "s_cache_".into());
+        let stop = CancellationToken::new();
+
+        // Register Bot A as active.
+        bot.observe(Registration {
+            revision: Some(1),
+            session: Some("s_cache_a".into()),
+        });
+
+        let head_rev = bot
+            .storage
+            .batch(vec![
+                Mutation {
+                    key: message_key("s_cache_a", 1),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 1,
+                            message_id: "m1".into(),
+                            index: 0,
+                            text: "First report".into(),
+                            attachments: Vec::new(),
+                            at: 1_000,
+                            turn_id: Some("t-1".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: head_key("s_cache_a"),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(Head {
+                            through: 1,
+                            discovery_link: None,
+                        })
+                        .unwrap(),
+                    ),
+                },
+            ])
+            .await
+            .expect("commit message 1")[1]
+            .revision;
+
+        // 1. Initial call populates cache (1 scan).
+        let first = bot.landmark_labels("s_cache_a", &stop).await.unwrap();
+        assert_eq!(first.get("t-1").map(String::as_str), Some("First report"));
+        assert_eq!(bot.landmark_scan_count.load(Ordering::Relaxed), 1);
+
+        // 2. Repeated call at identical Head.through hits cache with 0 additional scans.
+        let second = bot.landmark_labels("s_cache_a", &stop).await.unwrap();
+        assert_eq!(second, first);
+        assert_eq!(bot.landmark_scan_count.load(Ordering::Relaxed), 1);
+
+        // 3. Append message 2 and advance Head.through to 2; incremental fold preserves t-1 and adds t-2.
+        bot.storage
+            .batch(vec![
+                Mutation {
+                    key: message_key("s_cache_a", 2),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 2,
+                            message_id: "m2".into(),
+                            index: 0,
+                            text: "Second report".into(),
+                            attachments: Vec::new(),
+                            at: 2_000,
+                            turn_id: Some("t-2".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: head_key("s_cache_a"),
+                    expected_revision: Some(head_rev),
+                    data: Data::Present(
+                        serde_json::to_value(Head {
+                            through: 2,
+                            discovery_link: None,
+                        })
+                        .unwrap(),
+                    ),
+                },
+            ])
+            .await
+            .expect("commit message 2");
+
+        let third = bot.landmark_labels("s_cache_a", &stop).await.unwrap();
+        assert_eq!(third.get("t-1").map(String::as_str), Some("First report"));
+        assert_eq!(third.get("t-2").map(String::as_str), Some("Second report"));
+        assert_eq!(bot.landmark_scan_count.load(Ordering::Relaxed), 2);
+
+        // Repeat at Head.through == 2 -> 0 additional scans.
+        let fourth = bot.landmark_labels("s_cache_a", &stop).await.unwrap();
+        assert_eq!(fourth, third);
+        assert_eq!(bot.landmark_scan_count.load(Ordering::Relaxed), 2);
+
+        // 4. Switching active Bot releases old cache and rebuilds cleanly for Bot B.
+        bot.observe(Registration {
+            revision: Some(2),
+            session: Some("s_cache_b".into()),
+        });
+        assert!(
+            bot.landmark_cache
+                .read()
+                .expect("bot landmark cache")
+                .is_none(),
+            "switching Bot must release previous Bot's landmark cache"
+        );
+
+        bot.storage
+            .batch(vec![
+                Mutation {
+                    key: message_key("s_cache_b", 1),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 1,
+                            message_id: "mb1".into(),
+                            index: 0,
+                            text: "Bot B report".into(),
+                            attachments: Vec::new(),
+                            at: 3_000,
+                            turn_id: Some("tb-1".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: head_key("s_cache_b"),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(Head {
+                            through: 1,
+                            discovery_link: None,
+                        })
+                        .unwrap(),
+                    ),
+                },
+            ])
+            .await
+            .expect("commit bot B message");
+
+        let bot_b_labels = bot.landmark_labels("s_cache_b", &stop).await.unwrap();
+        assert_eq!(bot_b_labels.len(), 1);
+        assert_eq!(
+            bot_b_labels.get("tb-1").map(String::as_str),
+            Some("Bot B report")
+        );
+        assert_eq!(bot.landmark_scan_count.load(Ordering::Relaxed), 3);
+
+        // Bot B repeat hits cache (still 3 total scans).
+        let bot_b_cached = bot.landmark_labels("s_cache_b", &stop).await.unwrap();
+        assert_eq!(bot_b_cached, bot_b_labels);
+        assert_eq!(bot.landmark_scan_count.load(Ordering::Relaxed), 3);
     }
 }
