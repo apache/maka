@@ -171,29 +171,25 @@ export function createChatProjects() {
     return choice === 'grouped' ? choice : choice?.key;
   };
   const enabled = computed(() => open() || selection() !== null);
-  const rows = computed(() =>
-    enabled()
-      ? catalogSessions()
-          .filter(({ session }) => session.kind === 'agent')
-          .map(({ rootId, session }) => ({
-            ref: { rootId, sessionId: session.id, kind: session.kind },
-            session,
-          }))
-      : [],
-  );
+  const catalogRows = (items: ReturnType<typeof catalogSessions>) =>
+    items
+      .filter(({ session }) => session.kind === 'agent')
+      .map(({ rootId, session }) => ({
+        ref: { rootId, sessionId: session.id, kind: session.kind },
+        session,
+      }));
+  const rows = computed(() => (enabled() ? catalogRows(catalogSessions()) : []));
   const hosts = new Map<string, ReturnType<typeof hostResolver>>();
   const version = signal(0);
   const metadata = computed(() => {
     version();
     const projects = new Map<string, CatalogProject[]>();
     const identities = new Map<string, string | null>();
-    if (enabled()) {
-      for (const { rootId } of scopedHosts()) {
-        const cache = hosts.get(rootId)?.cache();
-        if (!cache) continue;
-        projects.set(rootId, cache.projects);
-        for (const [key, repo] of cache.identities) identities.set(key, repo);
-      }
+    for (const { rootId } of scopedHosts()) {
+      const cache = hosts.get(rootId)?.cache();
+      if (!cache) continue;
+      projects.set(rootId, cache.projects);
+      for (const [key, repo] of cache.identities) identities.set(key, repo);
     }
     return { projects, identities };
   });
@@ -287,18 +283,34 @@ export function createChatProjects() {
   });
 
   const membership = computed(() => {
+    // The menu can preview loaded chats without enabling the host resolvers.
+    const candidates = enabled()
+      ? groups()
+      : groupRows(catalogRows(catalogSessions().slice(0, 24)));
     const bySession = new Map<CatalogSession, LogicalProjectGroup>();
     const names = new Set<string>();
     const duplicates = new Set<string>();
-    if (selection()) {
-      for (const group of groups()) {
-        const name = projectName(group);
-        if (names.has(name)) duplicates.add(name);
-        names.add(name);
+    const filtering = selection() !== null;
+    for (const group of candidates) {
+      const name = projectName(group);
+      if (names.has(name)) duplicates.add(name);
+      names.add(name);
+      if (filtering) {
         for (const row of group.sessions) bySession.set(row.session, group);
       }
     }
-    return { bySession, duplicates };
+    return { bySession, duplicates, candidates };
+  });
+
+  const shortcuts = computed(() => {
+    const { candidates, duplicates } = membership();
+    const result: LogicalProjectGroup[] = [];
+    for (const group of candidates) {
+      if (group.checkouts.length !== 1 || duplicates.has(projectName(group))) continue;
+      result.push(group);
+      if (result.length === 3) break;
+    }
+    return result;
   });
 
   const title = (group: LogicalProjectGroup) => {
@@ -312,6 +324,7 @@ export function createChatProjects() {
   };
   return {
     open,
+    shortcuts,
     groups,
     selected,
     choose,

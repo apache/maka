@@ -103,7 +103,7 @@ import { HostListNotices } from '../../ui/HostListNotices';
 import { ListSkeleton } from '../../ui/Skeleton';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 import { createChatProjects } from '../../state/chatProjects';
-import { ProjectFilter } from './ProjectFilter';
+import { ProjectFilter, projectMenu } from './ProjectFilter';
 import { NewChatSheet } from './NewChatSheet';
 
 const catalogEdge = 160;
@@ -733,7 +733,7 @@ export function ChatListScreen(props: {
             symbol: projects.selectionKey() ? 'folder.fill' : 'folder',
             label: tr('Projects'),
             title: windowSize().width < 320 * fontScale() ? undefined : tr('Projects'),
-            onPress: () => projects.open.set(true),
+            menu: projectMenu(projects),
           },
         ],
         headerRightItems: [

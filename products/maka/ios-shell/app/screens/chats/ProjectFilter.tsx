@@ -18,9 +18,11 @@
  */
 
 import { computed, Scroll, Text, token, View } from 'nsh';
+import type { MenuItem } from 'nsh/desktop';
 import { Sheet } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
 import { checkoutLabel, type createChatProjects, projectName } from '../../state/chatProjects';
+import { scopedHosts } from '../../state/hostPool';
 import {
   canLoadMoreSessions,
   hasMoreSessions,
@@ -33,6 +35,42 @@ import { ActionButton, Button, glassSurfaceStyle, GroupRow, Icon, InsetGroup } f
 import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 
 type Projects = ReturnType<typeof createChatProjects>;
+
+export function projectMenu(projects: Projects): MenuItem[] {
+  const selected = projects.selected();
+  const shortcuts = projects.shortcuts();
+  const multipleHosts = scopedHosts().length > 1;
+  const showCurrent = selected && !shortcuts.some((group) => group.key === selected.key);
+  return [
+    {
+      label: tr('All projects'),
+      symbol: 'tray.full',
+      checked: !projects.selectionKey(),
+      onSelect: () => projects.choose(null),
+    },
+    {
+      label: tr('Group by project'),
+      symbol: 'rectangle.3.group',
+      checked: projects.grouped(),
+      onSelect: () => projects.choose('grouped'),
+    },
+    ...(showCurrent
+      ? [{ label: selected.name, checked: true, disabled: true, symbol: 'folder' }]
+      : []),
+    ...shortcuts.map((group) => ({
+      label: multipleHosts ? checkoutLabel(group.checkouts[0]!) : projectName(group),
+      symbol: 'folder',
+      checked: selected?.key === group.key,
+      onSelect: () => projects.choose(group),
+    })),
+    { type: 'separator' },
+    {
+      label: tr('Browse projects…'),
+      symbol: 'magnifyingglass',
+      onSelect: () => projects.open.set(true),
+    },
+  ];
+}
 
 export function ProjectFilter(props: { projects: Projects }) {
   const projects = props.projects;
