@@ -483,16 +483,12 @@ function SessionSection(props: {
   onOpen: (item: ScopedSession) => void;
   onRequestRename: (item: ScopedSession) => void;
 }) {
-  const project = computed(() => {
-    const state = props.project;
-    return state && !sessionSearchQuery().trim() ? state : undefined;
-  });
-  const closed = computed(() => project()?.collapsed() ?? false);
-  const expanded = computed(() => project()?.expanded() ?? false);
+  const closed = computed(() => props.project?.collapsed() ?? false);
+  const expanded = computed(() => props.project?.expanded() ?? false);
   const hiddenUnread = computed(() => closed() && props.items.some(unread));
   const preview = computed(() => {
     const items = props.items;
-    if (!project()?.limited || items.length <= projectPreviewLimit) return items;
+    if (!props.project?.limited || items.length <= projectPreviewLimit) return items;
     return items.filter((item, index) => index < projectPreviewLimit || unread(item));
   });
   const visible = () => (expanded() ? props.items : preview());
@@ -501,10 +497,12 @@ function SessionSection(props: {
     expanded() ? tr('Back to preview') : tr('Show {count} more', { count: formatCount(hidden()) });
   return (
     <If when={props.items.length > 0}>
-      <If when={project()}>
+      <If when={props.project}>
         {(state) => (
           <Button
-            accessibilityLabel={hiddenUnread() ? `${props.title} · ${tr('Unread')}` : props.title}
+            accessibilityLabel={
+              hiddenUnread() ? `${props.title} · ${tr('Has unread chats')}` : props.title
+            }
             accessibilityState={{ expanded: !closed() }}
             onPress={() => state().toggleGroup()}
             style={{
@@ -514,6 +512,7 @@ function SessionSection(props: {
               minHeight: spacing.rowMinHeight,
               marginHorizontal: spacing.pageX,
               paddingHorizontal: 16,
+              paddingVertical: 8,
               marginBottom: closed() ? spacing.sectionGap : 6,
               borderRadius: spacing.controlRadius,
             }}
@@ -541,7 +540,7 @@ function SessionSection(props: {
         )}
       </If>
       <If when={!closed()}>
-        <InsetGroup header={project() ? undefined : props.title}>
+        <InsetGroup header={props.project ? undefined : props.title}>
           <Each of={visible()} key={(item) => item.key}>
             {(item, index) => (
               <SessionRow
@@ -552,7 +551,7 @@ function SessionSection(props: {
               />
             )}
           </Each>
-          <If when={hidden() > 0 ? project() : undefined}>
+          <If when={hidden() > 0 ? props.project : undefined}>
             {(state) => (
               <>
                 <GroupDivider />
@@ -563,11 +562,14 @@ function SessionSection(props: {
                   style={{
                     minHeight: spacing.rowMinHeight,
                     paddingHorizontal: 16,
+                    paddingVertical: 8,
                     justifyContent: 'center',
                     alignItems: 'center',
                   }}
                 >
-                  <Text style={{ ...type.footnote, color: token('primary') }}>{action()}</Text>
+                  <Text style={{ ...type.footnote, color: token('primary'), textAlign: 'center' }}>
+                    {action()}
+                  </Text>
                 </Button>
               </>
             )}
@@ -1155,7 +1157,11 @@ export function ChatListScreen(props: {
               <SessionSection
                 title={projects.title(section().group)}
                 items={section().items}
-                project={projects.disclosure(section().group)}
+                project={
+                  category() === 'unread' || sessionSearchQuery().trim()
+                    ? undefined
+                    : projects.disclosure(section().group)
+                }
                 onOpen={openRow}
                 onRequestRename={openRename}
               />

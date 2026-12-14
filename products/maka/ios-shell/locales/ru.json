@@ -836,7 +836,7 @@
   "Expand message": "Развернуть сообщение",
   "Show more": "Показать больше",
   "Show less": "Показать меньше",
-  "Unread": "Есть непрочитанные",
+  "Has unread chats": "Есть непрочитанные чаты",
   "Back to preview": "Вернуться к предпросмотру",
   "Show {count} more": "Показать ещё {count}",
   "Could not load skills.": "Не удалось загрузить навыки.",

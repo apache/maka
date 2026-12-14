@@ -836,7 +836,7 @@
   "Expand message": "メッセージを展開",
   "Show more": "もっと見る",
   "Show less": "表示を減らす",
-  "Unread": "未読",
+  "Has unread chats": "未読のチャットがあります",
   "Back to preview": "プレビューに戻す",
   "Show {count} more": "さらに {count} 件を表示",
   "Could not load skills.": "スキルを読み込めませんでした。",

@@ -836,7 +836,7 @@
   "Expand message": "Nachricht ausklappen",
   "Show more": "Mehr anzeigen",
   "Show less": "Weniger anzeigen",
-  "Unread": "Ungelesen",
+  "Has unread chats": "Enthält ungelesene Chats",
   "Back to preview": "Zurück zur Vorschau",
   "Show {count} more": "{count} weitere anzeigen",
   "Could not load skills.": "Fähigkeiten konnten nicht geladen werden.",

@@ -836,7 +836,7 @@
   "Expand message": "展开消息",
   "Show more": "展开",
   "Show less": "收起",
-  "Unread": "有未读会话",
+  "Has unread chats": "有未读会话",
   "Back to preview": "收起到预览",
   "Show {count} more": "展开其余 {count} 条",
   "Could not load skills.": "无法加载技能。",
