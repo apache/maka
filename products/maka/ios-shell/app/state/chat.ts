@@ -2267,6 +2267,10 @@ export function createConversationController(
     const send = failedSend(id);
     if (!send || sending()) return false;
     const current = draft();
+    if (current.reply && send.draft.reply && current.reply.id !== send.draft.reply.id) {
+      showToast(tr('Could not copy the edit.'));
+      return false;
+    }
     const quotes = [...current.quotes];
     for (const quote of send.draft.quotes) {
       if (

@@ -54,11 +54,12 @@ export function RoomInfoSheet(props: {
   onFiles: () => void;
 }) {
   const ctrl = props.ctrl;
-  const { rootId, session } = props.item;
+  const { rootId } = props.item;
+  const session = () => ctrl.observation()?.session ?? props.item.session;
   const generation = () => activeHostInfo(rootId)?.generation;
   const state = ctrl.roomState;
   const catalog = resource(generation, async () =>
-    settingsRpc(rootId).query('agent', 'roles', { sessionId: session.id }),
+    settingsRpc(rootId).query('agent', 'roles', { sessionId: session().id }),
   );
   const roles = () =>
     catalog.state() === 'ready'
@@ -69,7 +70,7 @@ export function RoomInfoSheet(props: {
   const creating = signal(false);
   const issue = signal('');
   const busy = () => creating() || ctrl.roomBusy();
-  const disabled = () => busy() || generation() == null || props.item.session.archived;
+  const disabled = () => busy() || generation() == null || session().archived;
   const members = () => state()?.members ?? [];
   const choices = computed((): MenuButtonItem[] => {
     const ids = new Set(members().map(roomMemberId));
@@ -160,13 +161,13 @@ export function RoomInfoSheet(props: {
             marginBottom: 16,
           }}
         >
-          {props.item.session.title}
+          {session().title}
         </Text>
         <InsetGroup elevated>
           <GroupRow
             variant="glass"
             title={tr('Files & Changes')}
-            subtitle={session.workspace?.path}
+            subtitle={session().workspace?.path}
             chevron
             onPress={props.onFiles}
           />

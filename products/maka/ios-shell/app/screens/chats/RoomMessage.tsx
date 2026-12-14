@@ -222,7 +222,7 @@ export function PinnedBanner(props: {
         accessibilityLabel={tr('Unpin')}
         onPress={() => props.onUnpin(pin().id)}
       >
-        <Icon name="close" size={16} color={token('glass-muted')} />
+        <Icon name="pin.slash" size={16} color={token('glass-muted')} />
       </Button>
     </View>
   );
