@@ -908,8 +908,9 @@ pub struct Attachment {
 pub struct MarkRead {
     #[schemars(length(min = 1))]
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
-    pub message_id: String,
+    pub message_id: Option<String>,
 }
 #[derive(Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

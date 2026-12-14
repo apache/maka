@@ -153,6 +153,11 @@ impl Statement for AdoptSnapshot {
                 adoption.admitted.to_string()
             ],
         )?;
+        crate::session_catalog::refresh_activity_at(
+            c,
+            &serde_json::to_string(&self.target.owner)?,
+            &self.target.session,
+        )?;
         let done = Change {
             id: adoption.installed,
             at: self.at,

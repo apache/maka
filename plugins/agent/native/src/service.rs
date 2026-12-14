@@ -30,7 +30,7 @@ use std::sync::Arc;
 mod catalog;
 mod worker_progress;
 use catalog::{
-    CATALOG_REFRESH_MIN_INTERVAL, catalog_page, catalog_revision, session_metadata,
+    CATALOG_REFRESH_MIN_INTERVAL, catalog_page, catalog_structure_revision, session_metadata,
     wait_for_catalog_refresh, watch_session_metadata,
 };
 pub(crate) use catalog::{summary, summary_for};
@@ -625,22 +625,19 @@ impl Handler for Agent {
                         .subscribe()
                         .map_err(|error| error.to_string())?;
                     let mut physical = owner.physical_changes();
-                    let mut revision = None;
+                    let mut structure_revision = None;
                     let mut physical_changed = false;
                     loop {
                         // Observe notifications before reading so a racing commit
                         // remains available to wake the next attempt.
                         changes.borrow_and_update();
                         physical_changed |= physical.borrow_and_update().has_changed();
-                        let unchanged = if let Some(revision) = &revision {
-                            catalog_revision(&owner, &input).await? == *revision
-                        } else {
-                            false
-                        };
+                        let next_structure = catalog_structure_revision(&owner, &input).await?;
+                        let unchanged = structure_revision.as_ref() == Some(&next_structure);
                         if !unchanged || physical_changed {
                             let page =
                                 catalog_page(&owner, &input, &context.scope().cancellation).await?;
-                            revision = Some(page.revision.clone());
+                            structure_revision = Some(next_structure);
                             if !matches!(input.position, SessionPosition::Start) {
                                 input.position = page.sessions.first().map_or(
                                     SessionPosition::Start,

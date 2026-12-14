@@ -622,6 +622,13 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         configure: None,
         data: None,
     },
+    maka_event_log::migration::Migration {
+        version: 100,
+        description: "add catalog sort activity projection and split message revision triggers",
+        sql: include_str!("../migrations/0100_catalog_sort_projection.sql"),
+        configure: Some(maka_event_log::content::register_sql_functions),
+        data: Some(cold_archive::backfill_archived_catalog_activity),
+    },
 ];
 
 fn v87_session_is_quiescent(

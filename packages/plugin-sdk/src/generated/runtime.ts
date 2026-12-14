@@ -8731,7 +8731,7 @@ export interface AgentAttachment {
 }
 export interface AgentMarkRead {
   sessionId: string;
-  messageId: string;
+  messageId?: string | null;
 }
 export interface AgentWatch {
   sessionId: string;

@@ -417,6 +417,9 @@ impl Selection {
             &mut state,
             true,
         );
+        from_clause.push_str(&format!(
+            " LEFT JOIN agent_catalog_sessions a ON a.owner=?{owner_p} AND a.session=s.id"
+        ));
         if matches!(s.activity, ActivityFilter::ActiveOrUnread) {
             if !state.joined_controls {
                 from_clause.push_str(&format!(
@@ -424,18 +427,19 @@ impl Selection {
                 ));
                 state.joined_controls = true;
             }
+            if !state.joined_room {
+                from_clause.push_str(&format!(
+                    " LEFT JOIN agent_rooms room ON room.owner=?{owner_p} AND room.session=s.id"
+                ));
+            }
+        }
+        let needs_source =
+            !matches!(s.activity, ActivityFilter::All) || matches!(s.side, SideQuestions::Hidden);
+        if needs_source {
             from_clause.push_str(&format!(
-                " LEFT JOIN agent_catalog_sessions a ON a.owner=?{owner_p} AND a.session=s.id"
+                " LEFT JOIN agent_namespaces ns ON ns.owner=?{owner_p} AND ns.session=s.id LEFT JOIN agent_session_history source ON source.sequence=(SELECT marker.sequence FROM agent_session_history marker INDEXED BY agent_session_history_historical WHERE marker.namespace_id=ns.id AND marker.historical=1 ORDER BY marker.sequence DESC LIMIT 1)"
             ));
         }
-        if !state.joined_room {
-            from_clause.push_str(&format!(
-                " LEFT JOIN agent_rooms room ON room.owner=?{owner_p} AND room.session=s.id"
-            ));
-        }
-        from_clause.push_str(&format!(
-            " LEFT JOIN agent_namespaces ns ON ns.owner=?{owner_p} AND ns.session=s.id             LEFT JOIN agent_session_history source ON source.sequence=(SELECT marker.sequence FROM agent_session_history marker INDEXED BY agent_session_history_historical WHERE marker.namespace_id=ns.id AND marker.historical=1 ORDER BY marker.sequence DESC LIMIT 1)             LEFT JOIN agent_history_snapshot_adoptions source_adoption ON source_adoption.run=source.run             LEFT JOIN agent_history_snapshot_catalog source_summary ON source_summary.snapshot=source_adoption.snapshot"
-        ));
 
         let tucked_expr = if matches!(s.side, SideQuestions::Hidden) {
             "(COALESCE(json_extract(k.lineage,'$.origin.side'),json_extract(k.lineage,'$.branch.side'),0)=1             AND EXISTS(SELECT 1 FROM session_control p WHERE p.id=COALESCE(json_extract(k.lineage,'$.origin.parent_session_id'),json_extract(k.lineage,'$.branch.parent_session_id'))              AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=p.id AND d.remove_session=1)))"
@@ -481,8 +485,9 @@ impl Selection {
             }
         };
 
+        let source_seq_expr = if needs_source { "source.sequence" } else { "0" };
         let sql = format!(
-            "WITH base AS (             SELECT s.id, s.catalog_unpinned AS unpinned, source.sequence AS source_seq,              {tucked_expr} AS tucked, {active_or_unread_expr} AS active_or_unread,              -max(s.created_at,               COALESCE((SELECT m.at FROM agent_catalog_runs admitted                JOIN agent_catalog_messages m ON m.owner=admitted.owner AND m.session=admitted.session AND m.sequence=admitted.admission_sequence                WHERE admitted.owner=?{owner_p} AND admitted.session=s.id AND admitted.admission_sequence>COALESCE(source.sequence,0)                ORDER BY admitted.admission_sequence DESC LIMIT 1),0),               COALESCE(CASE WHEN room.session IS NOT NULL THEN (SELECT m.at FROM agent_room_messages m WHERE m.owner=?{owner_p} AND m.session=s.id ORDER BY m.sequence DESC LIMIT 1) END,0),               COALESCE(CAST(json_extract(source_summary.summary_json,'$.summary.updatedAt') AS INTEGER),0)) AS recency             {from_clause}             WHERE {}             ), selected AS (SELECT unpinned,recency,id FROM base {selected_where})",
+            "WITH base AS ( SELECT s.id, s.catalog_unpinned AS unpinned, {source_seq_expr} AS source_seq, {tucked_expr} AS tucked, {active_or_unread_expr} AS active_or_unread, -max(s.created_at, COALESCE(a.activity_at, 0)) AS recency {from_clause} WHERE {} ), selected AS (SELECT unpinned,recency,id FROM base {selected_where})",
             where_clauses.join(" AND ")
         );
         (sql, p)
@@ -496,11 +501,36 @@ impl Selection {
         let root_revision: i64 = c
             .prepare_cached("SELECT revision FROM session_catalog_revision WHERE singleton=1")?
             .query_row([], |r| r.get(0))?;
+        let (agent_revision, message_revision): (i64, i64) = c
+            .prepare_cached(
+                "SELECT revision, message_revision FROM agent_catalog_revision WHERE singleton=1",
+            )?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(content_digest(&serde_json::to_vec(&(
+            "maka.agent-catalog.v1",
+            unsigned_integer(root_revision)?,
+            unsigned_integer(agent_revision)?,
+            unsigned_integer(message_revision)?,
+            &self.catalog.owner,
+            &self.catalog.id_prefix,
+            scope,
+            filter,
+        ))?))
+    }
+    fn structure_revision(
+        &self,
+        c: &Connection,
+        scope: &CatalogScope,
+        filter: &Filter,
+    ) -> Result<String, StoreError> {
+        let root_revision: i64 = c
+            .prepare_cached("SELECT revision FROM session_catalog_revision WHERE singleton=1")?
+            .query_row([], |r| r.get(0))?;
         let agent_revision: i64 = c
             .prepare_cached("SELECT revision FROM agent_catalog_revision WHERE singleton=1")?
             .query_row([], |r| r.get(0))?;
         Ok(content_digest(&serde_json::to_vec(&(
-            "maka.agent-catalog.v1",
+            "maka.agent-catalog-structure.v1",
             unsigned_integer(root_revision)?,
             unsigned_integer(agent_revision)?,
             &self.catalog.owner,
@@ -1012,6 +1042,15 @@ pub(super) fn revision(
     filter: &Filter,
 ) -> Result<String, StoreError> {
     Selection::new(catalog, scope, filter)?.revision(c, scope, filter)
+}
+
+pub(super) fn structure_revision(
+    c: &Connection,
+    catalog: &SessionCatalog,
+    scope: &CatalogScope,
+    filter: &Filter,
+) -> Result<String, StoreError> {
+    Selection::new(catalog, scope, filter)?.structure_revision(c, scope, filter)
 }
 
 pub(super) fn record(
