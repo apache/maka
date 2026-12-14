@@ -486,3 +486,58 @@ test('end-to-end nightly-manifest integration: signed highlights, WhatsNew summa
   assert.equal('highlights' in silentResult.manifest, false);
   assert.doesNotMatch(await readFile(join(distDir, 'RELEASE_NOTES.md'), 'utf8'), /^## Notes$/m);
 });
+
+test('high-density >24 KiB release selects newest entries before grouping so recent Performance and Bug Fixes are preserved', async () => {
+  // 200 older long feat commits (>24 KiB total), followed by newest perf and fix commits.
+  const commits = Array.from({ length: 200 }, (_, i) => ({
+    sha: 'feat-' + i,
+    commit: {
+      message:
+        'feat(workbench): older feature entry #' +
+        i +
+        ' with extended description ' +
+        'x'.repeat(80) +
+        ' (#' +
+        (1000 + i) +
+        ')',
+    },
+  }));
+  commits.push(
+    {
+      sha: 'newest-perf',
+      commit: { message: 'perf(agent): latest critical latency win (#9901)' },
+    },
+    {
+      sha: 'newest-fix',
+      commit: { message: 'fix(ios): latest crash fix on launch (#9902)' },
+    },
+  );
+
+  const notes = await generateReleaseNotes({
+    channel: 'release',
+    repo: 'apache/maka',
+    tag: 'v0.4.0-incubating',
+    previousTag: 'v0.3.0-incubating',
+    extraNotes: 'Release spotlight.',
+    execGh: paginatedCompareHandler(commits),
+  });
+
+  assert.ok(Buffer.byteLength(notes, 'utf8') <= DEFAULT_MAX_HIGHLIGHTS_BYTES);
+  // Newest perf and fix MUST be preserved even though older feat commits exceeded 24 KiB.
+  assert.match(notes, /### Performance\n\n- \*\*agent\*\*: latest critical latency win \[#9901\]/);
+  assert.match(notes, /### Bug Fixes\n\n- \*\*ios\*\*: latest crash fix on launch \[#9902\]/);
+  // Newest feat (#1199) is kept while oldest feat (#1000) is omitted.
+  assert.match(notes, /older feature entry #199/);
+  assert.doesNotMatch(notes, /older feature entry #0 /);
+  // Canonical category ordering preserved.
+  assert.ok(
+    notes.indexOf('### Highlights') < notes.indexOf('### Features') &&
+      notes.indexOf('### Features') < notes.indexOf('### Performance') &&
+      notes.indexOf('### Performance') < notes.indexOf('### Bug Fixes'),
+  );
+  assert.ok(notes.includes(DEFAULT_TRUNCATION_NOTICE));
+  assert.match(
+    notes,
+    /\*\*Full Changelog\*\*: https:\/\/github\.com\/apache\/maka\/compare\/v0\.3\.0-incubating\.\.\.v0\.4\.0-incubating$/,
+  );
+});

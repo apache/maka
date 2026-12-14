@@ -198,17 +198,11 @@ function parseConventionalCommit(message) {
   return { category, scope, description, rawDescription, prNumbers };
 }
 
-function formatCommitsChangelog({
-  commits = [],
-  repo = 'apache/maka',
-  prevRef = '',
-  headRef = '',
-  totalCommits = null,
-  truncated = false,
-}) {
-  if (!Array.isArray(commits) || commits.length === 0) return '';
+const CATEGORY_TITLES = Object.fromEntries(CATEGORY_SECTIONS.map(({ key, title }) => [key, title]));
 
-  const grouped = { breaking: [], feat: [], perf: [], fix: [] };
+function collectCommitEntries(commits, repo) {
+  if (!Array.isArray(commits) || commits.length === 0) return [];
+  const entries = [];
   const seenPrs = new Set();
   const seenEntries = new Set();
 
@@ -231,38 +225,19 @@ function formatCommitsChangelog({
     const bullet = parsed.scope
       ? '- **' + parsed.scope + '**: ' + formattedDesc
       : '- ' + formattedDesc;
-    grouped[parsed.category].push(bullet);
+    entries.push({ category: parsed.category, bullet });
   }
 
+  return entries;
+}
+
+function renderGroupedSections(grouped) {
   const sections = [];
   for (const { key, title } of CATEGORY_SECTIONS) {
     if (grouped[key].length === 0) continue;
     sections.push('### ' + title + '\n\n' + grouped[key].join('\n'));
   }
-  if (sections.length === 0) return '';
-
-  if (truncated && typeof totalCommits === 'number' && totalCommits > commits.length) {
-    sections.push(
-      '_Only ' +
-        commits.length +
-        ' of ' +
-        totalCommits +
-        ' commits were returned by GitHub; see Full Changelog for the full list._',
-    );
-  }
-
-  if (isValidGithubRepo(repo) && isSafeGitRef(prevRef) && isSafeGitRef(headRef)) {
-    sections.push(
-      '**Full Changelog**: https://github.com/' +
-        repo.trim() +
-        '/compare/' +
-        shortRef(prevRef) +
-        '...' +
-        shortRef(headRef),
-    );
-  }
-
-  return sections.join('\n\n');
+  return sections;
 }
 
 /**
@@ -364,16 +339,102 @@ export function truncateMarkdownBytes(markdown, maxBytes = DEFAULT_MAX_HIGHLIGHT
   return (sliced.trimEnd() + suffix).trim();
 }
 
+/**
+ * Composes manual highlights and newest-first commit entries within maxBytes
+ * UTF-8: selects entries in newest-first order before grouping by category so
+ * large releases retain recent Performance and Bug Fixes instead of dropping
+ * entire lower sections.
+ */
 function composeReleaseNotes({
   extraNotes = '',
-  generatedNotes = '',
+  commits = [],
+  repo = 'apache/maka',
+  prevRef = '',
+  headRef = '',
+  totalCommits = null,
+  truncated = false,
   maxBytes = DEFAULT_MAX_HIGHLIGHTS_BYTES,
 }) {
-  const parts = [
-    formatManualHighlights(extraNotes),
-    typeof generatedNotes === 'string' ? generatedNotes.replace(/\r\n/g, '\n').trim() : '',
+  const highlights = formatManualHighlights(extraNotes);
+  const entries = collectCommitEntries(commits, repo);
+
+  if (entries.length === 0) {
+    return highlights ? truncateMarkdownBytes(highlights, maxBytes) : '';
+  }
+
+  const compareNotice =
+    truncated && typeof totalCommits === 'number' && totalCommits > commits.length
+      ? '_Only ' +
+        commits.length +
+        ' of ' +
+        totalCommits +
+        ' commits were returned by GitHub; see Full Changelog for the full list._'
+      : '';
+  const fullChangelog =
+    isValidGithubRepo(repo) && isSafeGitRef(prevRef) && isSafeGitRef(headRef)
+      ? '**Full Changelog**: https://github.com/' +
+        repo.trim() +
+        '/compare/' +
+        shortRef(prevRef) +
+        '...' +
+        shortRef(headRef)
+      : '';
+
+  const allGrouped = { breaking: [], feat: [], perf: [], fix: [] };
+  for (const entry of entries) allGrouped[entry.category].push(entry.bullet);
+  const fullParts = [
+    highlights,
+    ...renderGroupedSections(allGrouped),
+    compareNotice,
+    fullChangelog,
   ].filter(Boolean);
-  return parts.length === 0 ? '' : truncateMarkdownBytes(parts.join('\n\n'), maxBytes);
+  const fullRendered = fullParts.join('\n\n');
+  if (Buffer.byteLength(fullRendered, 'utf8') <= maxBytes) {
+    return fullRendered;
+  }
+
+  const footerParts = [compareNotice, DEFAULT_TRUNCATION_NOTICE, fullChangelog].filter(Boolean);
+  const footerBlock = footerParts.join('\n\n');
+  const footerReserve = footerBlock ? 2 + Buffer.byteLength(footerBlock, 'utf8') : 0;
+  const available = maxBytes - footerReserve;
+
+  let used = highlights ? Buffer.byteLength(highlights, 'utf8') : 0;
+  if (available <= 0 || used > available) {
+    return truncateMarkdownBytes(highlights || fullRendered, maxBytes);
+  }
+
+  const selected = { breaking: [], feat: [], perf: [], fix: [] };
+  let hasSection = Boolean(highlights);
+  let selectedCount = 0;
+
+  for (const { category, bullet } of entries) {
+    const bulletBytes = Buffer.byteLength(bullet, 'utf8');
+    let cost;
+    if (selected[category].length === 0) {
+      const sepBytes = hasSection ? 2 : 0;
+      const headerBytes = Buffer.byteLength('### ' + CATEGORY_TITLES[category] + '\n\n', 'utf8');
+      cost = sepBytes + headerBytes + bulletBytes;
+    } else {
+      cost = 1 + bulletBytes;
+    }
+    if (used + cost > available) break;
+    selected[category].push(bullet);
+    used += cost;
+    hasSection = true;
+    selectedCount += 1;
+  }
+
+  if (selectedCount === 0) {
+    const fallback = [highlights, footerBlock].filter(Boolean).join('\n\n');
+    return truncateMarkdownBytes(fallback || fullRendered, maxBytes);
+  }
+
+  const result = [highlights, ...renderGroupedSections(selected), footerBlock]
+    .filter(Boolean)
+    .join('\n\n');
+  return Buffer.byteLength(result, 'utf8') <= maxBytes
+    ? result
+    : truncateMarkdownBytes(result, maxBytes);
 }
 
 async function defaultExecGh(args) {
@@ -505,7 +566,7 @@ export async function generateReleaseNotes({
   const trimmedRepo = (repo ?? '').trim();
   if (!isValidGithubRepo(trimmedRepo)) {
     warn('Invalid GitHub repository slug: ' + trimmedRepo);
-    return composeReleaseNotes({ extraNotes, generatedNotes: '', maxBytes });
+    return composeReleaseNotes({ extraNotes, maxBytes });
   }
 
   const trimmedHead = (headCommit ?? '').trim();
@@ -521,7 +582,7 @@ export async function generateReleaseNotes({
   } else {
     if (!trimmedTag || !isSafeGitRef(trimmedTag)) {
       warn('Missing or invalid release tag for automated release notes: ' + trimmedTag);
-      return composeReleaseNotes({ extraNotes, generatedNotes: '', maxBytes });
+      return composeReleaseNotes({ extraNotes, maxBytes });
     }
     prevRef = (previousTag ?? '').trim();
     if (prevRef && !isSafeGitRef(prevRef)) {
@@ -542,57 +603,16 @@ export async function generateReleaseNotes({
   }
 
   if (!prevRef || !headRef || prevRef === headRef) {
-    return composeReleaseNotes({ extraNotes, generatedNotes: '', maxBytes });
+    return composeReleaseNotes({ extraNotes, maxBytes });
   }
   if (!isSafeGitRef(prevRef) || !isSafeGitRef(headRef)) {
     warn('Unsafe git ref for compare: ' + prevRef + '...' + headRef);
-    return composeReleaseNotes({ extraNotes, generatedNotes: '', maxBytes });
+    return composeReleaseNotes({ extraNotes, maxBytes });
   }
 
+  let compare;
   try {
-    const compare = await fetchCompareCommits({ repo: trimmedRepo, prevRef, headRef, execGh });
-    if (compare.status === 'diverged') {
-      warn(
-        'Compare history diverged between ' +
-          shortRef(prevRef) +
-          ' and ' +
-          shortRef(headRef) +
-          '; automated changelog may be incomplete.',
-      );
-    } else if (compare.status === 'behind') {
-      warn(
-        'Target ref ' +
-          shortRef(headRef) +
-          ' is behind ' +
-          shortRef(prevRef) +
-          '; skipping automated changelog.',
-      );
-    }
-    if (compare.truncated) {
-      warn(
-        'GitHub compare API returned ' +
-          compare.commits.length +
-          ' of ' +
-          compare.totalCommits +
-          ' commits for ' +
-          shortRef(prevRef) +
-          '...' +
-          shortRef(displayHeadRef) +
-          '; see Full Changelog for the full list.',
-      );
-    }
-
-    // GitHub compare returns commits oldest-first; reverse so newest PRs appear first.
-    const newestFirst = [...compare.commits].reverse();
-    const generated = formatCommitsChangelog({
-      commits: newestFirst,
-      repo: trimmedRepo,
-      prevRef,
-      headRef: displayHeadRef,
-      totalCommits: compare.totalCommits,
-      truncated: compare.truncated,
-    });
-    return composeReleaseNotes({ extraNotes, generatedNotes: generated, maxBytes });
+    compare = await fetchCompareCommits({ repo: trimmedRepo, prevRef, headRef, execGh });
   } catch (error) {
     warn(
       'Failed to fetch compare commits (' +
@@ -602,8 +622,52 @@ export async function generateReleaseNotes({
         '): ' +
         (error?.message ?? String(error)),
     );
-    return composeReleaseNotes({ extraNotes, generatedNotes: '', maxBytes });
+    return composeReleaseNotes({ extraNotes, maxBytes });
   }
+
+  if (compare.status === 'diverged') {
+    warn(
+      'Compare history diverged between ' +
+        shortRef(prevRef) +
+        ' and ' +
+        shortRef(headRef) +
+        '; automated changelog may be incomplete.',
+    );
+  } else if (compare.status === 'behind') {
+    warn(
+      'Target ref ' +
+        shortRef(headRef) +
+        ' is behind ' +
+        shortRef(prevRef) +
+        '; skipping automated changelog.',
+    );
+  }
+  if (compare.truncated) {
+    warn(
+      'GitHub compare API returned ' +
+        compare.commits.length +
+        ' of ' +
+        compare.totalCommits +
+        ' commits for ' +
+        shortRef(prevRef) +
+        '...' +
+        shortRef(displayHeadRef) +
+        '; see Full Changelog for the full list.',
+    );
+  }
+
+  // GitHub compare returns commits oldest-first; reverse so newest PRs are selected first.
+  const newestFirst = [...compare.commits].reverse();
+  return composeReleaseNotes({
+    extraNotes,
+    commits: newestFirst,
+    repo: trimmedRepo,
+    prevRef,
+    headRef: displayHeadRef,
+    totalCommits: compare.totalCommits,
+    truncated: compare.truncated,
+    maxBytes,
+  });
 }
 
 async function runCli(argv) {
