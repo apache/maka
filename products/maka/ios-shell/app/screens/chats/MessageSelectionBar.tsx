@@ -101,15 +101,20 @@ export function MessageSelectionBar(props: { selection: Selection }) {
         <Button accessibilityLabel={tr('Cancel')} style={target} onPress={cancel} disabled={busy()}>
           <Icon name="close" color={token('glass-foreground')} size={20} />
         </Button>
-        <If when={!stacked()}>
+        <If when={!stacked()} else={<View style={{ flex: 1 }} />}>
           <Text
-            style={{ ...type.body, color: token('glass-foreground'), flex: 1, textAlign: 'center' }}
+            style={{
+              ...type.body,
+              color: token('glass-foreground'),
+              flex: 1,
+              minWidth: 0,
+              textAlign: 'center',
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+            }}
           >
             {label()}
           </Text>
-        </If>
-        <If when={stacked()}>
-          <View style={{ flex: 1 }} />
         </If>
         <Button
           accessibilityLabel={tr('Clear')}
