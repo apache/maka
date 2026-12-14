@@ -3685,8 +3685,23 @@ impl Mounter {
     /// Files `uris` were dropped on listener `id` at `in_window` (the
     /// window's coordinates), then the drag is over: `onFileDrop`, then
     /// `onFileDragLeave`, as the desktop backends report them.
-    pub(crate) fn files_dropped(&mut self, id: NodeId, in_window: CGPoint, uris: Vec<String>) {
+    pub(crate) fn files_dropped(
+        &mut self,
+        id: NodeId,
+        origin: &crate::native_view::NshView,
+        token: &std::sync::Weak<()>,
+        in_window: CGPoint,
+        uris: Vec<String>,
+    ) {
         let Some(slot) = self.slot(id) else { return };
+        if !slot
+            .native
+            .nsh()
+            .is_some_and(|view| std::ptr::eq(view, origin))
+            || !origin.finish_url_drop(token)
+        {
+            return;
+        }
         let events = slot.events;
         let view = slot.native.view().retain();
         if !uris.is_empty() && events.contains(EventKind::FileDrop) {

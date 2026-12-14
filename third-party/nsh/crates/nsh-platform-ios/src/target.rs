@@ -57,7 +57,7 @@ pub(crate) struct TargetIvars {
     state_words: std::cell::Cell<&'static crate::state_words::StateWords>,
     /// The file drop listeners a drag of files is over (entered, not yet
     /// left or dropped on): each hears `onFileDragLeave` once.
-    file_drags: std::cell::RefCell<Vec<(NodeId, usize)>>,
+    file_drags: std::cell::RefCell<Vec<(NodeId, Weak<AnyObject>, usize)>>,
 }
 
 define_class!(
@@ -129,15 +129,19 @@ define_class!(
             // Declining here would let an ancestor accept the same files
             // without this view's limits. Refuse them in the proposal instead.
             drop_listener(interaction)
-                .is_some_and(|view| crate::file_drop::offer(session, view.events()).is_some())
+                .is_some_and(|view| crate::file_drop::offer(session, view.events(), None).is_some())
         }
 
         #[unsafe(method(dropInteraction:sessionDidEnter:))]
         fn drop_entered(&self, interaction: &AnyObject, session: &AnyObject) {
             let Some(view) = drop_listener(interaction) else { return };
+            if view.cancel_url_drop() {
+                let id = view.id();
+                self.with_mounter(move |m| m.file_drag(id, None));
+            }
             match view.drop_offer(session) {
-                Some(crate::file_drop::Offer::Files) => self.file_drag_entered(view.id(), 0),
-                Some(crate::file_drop::Offer::Contents { count, .. }) => self.file_drag_entered(view.id(), count),
+                Some(crate::file_drop::Offer::Files) => self.file_drag_entered(view.id(), session, 0),
+                Some(crate::file_drop::Offer::Contents { count, .. }) => self.file_drag_entered(view.id(), session, count),
                 _ => {}
             }
         }
@@ -151,12 +155,12 @@ define_class!(
             let offered = drop_listener(interaction)
                 .is_some_and(|view| match view.drop_offer(session) {
                     Some(crate::file_drop::Offer::Contents { count, allowed }) => {
-                        self.file_drag_entered(view.id(), count);
+                        self.file_drag_entered(view.id(), session, count);
                         allowed
                     }
                     Some(_) => true,
                     None => {
-                        self.file_drag_left(view.id());
+                        self.file_drag_left(view.id(), session);
                         false
                     }
                 });
@@ -164,16 +168,16 @@ define_class!(
         }
 
         #[unsafe(method(dropInteraction:sessionDidExit:))]
-        fn drop_exited(&self, interaction: &AnyObject, _session: &AnyObject) {
+        fn drop_exited(&self, interaction: &AnyObject, session: &AnyObject) {
             if let Some(view) = drop_listener(interaction) {
-                self.file_drag_left(view.id());
+                self.file_drag_left(view.id(), session);
             }
         }
 
         #[unsafe(method(dropInteraction:sessionDidEnd:))]
-        fn drop_ended(&self, interaction: &AnyObject, _session: &AnyObject) {
+        fn drop_ended(&self, interaction: &AnyObject, session: &AnyObject) {
             if let Some(view) = drop_listener(interaction) {
-                self.file_drag_left(view.id());
+                self.file_drag_left(view.id(), session);
             }
         }
 
@@ -182,20 +186,22 @@ define_class!(
             let Some(view) = drop_listener(interaction) else { return };
             let id = view.id();
             let Some(offer) = view.drop_offer(session) else {
-                self.file_drag_left(id);
+                self.file_drag_left(id, session);
                 return;
             };
             let Some(in_window) = crate::file_drop::location(interaction, session) else {
                 // The view is gone: no drop, but a drag that entered it left.
-                self.file_drag_left(id);
+                self.file_drag_left(id, session);
                 return;
             };
             // Contents listeners stop highlighting immediately, even when
             // iCloud takes time to materialize a representation.
             if matches!(offer, crate::file_drop::Offer::Contents { .. }) {
-                self.file_drag_left(id);
+                self.file_drag_left(id, session);
             } else {
-                self.ivars().file_drags.borrow_mut().retain(|&(d, _)| d != id);
+                self.ivars().file_drags.borrow_mut().retain(|(d, drag, _)| {
+                    *d != id || !drag.load().is_some_and(|s| std::ptr::eq(&*s, session))
+                });
             }
             let shared = self.ivars().mounter.clone();
             let on_main = move |f: Box<dyn FnOnce(&mut crate::mount::Mounter) + Send>| {
@@ -230,8 +236,15 @@ define_class!(
                     });
                 }
                 crate::file_drop::Offer::Files => {
+                    let token = view.begin_url_drop();
+                    let origin = MainThreadBound::new(Weak::from_retained(&view), self.mtm());
                     crate::file_drop::read(session, move |uris| {
-                        on_main(Box::new(move |m| m.files_dropped(id, in_window, uris)));
+                        on_main(Box::new(move |m| {
+                            let mtm = MainThreadMarker::new().expect("main queue");
+                            if let Some(view) = origin.into_inner(mtm).load() {
+                                m.files_dropped(id, &view, &token, in_window, uris);
+                            }
+                        }));
                     });
                 }
                 crate::file_drop::Offer::Text => {
@@ -1171,23 +1184,32 @@ impl EventTarget {
     }
 
     // UIKit can add files to an existing drag without another entry.
-    fn file_drag_entered(&self, id: NodeId, count: usize) {
+    fn file_drag_entered(&self, id: NodeId, session: &AnyObject, count: usize) {
         let mut drags = self.ivars().file_drags.borrow_mut();
-        if let Some((_, previous)) = drags.iter_mut().find(|(d, _)| *d == id) {
-            if *previous == count {
+        if let Some((_, previous_session, previous_count)) =
+            drags.iter_mut().find(|(d, _, _)| *d == id)
+        {
+            if previous_session
+                .load()
+                .is_some_and(|s| std::ptr::eq(&*s, session))
+                && *previous_count == count
+            {
                 return;
             }
-            *previous = count;
+            *previous_session = Weak::from(session);
+            *previous_count = count;
         } else {
-            drags.push((id, count));
+            drags.push((id, Weak::from(session), count));
         }
         drop(drags);
         self.with_mounter(move |m| m.file_drag(id, Some(count)));
     }
 
-    fn file_drag_left(&self, id: NodeId) {
+    fn file_drag_left(&self, id: NodeId, session: &AnyObject) {
         let mut drags = self.ivars().file_drags.borrow_mut();
-        if let Some(at) = drags.iter().position(|&(d, _)| d == id) {
+        if let Some(at) = drags.iter().position(|(d, current, _)| {
+            *d == id && current.load().is_some_and(|s| std::ptr::eq(&*s, session))
+        }) {
             drags.remove(at);
             drop(drags);
             self.with_mounter(move |m| m.file_drag(id, None));
