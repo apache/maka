@@ -152,7 +152,13 @@ import { templateInsertion } from '../../state/promptTemplates';
 import { PromptTemplateSheet } from './PromptTemplateSheet';
 import { createSuggestions, SuggestionList } from './ComposerSuggestions';
 import { dedupePromptHistory } from '../../../../workbench/app/promptHistory';
-import { DraftQuoteStrip, HistoryQuotes, MessageBody, ReplyActions } from './ChatQuotes';
+import {
+  DraftQuoteStrip,
+  HistoryQuotes,
+  QuoteReturnButton,
+  MessageBody,
+  ReplyActions,
+} from './ChatQuotes';
 import { ChatSheet } from './ChatSheet';
 import { goalStatus } from '../../state/goal';
 import { ChatContext, type ContextPin } from './ChatContext';
@@ -540,9 +546,12 @@ function CollapsibleActivity(props: {
   );
 }
 
-function UserBubble(props: { children?: JSX.Element }) {
+function UserBubble(props: { children?: JSX.Element; onHeight?: (height: number) => void }) {
   return (
-    <View style={{ alignItems: 'flex-end' }}>
+    <View
+      onLayout={({ bounds }) => props.onHeight?.(bounds.size.height)}
+      style={{ alignItems: 'flex-end' }}
+    >
       <View
         style={{
           maxWidth: '84%',
@@ -1416,7 +1425,13 @@ export function ChatScreen(
     if (!props.active()) detailsOpen.set(false);
   });
 
+  type QuoteJump =
+    | { kind: 'seeking'; anchor: SideAnchor; generation: number | undefined }
+    | { kind: 'position'; key: string; offset: number; fromEnd: boolean };
+  const quoteJump = signal<QuoteJump | null>(null);
+  const cancelJump = () => quoteJump.set(null);
   const scrollToBottom = (animated = true) => {
+    cancelJump();
     followLatest.set(true);
     transcriptRef()?.scrollToEnd({ animated });
     awaySince.set(null);
@@ -1717,7 +1732,11 @@ export function ChatScreen(
     </View>
   );
 
+  let headSize: { key: string; height: number } | undefined;
   const AgentTranscriptItem = (props: { turn: DisplayTurn }) => {
+    const measureHead = (height: number) => {
+      if (props.turn.key === turns()[0]?.key) headSize = { key: props.turn.key, height };
+    };
     const detail = () => activityDetail(props.turn.activityKey);
     const expanded = () => expandedTurns().has(props.turn.activityKey);
     const bodies = computed(() =>
@@ -1732,7 +1751,10 @@ export function ChatScreen(
       <If
         when={props.turn.role === 'user'}
         else={
-          <View style={{ width: '100%', gap: 4 }}>
+          <View
+            onLayout={({ bounds }) => measureHead(bounds.size.height)}
+            style={{ width: '100%', gap: 4 }}
+          >
             <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
             <CollapsibleActivity
               activity={activity()}
@@ -1771,7 +1793,7 @@ export function ChatScreen(
           </View>
         }
       >
-        <UserBubble>
+        <UserBubble onHeight={measureHead}>
           <HistoryQuotes quotes={props.turn.quotes ?? []} />
           <Each of={props.turn.bodies} key={(row) => row.key}>
             {(row) => (
@@ -2149,6 +2171,107 @@ export function ChatScreen(
         : tr('Scroll to latest');
     const jumpToLatest = () => scrollToBottom(!reduceMotion());
 
+    const transcriptTop = () => insets().top + contextHeight() + contextGap * 2;
+    cleanup(cancelJump);
+    effect(() => {
+      const jump = quoteJump();
+      if (!jump) return;
+      if (
+        !props.active() ||
+        (jump.kind === 'seeking' &&
+          (generation() !== jump.generation ||
+            !quotes().some(({ anchor }) => anchor === jump.anchor)))
+      )
+        cancelJump();
+    });
+    const locateQuote = async (anchor: SideAnchor) => {
+      const list = transcriptRef();
+      if (!props.active() || !list || quoteJump()?.kind === 'seeking') return;
+      const pending = { kind: 'seeking', anchor, generation: generation() } as const;
+      const current = () =>
+        quoteJump() === pending &&
+        generation() === pending.generation &&
+        props.active() &&
+        transcriptRef() === list;
+      const unavailable = () => showToast(tr('Source unavailable'));
+      const latest = !showLatest();
+      pagingDrag = undefined;
+      composerSheet.set(null);
+      quoteJump.set(pending);
+      try {
+        const rows = turns();
+        const position = latest ? null : await list.measureScrollPosition();
+        if (!current()) return;
+        const origin = position && rows[position.index];
+        if (!latest && (!position || !origin || origin.key !== turns()[position.index]?.key))
+          return unavailable();
+
+        // Older pages can extend the first turn above its existing text.
+        const headHeight =
+          origin && position?.index === 0 && hasMoreBefore() && headSize?.key === origin.key
+            ? headSize.height
+            : undefined;
+        const reached = (row: AgentHistoryChunk) => {
+          const order = compareHistoryRows(row, anchor);
+          return order < 0 || (order === 0 && row.offset === 0);
+        };
+        const head = ctrl.chunks()[0];
+        if (head && hasMoreBefore() && !reached(head)) {
+          const loaded = await ctrl.loadEarlier(ctrl.earlierFailed(), { reached, current });
+          if (!loaded || !current()) return;
+          const ready = await list.measureScrollPosition();
+          if (!current()) return;
+          if (!ready) return unavailable();
+        }
+        const address = historyAddressKey(anchor.position);
+        const index = turns().findIndex((turn) =>
+          turn.bodies.some(
+            ({ first }) =>
+              first.offset === 0 &&
+              compareHistoryRows(first, anchor) === 0 &&
+              historyAddressKey(first.position) === address,
+          ),
+        );
+        if (index < 0) return unavailable();
+        list.scrollToIndex({ index, viewOffset: transcriptTop(), animated: !reduceMotion() });
+        // Let onScroll detach when the jump actually moves away from the tail.
+        if (!origin || !position) return;
+        const fromEnd = headHeight !== undefined;
+        // Completing an assistant turn also reveals its action row below the text.
+        const footer =
+          origin.role === 'assistant' &&
+          origin.bodies.length &&
+          (!hasMoreBefore() || turns()[0]?.key !== origin.key)
+            ? spacing.rowMinHeight + 4
+            : 0;
+        quoteJump.set({
+          kind: 'position',
+          key: origin.key,
+          fromEnd,
+          offset: fromEnd ? position.offset - headHeight - footer : position.offset,
+        });
+      } catch (cause) {
+        if (current()) showToast(cause instanceof Error ? cause.message : String(cause));
+      } finally {
+        if (quoteJump() === pending) cancelJump();
+      }
+    };
+    const returnFromQuote = () => {
+      const jump = quoteJump();
+      cancelJump();
+      if (!jump || jump.kind === 'seeking') return;
+      const index = turns().findIndex((turn) => turn.key === jump.key);
+      const list = transcriptRef();
+      if (index < 0 || !list) return showToast(tr('Source unavailable'));
+      followLatest.set(false);
+      list.scrollToIndex({
+        index,
+        viewPosition: jump.fromEnd ? 1 : 0,
+        viewOffset: -jump.offset - (jump.fromEnd ? pageHeight() : 0),
+        animated: !reduceMotion(),
+      });
+    };
+
     const narrow = () => mainDraft() && windowSize().width - insets().left - insets().right < 640;
     const accessoryPadding = (inset: number) => Math.max(4, inset);
     const showCommandShortcut = () => {
@@ -2264,6 +2387,7 @@ export function ChatScreen(
     const quoteStrip = () => (
       <DraftQuoteStrip
         quotes={quotes()}
+        onLocate={mainDraft() && !side() ? locateQuote : undefined}
         links={links()}
         disabled={sideDraft?.busy()}
         onClearQuotes={() =>
@@ -2596,6 +2720,7 @@ export function ChatScreen(
           onLoadMoreAtStart={loadEarlierFromDrag}
           loadMoreAtStartThreshold={0.2}
           onScrollDragStart={({ offset }) => {
+            if (quoteJump()?.kind === 'seeking') cancelJump();
             pagingDrag =
               ctrl.loading() || ctrl.loadingEarlier() || ctrl.earlierFailed()
                 ? undefined
@@ -2626,7 +2751,7 @@ export function ChatScreen(
             paddingLeft: left(),
             paddingRight: right(),
             // Keep the start gutter stable when the pill hides so reading position doesn't move.
-            paddingTop: insets().top + contextHeight() + contextGap * 2,
+            paddingTop: transcriptTop(),
             paddingBottom: composerHeight() + bottomInset() + tailGap(),
             gap: transcriptGap,
           }}
@@ -2867,34 +2992,51 @@ export function ChatScreen(
           </View>
         </If>
 
-        <If when={!compact() && showLatest() && !suggestions.visible()}>
-          <Button
-            testID="chat-latest"
-            accessibilityLabel={latestLabel()}
-            onPress={jumpToLatest}
-            activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
+        <If when={(quoteJump() || (!compact() && showLatest())) && !suggestions.visible()}>
+          <View
             style={{
-              ...glassSurfaceStyle(spacing.pillRadius, { interactive: true }),
               position: 'absolute',
               right: right(),
               bottom: composerHeight() + 8,
               marginBottom: keyboardHeight() > 0 ? 'env(keyboard-inset-height)' : insets().bottom,
-              minWidth: spacing.rowMinHeight,
-              minHeight: spacing.rowMinHeight,
-              paddingHorizontal: 10,
               flexDirection: 'row',
-              gap: 6,
+              gap: 8,
               alignItems: 'center',
-              justifyContent: 'center',
+              pointerEvents: 'box-none',
             }}
           >
-            <If when={newMessages() > 0}>
-              <Text style={{ ...type.subheadlineMedium, color: token('glass-accent') }}>
-                {formatCount(newMessages())}
-              </Text>
+            <If when={quoteJump()?.kind === 'seeking'}>
+              <QuoteReturnButton seeking onPress={cancelJump} />
             </If>
-            <Icon name="arrowDown" color={token('glass-foreground')} size={20} />
-          </Button>
+            <If when={quoteJump()?.kind === 'position'}>
+              <QuoteReturnButton seeking={false} onPress={returnFromQuote} />
+            </If>
+            <If when={!compact() && showLatest()}>
+              <Button
+                testID="chat-latest"
+                accessibilityLabel={latestLabel()}
+                onPress={jumpToLatest}
+                activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
+                style={{
+                  ...glassSurfaceStyle(spacing.pillRadius, { interactive: true }),
+                  minWidth: spacing.rowMinHeight,
+                  minHeight: spacing.rowMinHeight,
+                  paddingHorizontal: 10,
+                  flexDirection: 'row',
+                  gap: 6,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <If when={newMessages() > 0}>
+                  <Text style={{ ...type.subheadlineMedium, color: token('glass-accent') }}>
+                    {formatCount(newMessages())}
+                  </Text>
+                </If>
+                <Icon name="arrowDown" color={token('glass-foreground')} size={20} />
+              </Button>
+            </If>
+          </View>
         </If>
 
         <View
