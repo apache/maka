@@ -642,8 +642,15 @@ function findTopLevelTagsSpans(lines: readonly FrontmatterLine[]): TopLevelTagsS
         if (clean) tags.push(clean);
       }
     } else {
-      const clean = unquoteYamlScalar(value).trim();
-      if (clean && !YAML_NULL_LITERAL_RE.test(clean)) tags.push(clean);
+      const trimmedVal = value.trim();
+      const wasQuoted =
+        trimmedVal.length >= 2 &&
+        ((trimmedVal.startsWith('"') && trimmedVal.endsWith('"')) ||
+          (trimmedVal.startsWith("'") && trimmedVal.endsWith("'")));
+      if (wasQuoted || !YAML_NULL_LITERAL_RE.test(trimmedVal)) {
+        const clean = unquoteYamlScalar(trimmedVal).trim();
+        if (clean) tags.push(clean);
+      }
     }
 
     spans.push({ startIdx: i, endIdx, keyName, comment, tags });

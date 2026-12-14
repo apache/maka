@@ -576,6 +576,28 @@ test('quoted inline tags containing " # " and "," round-trip losslessly across p
   const removed = updateFrontmatterTags(added, ['a,b', '中文']);
   assert.equal(removed, '---\ntags: ["a,b", 中文] # keep comment\n---\n# Body');
   assert.deepEqual(parseFrontmatterMeta(removed).tags, ['a,b', '中文']);
+
+  // Quoted "null" / '~' stay explicit tags and survive updates; unquoted null / ~ remain empty.
+  const quotedNull = '---\ntags: "null"\n---\n# Body';
+  assert.deepEqual(parseFrontmatterMeta(quotedNull).tags, ['null']);
+  const appendedNull = updateFrontmatterTags(quotedNull, [
+    ...parseFrontmatterMeta(quotedNull).tags,
+    'ux',
+  ]);
+  assert.equal(appendedNull, '---\ntags: ["null", ux]\n---\n# Body');
+  assert.deepEqual(parseFrontmatterMeta(appendedNull).tags, ['null', 'ux']);
+
+  const quotedTilde = "---\ntags: '~'\n---\n# Body";
+  assert.deepEqual(parseFrontmatterMeta(quotedTilde).tags, ['~']);
+  const appendedTilde = updateFrontmatterTags(quotedTilde, [
+    ...parseFrontmatterMeta(quotedTilde).tags,
+    'pool',
+  ]);
+  assert.equal(appendedTilde, '---\ntags: ["~", pool]\n---\n# Body');
+  assert.deepEqual(parseFrontmatterMeta(appendedTilde).tags, ['~', 'pool']);
+
+  assert.deepEqual(parseFrontmatterMeta('---\ntags: null\n---\n# Body').tags, []);
+  assert.deepEqual(parseFrontmatterMeta('---\ntags: ~\n---\n# Body').tags, []);
 });
 
 test('workspace Markdown cache supports O(1) incremental updates without racing in-flight scans', async () => {
@@ -594,6 +616,8 @@ test('workspace Markdown cache supports O(1) incremental updates without racing 
   assert.equal(scanCalls, 1);
   assert.equal(initial[0].rawStatus, null);
 
+  // Incremental save at t=11s updates the entry in place without extending TTL past t=16s.
+  now += 10_000;
   const afterSave = cache.applyIncrementalUpdate('s1', {
     label: 'a.md',
     title: 'New A',
@@ -603,7 +627,7 @@ test('workspace Markdown cache supports O(1) incremental updates without racing 
     { label: 'a.md', title: 'New A', rawStatus: 'active' },
     { label: 'b.md', title: 'B', rawStatus: 'idea' },
   ]);
-  // Subsequent read hits fresh cache with zero rescan.
+  // Subsequent read within original 15s TTL hits cache with zero rescan.
   const cached = await cache.getOrScan('s1', async () => {
     scanCalls += 1;
     return [];
@@ -611,8 +635,9 @@ test('workspace Markdown cache supports O(1) incremental updates without racing 
   assert.equal(scanCalls, 1);
   assert.equal(cached[0].rawStatus, 'active');
 
-  // 2. If a save occurs while an older full scan is still in flight, the newer save wins.
-  now += 20_000;
+  // Advancing another 6s (total 16s since initial scan, only 6s since incremental save)
+  // MUST expire TTL and trigger a fresh scan so externally created files are discovered.
+  now += 6_000;
   let releaseScan;
   const scanPromise = cache.getOrScan(
     's1',

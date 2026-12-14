@@ -476,8 +476,6 @@ export function createWorkspaceMarkdownCache<T extends { readonly label: string 
     if (existing.inflight) {
       if (!existing.pendingUpdates) existing.pendingUpdates = new Map();
       existing.pendingUpdates.set(updated.label, updated);
-    } else {
-      existing.fetchedAt = nowFn();
     }
     return existing.files;
   };
