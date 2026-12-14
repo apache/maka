@@ -47,8 +47,6 @@ struct MaintenancePolicy {
     busy_retry_delay: Duration,
     max_defer_window: Duration,
     pack_backlog_high_water_bytes: usize,
-    pack_min_rows: usize,
-    pack_min_logical_bytes: usize,
 }
 
 impl Default for MaintenancePolicy {
@@ -58,8 +56,6 @@ impl Default for MaintenancePolicy {
             busy_retry_delay: BACKGROUND_BUSY_RETRY_DELAY,
             max_defer_window: BACKGROUND_MAX_DEFER_WINDOW,
             pack_backlog_high_water_bytes: PACK_BACKLOG_HIGH_WATER_BYTES,
-            pack_min_rows: PACK_MIN_ROWS_BACKGROUND,
-            pack_min_logical_bytes: PACK_MIN_LOGICAL_BACKGROUND,
         }
     }
 }
@@ -74,7 +70,13 @@ pub(super) async fn maintain(
         () = stop.cancelled() => {},
         () = async {
             if ready.await.is_ok() {
-                collect_with_policy(log, &stop, MaintenancePolicy::default()).await;
+                collect_with_policy(
+                    log,
+                    &stop,
+                    MaintenancePolicy::default(),
+                    run_incremental_vacuum,
+                )
+                .await;
             }
         } => {},
     }
@@ -85,7 +87,8 @@ pub(super) async fn maintain(
 struct BackgroundState {
     pending: bool,
     first_deferred_at: Option<Instant>,
-    next_at: Option<Instant>,
+    next_background_at: Option<Instant>,
+    next_high_water_check_at: Option<Instant>,
     try_vacuum: bool,
     backlog: PackBacklogEstimate,
 }
@@ -95,7 +98,8 @@ impl BackgroundState {
         Self {
             pending: true,
             first_deferred_at: None,
-            next_at: None,
+            next_background_at: None,
+            next_high_water_check_at: None,
             try_vacuum: true,
             backlog: PackBacklogEstimate::default(),
         }
@@ -105,26 +109,52 @@ impl BackgroundState {
         let now = Instant::now();
         let start = *self.first_deferred_at.get_or_insert(now);
         self.pending = true;
-        self.next_at = Some((now + policy.coalesce_window).min(start + policy.max_defer_window));
-        self.try_vacuum = true;
+        self.next_background_at =
+            Some((now + policy.coalesce_window).min(start + policy.max_defer_window));
+        // Keep high-water probing on its own cadence so continuous notifications cannot
+        // push high-water detection all the way out to `max_defer_window`.
+        self.next_high_water_check_at
+            .get_or_insert(now + policy.busy_retry_delay);
     }
 
     fn defer_within_cap(&mut self, now: Instant, policy: MaintenancePolicy) {
         let start = *self.first_deferred_at.get_or_insert(now);
-        self.next_at = Some((now + policy.busy_retry_delay).min(start + policy.max_defer_window));
+        let cap = start + policy.max_defer_window;
+        self.next_background_at = Some((now + policy.busy_retry_delay).min(cap));
+        self.next_high_water_check_at = Some(now + policy.busy_retry_delay);
+    }
+
+    fn pace_after_high_water_pack(&mut self, policy: MaintenancePolicy) {
+        let after = Instant::now();
+        let start = *self.first_deferred_at.get_or_insert(after);
+        let cap = start + policy.max_defer_window;
+        self.next_background_at = Some(
+            self.next_background_at
+                .unwrap_or(after + policy.busy_retry_delay)
+                .max(after + policy.busy_retry_delay)
+                .min(cap),
+        );
+        self.next_high_water_check_at = Some(after + policy.busy_retry_delay);
     }
 
     fn pace_after_busy_step(&mut self, policy: MaintenancePolicy) {
         let after = Instant::now();
         self.first_deferred_at = Some(after);
-        self.next_at = Some(after + policy.busy_retry_delay);
+        self.next_background_at = Some(after + policy.busy_retry_delay);
+        self.next_high_water_check_at = Some(after + policy.busy_retry_delay);
+    }
+
+    fn continue_immediately_while_idle(&mut self) {
+        self.first_deferred_at = None;
+        self.next_background_at = None;
+        self.next_high_water_check_at = None;
     }
 
     fn clear_after_done(&mut self) {
         self.pending = false;
         self.first_deferred_at = None;
-        self.next_at = None;
-        self.try_vacuum = true;
+        self.next_background_at = None;
+        self.next_high_water_check_at = None;
         self.backlog.reset();
     }
 
@@ -133,12 +163,34 @@ impl BackgroundState {
         eprintln!("Root material compaction failed: {error}");
         self.pending = false;
         self.first_deferred_at = None;
-        self.next_at = None;
+        self.next_background_at = None;
+        self.next_high_water_check_at = None;
         self.backlog.reset();
+    }
+
+    fn next_wake_at(&self) -> Option<Instant> {
+        if !self.pending {
+            return None;
+        }
+        let background_at = self.next_background_at?;
+        Some(match self.next_high_water_check_at {
+            Some(hw_at) => background_at.min(hw_at),
+            None => background_at,
+        })
     }
 }
 
-async fn collect_with_policy(log: &EventLog, stop: &CancellationToken, policy: MaintenancePolicy) {
+async fn collect_with_policy<V>(
+    log: &EventLog,
+    stop: &CancellationToken,
+    policy: MaintenancePolicy,
+    vacuum: V,
+) where
+    V: Fn(&mut rusqlite::Connection) -> Result<VacuumOutcome, crate::StoreError>
+        + Copy
+        + Send
+        + 'static,
+{
     let mut releases = log.commits.subscribe_material_releases();
     let mut urgent_pending = true;
     let mut bg = BackgroundState::startup();
@@ -156,27 +208,34 @@ async fn collect_with_policy(log: &EventLog, stop: &CancellationToken, policy: M
                 bg.schedule_coalesced(policy);
             }
             match drain_pending_releases(log, stop).await {
-                Ok(drained_any) if drained_any => bg.try_vacuum = true,
-                Ok(_) => {}
+                Ok(true) => {
+                    bg.try_vacuum = true;
+                    bg.backlog.reset();
+                }
+                Ok(false) => {}
                 Err(error) => bg.fail(error),
             }
             if stop.is_cancelled() {
                 return;
             }
-            if releases.has_changed().unwrap_or(false) {
-                continue;
-            }
         }
 
+        // Evaluate due background deadlines before looping back to newly arrived releases so
+        // continuous notification bursts cannot starve high-water checks or `max_defer_window`.
         if bg.pending {
             let now = Instant::now();
-            if bg.next_at.is_none_or(|deadline| now >= deadline) {
+            let background_due = bg.next_background_at.is_none_or(|deadline| now >= deadline);
+            let high_water_due = bg
+                .next_high_water_check_at
+                .is_some_and(|deadline| now >= deadline);
+
+            if background_due {
                 let foreground_busy = log.connection.in_flight_writes() > 0;
                 let defer_expired = bg.first_deferred_at.is_some_and(|start| {
                     now.saturating_duration_since(start) >= policy.max_defer_window
                 });
 
-                let high_water = if foreground_busy && !defer_expired {
+                if foreground_busy && !defer_expired {
                     match check_pack_backlog_high_water(
                         log,
                         &mut bg.backlog,
@@ -184,42 +243,51 @@ async fn collect_with_policy(log: &EventLog, stop: &CancellationToken, policy: M
                     )
                     .await
                     {
-                        Ok(high) => high,
-                        Err(error) => {
-                            bg.fail(error);
-                            continue;
+                        Ok(true) => {
+                            match run_pack_only_step(log, &mut bg.try_vacuum, &mut bg.backlog).await
+                            {
+                                Ok(_) => bg.pace_after_high_water_pack(policy),
+                                Err(error) => bg.fail(error),
+                            }
                         }
-                    }
-                } else {
-                    false
-                };
-
-                if foreground_busy && !defer_expired && !high_water {
-                    bg.defer_within_cap(now, policy);
-                } else if foreground_busy && !defer_expired && high_water {
-                    match run_pack_only_step(log, policy, &mut bg.try_vacuum, &mut bg.backlog).await
-                    {
-                        Ok(_) => bg.defer_within_cap(Instant::now(), policy),
+                        Ok(false) => bg.defer_within_cap(now, policy),
                         Err(error) => bg.fail(error),
                     }
                 } else {
                     match run_background_step(
                         log,
                         stop,
-                        policy,
                         &mut bg.try_vacuum,
                         &mut bg.backlog,
+                        vacuum,
                     )
                     .await
                     {
                         Ok(true) if foreground_busy => bg.pace_after_busy_step(policy),
-                        Ok(true) => {
-                            bg.first_deferred_at = None;
-                            bg.next_at = None;
-                        }
+                        Ok(true) => bg.continue_immediately_while_idle(),
                         Ok(false) => bg.clear_after_done(),
                         Err(error) => bg.fail(error),
                     }
+                }
+            } else if high_water_due {
+                match check_pack_backlog_high_water(
+                    log,
+                    &mut bg.backlog,
+                    policy.pack_backlog_high_water_bytes,
+                )
+                .await
+                {
+                    Ok(true) => {
+                        match run_pack_only_step(log, &mut bg.try_vacuum, &mut bg.backlog).await {
+                            Ok(_) => bg.pace_after_high_water_pack(policy),
+                            Err(error) => bg.fail(error),
+                        }
+                    }
+                    Ok(false) => {
+                        bg.next_high_water_check_at =
+                            Some(Instant::now() + policy.busy_retry_delay);
+                    }
+                    Err(error) => bg.fail(error),
                 }
             }
         }
@@ -231,7 +299,7 @@ async fn collect_with_policy(log: &EventLog, stop: &CancellationToken, policy: M
             continue;
         }
 
-        if let Some(deadline) = bg.next_at.filter(|_| bg.pending) {
+        if let Some(deadline) = bg.next_wake_at() {
             tokio::select! {
                 biased;
                 () = stop.cancelled() => return,
@@ -328,12 +396,18 @@ async fn check_pack_backlog_high_water(
     Ok(high_water)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackgroundProbe {
+    Full,
+    PackAndVacuum,
+}
+
 enum BackgroundAction {
     Done,
-    IncrementalVacuum,
     Recompress(RecompressCandidates),
     SweepOrphanPacks(Vec<i64>),
     Pack(PackCandidates),
+    IncrementalVacuum,
 }
 
 enum VacuumOutcome {
@@ -342,19 +416,38 @@ enum VacuumOutcome {
     Stalled,
 }
 
+fn run_incremental_vacuum(
+    connection: &mut rusqlite::Connection,
+) -> Result<VacuumOutcome, crate::StoreError> {
+    let free: i64 = connection.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+    if free <= 0 {
+        return Ok(VacuumOutcome::Empty);
+    }
+    let mode: i64 = connection.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+    if mode != 2 {
+        return Err(crate::StoreError::UnsupportedDatabase);
+    }
+    incremental_vacuum(connection, 2048)?;
+    let remaining: i64 = connection.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+    Ok(if remaining < free {
+        VacuumOutcome::Reclaimed
+    } else {
+        VacuumOutcome::Stalled
+    })
+}
+
 async fn run_pack_only_step(
     log: &EventLog,
-    policy: MaintenancePolicy,
     try_vacuum: &mut bool,
     backlog: &mut PackBacklogEstimate,
 ) -> Result<bool, crate::StoreError> {
     let candidates = log
         .connection
-        .read(move |connection| {
+        .read(|connection| {
             fetch_pack_candidates(
                 connection,
-                policy.pack_min_rows,
-                policy.pack_min_logical_bytes,
+                PACK_MIN_ROWS_BACKGROUND,
+                PACK_MIN_LOGICAL_BACKGROUND,
             )
         })
         .await?;
@@ -365,139 +458,134 @@ async fn run_pack_only_step(
     apply_pack_candidates(log, candidates, try_vacuum, backlog).await
 }
 
-async fn run_background_step(
+async fn run_background_step<V>(
     log: &EventLog,
     stop: &CancellationToken,
-    policy: MaintenancePolicy,
     try_vacuum: &mut bool,
     backlog: &mut PackBacklogEstimate,
-) -> Result<bool, crate::StoreError> {
-    let check_vacuum = *try_vacuum;
-    // Complete all SQLite read probes and release the reader snapshot before
-    // CPU compression, reader barriers, or sleeping so WAL checkpoints never pin.
-    let action = log
-        .connection
-        .read(move |connection| {
-            if check_vacuum {
-                let free: i64 =
-                    connection.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
-                if free > 0 {
-                    return Ok(BackgroundAction::IncrementalVacuum);
+    vacuum: V,
+) -> Result<bool, crate::StoreError>
+where
+    V: Fn(&mut rusqlite::Connection) -> Result<VacuumOutcome, crate::StoreError>
+        + Copy
+        + Send
+        + 'static,
+{
+    let mut probe = BackgroundProbe::Full;
+    loop {
+        if stop.is_cancelled() {
+            return Ok(false);
+        }
+        let check_vacuum = *try_vacuum;
+        // Complete SQLite read probes and release the reader snapshot before pack/batch
+        // Zstd compression, reader barriers, or sleeping so WAL checkpoints never pin.
+        // Legacy oversized (>8 MiB) recompression still streams through `blob_open`.
+        let action = log
+            .connection
+            .read(move |connection| {
+                if probe == BackgroundProbe::Full {
+                    if let Some(candidates) =
+                        fetch_recompress_candidates(connection, RECOMPRESS_DEFAULT_BATCH_BYTES)?
+                    {
+                        return Ok(BackgroundAction::Recompress(candidates));
+                    }
+                    let orphan_ids = list_orphan_pack_ids(connection, 256)?;
+                    if !orphan_ids.is_empty() {
+                        return Ok(BackgroundAction::SweepOrphanPacks(orphan_ids));
+                    }
                 }
-            }
-            if let Some(candidates) =
-                fetch_recompress_candidates(connection, RECOMPRESS_DEFAULT_BATCH_BYTES)?
-            {
-                return Ok(BackgroundAction::Recompress(candidates));
-            }
-            let orphan_ids = list_orphan_pack_ids(connection, 256)?;
-            if !orphan_ids.is_empty() {
-                return Ok(BackgroundAction::SweepOrphanPacks(orphan_ids));
-            }
-            match fetch_pack_candidates(
-                connection,
-                policy.pack_min_rows,
-                policy.pack_min_logical_bytes,
-            )? {
-                Some(candidates) => Ok(BackgroundAction::Pack(candidates)),
-                None => Ok(BackgroundAction::Done),
-            }
-        })
-        .await?;
-
-    let candidates = match action {
-        BackgroundAction::Done => return Ok(false),
-        BackgroundAction::IncrementalVacuum => {
-            let outcome = log
-                .connection
-                .run(|connection| {
+                if let Some(candidates) = fetch_pack_candidates(
+                    connection,
+                    PACK_MIN_ROWS_BACKGROUND,
+                    PACK_MIN_LOGICAL_BACKGROUND,
+                )? {
+                    return Ok(BackgroundAction::Pack(candidates));
+                }
+                if check_vacuum {
                     let free: i64 =
                         connection.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
-                    if free <= 0 {
-                        return Ok(VacuumOutcome::Empty);
+                    if free > 0 {
+                        return Ok(BackgroundAction::IncrementalVacuum);
                     }
-                    let mode: i64 =
-                        connection.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
-                    if mode != 2 {
-                        return Err(crate::StoreError::UnsupportedDatabase);
-                    }
-                    incremental_vacuum(connection, 2048)?;
-                    let remaining: i64 =
-                        connection.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
-                    Ok(if remaining < free {
-                        VacuumOutcome::Reclaimed
-                    } else {
-                        VacuumOutcome::Stalled
-                    })
-                })
-                .await?;
-            match outcome {
-                VacuumOutcome::Reclaimed | VacuumOutcome::Empty => return Ok(true),
-                VacuumOutcome::Stalled => {
-                    *try_vacuum = false;
+                }
+                Ok(BackgroundAction::Done)
+            })
+            .await?;
+
+        let candidates = match action {
+            BackgroundAction::Done => return Ok(false),
+            BackgroundAction::Pack(candidates) => {
+                return apply_pack_candidates(log, candidates, try_vacuum, backlog).await;
+            }
+            BackgroundAction::SweepOrphanPacks(orphan_ids) => {
+                log.connection.wait_reader_barrier().await?;
+                let deleted = log
+                    .connection
+                    .run(move |connection| delete_orphan_pack_ids(connection, &orphan_ids))
+                    .await?;
+                if deleted > 0 {
+                    *try_vacuum = true;
                     return Ok(true);
                 }
+                // Orphan packs were already cleared concurrently; fall through to Pack/Vacuum
+                // in the same step instead of terminating the pass early.
+                probe = BackgroundProbe::PackAndVacuum;
+                continue;
             }
-        }
-        BackgroundAction::Pack(candidates) => {
-            return apply_pack_candidates(log, candidates, try_vacuum, backlog).await;
-        }
-        BackgroundAction::SweepOrphanPacks(orphan_ids) => {
-            log.connection.wait_reader_barrier().await?;
-            let deleted = log
-                .connection
-                .run(move |connection| delete_orphan_pack_ids(connection, &orphan_ids))
-                .await?;
-            if deleted > 0 {
-                *try_vacuum = true;
+            BackgroundAction::IncrementalVacuum => match log.connection.run(vacuum).await? {
+                VacuumOutcome::Reclaimed => return Ok(true),
+                VacuumOutcome::Empty => return Ok(false),
+                VacuumOutcome::Stalled => {
+                    *try_vacuum = false;
+                    return Ok(false);
+                }
+            },
+            BackgroundAction::Recompress(candidates) => candidates,
+        };
+
+        let prepared = match candidates {
+            RecompressCandidates::Batch {
+                rows,
+                next_cursor,
+                target_max_id,
+            } => tokio::task::spawn_blocking(move || {
+                compress_candidates(rows, next_cursor, target_max_id)
+            })
+            .await
+            .map_err(|err| crate::StoreError::Io(std::io::Error::other(err)))??,
+            RecompressCandidates::Oversized {
+                id,
+                content_sha256,
+                raw_len,
+                next_cursor,
+                target_max_id,
+            } => {
+                let cancel = stop.clone();
+                log.connection
+                    .read(move |connection| {
+                        compress_oversized_candidate(
+                            connection,
+                            id,
+                            content_sha256,
+                            raw_len,
+                            next_cursor,
+                            target_max_id,
+                            Some(&cancel),
+                        )
+                    })
+                    .await?
             }
-            return Ok(deleted > 0);
-        }
-        BackgroundAction::Recompress(candidates) => candidates,
-    };
+        };
 
-    let prepared = match candidates {
-        RecompressCandidates::Batch {
-            rows,
-            next_cursor,
-            target_max_id,
-        } => tokio::task::spawn_blocking(move || {
-            compress_candidates(rows, next_cursor, target_max_id)
-        })
-        .await
-        .map_err(|err| crate::StoreError::Io(std::io::Error::other(err)))??,
-        RecompressCandidates::Oversized {
-            id,
-            content_sha256,
-            raw_len,
-            next_cursor,
-            target_max_id,
-        } => {
-            let cancel = stop.clone();
-            log.connection
-                .read(move |connection| {
-                    compress_oversized_candidate(
-                        connection,
-                        id,
-                        content_sha256,
-                        raw_len,
-                        next_cursor,
-                        target_max_id,
-                        Some(&cancel),
-                    )
-                })
-                .await?
+        let report = log
+            .connection
+            .run(move |connection| apply_recompressed_batch(connection, prepared))
+            .await?;
+        if report.recompressed > 0 {
+            *try_vacuum = true;
         }
-    };
-
-    let report = log
-        .connection
-        .run(move |connection| apply_recompressed_batch(connection, prepared))
-        .await?;
-    if report.recompressed > 0 {
-        *try_vacuum = true;
+        return Ok(!stop.is_cancelled());
     }
-    Ok(!stop.is_cancelled())
 }
 
 async fn apply_pack_candidates(
@@ -545,7 +633,10 @@ mod tests {
         writeback::{Notification, Prepared, Statement},
     };
     use sha2::{Digest, Sha256};
-    use std::sync::Arc;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     struct NotifyMaterialReleased;
 
@@ -573,106 +664,214 @@ mod tests {
         }
     }
 
-    async fn open_test_log(dir: &tempfile::TempDir) -> Arc<EventLog> {
-        let db_path = dir.path().join("runtime.db");
-        Arc::new(
-            EventLog::open_owned(&db_path, None, OpenPurpose::Execution, ROOT_MIGRATIONS)
-                .await
-                .unwrap(),
-        )
-    }
-
-    async fn insert_packable_loose_rows(
-        log: &EventLog,
+    struct ReleaseEphemeralBatch {
+        tag: usize,
         count: usize,
-        payload_repeat: usize,
-    ) -> Vec<(i64, Vec<u8>)> {
-        log.connection
-            .run(move |conn| {
-                let tx = conn.transaction()?;
-                let mut inserted = Vec::with_capacity(count);
-                for i in 0..count {
-                    let mut raw = format!(
-                        r#"{{"kind":"tool_output","session":"s-{:03}","step":{i},"body":""#,
-                        i % 16
-                    )
-                    .into_bytes();
-                    for j in 0..payload_repeat {
-                        raw.extend_from_slice(
-                            format!("segment-{j:03}-row-{i:04}-repeated-json-payload-").as_bytes(),
-                        );
-                    }
-                    raw.extend_from_slice(br#""}"#);
-                    let digest = format!("sha256:{}", hex::encode(Sha256::digest(&raw)));
-                    let id = content::put(&tx, &digest, &raw)?;
-                    inserted.push((id, raw));
-                }
-                tx.commit()?;
-                Ok(inserted)
-            })
-            .await
-            .unwrap()
     }
 
-    async fn insert_pending_releases(log: &EventLog, count: usize) -> Vec<i64> {
-        log.connection
-            .run(move |conn| {
-                let tx = conn.transaction()?;
-                let mut ids = Vec::with_capacity(count);
-                for i in 0..count {
-                    let raw = format!("ephemeral-prompt-release-{i:04}-{}", "p".repeat(1024))
-                        .into_bytes();
-                    let digest = format!("sha256:{}", hex::encode(Sha256::digest(&raw)));
-                    let id = content::put(&tx, &digest, &raw)?;
-                    tx.execute(
-                        "INSERT INTO pending_content_releases(content_id) VALUES (?1)",
-                        [id],
-                    )?;
-                    ids.push(id);
-                }
-                tx.commit()?;
-                Ok(ids)
-            })
-            .await
-            .unwrap()
-    }
+    impl Statement for ReleaseEphemeralBatch {
+        type Value = Vec<i64>;
+        type Output = Vec<i64>;
 
-    async fn pack_and_loose_counts(log: &EventLog) -> (i64, i64, i64) {
-        log.connection
-            .read(|conn| {
-                let packs: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM content_packs WHERE owned_by_apps = 0",
-                    [],
-                    |r| r.get(0),
+        fn execute(
+            &self,
+            connection: &rusqlite::Connection,
+        ) -> Result<Prepared<Self::Value>, crate::StoreError> {
+            let mut ids = Vec::with_capacity(self.count);
+            for i in 0..self.count {
+                let raw = format!(
+                    "ephemeral-prompt-{}-{i:04}-{}",
+                    self.tag,
+                    "p".repeat(8 * 1024)
+                )
+                .into_bytes();
+                let digest = format!("sha256:{}", hex::encode(Sha256::digest(&raw)));
+                let id = content::put(connection, &digest, &raw)?;
+                connection.execute(
+                    "INSERT INTO pending_content_releases(content_id) VALUES (?1)",
+                    [id],
                 )?;
-                let loose: i64 =
-                    conn.query_row("SELECT COUNT(*) FROM loose_contents", [], |r| r.get(0))?;
-                let pending: i64 =
-                    conn.query_row("SELECT COUNT(*) FROM pending_content_releases", [], |r| {
-                        r.get(0)
-                    })?;
-                Ok((packs, loose, pending))
+                ids.push(id);
+            }
+            Ok(Prepared {
+                value: ids,
+                notification: Notification::MATERIAL_RELEASED,
+                changed: true,
             })
-            .await
-            .unwrap()
+        }
+
+        fn committed(value: Self::Value) -> Self::Output {
+            value
+        }
+
+        fn isolated_rejection(_error: &crate::StoreError) -> bool {
+            false
+        }
     }
 
-    async fn assert_rows_readable(log: &EventLog, rows: &[(i64, Vec<u8>)]) {
-        let sample: Vec<(i64, Vec<u8>)> = rows.iter().step_by(25).cloned().collect();
-        log.connection
-            .read(move |conn| {
-                for (id, expected) in sample {
-                    let actual: Vec<u8> = conn.query_row(
-                        "SELECT maka_content_bytes(payload, encoding) FROM contents WHERE id = ?1",
-                        [id],
+    struct CollectorFixture {
+        _dir: tempfile::TempDir,
+        log: Arc<EventLog>,
+        stop: CancellationToken,
+        worker: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    impl CollectorFixture {
+        async fn open() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("runtime.db");
+            let log = Arc::new(
+                EventLog::open_owned(&db_path, None, OpenPurpose::Execution, ROOT_MIGRATIONS)
+                    .await
+                    .unwrap(),
+            );
+            Self {
+                _dir: dir,
+                log,
+                stop: CancellationToken::new(),
+                worker: None,
+            }
+        }
+
+        fn start(&mut self, policy: MaintenancePolicy) {
+            self.start_with_vacuum(policy, run_incremental_vacuum);
+        }
+
+        fn start_with_vacuum<V>(&mut self, policy: MaintenancePolicy, vacuum: V)
+        where
+            V: Fn(&mut rusqlite::Connection) -> Result<VacuumOutcome, crate::StoreError>
+                + Copy
+                + Send
+                + 'static,
+        {
+            let log = Arc::clone(&self.log);
+            let stop = self.stop.clone();
+            self.worker = Some(tokio::spawn(async move {
+                collect_with_policy(&log, &stop, policy, vacuum).await;
+            }));
+        }
+
+        async fn notify_release(&self) {
+            self.log
+                .connection
+                .write(NotifyMaterialReleased, self.log.commits.notice())
+                .await
+                .unwrap();
+        }
+
+        async fn enqueue_ephemeral_releases(&self, tag: usize, count: usize) -> Vec<i64> {
+            self.log
+                .connection
+                .write(
+                    ReleaseEphemeralBatch { tag, count },
+                    self.log.commits.notice(),
+                )
+                .await
+                .unwrap()
+        }
+
+        async fn insert_packable_loose_rows(
+            &self,
+            offset: usize,
+            count: usize,
+            payload_repeat: usize,
+        ) -> Vec<(i64, Vec<u8>)> {
+            self.log
+                .connection
+                .run(move |conn| {
+                    let tx = conn.transaction()?;
+                    let mut inserted = Vec::with_capacity(count);
+                    for i in offset..(offset + count) {
+                        let mut raw = format!(
+                            r#"{{"kind":"tool_output","session":"s-{:03}","step":{i},"body":""#,
+                            i % 16
+                        )
+                        .into_bytes();
+                        for j in 0..payload_repeat {
+                            raw.extend_from_slice(
+                                format!("segment-{j:03}-row-{i:04}-repeated-json-payload-")
+                                    .as_bytes(),
+                            );
+                        }
+                        raw.extend_from_slice(br#""}"#);
+                        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&raw)));
+                        let id = content::put(&tx, &digest, &raw)?;
+                        inserted.push((id, raw));
+                    }
+                    tx.commit()?;
+                    Ok(inserted)
+                })
+                .await
+                .unwrap()
+        }
+
+        async fn counts(&self) -> (i64, i64, i64, i64) {
+            self.log
+                .connection
+                .read(|conn| {
+                    let packs: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM content_packs WHERE owned_by_apps = 0",
+                        [],
                         |r| r.get(0),
                     )?;
-                    assert_eq!(actual, expected, "content row {id} must decode identically");
-                }
-                Ok(())
-            })
-            .await
-            .unwrap();
+                    let loose: i64 =
+                        conn.query_row("SELECT COUNT(*) FROM loose_contents", [], |r| r.get(0))?;
+                    let pending: i64 =
+                        conn.query_row("SELECT COUNT(*) FROM pending_content_releases", [], |r| {
+                            r.get(0)
+                        })?;
+                    let free: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+                    Ok((packs, loose, pending, free))
+                })
+                .await
+                .unwrap()
+        }
+
+        async fn count_existing_contents(&self, ids: Vec<i64>) -> i64 {
+            self.log
+                .connection
+                .read(move |conn| {
+                    let mut count = 0i64;
+                    for id in ids {
+                        let exists: i64 = conn.query_row(
+                            "SELECT COUNT(*) FROM contents WHERE id = ?1",
+                            [id],
+                            |r| r.get(0),
+                        )?;
+                        count += exists;
+                    }
+                    Ok(count)
+                })
+                .await
+                .unwrap()
+        }
+
+        async fn assert_rows_readable(&self, rows: &[(i64, Vec<u8>)]) {
+            let sample: Vec<(i64, Vec<u8>)> = rows.iter().step_by(25).cloned().collect();
+            self.log
+                .connection
+                .read(move |conn| {
+                    for (id, expected) in sample {
+                        let actual: Vec<u8> = conn.query_row(
+                            "SELECT maka_content_bytes(payload, encoding) FROM contents WHERE id = ?1",
+                            [id],
+                            |r| r.get(0),
+                        )?;
+                        assert_eq!(actual, expected, "content row {id} must decode identically");
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+
+        async fn shutdown(mut self) {
+            self.stop.cancel();
+            if let Some(worker) = self.worker.take() {
+                worker.await.unwrap();
+            }
+            self.log.shutdown().await.unwrap();
+        }
     }
 
     async fn wait_until<F, Fut>(timeout: Duration, mut predicate: F) -> bool
@@ -692,231 +891,272 @@ mod tests {
 
     #[tokio::test]
     async fn foreground_busy_yields_pack_while_pending_releases_drain_and_idle_converges() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = open_test_log(&dir).await;
-        let packable = insert_packable_loose_rows(&log, 300, 12).await;
-        let released_ids = insert_pending_releases(&log, 12).await;
+        let mut fixture = CollectorFixture::open().await;
+        let packable = fixture.insert_packable_loose_rows(0, 300, 12).await;
+        let released_ids = fixture.enqueue_ephemeral_releases(0, 12).await;
 
-        // Hold one foreground writer permit so in_flight_writes() > 0 while the writer
-        // actor itself remains completely unblocked.
-        let busy_permit = log.connection.acquire_write_permit_for_test().await;
-        assert!(log.connection.in_flight_writes() > 0);
+        let busy_permit = fixture.log.connection.acquire_write_permit_for_test().await;
+        assert!(fixture.log.connection.in_flight_writes() > 0);
 
-        let stop = CancellationToken::new();
-        let policy = MaintenancePolicy {
+        fixture.start(MaintenancePolicy {
             coalesce_window: Duration::from_millis(40),
             busy_retry_delay: Duration::from_millis(40),
             max_defer_window: Duration::from_secs(10),
             pack_backlog_high_water_bytes: 16 * 1024 * 1024,
-            pack_min_rows: PACK_MIN_ROWS_BACKGROUND,
-            pack_min_logical_bytes: PACK_MIN_LOGICAL_BACKGROUND,
-        };
-        let worker_log = Arc::clone(&log);
-        let worker_stop = stop.clone();
-        let worker = tokio::spawn(async move {
-            collect_with_policy(&worker_log, &worker_stop, policy).await;
         });
 
-        log.connection
-            .write(NotifyMaterialReleased, log.commits.notice())
-            .await
-            .unwrap();
-
-        // Urgent pending_content_releases must drain immediately even while foreground is busy.
-        let drained = wait_until(Duration::from_secs(2), || async {
-            let (_, _, pending) = pack_and_loose_counts(&log).await;
-            pending == 0
-        })
-        .await;
-        assert!(drained, "pending_content_releases must drain without defer");
-
-        let remaining_released: i64 = log
-            .connection
-            .read(move |conn| {
-                let mut count = 0i64;
-                for id in released_ids {
-                    let exists: i64 =
-                        conn.query_row("SELECT COUNT(*) FROM contents WHERE id = ?1", [id], |r| {
-                            r.get(0)
-                        })?;
-                    count += exists;
-                }
-                Ok(count)
+        assert!(
+            wait_until(Duration::from_secs(2), || async {
+                fixture.counts().await.2 == 0
             })
-            .await
-            .unwrap();
-        assert_eq!(
-            remaining_released, 0,
-            "unreferenced released rows must be deleted"
+            .await,
+            "pending_content_releases must drain without defer"
         );
+        assert_eq!(fixture.count_existing_contents(released_ids).await, 0);
 
-        // Wait several retry windows while foreground stays busy: pack must continue yielding.
         tokio::time::sleep(Duration::from_millis(160)).await;
-        let (packs_while_busy, loose_while_busy, _) = pack_and_loose_counts(&log).await;
+        let (packs_while_busy, loose_while_busy, _, _) = fixture.counts().await;
         assert_eq!(
             packs_while_busy, 0,
             "pack must yield while foreground writes are in flight"
         );
         assert_eq!(loose_while_busy, 300);
 
-        // A new release arriving mid-defer must still drain pending_content_releases immediately
-        // while keeping pack deferred.
-        let mid_defer_released = insert_pending_releases(&log, 6).await;
-        log.connection
-            .write(NotifyMaterialReleased, log.commits.notice())
-            .await
-            .unwrap();
-        let mid_drained = wait_until(Duration::from_secs(2), || async {
-            let (_, _, pending) = pack_and_loose_counts(&log).await;
-            pending == 0
-        })
-        .await;
+        let mid_defer_released = fixture.enqueue_ephemeral_releases(1, 6).await;
         assert!(
-            mid_drained,
+            wait_until(Duration::from_secs(2), || async {
+                fixture.counts().await.2 == 0
+            })
+            .await,
             "mid-defer pending_content_releases must drain immediately"
         );
-        let mid_remaining: i64 = log
-            .connection
-            .read(move |conn| {
-                let mut count = 0i64;
-                for id in mid_defer_released {
-                    let exists: i64 =
-                        conn.query_row("SELECT COUNT(*) FROM contents WHERE id = ?1", [id], |r| {
-                            r.get(0)
-                        })?;
-                    count += exists;
-                }
-                Ok(count)
-            })
-            .await
-            .unwrap();
-        assert_eq!(mid_remaining, 0);
+        assert_eq!(fixture.count_existing_contents(mid_defer_released).await, 0);
+
         tokio::time::sleep(Duration::from_millis(120)).await;
-        let (packs_still_busy, loose_still_busy, _) = pack_and_loose_counts(&log).await;
+        let (packs_still_busy, loose_still_busy, _, _) = fixture.counts().await;
         assert_eq!(
             packs_still_busy, 0,
             "pack must stay yielded while foreground remains busy"
         );
         assert_eq!(loose_still_busy, 300);
 
-        // Release foreground load with NO new notification: background maintenance must converge.
         drop(busy_permit);
-        let converged = wait_until(Duration::from_secs(5), || async {
-            let (packs, loose, _) = pack_and_loose_counts(&log).await;
-            packs >= 1 && loose == 0
-        })
-        .await;
         assert!(
-            converged,
-            "pack must converge once foreground becomes idle without new notifications"
+            wait_until(Duration::from_secs(5), || async {
+                let (packs, loose, _, free) = fixture.counts().await;
+                packs >= 1 && loose == 0 && free == 0
+            })
+            .await,
+            "pack and incremental_vacuum must converge once foreground becomes idle without new notifications"
         );
-        assert_rows_readable(&log, &packable).await;
-
-        stop.cancel();
-        worker.await.unwrap();
-        log.shutdown().await.unwrap();
+        fixture.assert_rows_readable(&packable).await;
+        fixture.shutdown().await;
     }
 
     #[tokio::test]
-    async fn max_defer_window_converges_pack_under_sustained_foreground_load_and_release_bursts() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = open_test_log(&dir).await;
-        let packable = insert_packable_loose_rows(&log, 300, 12).await;
+    async fn max_defer_window_converges_pack_under_sustained_load_with_continuous_releases_and_freelist()
+     {
+        let mut fixture = CollectorFixture::open().await;
+        let packable = fixture.insert_packable_loose_rows(0, 300, 12).await;
 
-        let busy_permit = log.connection.acquire_write_permit_for_test().await;
-        let stop = CancellationToken::new();
-        let policy = MaintenancePolicy {
+        let busy_permit = fixture.log.connection.acquire_write_permit_for_test().await;
+        fixture.start(MaintenancePolicy {
             coalesce_window: Duration::from_millis(40),
             busy_retry_delay: Duration::from_millis(40),
             max_defer_window: Duration::from_millis(200),
             pack_backlog_high_water_bytes: 16 * 1024 * 1024,
-            pack_min_rows: PACK_MIN_ROWS_BACKGROUND,
-            pack_min_logical_bytes: PACK_MIN_LOGICAL_BACKGROUND,
-        };
-        let worker_log = Arc::clone(&log);
-        let worker_stop = stop.clone();
-        let worker = tokio::spawn(async move {
-            collect_with_policy(&worker_log, &worker_stop, policy).await;
         });
 
-        // Continuously fire MATERIAL_RELEASED faster than coalesce_window to prove max_defer_window
-        // is anchored to first_deferred_at and cannot be starved forever.
-        let notifier_log = Arc::clone(&log);
-        let notifier_stop = CancellationToken::new();
-        let notifier_cancel = notifier_stop.clone();
-        let notifier = tokio::spawn(async move {
-            while !notifier_cancel.is_cancelled() {
-                let _ = notifier_log
+        // Continuously delete real ephemeral rows (generating freelist pages) and fire
+        // MATERIAL_RELEASED faster than coalesce_window to verify neither freelist churn
+        // nor continuous release draining can starve Pack past max_defer_window.
+        let spam_log = Arc::clone(&fixture.log);
+        let spam_stop = CancellationToken::new();
+        let spam_cancel = spam_stop.clone();
+        let released_batches = Arc::new(AtomicUsize::new(0));
+        let released_counter = Arc::clone(&released_batches);
+        let spammer = tokio::spawn(async move {
+            let mut tag = 0usize;
+            while !spam_cancel.is_cancelled() {
+                tag += 1;
+                if spam_log
                     .connection
-                    .write(NotifyMaterialReleased, notifier_log.commits.notice())
-                    .await;
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                    .write(
+                        ReleaseEphemeralBatch { tag, count: 4 },
+                        spam_log.commits.notice(),
+                    )
+                    .await
+                    .is_ok()
+                {
+                    released_counter.fetch_add(1, Ordering::Relaxed);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         });
 
         let packed = wait_until(Duration::from_secs(3), || async {
-            let (packs, _, _) = pack_and_loose_counts(&log).await;
-            packs >= 1
+            fixture.counts().await.0 >= 1
         })
         .await;
-        notifier_stop.cancel();
-        notifier.await.unwrap();
+        spam_stop.cancel();
+        spammer.await.unwrap();
         drop(busy_permit);
 
         assert!(
-            packed,
-            "max_defer_window must force packing under sustained foreground load"
+            released_batches.load(Ordering::Relaxed) >= 4,
+            "test must exercise continuous release bursts"
         );
-        assert_rows_readable(&log, &packable).await;
-
-        stop.cancel();
-        worker.await.unwrap();
-        log.shutdown().await.unwrap();
+        assert!(
+            packed,
+            "max_defer_window must advance Pack even with continuous pending releases and freelist"
+        );
+        assert!(
+            wait_until(Duration::from_secs(3), || async {
+                fixture.counts().await.2 == 0
+            })
+            .await,
+            "pending_content_releases must finish draining cleanly"
+        );
+        fixture.assert_rows_readable(&packable).await;
+        fixture.shutdown().await;
     }
 
     #[tokio::test]
-    async fn pack_backlog_high_water_triggers_pack_before_max_defer_under_foreground_load() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = open_test_log(&dir).await;
-        // 300 rows * ~4 KiB logical each ~= 1.2 MiB logical, exceeding the 512 KiB test high-water.
-        let packable = insert_packable_loose_rows(&log, 300, 80).await;
+    async fn pack_backlog_high_water_triggers_pack_during_continuous_release_bursts_before_max_defer()
+     {
+        let mut fixture = CollectorFixture::open().await;
+        // Start with 260 small rows (~140 KiB logical): above pack threshold, below 512 KiB high-water.
+        let mut packable = fixture.insert_packable_loose_rows(0, 260, 2).await;
 
-        let busy_permit = log.connection.acquire_write_permit_for_test().await;
-        let stop = CancellationToken::new();
-        let policy = MaintenancePolicy {
+        let busy_permit = fixture.log.connection.acquire_write_permit_for_test().await;
+        fixture.start(MaintenancePolicy {
             coalesce_window: Duration::from_millis(40),
             busy_retry_delay: Duration::from_millis(40),
             max_defer_window: Duration::from_secs(30),
             pack_backlog_high_water_bytes: 512 * 1024,
-            pack_min_rows: PACK_MIN_ROWS_BACKGROUND,
-            pack_min_logical_bytes: PACK_MIN_LOGICAL_BACKGROUND,
-        };
-        let worker_log = Arc::clone(&log);
-        let worker_stop = stop.clone();
-        let worker = tokio::spawn(async move {
-            collect_with_policy(&worker_log, &worker_stop, policy).await;
         });
 
-        log.connection
-            .write(NotifyMaterialReleased, log.commits.notice())
-            .await
-            .unwrap();
+        let spam_log = Arc::clone(&fixture.log);
+        let spam_stop = CancellationToken::new();
+        let spam_cancel = spam_stop.clone();
+        let spammer = tokio::spawn(async move {
+            let mut tag = 1000usize;
+            while !spam_cancel.is_cancelled() {
+                tag += 1;
+                let _ = spam_log
+                    .connection
+                    .write(
+                        ReleaseEphemeralBatch { tag, count: 2 },
+                        spam_log.commits.notice(),
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        // While below 512 KiB high-water under busy foreground, pack must stay deferred even
+        // as pending_content_releases continuously drains.
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(
+            fixture.counts().await.0,
+            0,
+            "pack must stay yielded while backlog is below high-water"
+        );
+
+        // Push real unpacked backlog past 512 KiB mid-defer while release bursts keep arriving
+        // faster than coalesce_window; the independent high-water cadence must still trigger Pack.
+        let extra = fixture.insert_packable_loose_rows(260, 220, 60).await;
+        packable.extend(extra);
 
         let packed = wait_until(Duration::from_secs(3), || async {
-            let (packs, _, _) = pack_and_loose_counts(&log).await;
-            packs >= 1
+            fixture.counts().await.0 >= 1
         })
         .await;
+        spam_stop.cancel();
+        spammer.await.unwrap();
         drop(busy_permit);
 
         assert!(
             packed,
-            "pack backlog high-water must trigger packing before max_defer_window expires"
+            "high-water probe must trigger Pack before max_defer_window even under continuous release bursts"
         );
-        assert_rows_readable(&log, &packable).await;
+        assert!(
+            wait_until(Duration::from_secs(3), || async {
+                fixture.counts().await.2 == 0
+            })
+            .await
+        );
+        fixture.assert_rows_readable(&packable).await;
+        fixture.shutdown().await;
+    }
 
-        stop.cancel();
-        worker.await.unwrap();
-        log.shutdown().await.unwrap();
+    #[tokio::test]
+    async fn stalled_incremental_vacuum_does_not_block_pack_or_livelock_on_empty_releases() {
+        static VACUUM_CALLS: AtomicUsize = AtomicUsize::new(0);
+        VACUUM_CALLS.store(0, Ordering::SeqCst);
+
+        fn stalled_vacuum(
+            _conn: &mut rusqlite::Connection,
+        ) -> Result<VacuumOutcome, crate::StoreError> {
+            VACUUM_CALLS.fetch_add(1, Ordering::SeqCst);
+            Ok(VacuumOutcome::Stalled)
+        }
+
+        let mut fixture = CollectorFixture::open().await;
+        // Generate real freelist pages before inserting packable rows.
+        let released = fixture.enqueue_ephemeral_releases(2000, 16).await;
+        let packable = fixture.insert_packable_loose_rows(0, 300, 12).await;
+
+        fixture.start_with_vacuum(
+            MaintenancePolicy {
+                coalesce_window: Duration::from_millis(30),
+                busy_retry_delay: Duration::from_millis(30),
+                max_defer_window: Duration::from_millis(200),
+                pack_backlog_high_water_bytes: 16 * 1024 * 1024,
+            },
+            stalled_vacuum,
+        );
+
+        assert!(
+            wait_until(Duration::from_secs(3), || async {
+                let (packs, loose, pending, free) = fixture.counts().await;
+                packs >= 1
+                    && loose == 0
+                    && pending == 0
+                    && free > 0
+                    && VACUUM_CALLS.load(Ordering::SeqCst) >= 1
+            })
+            .await,
+            "Pack must complete and stalled vacuum must attempt once even when freelist cannot shrink"
+        );
+        assert_eq!(fixture.count_existing_contents(released).await, 0);
+        fixture.assert_rows_readable(&packable).await;
+
+        // Wait briefly for the post-pack probe to settle, then send empty MATERIAL_RELEASED
+        // bursts: try_vacuum must stay disabled so stalled vacuum does not livelock.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let calls_after_stall = VACUUM_CALLS.load(Ordering::SeqCst);
+        for _ in 0..5 {
+            fixture.notify_release().await;
+            tokio::time::sleep(Duration::from_millis(35)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            VACUUM_CALLS.load(Ordering::SeqCst),
+            calls_after_stall,
+            "empty MATERIAL_RELEASED notifications must not re-trigger stalled incremental_vacuum"
+        );
+
+        // Once a real pending release deletes rows, try_vacuum must re-enable and retry.
+        let _ = fixture.enqueue_ephemeral_releases(2001, 4).await;
+        assert!(
+            wait_until(Duration::from_secs(2), || async {
+                VACUUM_CALLS.load(Ordering::SeqCst) > calls_after_stall
+            })
+            .await,
+            "deleting real pending releases must re-enable incremental_vacuum"
+        );
+
+        fixture.shutdown().await;
     }
 }
