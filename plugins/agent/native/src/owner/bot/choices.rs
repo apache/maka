@@ -120,6 +120,12 @@ fn is_valid_choice_id(id: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
 }
 
+/// Collapse embedded newlines, tabs, and repeated whitespace so single-line prompt/option
+/// projections stay clean across IM plain-text fallback and structured user replies.
+fn normalize_single_line(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub(super) fn validate_and_normalize_choice(
     input: &SendUserChoiceInput,
 ) -> Result<NormalizedChoiceInput, String> {
@@ -135,7 +141,7 @@ pub(super) fn validate_and_normalize_choice(
         }
     };
 
-    let prompt = input.prompt.trim().to_owned();
+    let prompt = normalize_single_line(&input.prompt);
     if prompt.is_empty() {
         return Err("choices.prompt must not be empty".into());
     }
@@ -167,7 +173,7 @@ pub(super) fn validate_and_normalize_choice(
             return Err(format!("choices.options contains duplicate id '{opt_id}'"));
         }
 
-        let label = option.label.trim().to_owned();
+        let label = normalize_single_line(&option.label);
         if label.is_empty() {
             return Err(format!("choices.options[{index}].label must not be empty"));
         }
@@ -177,15 +183,16 @@ pub(super) fn validate_and_normalize_choice(
             ));
         }
 
-        let description = match option.description.as_deref().map(str::trim) {
-            None | Some("") => None,
+        let description = match option.description.as_deref().map(normalize_single_line) {
+            None => None,
+            Some(desc) if desc.is_empty() => None,
             Some(desc) => {
                 if desc.chars().count() > MAX_CHOICE_OPTION_DESCRIPTION_CHARS {
                     return Err(format!(
                         "choices.options[{index}].description must be at most {MAX_CHOICE_OPTION_DESCRIPTION_CHARS} characters"
                     ));
                 }
-                Some(desc.to_owned())
+                Some(desc)
             }
         };
 
@@ -727,6 +734,23 @@ mod tests {
         let mut duplicate = sample_choice_input();
         duplicate.options[1].id = "staging".into();
         assert!(validate_and_normalize_choice(&duplicate).is_err());
+
+        // Embedded newlines and extra whitespace are collapsed into clean single lines
+        let mut multiline = sample_choice_input();
+        multiline.prompt = "Deploy\n  to\r\nproduction?".into();
+        multiline.options[0].label = "Staging\nfirst".into();
+        multiline.options[0].description = Some("Verify\r\nmigration\tfirst".into());
+        let normalized_ml = validate_and_normalize_choice(&multiline)
+            .expect("multiline collapsed")
+            .into_prompt(3);
+        assert_eq!(normalized_ml.prompt, "Deploy to production?");
+        assert_eq!(normalized_ml.options[0].label, "Staging first");
+        assert_eq!(
+            normalized_ml.options[0].description.as_deref(),
+            Some("Verify migration first")
+        );
+        let rendered = format_bot_choice_prompt_plain_text(&normalized_ml);
+        assert_eq!(rendered.lines().count(), 4, "{rendered}");
     }
 
     #[test]

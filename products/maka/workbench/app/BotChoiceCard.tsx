@@ -67,19 +67,16 @@ export function BotChoiceCard(props: {
 
   const isTerminal = () => platform.idiom === 'terminal';
   const resolution = () => props.choices().resolution ?? null;
+  const readOnly = () => !props.sessionId || !props.onSubmit;
+  const controlsDisabled = () => submitting() || readOnly();
   const modeLabel = () =>
     props.choices().mode === 'single' ? tr('Single choice') : tr('Multiple choice');
 
   const canConfirm = () =>
-    Boolean(
-      props.sessionId &&
-        props.onSubmit &&
-        !submitting() &&
-        canSubmitChoice(props.choices(), draft()),
-    );
+    Boolean(!controlsDisabled() && canSubmitChoice(props.choices(), draft()));
 
   const onToggleOption = (optionId: string) => {
-    if (submitting() || resolution()) return;
+    if (controlsDisabled() || resolution()) return;
     errorKey.set(null);
     draft.set(toggleChoiceOption(props.choices(), draft(), optionId));
   };
@@ -154,7 +151,7 @@ export function BotChoiceCard(props: {
                   <Button
                     accessibilityLabel={option().label}
                     selected={selected()}
-                    disabled={submitting()}
+                    disabled={controlsDisabled()}
                     onPress={() => onToggleOption(option().id)}
                     style={{
                       alignSelf: 'stretch',
@@ -176,7 +173,7 @@ export function BotChoiceCard(props: {
                       <ChoiceIndicator
                         kind={props.choices().mode === 'single' ? 'radio' : 'checkbox'}
                         checked={selected()}
-                        disabled={submitting()}
+                        disabled={controlsDisabled()}
                       />
                     </View>
                     <View style={{ flex: 1, flexShrink: 1, gap: 2 }}>
@@ -197,8 +194,10 @@ export function BotChoiceCard(props: {
             <Input
               value={draft().note}
               placeholder={tr('Add a note (optional)')}
-              disabled={submitting()}
+              disabled={controlsDisabled()}
+              readonly={controlsDisabled()}
               onChange={({ value }) => {
+                if (controlsDisabled()) return;
                 errorKey.set(null);
                 draft.set(setChoiceNote(draft(), value));
               }}

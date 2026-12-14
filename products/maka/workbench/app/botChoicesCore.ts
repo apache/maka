@@ -145,9 +145,13 @@ export function buildChoiceRespondInput(
   return input;
 }
 
+function collapseSingleLine(value: string): string {
+  return value.trim().replace(/\s+/g, ' ');
+}
+
 export function formatChoiceResolutionSummary(resolution: BotChoiceResolutionLike): string {
   const labels = resolution.selectedLabels
-    .map((label) => label.trim())
+    .map(collapseSingleLine)
     .filter((label) => label.length > 0);
   if (labels.length > 0) return labels.join(', ');
   return resolution.note?.trim() ?? '';
@@ -160,17 +164,16 @@ export function formatChoiceResolutionSummary(resolution: BotChoiceResolutionLik
  */
 export function formatBotChoicePlainText(prompt: BotChoicePromptLike): string {
   const modeHint = prompt.mode === 'single' ? 'Single choice' : 'Multiple choice';
-  const lines = [`[Decision #${prompt.id}] ${prompt.prompt} (${modeHint})`];
+  const lines = [`[Decision #${prompt.id}] ${collapseSingleLine(prompt.prompt)} (${modeHint})`];
   for (let i = 0; i < prompt.options.length; i += 1) {
     const option = prompt.options[i]!;
-    const description = option.description?.trim();
-    lines.push(
-      description ? `${i + 1}. ${option.label} — ${description}` : `${i + 1}. ${option.label}`,
-    );
+    const label = collapseSingleLine(option.label);
+    const description = option.description ? collapseSingleLine(option.description) : '';
+    lines.push(description ? `${i + 1}. ${label} — ${description}` : `${i + 1}. ${label}`);
   }
   if (prompt.resolution) {
     const labels = prompt.resolution.selectedLabels
-      .map((label) => label.trim())
+      .map(collapseSingleLine)
       .filter((label) => label.length > 0);
     if (labels.length > 0) lines.push(`Selected: ${labels.join(', ')}`);
     const note = prompt.resolution.note?.trim();

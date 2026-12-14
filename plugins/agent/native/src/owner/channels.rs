@@ -1266,20 +1266,22 @@ impl Owner {
         let mut last_call: Option<(&str, bool)> = None;
         let mut skipped_through = None;
         for chunk in &outbox.messages {
-            let proactive = if chunk.text.is_empty() && chunk.attachments.is_empty() {
-                false
-            } else if let Some((prev_id, prev_proactive)) = last_call
-                && prev_id == chunk.message_id
-            {
-                prev_proactive
-            } else {
-                let flag = self
-                    .bot
-                    .is_proactive_call(&bot_session, &chunk.message_id)
-                    .await?;
-                last_call = Some((chunk.message_id.as_str(), flag));
-                flag
-            };
+            let proactive =
+                if chunk.text.is_empty() && chunk.attachments.is_empty() && chunk.choices.is_none()
+                {
+                    false
+                } else if let Some((prev_id, prev_proactive)) = last_call
+                    && prev_id == chunk.message_id
+                {
+                    prev_proactive
+                } else {
+                    let flag = self
+                        .bot
+                        .is_proactive_call(&bot_session, &chunk.message_id)
+                        .await?;
+                    last_call = Some((chunk.message_id.as_str(), flag));
+                    flag
+                };
             if !proactive {
                 skipped_through = Some(chunk.sequence);
                 continue;
@@ -2572,7 +2574,7 @@ mod tests {
         if latest.contains("need approval") {
             return tool_call(format!("confirm-single-{n}"), "SessionList", json!({}));
         }
-        for title in ["alpha", "beta", "steered", "clean"] {
+        for title in ["alpha", "beta", "steered", "clean", "choice_proactive"] {
             if latest.contains(&format!("compute worker {title}")) {
                 return TurnPlan::text(format!("worker {title} computed"))
                     .with_usage(Usage::new(24, 8))
@@ -2648,6 +2650,27 @@ mod tests {
             if steered && script.steered_wakes.fetch_add(1, Ordering::SeqCst) == 0 {
                 script.hold().await;
                 return tool_call(format!("list-step1-{n}"), "SessionList", json!({}));
+            }
+            if latest.contains("worker choice_proactive computed") {
+                return tool_call(
+                    format!("send-proactive-choice-{n}"),
+                    "SendUser",
+                    json!({
+                        "messageId": format!("proactive-choice-{n}"),
+                        "messages": [{
+                            "choices": {
+                                "id": "proactive_deploy",
+                                "prompt": "Worker finished. Promote build to staging?",
+                                "mode": "single",
+                                "allowOther": false,
+                                "options": [
+                                    { "id": "promote", "label": "Promote now" },
+                                    { "id": "hold", "label": "Hold release" }
+                                ]
+                            }
+                        }]
+                    }),
+                );
             }
             if let Some(pos) = latest.find("worker question answers:") {
                 let summary = latest[pos..]
@@ -5176,6 +5199,57 @@ mod tests {
         assert_eq!(retried["kind"], "resolved", "{retried}");
         assert_eq!(retried["resolution"]["selectedOptionIds"], json!(["full"]));
         wait_bot_run_completed(&services, &bot, retried["messageId"].as_str().unwrap()).await;
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_pushes_proactive_choice_only_message() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let _ = script.backend.set(h.backend.clone());
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "pro", PairingDecision::Approved, Some(true))
+            .await;
+
+        let init = h
+            .accepted(ch, generation, "pro", "inbound hello", "tok-p0")
+            .await;
+        let init_items = h.wait_completed(ch, generation, &[init]).await;
+        for item in &init_items {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, init).await;
+
+        h.send(&services, &bot, "spawn worker choice_proactive")
+            .await;
+        let pushed = h
+            .wait_pull(ch, generation, |items, _| !items.is_empty())
+            .await;
+        assert_eq!(
+            pushed.len(),
+            1,
+            "expected proactive choice-only push: {pushed:?}"
+        );
+        assert_eq!(pushed[0].inbox_sequence, None);
+        assert!(
+            pushed[0].text.starts_with(
+                "[Decision #proactive_deploy] Worker finished. Promote build to staging? (Single choice)"
+            ),
+            "unexpected proactive choice text: {}",
+            pushed[0].text
+        );
+        assert!(pushed[0].text.contains("1. Promote now"));
+        assert!(pushed[0].text.contains("2. Hold release"));
+        assert!(
+            pushed[0]
+                .text
+                .contains("Reply with the option number or label.")
+        );
 
         retire(&host).await;
         h.finish(mock).await;

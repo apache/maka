@@ -192,6 +192,19 @@ test('plain-text export projection matches channel fallback and preserves settle
   assert.equal(botTurnReply([msg]), multiPrompt.prompt);
   const exported = exportMessageFromBotMessage(msg);
   assert.equal(exported.markdown, multiText);
+
+  // Embedded newlines in prompt/label/description are collapsed cleanly
+  const mlText = formatBotChoicePlainText({
+    ...singlePrompt,
+    prompt: 'How should we\nroll out v2?',
+    options: [
+      { id: 'canary', label: 'Canary\r\n10%', description: 'Bake\n30 min' },
+      { id: 'full', label: 'Full rollout' },
+    ],
+  });
+  assert.equal(mlText.split('\n').length, 4);
+  assert.ok(mlText.includes('[Decision #D12] How should we roll out v2? (Single choice)'));
+  assert.ok(mlText.includes('1. Canary 10% — Bake 30 min'));
 });
 
 test('mapBotChoiceErrorKey maps known backend and rejection reasons cleanly', () => {

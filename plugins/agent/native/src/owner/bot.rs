@@ -852,26 +852,10 @@ impl ToolPreparer for Bot {
                 })
                 .collect::<Result<_, _>>()
                 .map_err(invalid)?;
-            let has_attachments = input.messages.iter().any(|m| !m.attachments.is_empty());
-            let has_choices = normalized_choices.iter().any(Option::is_some);
             let discovery = input.discovery;
-            let fingerprint = hex::encode(Sha256::digest(if has_attachments || has_choices {
-                let canonical: Vec<(&str, &[String], Option<&choices::NormalizedChoiceInput>)> =
-                    input
-                        .messages
-                        .iter()
-                        .zip(normalized_choices.iter())
-                        .map(|(m, c)| (m.text.as_str(), m.attachments.as_slice(), c.as_ref()))
-                        .collect();
-                serde_json::to_vec(&(&canonical, &discovery)).map_err(invalid)?
-            } else {
-                let texts: Vec<&str> = input.messages.iter().map(|m| m.text.as_str()).collect();
-                if discovery.is_some() {
-                    serde_json::to_vec(&(&texts, &discovery)).map_err(invalid)?
-                } else {
-                    serde_json::to_vec(&texts).map_err(invalid)?
-                }
-            }));
+            let fingerprint =
+                send_user_fingerprint(&input.messages, &normalized_choices, &discovery)
+                    .map_err(invalid)?;
             let raw_messages = input.messages;
             // Checked here and again at execution: state can change in between.
             owner
@@ -1802,6 +1786,34 @@ pub(super) fn bot_prompt(
     text
 }
 
+fn send_user_fingerprint(
+    messages: &[SendUserMessage],
+    normalized_choices: &[Option<choices::NormalizedChoiceInput>],
+    discovery: &Option<DiscoveryDecision>,
+) -> Result<String, serde_json::Error> {
+    let has_choices = normalized_choices.iter().any(Option::is_some);
+    let has_attachments = messages.iter().any(|m| !m.attachments.is_empty());
+    let bytes = if has_choices {
+        let canonical: Vec<(&str, &[String], Option<&choices::NormalizedChoiceInput>)> = messages
+            .iter()
+            .zip(normalized_choices.iter())
+            .map(|(m, c)| (m.text.as_str(), m.attachments.as_slice(), c.as_ref()))
+            .collect();
+        serde_json::to_vec(&(&canonical, discovery))?
+    } else if has_attachments {
+        // Keep byte-for-byte parity with legacy attachment SendUser calls stored before `choices`.
+        serde_json::to_vec(&(messages, discovery))?
+    } else {
+        let texts: Vec<&str> = messages.iter().map(|m| m.text.as_str()).collect();
+        if discovery.is_some() {
+            serde_json::to_vec(&(&texts, discovery))?
+        } else {
+            serde_json::to_vec(&texts)?
+        }
+    };
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
 fn invalid(error: impl std::fmt::Display) -> ToolRejection {
     ToolRejection::InvalidInput {
         message: error.to_string(),
@@ -2032,5 +2044,107 @@ mod prompt_tests {
         assert!(!minimal.contains("VideoView"), "{minimal}");
         assert!(!minimal.contains("ModelList"), "{minimal}");
         assert!(!minimal.contains("Stage selections"), "{minimal}");
+    }
+
+    #[test]
+    fn send_user_fingerprint_preserves_legacy_text_and_attachment_hashes() {
+        #[derive(Serialize)]
+        struct LegacyMessage {
+            text: String,
+            attachments: Vec<String>,
+        }
+
+        // 1. Legacy plain-text call (without and with discovery)
+        let text_msgs = vec![SendUserMessage {
+            text: "Hello".into(),
+            attachments: Vec::new(),
+            choices: None,
+        }];
+        let legacy_text = hex::encode(Sha256::digest(
+            serde_json::to_vec(&vec!["Hello"]).expect("legacy text"),
+        ));
+        assert_eq!(
+            send_user_fingerprint(&text_msgs, &[None], &None).expect("fp"),
+            legacy_text
+        );
+
+        let discovery = Some(DiscoveryDecision {
+            record: "rec-1".into(),
+            reason: "important".into(),
+        });
+        let legacy_text_disc = hex::encode(Sha256::digest(
+            serde_json::to_vec(&(&vec!["Hello"], &discovery)).expect("legacy text+disc"),
+        ));
+        assert_eq!(
+            send_user_fingerprint(&text_msgs, &[None], &discovery).expect("fp"),
+            legacy_text_disc
+        );
+
+        // 2. Legacy attachment call without choices must remain byte-for-byte identical
+        let att_msgs = vec![SendUserMessage {
+            text: "See chart".into(),
+            attachments: vec!["attachment:att-1".into()],
+            choices: None,
+        }];
+        let legacy_att_msgs = vec![LegacyMessage {
+            text: "See chart".into(),
+            attachments: vec!["attachment:att-1".into()],
+        }];
+        let legacy_att_hash = hex::encode(Sha256::digest(
+            serde_json::to_vec(&(&legacy_att_msgs, &discovery)).expect("legacy att"),
+        ));
+        assert_eq!(
+            send_user_fingerprint(&att_msgs, &[None], &discovery).expect("fp"),
+            legacy_att_hash
+        );
+
+        // 3. Choice-bearing call uses normalized choices (whitespace/newline equivalent -> same hash)
+        let c1 = choices::validate_and_normalize_choice(&choices::SendUserChoiceInput {
+            id: None,
+            prompt: "Deploy now?".into(),
+            mode: BotChoiceMode::Single,
+            options: vec![
+                choices::SendUserChoiceOptionInput {
+                    id: "yes".into(),
+                    label: "Yes".into(),
+                    description: None,
+                },
+                choices::SendUserChoiceOptionInput {
+                    id: "no".into(),
+                    label: "No".into(),
+                    description: None,
+                },
+            ],
+            allow_other: false,
+        })
+        .unwrap();
+        let c2 = choices::validate_and_normalize_choice(&choices::SendUserChoiceInput {
+            id: None,
+            prompt: "  Deploy\nnow?  ".into(),
+            mode: BotChoiceMode::Single,
+            options: vec![
+                choices::SendUserChoiceOptionInput {
+                    id: "yes".into(),
+                    label: " Yes ".into(),
+                    description: Some("   ".into()),
+                },
+                choices::SendUserChoiceOptionInput {
+                    id: "no".into(),
+                    label: "No".into(),
+                    description: None,
+                },
+            ],
+            allow_other: false,
+        })
+        .unwrap();
+        let choice_msg = vec![SendUserMessage {
+            text: String::new(),
+            attachments: Vec::new(),
+            choices: None,
+        }];
+        assert_eq!(
+            send_user_fingerprint(&choice_msg, &[Some(c1)], &None).expect("fp1"),
+            send_user_fingerprint(&choice_msg, &[Some(c2)], &None).expect("fp2")
+        );
     }
 }
