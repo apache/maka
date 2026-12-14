@@ -130,14 +130,13 @@ pub(crate) struct Capabilities {
     pub mouse: MouseCoordinates,
     // None during startup, before any image protocol has replied positively.
     pub protocol: Option<Protocol>,
-    #[cfg_attr(
-        not(any(test, target_os = "macos", target_os = "windows")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     pub synchronized: bool,
     pub sixel_geometry: SixelGeometry,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     pub kitty_transport: nsh_terminal::kitty::KittyTransport,
     pub is_otty: bool,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     pub sixel_incremental: bool,
 }
 
@@ -202,7 +201,7 @@ impl Capabilities {
         })
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub fn sixel_allows_incremental(self) -> bool {
         self.sixel_incremental && self.viewport() == self.pixel_size()
     }

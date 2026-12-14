@@ -38,7 +38,7 @@ const MAX_CLIPBOARD_TEXT: usize = 100_000;
 const APPLICATION_ICON_PIXELS: isize = 40;
 
 /// Types password managers and system UI use to ask clipboard tools to look away.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 const PRIVATE_CLIPBOARD_TYPES: [&str; 3] = [
     "org.nspasteboard.ConcealedType",
     "org.nspasteboard.TransientType",
@@ -808,7 +808,7 @@ pub async fn search_file_names(query: String) -> Result<Vec<String>, String> {
     Ok(document_paths(&output, &home))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn is_private_clipboard(types: &[String]) -> bool {
     types
         .iter()

@@ -230,6 +230,9 @@ point `uv` of its box and returning a straight sRGB color with alpha, transparen
 `nsh.progress` is an effect's `progress` or how far a transition is (0 to 1), and `nsh.overflow` how far beyond the
 box the shader draws, in points.
 
+Several glass views near each other (a tab bar of buttons, a row of cards) share one picture of what is behind them on
+macOS, iOS and the web.
+
 **`ShaderEffect`** draws its children through the shader: they keep their presses, focus and accessibility, and what
 shows is the shader's result. `progress` is a number or an animated value, which moves the effect natively.
 `maxSampleOffset` lets the shader draw that many points beyond the box (a glow, a blur's edge); its `uv` then goes

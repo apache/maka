@@ -443,6 +443,21 @@ impl PluginSpec for TableEditing {
         self.keymap.handle(state, event, dispatch)
     }
 
+    fn handle_paste(
+        &self,
+        state: &EditorState,
+        slice: &crate::rich_editor::model::Slice,
+        dispatch: &mut dyn FnMut(Transaction),
+    ) -> bool {
+        match super::copypaste::paste_in_table(state, slice) {
+            Some(tr) => {
+                dispatch(tr);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn create_selection_between(
         &self,
         state: &EditorState,
@@ -475,7 +490,8 @@ pub fn table_editing_bindings() -> Vec<(String, BoxCommand)> {
 
 /// The plugin that makes tables editable (prosemirror-tables'
 /// `tableEditing`): its keys ([`table_editing_bindings`]), cell
-/// selections from pointer drags across cells, and
+/// selections from pointer drags across cells, pasted cells going in
+/// cell by cell, and
 /// [`normalize_selection`] after each change.
 pub fn table_editing(options: TableEditingOptions) -> Plugin {
     let keymap = Keymap::new(table_editing_bindings(), &KeymapOptions::default())

@@ -32,6 +32,7 @@
 use super::{
     Core, Key, Kind, NO_KEY, ScrollState, dirty,
     list::{Outer, PendingScroll, StickyRange, ignored, push_pending, replay},
+    scroll_axis_range,
 };
 use crate::{
     ListViewport,
@@ -45,6 +46,8 @@ use crate::{
 /// current commit, sent at its end.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(super) struct Asked {
+    /// This offset was requested by a keyboard document edge.
+    pub(super) key: bool,
     /// A scroll to this offset (main axis), animated or not.
     pub(super) to: Option<(f32, bool)>,
     /// Then by this much.
@@ -61,25 +64,34 @@ pub(super) fn scroll_bounds(node: &super::Node) -> Option<(f32, f32)> {
     let inset = scroll.behavior.content_inset;
     let (lead, trail, viewport, content) = if scroll.horizontal {
         (
-            inset.left.0,
-            inset.right.0,
-            node.frame.size.width.0,
-            scroll.content.map(|c| c.width.0),
+            inset.left,
+            inset.right,
+            node.frame.size.width,
+            scroll.content.map(|c| c.width),
         )
     } else {
         (
-            inset.top.0,
-            inset.bottom.0,
-            node.frame.size.height.0,
-            scroll.content.map(|c| c.height.0),
+            inset.top,
+            inset.bottom,
+            node.frame.size.height,
+            scroll.content.map(|c| c.height),
         )
     };
-    if viewport.is_nan() {
+    if viewport.0.is_nan() {
         return None;
     }
-    let min = -lead;
-    let max = (content.unwrap_or(viewport) + trail - viewport).max(min);
-    Some((min, max))
+    // Before the content is measured it counts as the viewport, unzoomed.
+    let (content, zoom) = match content {
+        Some(content) => (content, scroll.zoom),
+        None => (viewport, 1.0),
+    };
+    Some(scroll_axis_range(
+        Some(content),
+        viewport,
+        lead,
+        trail,
+        zoom,
+    ))
 }
 
 fn clamp_bounds(offset: f32, bounds: Option<(f32, f32)>) -> f32 {
@@ -483,6 +495,7 @@ impl<M: TextEngine> Core<M> {
                     start: Points(r.start),
                     end: Points(r.end),
                     offset: r.offset,
+                    pinned: r.pinned,
                 })
                 .collect();
             self.nodes[view as usize]
@@ -623,6 +636,10 @@ impl<M: TextEngine> Core<M> {
             // A root view: nothing scrolls.
             return;
         };
+        if scroll.key_target().is_some() && to.is_none() {
+            // Refining the edge already accounts for row-height changes.
+            return;
+        }
         let asked = match &mut scroll.asked {
             Some(asked) => asked,
             None => {
@@ -632,6 +649,7 @@ impl<M: TextEngine> Core<M> {
         };
         if let Some(to) = to {
             *asked = Asked {
+                key: false,
                 to: Some(to),
                 by: 0.0,
             };
@@ -915,3 +933,27 @@ const IGNORED: [(u16, &str, &str); 8] = [
     ),
     (ignored::SCROLLBAR, "`scrollbar`", AROUND),
 ];
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::geometry::{rect, size_pt};
+
+    /// The range a parent-viewport list clamps its outer scroll view to
+    /// zooms with the content the platform scrolls over.
+    #[test]
+    fn scroll_bounds_zoom_content_before_adding_the_trailing_inset() {
+        let inherited = Rc::new(super::super::Inherited::default());
+        let mut node = super::super::Node::new(2, super::super::Kind::Scroll, &inherited);
+        node.frame = rect(0.0, 0.0, 300.0, 300.0);
+        let scroll = node.scroll.as_mut().expect("a scroll view");
+        scroll.content = Some(size_pt(320.0, 1000.0));
+        scroll.zoom = 2.0;
+        scroll.behavior.content_inset.bottom = Points(50.0);
+
+        // 1000 at scale 2, the bottom inset of 50, less the viewport's 300.
+        assert_eq!(scroll_bounds(&node), Some((0.0, 1750.0)));
+    }
+}

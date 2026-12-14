@@ -139,7 +139,7 @@ fn photos() -> impl IntoElement {
 
 | Prop | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `index` | `.index(..)` | `number` | 无 | 显示的幻灯片，从 0 开始，限制在已有幻灯片范围内。由应用持有：变化通过 `onChange` 报告，新的 `index` 以动画滚动过去。 |
+| `index` | `.index(..)` | `number` | 无 | 显示的幻灯片，按视图树顺序从 0 开始编号，索引限制在已有幻灯片范围内。轨道方向改变时编号保持不变。由应用持有：变化通过 `onChange` 报告，新的 `index` 以动画滚动过去。 |
 | `defaultIndex` | `.default_index(..)` | `number` | `0` | 未设置 `index` 时最初显示的幻灯片。 |
 | `axis` | `.axis(..)` | `"horizontal" \| "vertical"` | `"horizontal"` | 幻灯片排列的方向；在轮播创建时读取。纵向轮播的方向键是上和下。 |
 | `looping` | `.looping(..)` | `boolean` | `false` | 幻灯片首尾相接：最后一张之后是第一张，第一张之前是最后一张，无论滑动、上一张、下一张、按键还是应用的 `index` 都无缝衔接（见[循环](#循环)）。在轮播创建时读取。 |

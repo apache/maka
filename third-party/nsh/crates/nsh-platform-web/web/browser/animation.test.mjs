@@ -12,9 +12,10 @@ function browserAnimation() {
     if (op === 506) return args[1];
     if (op === 507) return args[0][1];
   };
-  const { api: { Animated, createMotion } } = createAnimation(invoke, () => true, () => {}, { api: { reduceMotion: () => false } });
+  const { api: { Animated, AnimatedValue, createMotion } } = createAnimation(invoke, () => true, () => {}, { api: { reduceMotion: () => false } });
   const startedSpecs = () => calls.filter(([op, args]) => op === 500 && args[0][0] === 8).map(([, args]) => args[0][3]);
-  return { Animated, createMotion, startedSpecs };
+  const ops = () => calls.filter(([op]) => op === 500).map(([, args]) => args[0]);
+  return { Animated, AnimatedValue, createMotion, startedSpecs, ops };
 }
 
 test("stagger taken out of Animated gives the same spec as Animated.stagger for the same animations", () => {
@@ -54,4 +55,14 @@ test("Animated.stagger with an empty list makes a parallel with no children", ()
   const { Animated, startedSpecs } = browserAnimation();
   Animated.stagger(60, []).start();
   assert.deepEqual(startedSpecs(), [{ type: "parallel", children: [], stopTogether: true }]);
+});
+
+test("AnimatedValue.adjust sends atomic ANIMATION_ADJUST op with factor and offset", () => {
+  const { AnimatedValue, ops } = browserAnimation();
+  const value = new AnimatedValue(10);
+  value.adjust(2, -5);
+  assert.deepEqual(ops().slice(-2), [
+    [0, value.__av, 10],
+    [16, value.__av, 2, -5],
+  ]);
 });

@@ -28,7 +28,13 @@ use maka_host_runtime::{
     ipc,
 };
 use maka_wsl_bridge::{HELPER, Ready};
-use std::{fmt, io, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    fmt, io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Child,
@@ -388,13 +394,13 @@ impl WslProvider for DesktopWslProvider {
 }
 
 async fn bind_colocated_peer(
-    windows_root: &PathBuf,
+    windows_root: &Path,
     wsl_root_id: &str,
     wsl_epoch: Uuid,
     distro: &str,
     wsl_opener: &maka_wsl_bridge::Opener,
 ) -> Result<(Channel, Channel), String> {
-    let read_root = windows_root.clone();
+    let read_root = windows_root.to_path_buf();
     let win_discovery = tokio::task::spawn_blocking(move || discovery::read(&read_root))
         .await
         .map_err(|error| format!("join Windows Host discovery read: {error}"))?

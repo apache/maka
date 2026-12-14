@@ -20,8 +20,9 @@
 # iOS conversations
 
 Follow the iOS section of the repository design specification. Keep the transcript
-readable while addressing people, revisiting a turn or changing a Room. The list owns
-its scrolling context header. Pins take a separate lane, never an overlay. Use the
+readable while addressing people, revisiting a turn or changing a Room. Keep the
+floating context switcher above the transcript and reserve its measured height for
+jumps. Room pins take a separate lane below it, never an overlay. Use the
 shell's SF type scale, 16 pt page inset, inset groups, opaque message actions and
 44 pt minimum touch targets. Pair sender colors with names and role labels.
 

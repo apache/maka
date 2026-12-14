@@ -273,11 +273,18 @@ export function clearButtonLook(o?: ClearButtonOptions) {
 }
 
 /**
+ * Where a row's title starts inside the popup's padding: the row's 1-point
+ * border and its `OptionRow` padding. A group's heading and the footer start
+ * there too, as shadcn's `ComboboxLabel` and `ComboboxItem` share `px-2`.
+ */
+const optionInset = pointer ? 4 : 8;
+
+/**
  * A row's content (`renderItem`): the title, bolder with a check while
  * chosen (`group-selected:`); `lead` before it (a flag, a dot, a face, an
  * icon), `detail` under it, `note` after it.
  */
-export function OptionRow(props: { item: SelectEntry; note?: string; lead?: JSX.Element; detail?: string }) {
+export function OptionRow(props: { item: SelectEntry; note?: string; lead?: JSX.Element; detail?: string; check?: boolean }) {
   return (
     <View
       style={{
@@ -287,7 +294,7 @@ export function OptionRow(props: { item: SelectEntry; note?: string; lead?: JSX.
         // The row's 1-point border on each side.
         height: props.detail ? (pointer ? 38 : 52) : pointer ? 30 : 44,
         // With its border and the popup's padding, the trigger's inset: a select's chosen row lies over the trigger, title on title.
-        paddingHorizontal: pointer ? 3 : 7,
+        paddingHorizontal: optionInset - 1,
       }}
     >
       {props.lead}
@@ -302,16 +309,19 @@ export function OptionRow(props: { item: SelectEntry; note?: string; lead?: JSX.
       <If when={props.note}>
         <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{props.note}</Text>
       </If>
-      <View class="opacity-0 group-selected:opacity-100" style={{ width: 16, alignItems: "center" }}>
-        <Icon name="check" size={14} tint={colors.accent} />
-      </View>
+      {/* A list whose rows are never chosen (a command list) keeps no room for the check: its notes end at the row's inset, as shadcn's `CommandShortcut`. */}
+      <If when={props.check ?? true}>
+        <View class="opacity-0 group-selected:opacity-100" style={{ width: 16, alignItems: "center" }}>
+          <Icon name="check" size={14} tint={colors.accent} />
+        </View>
+      </If>
     </View>
   );
 }
 
 /** A group's heading in a list (`renderGroup`): quiet, in sentence case. */
 export function ListboxHeader(props: { group: SelectGroup }) {
-  return <Text style={{ fontSize: 12, fontWeight: "600", color: colors.muted, paddingHorizontal: 9, paddingTop: 8, paddingBottom: 4 }}>{props.group.title}</Text>;
+  return <Text style={{ fontSize: 12, fontWeight: "600", color: colors.muted, paddingHorizontal: terminal ? 9 : optionInset, paddingTop: 8, paddingBottom: 4 }}>{props.group.title}</Text>;
 }
 
 /** What a list shows while its search matches nothing (`empty`). */
@@ -322,7 +332,7 @@ export function ListboxEmpty(props: { label: string }) {
 /** A list's footer under a hairline (`footerStyle`), and its text. */
 export const listboxFooter = {
   get style(): ViewStyle {
-    return { marginTop: 6, paddingTop: 6, paddingHorizontal: terminal ? 0 : 9, borderTopWidth: 1, borderColor: colors.border };
+    return { marginTop: 6, paddingTop: 6, paddingHorizontal: terminal ? 0 : optionInset, borderTopWidth: 1, borderColor: colors.border };
   },
   get text() {
     return { fontSize: 12, color: colors.muted };

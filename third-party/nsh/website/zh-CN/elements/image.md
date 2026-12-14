@@ -84,7 +84,7 @@ image(format!("data:image/png;base64,{encoded}")).size(px(64.0))
 
 > [!NOTE]
 > 应用声明了[能力](../docs/sandbox-and-capabilities.md)时，远程图片从其中列出的主机加载；来自其他主机的图片不会被请求，并以 `onError` 失败，其 `code` 为 `"ERR_ACCESS_DENIED"`。`asset:` URI、`data:` URI 和 `blob:` URL 始终可以加载。
-> 本地文件（绝对路径或 `file:` URL）只有在 `fs.read` 包含它时才能在桌面上加载，在移动端和 Web 上不会加载。来自 `onFileDrop`、
+> 本地文件（绝对路径或 `file:` URL）只有在 `fs.read` 包含它时才能在原生平台上加载。Web 没有本地文件路径。来自 `onFileDrop`、
 > 剪贴板以及由 `import.meta.url` 得到的文件都是 `file:` URL，因此同样需要一个读取根目录。
 
 ## 属性
@@ -100,13 +100,14 @@ image(format!("data:image/png;base64,{encoded}")).size(px(64.0))
 | `tintColor`（样式） | `.tint_color(..)` | `ColorValue` | | 为模板图片（单色绘制的图标）重新着色。 |
 | `objectFit`（样式） | `.object_fit(ResizeMode::Contain)` | `"cover" \| "contain" \| "fill" \| "none" \| "scale-down"` | `"cover"` | 图片如何适配其盒子，同 CSS 的 `object-fit`（`object-*` 类）：`"cover"` 填满并裁剪，`"contain"` 完整放入其中，`"fill"` 拉伸，`"none"` 以原始尺寸显示，`"scale-down"` 同样以原始尺寸显示，较大时缩小以适应。 |
 | `objectPosition`（样式） | `.object_position(..)`、`.object_top()` 等 | `string` | `"center"` | `objectFit` 确定尺寸后图片在盒子中的位置，同 CSS 的 `object-position`（`"top"`、`"25% 75%"`、`"right 10px bottom 20%"`）；覆盖盒子的图片围绕它裁剪。 |
+| `imageRendering`（样式） | `.image_rendering(ImageRendering::Pixelated)` | `"auto" \| "pixelated"` | `"auto"` | 图片像素的缩放方式，同 CSS 的 `image-rendering`：`"pixelated"` 让放大的像素保持清晰的方块（像素画、精灵图）。 |
 | `onLoadStart` | `.on_load_start(..)` | `() => void` | | 开始加载。 |
 | `onProgress` | `.on_progress(..)` | `(e: { loaded: number; total: number }) => void` | | 以字节计的下载进度（未知时 `total` 为 0），最多每 100 ms 一次。 |
 | `onLoad` | `.on_load(..)` | `(e: { size: PixelSize }) => void` | | 加载完成；给出源图片的像素尺寸（不是解码、降采样后的尺寸；SVG 为它的点尺寸，[在 Web 上为浏览器测得的尺寸](../docs/images-and-assets.md#svg-图片)）；带有变体的图片给出所加载变体的尺寸。 |
 | `onError` | `.on_error(..)` | `(e: { message: string; code?: string }) => void` | | 加载失败；URL 不在应用的能力范围内时 `code` 为 `"ERR_ACCESS_DENIED"`。 |
 | `onLoadEnd` | `.on_load_end(..)` | `() => void` | | 在 `onLoad` 或 `onError` 之后。 |
 
-`ImageStyle` 在视图样式之上增加了 `tintColor`，为模板图片（单色绘制的图标）重新着色；以及 `objectPosition`，决定图片在盒子中的位置（[图片位置](../docs/images-and-assets.md#图片位置)）。
+`ImageStyle` 在视图样式之上增加了 `tintColor`，为模板图片（单色绘制的图标）重新着色；`objectPosition`，决定图片在盒子中的位置（[图片位置](../docs/images-and-assets.md#图片位置)）；以及 `imageRendering`，让放大的像素画保持清晰。
 
 ```tsx tabs
 <Image src={icon} style={{ width: 24, height: 24, tintColor: "#0969da" }} />
@@ -159,5 +160,6 @@ image(url)
 
 - 缓存键包含解码尺寸和模糊半径：同一 URL 以两种尺寸显示会解码两次，但只下载一次。
 - iOS 以关键帧动画播放动态图片（最多 600 帧）；着色的动态图片显示第一帧。
+- 在 macOS 上，GIF 和 WebP 动图按文件指定的次数播放，播完后停在最后一帧。
 - Android 从 API 28 起播放动态图片（`AnimatedImageDrawable`），GIF 从 API 26 起播放，这些图片直接播放，不经缓存和模糊。
 - 在 Android 上边框绘制在图片之上，与 iOS 一致。

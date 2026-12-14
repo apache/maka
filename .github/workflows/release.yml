@@ -276,6 +276,23 @@ jobs:
             --output dist/install.sh
           cp DISCLAIMER dist/DISCLAIMER
 
+      - name: Generate automated release notes
+        if: inputs.publish_release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: |
+          node scripts/rust/release-notes.mjs \
+            --channel release \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "$TAG" \
+            --head-commit "$COMMIT" \
+            --notes-env RELEASE_NOTES \
+            --output auto-notes.md
+
       - name: Generate checksums, signed updater manifest, and release notes
         if: inputs.publish_release
         env:
@@ -301,7 +318,10 @@ jobs:
             --expected-public-key "$MAKA_UPDATE_PUBLIC_KEY"
           )
           if [[ -n "$RELEASE_NOTES" ]]; then
-            args+=(--notes "$RELEASE_NOTES")
+            args+=(--notes-env RELEASE_NOTES)
+          fi
+          if [[ -s auto-notes.md ]]; then
+            args+=(--notes-file auto-notes.md)
           fi
           if [[ "$NPM_PUBLISHED" == "true" ]]; then
             args+=(--npm-published)

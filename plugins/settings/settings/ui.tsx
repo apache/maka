@@ -39,6 +39,7 @@ import {
 import { settingsItems } from '../../../products/maka/workbench/app/settingsSearchCatalog';
 import { BrandIcon } from '../../../products/maka/workbench/app/BrandIcon';
 import { ModelSettings } from '../../../products/maka/workbench/app/ModelSettings';
+import { trayMenuPreferences } from '../../../products/maka/workbench/app/trayMenuPreferences';
 import {
   dictationPreferences,
   supportsDictation,
@@ -207,6 +208,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       storage.syncPreferencesRevision(revision);
     },
   );
+  const openTrayMenu = signal(false);
   const general = createGeneralSettings(
     host,
     operations,
@@ -443,7 +445,10 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           closeSettings = input.close;
           openStageFromSettings = input.openStageUri ?? null;
           effect(() => {
-            if (!input.opened()) return;
+            if (!input.opened()) {
+              openTrayMenu.set(false);
+              return;
+            }
             untracked(() => {
               if (input.page === 'external-agents') {
                 route.set(connectionsRoute);
@@ -453,6 +458,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                   connections.connectionQuery.set('');
                   connections.reset();
                 });
+              } else if (input.page === 'tray-menu') {
+                route.set(defaultRoute);
+                openTrayMenu.set(true);
               } else if (input.page) {
                 route.set({ instance: context.instance, id: input.page });
               } else if (input.model) {
@@ -480,27 +488,36 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       general: {
         kind: 'settings',
         search: () => [
-          ...settingsItems('general').filter((item) => {
-            if (item.id === 'app-icon') return supportsAppIcon;
-            if (item.id === 'interface-scale')
-              return uiScale.supported || platform.idiom === 'terminal';
-            if (item.id === 'bash-tool-shell') return platform.os === 'windows';
-            if (
-              item.id === 'dictation' ||
-              item.id === 'enable-dictation' ||
-              item.id === 'microphone'
-            )
-              return supportsDictation();
-            if (
-              ['appearance', 'theme', 'text-size', 'text-weight', 'export-image-theme'].includes(
-                item.id,
+          ...settingsItems('general')
+            .filter((item) => {
+              if (item.id === 'app-icon') return supportsAppIcon;
+              if (item.id === 'tray-icon' || item.id === 'tray-menu')
+                return trayMenuPreferences.supported;
+              if (item.id === 'interface-scale')
+                return uiScale.supported || platform.idiom === 'terminal';
+              if (item.id === 'bash-tool-shell') return platform.os === 'windows';
+              if (
+                item.id === 'dictation' ||
+                item.id === 'enable-dictation' ||
+                item.id === 'microphone'
               )
-            )
-              return appearance.supported;
-            if (['context-usage', 'usage-limits', 'role-picker', 'composer'].includes(item.id))
-              return composerToolbar.supported;
-            return true;
-          }),
+                return supportsDictation();
+              if (
+                ['appearance', 'theme', 'text-size', 'text-weight', 'export-image-theme'].includes(
+                  item.id,
+                )
+              )
+                return appearance.supported;
+              if (['context-usage', 'usage-limits', 'role-picker', 'composer'].includes(item.id))
+                return composerToolbar.supported;
+              return true;
+            })
+            .map((item) => {
+              if (platform.os === 'macos') return item;
+              if (item.id === 'tray-icon') return { ...item, title: tr('System tray icon') };
+              if (item.id === 'tray-menu') return { ...item, title: tr('System tray menu') };
+              return item;
+            }),
           ...promptTemplates.templates(host.rootId).map((template) => ({
             id: `prompt-template:${template.id}`,
             title: template.title ? `/${template.name} · ${template.title}` : `/${template.name}`,
@@ -540,6 +557,20 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               if (request.kind === 'root') {
                 openPromptTemplates.set(false);
                 general.openLocalEditor({ request, kind: 'promptTemplates' });
+              }
+            });
+          });
+          effect(() => {
+            if (!openTrayMenu() || adding() || !active('general')()) return;
+            const request = general.action();
+            untracked(() => {
+              if (request.kind === 'trayMenu') {
+                openTrayMenu.set(false);
+                return;
+              }
+              if (request.kind === 'root') {
+                openTrayMenu.set(false);
+                general.openLocalEditor({ request, kind: 'trayMenu' });
               }
             });
           });
@@ -608,6 +639,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               back,
               leave: (next) => {
                 openPromptTemplates.set(false);
+                openTrayMenu.set(false);
                 return adding() ? form.leave(next) : general.leave(next);
               },
               revealTarget(id) {
@@ -615,10 +647,12 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 openPromptTemplates.set(
                   id === 'prompt-templates' || id.startsWith('prompt-template:'),
                 );
+                openTrayMenu.set(id === 'tray-menu');
                 return id;
               },
               returnToRoot: () => {
                 openPromptTemplates.set(false);
+                openTrayMenu.set(false);
                 if (adding()) finish();
                 if (general.editor() !== null) general.back();
               },

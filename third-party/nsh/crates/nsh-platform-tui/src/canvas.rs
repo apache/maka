@@ -243,8 +243,9 @@ pub(crate) fn draw(
         let row = label.run.cells.top as u16;
         let mut offset = 0;
         for grapheme in label.text.graphemes(true) {
+            let text = crate::control::cell_text(grapheme);
             let column = label.run.cells.left.saturating_add(offset);
-            offset = offset.saturating_add(grapheme.width() as i32);
+            offset = offset.saturating_add(text.width() as i32);
             if !(0..i32::from(visible.width)).contains(&column) {
                 continue;
             }
@@ -265,7 +266,7 @@ pub(crate) fn draw(
             buffer.set_stringn(
                 visible.x + column,
                 visible.y + row,
-                grapheme,
+                &text,
                 usize::from(visible.width - column),
                 style,
             );

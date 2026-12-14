@@ -238,6 +238,22 @@ Things that were found the hard way. Read the section of the area you change bef
 
 - **UIFont and CTFont are toll-free bridged**: the text engine gets system fonts with `UIFont::systemFontOfSize_weight` and uses them as
   CTFonts (verified by rendering). CoreText attributes must use CT keys (colors are CGColors), not UIKit's NSForegroundColor.
+- **Do not rewrite the system UI font's standard weights** (macOS and iOS): AppKit / UIKit already match
+  the nine CSS weight steps to the platform's UI faces. Copying their descriptor with a `wght` variation can
+  discard the calibrated CJK fallback metrics (14 pt medium Chinese text measured shorter on macOS 27).
+  Preserve those faces at the standard weights; only intermediate weights and explicitly named variable
+  families need the OpenType coordinate. Use the face's selection through a generic family, not its private
+  family name, to distinguish the two.
+- **A CoreText truncation token can be taller than the source text**: a last line consisting of CJK fallback
+  glyphs can have less ascent or descent than its Latin ellipsis, even in one style. A measurement that skips
+  truncating must bound both the rest of the source line and the marked token. A font containing U+2026 can
+  supply the token's metrics without a new line; a missing glyph or a run delegate needs the actual token.
+  When growth is computed, `truncated_line_growth` reuses `Prepared`'s framesetter for the set line and
+  already-resolved run fonts in `line_slot` (unless an unused source font still elevates the line), avoiding
+  fresh CoreText variation-fallback framesetters (~300 µs each on intermediate weights and weight 900).
+  Under a fixed `lineHeight`, if either the set or shown line's font ascent exceeds `MaximumLineHeight`
+  (yielding negative clamped descent in CoreText), `truncated_line_growth` reports zero growth
+  symmetrically rather than clamping one side alone or depending on a `+1 pt` frame-height margin.
 - **CoreText synthesizes no italic** (macOS too; verified on macOS 26 and the iOS 26 simulator): a family without an italic face (PingFang,
   Hiragino, a family shipped without its italic files) has no italic copy (`CTFontCreateCopyWithSymbolicTraits` returns
   NULL), and the fonts an italic face falls back to stay upright (CJK in SF's italic). A shear in a font's matrix leans
@@ -568,7 +584,8 @@ Things that were found the hard way. Read the section of the area you change bef
   of its position, so a view moved by a fractional offset each frame blurs its shadows again every frame (on the GPU,
   each into a new render target, slow on PowerVR). `StackBox`'s push / pop slides move by whole pixels; going back to
   the gallery's index ran at about half the frame rate before (#519). Box shadows no longer draw shadow layers on a
-  hardware canvas (next point); text shadows and a `<Canvas>`'s still do.
+  hardware canvas (next point); text shadows and a `<Canvas>`'s other than solid fills' (drawn from cached masks,
+  `CanvasShadows`, `docs/dev/canvas.md`) still do.
 - **Android, box shadows on a hardware canvas**: a shadow layer of the box's path, clipped by that path, is blurred
   and clipped again on every frame a box moves in. Four boxes as large as the screen, each with an outer shadow and a
   1 px inset rim, slid at 32 ms a frame on an emulator (p50; 6 ms without the shadows). `Decor.drawCachedShadow`
@@ -633,6 +650,14 @@ Things that were found the hard way. Read the section of the area you change bef
   multi-hundred-card home list underneath a pushed detail screen) makes HWUI walk and sync the covered screen on
   every frame the top screen scrolls or animates, trading steady-state smoothness on the active screen for a
   one-time record cost on pop.
+- **Android, the order of `StackBox` screens during a pop**: `reconcile` orders its children like the new stack
+  (top drawn last) before it animates, and a pop's leaving screens are not in that stack, so they ended up under the
+  screen they reveal: an app's `stack.pop()` or a shorter `setRoutes` slid the leaving page away beneath the list
+  (#5298). The back button's `pop` never reorders. On a pop, `reconcile` brings the old top in front again until
+  `settle` removes it; only the old top, as a screen left showing by a slide the change cuts short (a pop during a
+  push) would otherwise cover the revealed one. A push or replace keeps the new top in front. The views' order does
+  not matter to a `transitionShader`, which draws both pages itself. `tests/stack-pop-order/run.py` checks push, pop,
+  a `setRoutes` two pages shorter, a pop during a push and the back button on a device or emulator.
 - **Android, animations out of sight**: HWUI draws the window again for any view whose properties change, seen or
   not. Native loops keep running on cards scrolled away (the gallery's Animations page: the hero's orbits, Aurora's
   drifting lights), and a still screen above them drew 120 frames a second on a Pixel 10 Pro (~4.5 ms of
@@ -689,6 +714,11 @@ Things that were found the hard way. Read the section of the area you change bef
   `setFocusedByDefault` for the first key after touches from Android 9, and for Android 8, whose first key searches
   down from the top instead, a focus posted from the touch mode listener, which runs just before that search.
   `tests/alert-focus/run.py` checks both on a device or emulator.
+- **Android, a modal's first frame**: a dialog window has its own `ViewTreeObserver`, and a view in it is not laid
+  out (not in sight) before the window's first traversal. Values set right after `dialog.show()` that wait for the
+  activity's pre-draw, or code `post`ed to the container, land one frame late: the dialog draws once at rest first
+  (#5263). Held looks listen on each held view's window (`Mounter.listenForHeld`), and `ModalHost` starts its entrance
+  from a one-shot pre-draw on the container. `tests/modal-first-frame/run.py` checks both on a device or emulator.
 - **Android, inputs**: `EditText` reconfiguration (input type, filters, single line) sets the same text again and fires
   `afterTextChanged`: only text that differs from the last known one counts as an edit, or JS values are rejected as stale.
   Soft keyboards edit through the input connection (`KeyConnection`: composing text, commits, deletes), hardware keys arrive
@@ -756,8 +786,10 @@ Things that were found the hard way. Read the section of the area you change bef
   `startScroll` and duration), and any command stops the glide in flight.
 - **Android, safe area**: `NshView` reports only the parts of the system bars / keyboard that overlap it (like UIKit's
   `safeAreaInsets`), so embedded views below a toolbar get no top inset. Overlays use the same overlap (`topInset()`).
-- **Android, dev assets come over plain HTTP**, which apps block by default (API 28+): the dev host APK and `nsh-dev.aar` set
-  `usesCleartextTraffic`; the release AAR does not.
+- **Android, dev assets come over plain HTTP**, which apps block by default (API 28+): the dev host APK allows cleartext
+  only to `127.0.0.1` via `android:networkSecurityConfig` (`res/xml/nsh_dev_network_security.xml`) unless `nsh.json` sets
+  `android.usesCleartextTraffic` to `true`, which emits `android:usesCleartextTraffic="true"` instead; `nsh-dev.aar` sets
+  `usesCleartextTraffic` (an embedded host may connect over a LAN IP), and the release AAR does not.
 - **Android, activities**: create the decor view (`getDecorView()`) before asking for the insets controller; apps draw edge to edge
   and get the system bars through `safeArea()`.
 - **Android, the back key without `OnBackInvokedCallback`** (below 13, or `enableOnBackInvokedCallback` off): the window
@@ -785,7 +817,8 @@ Things that were found the hard way. Read the section of the area you change bef
   - Shadows: a hardware canvas ignores `Paint.setShadowLayer` on shapes (text keeps its shadows) before API 28.
     `Decor` draws box shadows with the same code into a software bitmap of the smallest box with the same corners and
     stretches it in nine slices (`drawShadowSlices`, shared through an 8 MiB LRU); a `<Canvas>` drawing that sets a
-    shadow is replayed into a software bitmap of the view.
+    shadow is replayed into a software bitmap of the view, unless all its shadows are solid fills' drawn from
+    blurred masks (`CanvasShadows`), which a hardware canvas draws as bitmaps.
   Animated images other than GIFs (which play from a `Movie`) show their first frame there (`AnimatedImageDrawable` is
   API 28).
 - **Android 9, GIFs cannot play from an `AnimatedImageDrawable`**: its later frames decode on hwui's `AnimatedImageTh`, and
@@ -817,6 +850,15 @@ Things that were found the hard way. Read the section of the area you change bef
   the first stop on screen (`ArrowEntry`, #2361). An embedded `NshView` can have host views beside it and host scroll
   views around it, which Android's handling of an unconsumed arrow reaches (`focusSearch` from `NshView`, a host
   `ScrollView`'s `arrowScroll`): `KeyDispatch.elsewhere` asks the same and leaves such an arrow to the host.
+- **Android, a GPU view's `TextureView` window, replaced**: Android destroys a `TextureView`'s `SurfaceTexture` when
+  the app goes to the background or the view leaves its window, and makes a new one when it shows. A hand-rolled render
+  thread that kept the old window, or set the new one up on a stale surface, left half the screen black after the app
+  came back, and one ticking on its own drew on in the background. The render thread lets go of the wgpu surface
+  before its `ANativeWindow` reference (`RenderView` keeps the window beside the surface), renders into a new window at
+  once, and renders only when the `NshView`'s `Choreographer` frames ask, which park while its window does not show.
+  wgpu panics when a texture is asked of a surface whose configuration failed (it has no error sink then), and a
+  window abandoned while a frame was on its way refuses its configuration: `FrameTarget::configure_window` checks
+  it in error scopes and lets the window go instead (`docs/dev/gpu-views.md`).
 
 ## Linux, GTK
 

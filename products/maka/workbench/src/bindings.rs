@@ -2372,7 +2372,7 @@ impl ApplicationHost {
     ) -> Result<JsonValue, String> {
         let owner = this.with(|host| host.owner.clone());
         drop(this);
-        let req: media_viewer::MediaRequest = serde_json::from_value(request.into())
+        let req: media_viewer::MediaRequest = serde_json::from_value(request)
             .map_err(|err| format!("Invalid media viewer request: {err}"))?;
         let desktop = owner
             .desktop_owner
@@ -2393,10 +2393,10 @@ impl ApplicationHost {
                 .await?
                 .clone();
             let (token, url) = server.open(owner.client().clone(), req).await?;
-            Ok(JsonValue::from(serde_json::json!({
+            Ok(serde_json::json!({
                 "token": token,
                 "url": url,
-            })))
+            }))
         })
         .await
     }

@@ -114,7 +114,7 @@ text("先运行 ")
     .child("。")
 ```
 
-span 上的水平 padding 会在它两端的行内占位，背景也覆盖这段空间，与 CSS 行内盒一致；垂直 padding 会让背景向文字上下延伸，但不改变行高；边框对 span 不起作用。`fontSize` 用相对值时，span 无论放在哪里都和所在段落保持比例：
+span 上的水平 padding 会在它两端的行内占位，背景也覆盖这段空间，与 CSS 行内盒一致；padding 与 span 的文字一起换行，一行不会只以 padding 开头或结尾。垂直 padding 会让背景向文字上下延伸，但不改变行高；边框对 span 不起作用。`fontSize` 用相对值时，span 无论放在哪里都和所在段落保持比例：
 
 ```tsx
 <Text style={{ fontSize: 16 }}>
@@ -170,7 +170,17 @@ text("Made with ")
 复制结果在它的位置放上这段文字（例如行内公式的 `$x^2$`）。行内元素里的文字沿用外围文字的颜色（如同 CSS 的
 `color` 会传到行内块），自己设置了颜色时除外（上面的 `LIVE` 标签即是）；字体和行高仍是它自己的。
 
+行内元素在文本内容区的宽度内布局，与 CSS 布局 `inline-block` 的方式一致：百分比宽度（`width: "100%"`）按这个宽度计算，比它宽的内容会换行（例如装着一段长句的卡片），比它窄的元素保持自身尺寸。文本宽度变化时，其中的行内元素会按新宽度重新布局。
+
 样式键 `verticalAlign` 决定行内元素在所在行中的位置，与 CSS 的 `vertical-align` 摆放图片的方式一致：`"baseline"`（默认）让元素底边落在基线上，`"text-top"` 和 `"text-bottom"` 让元素顶边或底边对齐文本字体的顶部或底部，`"middle"` 让元素中心位于基线上方半个 x 高度处。元素超出字体的部分会撑高所在行，设置了固定 `lineHeight` 时也是如此。段首图标若要像 Android 的 `ImageSpan` 那样与文字底部对齐，使用 `"text-bottom"`。对应的类是 `align-baseline`、`align-text-top`、`align-text-bottom` 和 `align-middle`；Rust 中是同名的 `.align_text_bottom()` 等方法。
+
+`"super"` 和 `"sub"` 抬高或降低基线本身，与 CSS 的 `vertical-align` 对 `<sup>` 和 `<sub>` 的作用一致：用在嵌套的 `<Text>` 上时移动其中的字符（周围字号的三分之一或五分之一，再加一点），长度则按该距离移动（`verticalAlign: 4`、`"0.25rem"`，负值向下；百分比相对于该片段的行高）。所在行会撑高以容纳移动后的字符。对应的类是 `align-super`、`align-sub` 和 `align-[4px]`；Rust 中是 `.align_super()` 和 `.align_sub()`。用在行内视图或图片上时，抬高或降低它所站的基线。macOS、iOS、Android 和 Web 会绘制移动后的字符；Linux、Windows 和 GPUI 目前仍把这些字符画在基线上，行内视图则会移动。
+
+```tsx
+<Text style={{ fontSize: 16 }}>
+  E = mc<Text style={{ fontSize: "0.75em", verticalAlign: "super" }}>2</Text>，H<Text style={{ fontSize: "0.75em", verticalAlign: "sub" }}>2</Text>O
+</Text>
+```
 
 ```tsx
 <Text style={{ fontSize: 16 }}>
@@ -276,6 +286,8 @@ text(move || total.get())
 
 Tailwind 类 `line-clamp-*`、`text-ellipsis` 和 `text-clip` 设置同样的键，`truncate`（`.truncate()`）是单行并以省略号截断；作为样式键，它们也能用在状态样式和变体中。
 
+宽度由内容决定的文本（绝对定位，或在列中靠一侧对齐而不是拉伸铺满）不会比它最长的单词更窄，与网页一致：空间不够时单词保持完整，文本取最长单词的宽度。给定了宽度的文本（设置了宽度、最大宽度，或拉伸铺满所在的列）保持这个宽度，比它更长的单词在字符之间断开。
+
 `whitespace-nowrap`（`.whitespace_nowrap()`）让文本保持一行；加上 `overflow-hidden text-ellipsis` 时，这一行末尾显示省略号，与 `truncate` 相同。`text-pretty`（`.text_pretty()`）换行时不让末行只剩一两个字：末行短于宽度四分之一时，在不增加行数的前提下从上面几行挪字过来。同时设了 `line-clamp-*` 时，文本在行数上限内放得下就照样处理，超过上限被截断的保持原样。`whitespace-normal`（`.whitespace_normal()`）按常规换行。设在视图上时，它们会像 CSS 的 `white-space` 一样作用到其中的文本：
 
 ```tsx tabs
@@ -295,7 +307,7 @@ text(description).text_pretty()
 | `allowFontScaling` | `.allow_font_scaling(false)` | 设为 `false` 时字号固定。默认 `true` |
 | `maxFontSizeMultiplier` | `.max_font_size_multiplier(1.5)` | 允许的最大缩放比例，例如 `1.5`。`0` 表示不限 |
 
-Rust 中的 `font_scale()` 和 TSX 中 [`nsh` 的设备 API](../modules/nsh.md#device) 的 `fontScale()` 是当前的缩放比例，会在用户修改设置时变化。输入框同样支持 `allowFontScaling` 和 `maxFontSizeMultiplier`。
+Rust 中的 `font_scale()` 和 TSX 中 [`nsh` 的设备 API](../modules/nsh.md#device) 的 `fontScale()` 是当前的缩放比例，会在用户修改设置时变化。应用可以用 `set_font_scale`（`setFontScale`）设置自己的文字大小（[文字大小](./device-and-environment.md#文字大小)）。输入框同样支持 `allowFontScaling` 和 `maxFontSizeMultiplier`。
 
 ```tsx tabs
 <Text maxFontSizeMultiplier={1.3} style={{ fontSize: 13 }}>Tab label</Text>

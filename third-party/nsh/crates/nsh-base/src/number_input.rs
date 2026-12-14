@@ -253,8 +253,14 @@ impl Ctl {
         if let Some(task) = self.correction.replace(None) {
             task.cancel();
         }
-        let normalized = numeric::normalize_number_text(typed);
         let before = self.text.get_untracked();
+        if self.disabled.get_untracked() || self.readonly.get_untracked() {
+            // Disabled and read-only fields reject stray native text edits and
+            // restore the displayed text without emitting `Change`.
+            self.show(typed, before);
+            return;
+        }
+        let normalized = numeric::normalize_number_text(typed);
         if !numeric::is_number_text(&normalized) {
             self.show(typed, before);
             return;
@@ -311,6 +317,11 @@ impl Ctl {
     fn commit(self) -> Option<f64> {
         let text = self.text.get_untracked();
         let typed = numeric::parse_number(&text);
+        if self.disabled.get_untracked() || self.readonly.get_untracked() {
+            // Disabled and read-only fields must not clamp, rewrite text, or
+            // emit `Change` on blur or submit.
+            return typed;
+        }
         let (min, max) = untracked(|| self.bounds());
         let held = typed.map(|v| numeric::clamp_to(v, min, max));
         if held.is_some() {
@@ -359,6 +370,7 @@ impl Ctl {
             max: max.map(|v| v as f32),
             now: numeric::parse_number(&text).map(|v| v as f32),
             text: (!text.is_empty()).then(|| text.into()),
+            ..Default::default()
         }
     }
 }
@@ -404,12 +416,25 @@ pub fn NumberInput(props: NumberInputProps, cx: Scope<NumberInputEvent>) -> impl
     effect(move || ctl.follow(props.value.get().filter(|v| v.is_finite())));
     let focused = signal(false);
     bind_while_when(
-        move || focused.get(),
+        move || focused.get() && !props.disabled.get() && !props.readonly.get(),
         When::Always,
         KEYS,
         move |nudge| ctl.nudge(nudge),
     );
     let field = element_ref();
+    // Turning disabled while focused drops the keyboard focus immediately so
+    // no platform can leave a stale focus or active step key bindings behind.
+    effect(move || {
+        if props.disabled.get() {
+            untracked(move || {
+                if focused.get() {
+                    focused.set(false);
+                    field.blur();
+                    cx.emit(NumberInputEvent::Blur);
+                }
+            });
+        }
+    });
     cx.methods(NumberInputApi {
         field,
         disabled: props.disabled,
@@ -450,15 +475,25 @@ pub fn NumberInput(props: NumberInputProps, cx: Scope<NumberInputEvent>) -> impl
         })
         .on_change(move |text: &str| ctl.edit(text))
         .on_focus(move || {
+            if props.disabled.get_untracked() {
+                field.blur();
+                return;
+            }
             focused.set(true);
             cx.emit(NumberInputEvent::Focus);
         })
         .on_blur(move || {
+            let was_focused = focused.get_untracked();
             focused.set(false);
-            let _ = ctl.commit();
-            cx.emit(NumberInputEvent::Blur);
+            if was_focused {
+                let _ = ctl.commit();
+                cx.emit(NumberInputEvent::Blur);
+            }
         })
         .on_submit(move |_: &str| {
+            if props.disabled.get_untracked() {
+                return;
+            }
             let value = ctl.commit();
             cx.emit(NumberInputEvent::Submit(value));
         })

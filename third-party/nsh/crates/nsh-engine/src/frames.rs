@@ -143,7 +143,11 @@ impl Target {
         let chosen_serial = selected.serial;
         let changed = chosen_serial > frame.serial;
         if changed {
-            let data = selected.buffer.slice(..).get_mapped_range();
+            let data = selected
+                .buffer
+                .slice(..)
+                .get_mapped_range()
+                .expect("a mapped readback buffer maps its whole range");
             frame.pixels.clear();
             frame.pixels.extend_from_slice(&data);
             frame.width = self.width;
@@ -227,6 +231,7 @@ pub(crate) fn window_config(
     Some(wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
+        color_space: wgpu::SurfaceColorSpace::Auto,
         width,
         height,
         present_mode,
@@ -248,10 +253,10 @@ pub(crate) struct FrameTarget {
     /// The surfaces, once a frame was rendered into one.
     #[cfg(any(target_vendor = "apple", windows))]
     surfaces: Option<crate::shader_surfaces::Surfaces>,
-    /// Windows: the textures of the size before the last resize, while the
-    /// new size has no frame to show: their frame shows until one does, as
-    /// a read-back frame stays shown until the next comes back.
-    #[cfg(windows)]
+    /// The surfaces of the size before the last resize, while the new size
+    /// has no frame to show: their frame shows until one does, as a
+    /// read-back frame stays shown until the next comes back.
+    #[cfg(any(target_vendor = "apple", windows))]
     previous: Option<crate::shader_surfaces::Surfaces>,
     /// Android: the window its frames are presented to, instead of read
     /// back ([`Self::show_on_window`]).
@@ -346,7 +351,27 @@ impl FrameTarget {
             config.present_mode,
             config.alpha_mode
         );
+        // A window Android abandoned (its `SurfaceTexture` released while
+        // the frames were on their way) refuses its configuration. That is
+        // no app error, and a surface that was never configured must not be
+        // asked for a texture (wgpu panics then): the window goes, and frames
+        // wait for the next one.
+        let scopes = [
+            wgpu::ErrorFilter::OutOfMemory,
+            wgpu::ErrorFilter::Internal,
+            wgpu::ErrorFilter::Validation,
+        ]
+        .map(|filter| device.push_error_scope(filter));
         window.surface.configure(device, &config);
+        let mut refused = None;
+        for scope in scopes.into_iter().rev() {
+            refused = refused.or(pollster::block_on(scope.pop()));
+        }
+        if let Some(e) = refused {
+            log::debug!("shaders: the view's window refused its configuration ({e})");
+            self.window = None;
+            return;
+        }
         window.config = Some(config);
     }
 
@@ -387,10 +412,7 @@ impl FrameTarget {
             return false;
         }
         self.surfaces = None;
-        #[cfg(windows)]
-        {
-            self.previous = None;
-        }
+        self.previous = None;
         true
     }
 
@@ -414,8 +436,7 @@ impl FrameTarget {
                 .is_none_or(|s| (s.width, s.height) != (width, height))
             {
                 // The old size's frame shows until the new size has one.
-                #[cfg(windows)]
-                if let Some(old) = (self.surfaces.take()).filter(|s| s.shown_texture().is_some()) {
+                if let Some(old) = self.surfaces.take().filter(|s| s.shown_texture().is_some()) {
                     self.previous = Some(old);
                 }
                 self.surfaces = Some(crate::shader_surfaces::Surfaces::new(width, height));
@@ -427,10 +448,7 @@ impl FrameTarget {
                     log::debug!("shaders: no shared frames on this device; reading frames back");
                     self.on_surfaces = false;
                     self.surfaces = None;
-                    #[cfg(windows)]
-                    {
-                        self.previous = None;
-                    }
+                    self.previous = None;
                 }
             }
         }
@@ -549,7 +567,7 @@ impl FrameTarget {
                 drop(view);
                 write(queue, writes);
                 queue.submit([encoder.finish()]);
-                texture.present();
+                queue.present(texture);
                 window.presented = true;
                 self.frame.serial = self.serial;
                 return;
@@ -636,15 +654,12 @@ impl FrameTarget {
         #[cfg(any(target_vendor = "apple", windows))]
         {
             self.surfaces = None;
+            self.previous = None;
         }
         #[cfg(target_os = "android")]
         if let Some(window) = &mut self.window {
             window.current = None;
             window.presented = false;
-        }
-        #[cfg(windows)]
-        {
-            self.previous = None;
         }
         had
     }
@@ -662,17 +677,16 @@ impl FrameTarget {
     /// surfaces ([`Self::show_on_surfaces`]).
     #[cfg(target_vendor = "apple")]
     pub(crate) fn surface(&self) -> Option<&objc2_io_surface::IOSurfaceRef> {
-        self.surfaces.as_ref().and_then(|s| s.shown())
+        (self.surfaces.as_ref().and_then(|s| s.shown()))
+            .or_else(|| self.previous.as_ref().and_then(|s| s.shown()))
     }
 
-    /// The texture of the frame shown on a surface (Windows: or the one of
-    /// the size before, while the new size has none).
+    /// The texture of the frame shown on a surface (or the one of the size
+    /// before, while the new size has none).
     #[cfg(any(target_vendor = "apple", windows))]
     pub(crate) fn shown_texture(&self) -> Option<&wgpu::Texture> {
-        let shown = self.surfaces.as_ref().and_then(|s| s.shown_texture());
-        #[cfg(windows)]
-        let shown = shown.or_else(|| self.previous.as_ref().and_then(|s| s.shown_texture()));
-        shown
+        (self.surfaces.as_ref().and_then(|s| s.shown_texture()))
+            .or_else(|| self.previous.as_ref().and_then(|s| s.shown_texture()))
     }
 
     /// Shows the newest frame done: on its surface, or copied into
@@ -686,8 +700,8 @@ impl FrameTarget {
             #[cfg(windows)]
             {
                 self.frame.serial = surfaces.shown_serial();
-                self.previous = None;
             }
+            self.previous = None;
             return true;
         }
         #[cfg(target_os = "android")]
@@ -847,6 +861,89 @@ pub(crate) mod tests {
         assert_eq!(frames.frame().pixels[..4], [0, 255, 0, 255]);
         assert!(!frames.pending());
     }
+
+    #[test]
+    fn an_apple_surface_keeps_its_previous_frame_across_resizes_until_the_new_size_collects() {
+        let Some((device, queue)) = Renderer::metal_device_for_test() else {
+            eprintln!("no Metal GPU: skipped");
+            return;
+        };
+        let mut frames = FrameTarget::default();
+        frames.show_on_surfaces(true);
+
+        let submit_size =
+            |frames: &mut FrameTarget, width: u32, height: u32, color: wgpu::Color| {
+                let _ = frames
+                    .surface_format(&device, PixelFormat::Rgba, width, height)
+                    .expect("a surface format");
+                let destination = frames
+                    .destination(&device, PixelFormat::Rgba, width, height)
+                    .expect("a free surface");
+                let encoder = clear(&device, frames.view(destination), color);
+                let queued = Cell::new(None);
+                frames.submit_on(
+                    &queue,
+                    Some(&|submission| queued.set(Some(submission))),
+                    destination,
+                    encoder,
+                    Writes::default(),
+                );
+                queued.into_inner().expect("a submission")
+            };
+
+        // 1. Collect an initial 4x2 frame.
+        submit_size(&mut frames, 4, 2, wgpu::Color::RED).run(&queue);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert!(frames.collect());
+        let first = frames.surface().expect("initial surface");
+        assert_eq!((first.width(), first.height()), (4, 2));
+        assert_eq!(
+            frames.shown_texture().map(|t| (t.width(), t.height())),
+            Some((4, 2))
+        );
+
+        // 2. Resize to 8x4 without letting the new frame complete yet: the 4x2
+        //    surface stays visible instead of clearing to None.
+        let _pending_8x4 = submit_size(&mut frames, 8, 4, wgpu::Color::GREEN);
+        let kept = frames.surface().expect("previous surface stays shown");
+        assert_eq!((kept.width(), kept.height()), (4, 2));
+        assert_eq!(
+            frames.shown_texture().map(|t| (t.width(), t.height())),
+            Some((4, 2))
+        );
+
+        // 3. Resize again to 12x6 before 8x4 ever collects: consecutive resizes
+        //    keep the last shown 4x2 surface rather than overwriting previous
+        //    with the empty 8x4 pool.
+        let pending_12x6 = submit_size(&mut frames, 12, 6, wgpu::Color::BLUE);
+        let kept_again = frames
+            .surface()
+            .expect("previous surface survives back-to-back resizes");
+        assert_eq!((kept_again.width(), kept_again.height()), (4, 2));
+
+        // 4. Once 12x6 completes and collects, the new surface replaces it and
+        //    previous is released.
+        pending_12x6.run(&queue);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert!(frames.collect());
+        let resized = frames.surface().expect("resized surface");
+        assert_eq!((resized.width(), resized.height()), (12, 6));
+        assert!(
+            frames.previous.is_none(),
+            "previous pool is dropped once the new size collects"
+        );
+
+        // 5. Collapsing while only previous has a shown frame reports that a
+        //    frame was shown and retires both pools.
+        let _pending_16x8 = submit_size(&mut frames, 16, 8, wgpu::Color::RED);
+        assert!(frames.previous.is_some());
+        assert!(
+            frames.clear_frame(),
+            "clear_frame sees the retained previous frame"
+        );
+        assert!(frames.surface().is_none());
+        assert!(frames.previous.is_none());
+    }
 }
 
 #[cfg(test)]
@@ -858,11 +955,12 @@ mod window_tests {
         modes: &[wgpu::PresentMode],
         alpha: &[wgpu::CompositeAlphaMode],
     ) -> wgpu::SurfaceCapabilities {
-        let mut caps = wgpu::SurfaceCapabilities::default();
-        caps.formats = formats.to_vec();
-        caps.present_modes = modes.to_vec();
-        caps.alpha_modes = alpha.to_vec();
-        caps
+        wgpu::SurfaceCapabilities {
+            formats: formats.to_vec(),
+            present_modes: modes.to_vec(),
+            alpha_modes: alpha.to_vec(),
+            ..Default::default()
+        }
     }
 
     #[test]

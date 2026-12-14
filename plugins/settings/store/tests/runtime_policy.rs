@@ -668,3 +668,109 @@ async fn storage_lifecycle_policy_defaults_commits_validates_and_omits_default_i
     let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert!(doc["policy"].get("storageLifecycle").is_none());
 }
+
+#[tokio::test]
+async fn configuration_stores_share_root_connection_and_isolate_handle_shutdown() {
+    use maka_event_log::root::RootNamespaces;
+    use std::sync::Arc;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root_dir = temp.path().join("root");
+    let namespaces = RootNamespaces {
+        ownership: temp.path().join("owners"),
+        control: temp.path().join("control"),
+    };
+    let owner = Arc::new(RootOwner::create(&root_dir, &namespaces).unwrap());
+
+    let mut opens = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let owner = Arc::clone(&owner);
+        opens.spawn(async move { ConfigurationStore::for_root(owner).await.unwrap() });
+    }
+    let mut handles = Vec::with_capacity(8);
+    while let Some(opened) = opens.join_next().await {
+        handles.push(opened.unwrap());
+    }
+
+    let first = handles.remove(0);
+    let second = handles.remove(0);
+    assert_eq!(first.change_revision(), 0);
+    assert_eq!(second.change_revision(), 0);
+
+    first
+        .set_memory(
+            0,
+            MemoryPolicy {
+                enabled: true,
+                agent_read_enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.change_revision(), 1);
+    assert_eq!(second.change_revision(), 1);
+
+    // Shutting down one logical handle revokes only that handle; siblings stay usable.
+    first.shutdown().await.unwrap();
+    first.shutdown().await.unwrap();
+    assert!(matches!(
+        first.runtime_policy().await,
+        Err(ConfigError::Store(
+            maka_event_log::StoreError::ConnectionClosed
+        ))
+    ));
+    assert!(second.runtime_policy().await.unwrap().policy.memory.enabled);
+
+    second
+        .set_memory(
+            1,
+            MemoryPolicy {
+                enabled: false,
+                agent_read_enabled: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.change_revision(), 2);
+
+    // Shutting down all remaining handles physically closes SQLite so reopen works cleanly.
+    second.close().await.unwrap();
+    for handle in handles {
+        handle.close().await.unwrap();
+    }
+
+    // Reopen on the same RootOwner and drop without explicit shutdown; dropping owner must
+    // release the durable root lock without a reference cycle.
+    let reopened = ConfigurationStore::for_root(Arc::clone(&owner))
+        .await
+        .unwrap();
+    assert!(
+        !reopened
+            .runtime_policy()
+            .await
+            .unwrap()
+            .policy
+            .memory
+            .enabled
+    );
+    drop(reopened);
+    drop(owner);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match RootOwner::open(&root_dir, &namespaces) {
+            Ok(fresh_owner) => {
+                let fresh = ConfigurationStore::for_root(Arc::new(fresh_owner))
+                    .await
+                    .unwrap();
+                assert!(!fresh.runtime_policy().await.unwrap().policy.memory.enabled);
+                fresh.close().await.unwrap();
+                break;
+            }
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(error) => panic!("RootOwner lock remained held after all stores dropped: {error}"),
+        }
+    }
+}

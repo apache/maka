@@ -163,6 +163,7 @@ import {
   isReplyWithActions,
   stableRowId,
   replaceHistoryMetadata,
+  pruneConversationWindowStates,
 } from '../../../../products/maka/workbench/app/history';
 import type { Row, Subscription } from '../../../../products/maka/workbench/app/history';
 import { sessionIdFromLink } from '../../../../products/maka/workbench/app/skillTokenText';
@@ -313,9 +314,10 @@ import {
 import { createMessageSenders } from '../../../../products/maka/workbench/app/messageSenders';
 import { SessionActions } from '../../../../products/maka/workbench/app/SessionActions';
 import type { SessionMenuAction } from '../../../../products/maka/workbench/app/SessionMenu';
-import type {
-  SessionAction,
-  SessionActionTarget,
+import {
+  forkRejectionError,
+  type SessionAction,
+  type SessionActionTarget,
 } from '../../../../products/maka/workbench/app/sessionLifecycle';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import { createProjectMcp } from '../../../../products/maka/workbench/app/projectMcp';
@@ -1321,10 +1323,7 @@ export function Conversation(props: ConversationProps) {
           labels: [],
           side: true,
         });
-        if (forked.kind !== 'forked')
-          throw new UiError('Conversation creation rejected: {reason}', {
-            reason: forked.reason ?? forked.kind,
-          });
+        if (forked.kind !== 'forked') throw forkRejectionError(forked);
         sideQuotes.set(
           new Map(sideQuotes()).set(
             forked.session.id,
@@ -2043,8 +2042,10 @@ export function Conversation(props: ConversationProps) {
   }
   const expandedByTurn = new Map<string, boolean>();
   effect(() => {
+    const activeTurns = new Set<string>();
     for (const section of projectionSections()) {
       for (const turn of section.turns.values()) {
+        activeTurns.add(turn.turnKey);
         const expanded = turnExpanded(turn);
         if (!expanded && expandedByTurn.get(turn.turnKey)) {
           for (const entry of section.entries)
@@ -2053,6 +2054,9 @@ export function Conversation(props: ConversationProps) {
         }
         expandedByTurn.set(turn.turnKey, expanded);
       }
+    }
+    for (const key of expandedByTurn.keys()) {
+      if (!activeTurns.has(key)) expandedByTurn.delete(key);
     }
   });
   // A side question's card shows what was asked in it. What its conversation
@@ -2791,6 +2795,24 @@ export function Conversation(props: ConversationProps) {
           position.kind !== 'tail' || (pendingRestore !== null && !jumpToTail),
         );
         innerReader.set(null);
+      });
+      untracked(() => {
+        indexedSections();
+        const projectedTurns = new Set<string>();
+        for (const section of projectionSections()) {
+          for (const key of section.turns.keys()) projectedTurns.add(key);
+        }
+        pruneConversationWindowStates({
+          rowStates,
+          turnStates,
+          groupStates,
+          history: historyRows(),
+          liveById: liveRows().byId,
+          liveRows: live(),
+          pendingIds: new Set(shownPending().map((row) => stableRowId(row))),
+          entriesByKey,
+          projectedTurns,
+        });
       });
       for (const [key, state] of turnStates) {
         if (
@@ -6517,7 +6539,7 @@ export function Conversation(props: ConversationProps) {
   const promptPreviews = new Map<string, Promise<string>>();
   const rail = () => (
     <TurnNavigation
-      sections={leftTurnRail() && turnToc.mode().kind !== 'docked' ? sections : undefined}
+      sections={leftTurnRail() ? sections : undefined}
       items={navigationItems}
       active={visibleTurn}
       visible={visibleTurns}

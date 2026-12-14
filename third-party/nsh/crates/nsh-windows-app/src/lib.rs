@@ -29,7 +29,12 @@ pub fn main() -> std::process::ExitCode {
     };
     let support_dir = nsh_engine::support_dir();
     let launch = nsh_engine::updates::launch(bundle, &dir, support_dir.as_deref());
-    options.asset_base = Some(AssetBase::Directory(launch.assets));
+    // The app's assets, then its extensions' (`asset:/ext/<id>/…`).
+    let mut dirs = launch.asset_dirs();
+    options.asset_base = Some(match dirs.len() {
+        1 => AssetBase::Directory(dirs.remove(0)),
+        _ => AssetBase::Directories(dirs),
+    });
     run_app(AppSource::Bundle(launch.bundle), options)
 }
 
