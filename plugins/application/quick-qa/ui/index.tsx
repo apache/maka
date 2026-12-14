@@ -33,12 +33,10 @@ import {
 import { createHost, HostProvider } from '../../../../products/maka/workbench/app/host';
 import { localizedKeywords, tr } from '../../../../products/maka/workbench/app/locale';
 import {
-  createSelectionRequestConsumer,
   QUICK_QA_HISTORY_DETAIL_CHARS,
   previewQuickQaQuote,
   quickQaSelection,
   type QuickQaQuote,
-  type QuickQaSelectionRequestConsumer,
 } from '../../../../products/maka/workbench/app/quickQaSelection';
 import { afterKeyword, matchOf } from '../../../shared/quick-search';
 import { QuickQuestionPanel } from './panel';
@@ -62,9 +60,9 @@ function QuickQaTool(props: {
   input: QuickToolInput;
   store: QuickQaStore;
   panelOpen: Signal<boolean>;
-  selectionConsumer: QuickQaSelectionRequestConsumer;
+  issueSelectionRequest: () => number;
 }) {
-  const { input, store, panelOpen, selectionConsumer } = props;
+  const { input, store, panelOpen, issueSelectionRequest } = props;
   const inHistory = () => input.activeEntry() === 'history';
   effect(() => {
     if (input.visible() && inHistory() && !panelOpen()) {
@@ -75,7 +73,7 @@ function QuickQaTool(props: {
   });
 
   const openFromSelection = (quote: QuickQaQuote): boolean => {
-    const selectionRequestId = selectionConsumer.issue();
+    const selectionRequestId = issueSelectionRequest();
     const opened = input.openPanel('question', {
       params: { fromSelection: true, quote, selectionRequestId } satisfies PanelParams,
     });
@@ -186,22 +184,17 @@ function QuickQaPanelView(props: {
   store: QuickQaStore;
   host: ReturnType<typeof createHost>;
   panelOpen: Signal<boolean>;
-  selectionConsumer: QuickQaSelectionRequestConsumer;
+  consumeSelectionRequest: (requestId?: number) => boolean;
 }) {
   const params = props.input.params as PanelParams | undefined;
   const fromHistory = params?.fromHistory === true;
   const fromSelection = params?.fromSelection === true;
-  const triggerSelectionAutoSubmit = () => {
-    const currentParams = props.input.params as PanelParams | undefined;
-    if (currentParams?.fromSelection !== true || !currentParams.quote) return;
-    if (!props.selectionConsumer.consume(currentParams.selectionRequestId, currentParams)) return;
-    void props.store.question.askSelection(currentParams.quote);
-  };
   // Consume and submit only once the panel commits and mounts so a rejected openPanel leaves
   // active runs intact, while the initial frame already reflects the submitted selection.
-  triggerSelectionAutoSubmit();
+  if (fromSelection && params?.quote && props.consumeSelectionRequest(params.selectionRequestId)) {
+    void props.store.question.askSelection(params.quote);
+  }
   effect(() => {
-    triggerSelectionAutoSubmit();
     props.panelOpen.set(true);
     cleanup(() => props.panelOpen.set(false));
   });
@@ -235,7 +228,16 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const host = createHost(context.application);
   const store = createQuickQaStore(agent);
   const panelOpen = signal(false);
-  const selectionConsumer = createSelectionRequestConsumer();
+  let nextSelectionRequest = 0;
+  let lastConsumedSelectionRequest = 0;
+  const issueSelectionRequest = () => ++nextSelectionRequest;
+  const consumeSelectionRequest = (requestId?: number): boolean => {
+    if (typeof requestId !== 'number' || requestId <= lastConsumedSelectionRequest) {
+      return false;
+    }
+    lastConsumedSelectionRequest = requestId;
+    return true;
+  };
   return {
     exports: {
       tool: {
@@ -246,7 +248,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             input={input}
             store={store}
             panelOpen={panelOpen}
-            selectionConsumer={selectionConsumer}
+            issueSelectionRequest={issueSelectionRequest}
           />
         ),
       },
@@ -259,7 +261,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             store={store}
             host={host}
             panelOpen={panelOpen}
-            selectionConsumer={selectionConsumer}
+            consumeSelectionRequest={consumeSelectionRequest}
           />
         ),
       },

@@ -22,14 +22,167 @@ import type {
   OperationReply,
   UiMutation,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import {
-  buildQuickQaSystemPrompt,
-  formatQuickQaPrompt,
-  formatQuickQaSelectionText,
-  type QuickQaQuote,
-} from '../../../../products/maka/workbench/app/quickQaSelection.ts';
 
 export const QUICK_HISTORY_PREFIX = 'maka.quick-history.';
+export const MAX_SELECTION_TEXT_BYTES = 8000;
+export const QUICK_QA_DEFAULT_SYSTEM_PROMPT =
+  "Answer the user's question directly and concisely in their language.";
+
+const ELLIPSIS = '…';
+const ELLIPSIS_BYTES = 3;
+
+function utf8CodePointBytes(code: number): number {
+  if (code <= 0x7f) return 1;
+  if (code <= 0x7ff) return 2;
+  if (code <= 0xffff) return 3;
+  return 4;
+}
+
+export function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; ) {
+    const code = text.codePointAt(i)!;
+    bytes += utf8CodePointBytes(code);
+    i += code > 0xffff ? 2 : 1;
+  }
+  return bytes;
+}
+
+function truncatePlainUtf8ByCodePoints(
+  text: string,
+  maxBytes: number,
+): { text: string; truncated: boolean } {
+  if (maxBytes <= 0) return { text: '', truncated: text.length > 0 };
+  let bytes = 0;
+  let i = 0;
+  while (i < text.length) {
+    const code = text.codePointAt(i)!;
+    const width = code > 0xffff ? 2 : 1;
+    const cpBytes = utf8CodePointBytes(code);
+    if (bytes + cpBytes > maxBytes) {
+      return { text: text.slice(0, i).trimEnd(), truncated: true };
+    }
+    bytes += cpBytes;
+    i += width;
+  }
+  return { text, truncated: false };
+}
+
+/**
+ * Formats a direct selection lookup as plain text within the UTF-8 byte budget without
+ * deducting Markdown blockquote prefixes per line, preserving valid code points and surrogate pairs.
+ */
+export function formatQuickQaSelectionText(
+  quote: { readonly text: string; readonly truncated?: boolean | undefined },
+  maxBytes = MAX_SELECTION_TEXT_BYTES,
+): string {
+  const normalized = quote.text.replace(/\r\n?/g, '\n').trim();
+  if (!normalized) return '';
+  const limit = Math.max(ELLIPSIS_BYTES + 1, Math.floor(maxBytes));
+  const fullWithMark =
+    quote.truncated && !normalized.endsWith(ELLIPSIS) ? normalized + ELLIPSIS : normalized;
+  if (utf8ByteLength(fullWithMark) <= limit) return fullWithMark;
+  const clipped = truncatePlainUtf8ByCodePoints(normalized, limit - ELLIPSIS_BYTES);
+  if (!clipped.text) return '';
+  return clipped.text.endsWith(ELLIPSIS) ? clipped.text : clipped.text + ELLIPSIS;
+}
+
+function normalizeQuickQaLocaleTag(raw: string): string | null {
+  const head = raw.trim().split(/[.@]/, 1)[0]?.trim() ?? '';
+  if (!head || head.length > 35) return null;
+  const parts = head.replaceAll('_', '-').split('-');
+  const first = parts[0];
+  if (!first || !/^[a-zA-Z]{2,3}$/.test(first)) return null;
+  const out = [first.toLowerCase()];
+  let inExtension = false;
+  for (let i = 1; i < parts.length; i += 1) {
+    const part = parts[i]!;
+    if (!/^[a-zA-Z0-9]{1,8}$/.test(part)) return null;
+    if (part.length === 1) {
+      inExtension = true;
+      out.push(part.toLowerCase());
+    } else if (inExtension) {
+      out.push(part.toLowerCase());
+    } else if (i === 1 && /^[a-zA-Z]{4}$/.test(part)) {
+      out.push(part[0]!.toUpperCase() + part.slice(1).toLowerCase());
+    } else if (/^[a-zA-Z]{2}$/.test(part) || /^[0-9]{3}$/.test(part)) {
+      out.push(part.toUpperCase());
+    } else {
+      out.push(part.toLowerCase());
+    }
+  }
+  return out.join('-');
+}
+
+export function describeQuickQaResponseLanguage(uiLocale?: string | null): string | null {
+  if (typeof uiLocale !== 'string') return null;
+  const normalized = normalizeQuickQaLocaleTag(uiLocale);
+  if (!normalized) return null;
+  const parts = normalized.toLowerCase().split('-');
+  const lang = parts[0]!;
+  const subtags: string[] = [];
+  for (let i = 1; i < parts.length; i += 1) {
+    const part = parts[i]!;
+    if (part.length === 1) break;
+    subtags.push(part);
+  }
+  switch (lang) {
+    case 'zh': {
+      if (subtags.includes('hk') || subtags.includes('mo')) {
+        return 'Traditional Chinese (zh-HK)';
+      }
+      if (subtags.includes('tw') || subtags.includes('hant')) {
+        return 'Traditional Chinese (zh-TW)';
+      }
+      return 'Simplified Chinese (zh-CN)';
+    }
+    case 'en':
+      return normalized === 'en' ? 'English' : `English (${normalized})`;
+    case 'ja':
+      return `Japanese (${normalized})`;
+    case 'ko':
+      return `Korean (${normalized})`;
+    case 'es':
+      return `Spanish (${normalized})`;
+    case 'fr':
+      return `French (${normalized})`;
+    case 'de':
+      return `German (${normalized})`;
+    case 'pt':
+      return subtags.includes('br')
+        ? `Brazilian Portuguese (${normalized})`
+        : `Portuguese (${normalized})`;
+    case 'ru':
+      return `Russian (${normalized})`;
+    case 'it':
+      return `Italian (${normalized})`;
+    default:
+      return `the language for locale "${normalized}"`;
+  }
+}
+
+export function buildQuickQaSelectionSystemPrompt(uiLocale?: string | null): string {
+  const language = describeQuickQaResponseLanguage(uiLocale);
+  const languageInstruction = language
+    ? `Respond in ${language}.`
+    : "Respond in the user's language.";
+  return (
+    'The user selected this text for a quick lookup without typing a separate question. ' +
+    'If it is a term, concept, code snippet, error message, or statement, concisely explain its meaning, context, and usage. ' +
+    'If the selected text is itself a question, answer it directly and concisely. ' +
+    languageInstruction
+  );
+}
+
+export function buildQuickQaSystemPrompt(options?: {
+  readonly selectionOnly?: boolean | undefined;
+  readonly uiLocale?: string | null | undefined;
+}): string {
+  if (options?.selectionOnly) {
+    return buildQuickQaSelectionSystemPrompt(options.uiLocale);
+  }
+  return QUICK_QA_DEFAULT_SYSTEM_PROMPT;
+}
 
 export interface QuickQuestionSignal<T> {
   (): T;
@@ -102,6 +255,8 @@ export interface CreateQuickQuestionControllerDeps {
   onCleanup?(dispose: () => void): void;
   translate(key: QuickQuestionErrorKey): string;
   getUiLocale?: () => string | null | undefined;
+  formatPrompt?: (question: string, quote: QuickThreadQuote | null) => string;
+  maxSelectionBytes?: number;
   openBot: () => Promise<string>;
   beginSample?: (input: unknown) => Promise<UiMutation>;
   isPromoted?: (threadId: string) => boolean;
@@ -115,6 +270,18 @@ interface ActiveRunState {
   mutation?: UiMutation;
 }
 
+function defaultFormatPrompt(question: string, quote: QuickThreadQuote | null): string {
+  const trimmed = question.trim();
+  if (!quote) return trimmed;
+  const block = quote.text
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => (line.length > 0 ? `> ${line}` : '>'))
+    .join('\n');
+  const quoted = quote.truncated && !block.endsWith(ELLIPSIS) ? block + ELLIPSIS : block;
+  return trimmed ? `${quoted}\n\n${trimmed}` : quoted;
+}
+
 export function createQuickQuestionController(deps: CreateQuickQuestionControllerDeps) {
   const {
     createSignal,
@@ -122,6 +289,8 @@ export function createQuickQuestionController(deps: CreateQuickQuestionControlle
     onCleanup,
     translate,
     getUiLocale,
+    formatPrompt = defaultFormatPrompt,
+    maxSelectionBytes = MAX_SELECTION_TEXT_BYTES,
     openBot,
     beginSample,
     isPromoted,
@@ -178,7 +347,7 @@ export function createQuickQuestionController(deps: CreateQuickQuestionControlle
   const ask = async (
     text: string,
     existing: QuickThread | null,
-    quote?: QuickQaQuote | QuickThreadQuote | null,
+    quote?: QuickThreadQuote | null,
     options?: QuickQuestionAskOptions,
   ) => {
     const question = text.trim();
@@ -234,11 +403,11 @@ export function createQuickQuestionController(deps: CreateQuickQuestionControlle
       for (const turn of previous) {
         messages.push({
           role: 'user',
-          content: formatQuickQaPrompt(turn.question, turn.quote ?? null),
+          content: formatPrompt(turn.question, turn.quote ?? null),
         });
         if (turn.answer) messages.push({ role: 'assistant', content: turn.answer });
       }
-      messages.push({ role: 'user', content: formatQuickQaPrompt(question, turnQuote ?? null) });
+      messages.push({ role: 'user', content: formatPrompt(question, turnQuote ?? null) });
       const system = buildQuickQaSystemPrompt({
         selectionOnly,
         uiLocale: selectionOnly ? readUiLocale() : undefined,
@@ -325,8 +494,11 @@ export function createQuickQuestionController(deps: CreateQuickQuestionControlle
     }
   };
 
-  const askSelection = async (quote: QuickQaQuote) => {
-    const selectionText = formatQuickQaSelectionText(quote);
+  const askSelection = async (quote: {
+    readonly text: string;
+    readonly truncated?: boolean | undefined;
+  }) => {
+    const selectionText = formatQuickQaSelectionText(quote, maxSelectionBytes);
     if (!selectionText) return;
     await ask(selectionText, null, null, { selectionOnly: true, replace: true });
   };

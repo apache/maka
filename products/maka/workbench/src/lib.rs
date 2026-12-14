@@ -502,7 +502,7 @@ mod tests {
         app.wait_for("text:/Room one two three/").unwrap();
         app.wait_for("text:/Bot apple banana/").unwrap();
         app.wait_for(
-            "text:quick-qa:enabled=true|open=false|closes=0|staleCancelled=false|samples=0|system=none|history=none|prompt=none",
+            "text:quick-qa:enabled=true|open=false|closes=0|staleCancelled=false|samples=0|system=none|lang=none|history=none|prompt=none",
         )
         .unwrap();
 
@@ -529,7 +529,7 @@ mod tests {
 
         app.wait_for("text:/Quick answer:/").unwrap();
         app.wait_for("text:Ask a follow-up").unwrap();
-        app.wait_for("text:/quick-qa:enabled=true\\|open=true\\|closes=0\\|staleCancelled=false\\|samples=1\\|system=selection/")
+        app.wait_for("text:/quick-qa:enabled=true\\|open=true\\|closes=0\\|staleCancelled=false\\|samples=1\\|system=selection\\|lang=en/")
             .unwrap();
         assert!(
             !app.screen().matches("role:button[Remove quote]").unwrap(),
@@ -578,7 +578,9 @@ mod tests {
         app.press("role:button[Show QA history]").unwrap();
         app.wait_for("text:/history=[^|]+::/").unwrap();
 
-        // Selecting text in BotReply also auto-submits cleanly and closes via Close menu item.
+        // Switching runtime UI locale via currentLocale.set('zh-CN') updates the emitted
+        // selection system prompt language instruction dynamically.
+        app.press("role:button[Switch locale zh-CN]").unwrap();
         app.drag(
             "text:/Bot apple banana/",
             nsh_core::Point::new(px(120.0), px(0.0)),
@@ -586,9 +588,11 @@ mod tests {
         )
         .unwrap();
         app.right_click("text:/Bot apple banana/").unwrap();
-        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
-        app.press("role:menuitem[Quick Q&A]").unwrap();
-        app.wait_for("text:/samples=4\\|system=selection/").unwrap();
+        app.wait_for("role:menuitem[快问快答]").unwrap();
+        app.press("role:menuitem[快问快答]").unwrap();
+        app.wait_for("text:/samples=4\\|system=selection\\|lang=zh-CN/")
+            .unwrap();
+        app.press("role:button[Switch locale en]").unwrap();
         app.press("role:button[Launcher actions]").unwrap();
         app.wait_for("role:menuitem[Close]").unwrap();
         app.press("role:menuitem[Close]").unwrap();

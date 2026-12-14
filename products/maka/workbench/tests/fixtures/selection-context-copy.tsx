@@ -32,6 +32,7 @@ import {
 import { Input } from 'nsh/base';
 import type { AgentRoomMessage } from '../../../../../packages/plugin-sdk/src/index.js';
 import { HostProvider, type Host } from '../../app/host';
+import { currentLocale } from '../../app/locale';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { MessageRow } from '../../app/MessageRow';
 import { FinalActions } from '../../app/FinalActions';
@@ -326,6 +327,7 @@ mount(() => {
   const quickQaHandle = signal<QuickToolHandle | null>(null);
   const lastSamplePrompt = signal('none');
   const lastSampleSystemKind = signal('none');
+  const lastSampleLang = signal('none');
   const staleCancelled = signal(false);
   const completedSamples = signal(0);
   let releaseSlowStream: (() => void) | null = null;
@@ -369,6 +371,13 @@ mount(() => {
           : system.includes("Answer the user's question")
             ? 'default'
             : 'other',
+      );
+      lastSampleLang.set(
+        system.includes('Respond in Simplified Chinese (zh-CN).')
+          ? 'zh-CN'
+          : system.includes('Respond in English')
+            ? 'en'
+            : 'default',
       );
       const isSlow = slowNextSample() || last.includes('Slow question');
       if (slowNextSample()) slowNextSample.set(false);
@@ -662,9 +671,9 @@ mount(() => {
         </View>
         <View style={{ flexDirection: 'row', gap: 8 }}>
           <Text>{`sibling-escape:${siblingEscapes()}`}</Text>
-          <Text>{`quick-qa:enabled=${quickQaEnabled()}|open=${quickQaPanel() !== null}|closes=${launcherCloseCount()}|staleCancelled=${staleCancelled()}|samples=${completedSamples()}|system=${lastSampleSystemKind()}|history=${historySummary()}|prompt=${lastSamplePrompt()}`}</Text>
+          <Text>{`quick-qa:enabled=${quickQaEnabled()}|open=${quickQaPanel() !== null}|closes=${launcherCloseCount()}|staleCancelled=${staleCancelled()}|samples=${completedSamples()}|system=${lastSampleSystemKind()}|lang=${lastSampleLang()}|history=${historySummary()}|prompt=${lastSamplePrompt()}`}</Text>
         </View>
-        <View style={{ flexDirection: 'row', gap: 8 }}>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
           <Button
             accessibilityLabel="Switch session"
             onPress={() => activeSession.set(activeSession() === 's1' ? 's2' : 's1')}
@@ -698,6 +707,15 @@ mount(() => {
           </Button>
           <Button accessibilityLabel="Arm slow stream" onPress={() => slowNextSample.set(true)}>
             <Text>Arm slow stream</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Switch locale zh-CN"
+            onPress={() => currentLocale.set('zh-CN')}
+          >
+            <Text>zh-CN</Text>
+          </Button>
+          <Button accessibilityLabel="Switch locale en" onPress={() => currentLocale.set('en')}>
+            <Text>en</Text>
           </Button>
           <Button
             accessibilityLabel="Show QA history"

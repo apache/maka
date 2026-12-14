@@ -30,6 +30,7 @@ import type { Output } from '../../../../products/maka/workbench/app/host';
 import { currentLocale, tr } from '../../../../products/maka/workbench/app/locale';
 import {
   formatQuickQaPrompt,
+  MAX_QUICK_QA_QUOTE_BYTES,
   previewQuickQaQuote,
   QUICK_QA_HISTORY_DETAIL_CHARS,
 } from '../../../../products/maka/workbench/app/quickQaSelection';
@@ -67,6 +68,8 @@ export function createQuickQuestion(
     onCleanup: cleanup,
     translate: tr,
     getUiLocale,
+    formatPrompt: formatQuickQaPrompt,
+    maxSelectionBytes: MAX_QUICK_QA_QUOTE_BYTES,
     openBot,
     beginSample,
     isPromoted,
@@ -151,6 +154,7 @@ export function createQuickQaStore(agent: UiService) {
   const promote = async (openMainSession: (id: string) => Promise<boolean>) => {
     const item = question.thread();
     if (!item || promoting() || question.running() || !item.turns.length) return;
+    const stillSameThread = () => question.thread()?.id === item.id;
     promoting.set(true);
     question.error.set('');
     try {
@@ -184,12 +188,12 @@ export function createQuickQaStore(agent: UiService) {
       await question.remove(item.id);
       const opened = await openMainSession(id);
       if (!opened) {
-        question.error.set(tr('Could not open the conversation.'));
+        if (stillSameThread()) question.error.set(tr('Could not open the conversation.'));
         return;
       }
       promoted = null;
     } catch (reason) {
-      question.error.set(String(reason));
+      if (stillSameThread()) question.error.set(String(reason));
     } finally {
       promoting.set(false);
     }
