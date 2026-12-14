@@ -101,6 +101,11 @@ pub fn main_with_options(options: AppOptions) -> io::Result<()> {
 /// does, and the program's own handlers do not see them. The host puts back the handlers it
 /// found when the run ends.
 pub fn main_with_args(mut options: AppOptions, args: Args) -> io::Result<()> {
+    // A headless host is a test runner's: when the runner is gone (killed
+    // without a chance to end it, its child is reparented) the host ends
+    // too, and the app's children with it, instead of living on orphaned.
+    #[cfg(unix)]
+    let runner = std::os::unix::process::parent_id();
     let log_file = args.log_file.clone().unwrap_or_else(|| {
         std::env::temp_dir().join(format!("nsh-tui-host-{}.log", std::process::id()))
     });
@@ -165,7 +170,11 @@ pub fn main_with_args(mut options: AppOptions, args: Args) -> io::Result<()> {
             Terminal::new(view.measure_backend(TestBackend::new(columns, rows))).unwrap();
         run(&mut terminal, &mut view, &args, root, |timeout| {
             std::thread::sleep(timeout);
-            Ok(if shutdown::requested() {
+            #[cfg(unix)]
+            let orphaned = std::os::unix::process::parent_id() != runner;
+            #[cfg(not(unix))]
+            let orphaned = false;
+            Ok(if shutdown::requested() || orphaned {
                 RunEvent::Exit
             } else {
                 RunEvent::Idle

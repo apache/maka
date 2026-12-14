@@ -135,6 +135,7 @@ fn toasts() -> impl IntoElement {
 Manager 没有界面：它不渲染任何东西，也不运行计时器。应用 push toast，用 `visible(limit)` 返回的 toast 及其状态进行渲染，并在有 toast 挂载期间用计时器调用 `advance`，在栈展开时传入 `paused`。在 Rust 中它是基于应用自己的 id 和值的 `ToastManager<I, T>`，每次调用传入一个 `Instant`；在 TS 中它是基于字符串 id 和任意 JSON 值的类，使用引擎的时钟（包括测试的手动时钟）。
 
 - `push(id, value, options)` 添加最新的 toast，替换 id 相同的 toast（并返回其值）；`options.timeout` 是它以毫秒计的显示时长（不设置时一直保留到被关闭）。
+  `value` 传入 JSON 数据，转换遵循 `JSON.stringify` 的规则：`Infinity` 变为 `null`，函数类型的属性会被省略。回调和 JSX 可以由应用以 toast id 为键保存在自己的状态中。
 - `dismiss(id)` 开始一个 toast 的退出；`dismissAll()` 开始所有 toast 的退出，并返回它们的 id。
 - `advance(paused)` 推进生命周期并报告变化：`presented`、`ending`（计时结束）、`removed`（带其值）以及 `changed`。
 - `visible(limit)` 是最新的 `limit` 个未处于 ending 的 toast 加上所有 ending 的 toast，从旧到新；`entries()`（Rust 的 `iter()`）是全部 toast；还有 `get(id)`、`len()`、`isEmpty()`。

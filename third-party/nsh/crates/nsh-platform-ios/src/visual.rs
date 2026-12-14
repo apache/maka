@@ -196,7 +196,7 @@ fn glass_effect(style: GlassEffect, interactive: bool) -> Option<Retained<UIVisu
 }
 
 /// Whether UIKit draws Liquid Glass (iOS 26 and later).
-fn has_glass() -> bool {
+pub(crate) fn has_glass() -> bool {
     AnyClass::get(c"UIGlassEffect").is_some()
 }
 

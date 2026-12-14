@@ -92,8 +92,7 @@ crate ships its `assets/` directory with `registry.assets(assets!())`). See
 > [!NOTE]
 > When the app declares [capabilities](../docs/sandbox-and-capabilities.md), remote images load from the hosts it
 > lists; an image from any other host is not requested and fails with `onError`, whose `code` is `"ERR_ACCESS_DENIED"`. `asset:` URIs, `data:` URIs and `blob:` URLs always load.
-> A local file (an absolute path or a `file:` URL) loads on the desktops when `fs.read` holds it, and not on mobile or
-> the web. Files from `onFileDrop`, from the clipboard and those named from `import.meta.url` are `file:` URLs, so they
+> A local file (an absolute path or a `file:` URL) loads on native platforms when `fs.read` holds it. The web has no local file paths. Files from `onFileDrop`, from the clipboard and those named from `import.meta.url` are `file:` URLs, so they
 > need a read root too.
 
 ## Props
@@ -109,13 +108,14 @@ Besides the [common props](./index.md#common-props) (with `style` typed as `Imag
 | `tintColor` (style) | `.tint_color(..)` | `ColorValue` | | Recolors a template image (an icon drawn in one color). |
 | `objectFit` (style) | `.object_fit(ResizeMode::Contain)` | `"cover" \| "contain" \| "fill" \| "none" \| "scale-down"` | `"cover"` | How the image fits its box, as CSS's `object-fit` (`object-*` classes): `"cover"` fills it and crops, `"contain"` fits inside it, `"fill"` stretches, `"none"` shows it at its natural size, `"scale-down"` the same, shrunk to fit where it is larger. |
 | `objectPosition` (style) | `.object_position(..)`, `.object_top()`, ... | `string` | `"center"` | Where the image sits in its box once `objectFit` has sized it, as CSS's `object-position` (`"top"`, `"25% 75%"`, `"right 10px bottom 20%"`); a covering image is cropped around it. |
+| `imageRendering` (style) | `.image_rendering(ImageRendering::Pixelated)` | `"auto" \| "pixelated"` | `"auto"` | How the image's pixels scale, as CSS's `image-rendering`: `"pixelated"` keeps enlarged pixels sharp squares (pixel art, sprite sheets). |
 | `onLoadStart` | `.on_load_start(..)` | `() => void` | | Loading began. |
 | `onProgress` | `.on_progress(..)` | `(e: { loaded: number; total: number }) => void` | | Download progress in bytes (`total` is 0 when unknown), at most every 100 ms. |
 | `onLoad` | `.on_load(..)` | `(e: { size: PixelSize }) => void` | | Loaded; the source image's size in pixels (not the decoded, downsampled one; an SVG's size in points, [on the web as the browser measures it](../docs/images-and-assets.md#svg-images)); for an image with variants, the loaded variant's. |
 | `onError` | `.on_error(..)` | `(e: { message: string; code?: string }) => void` | | Loading failed; `code` is `"ERR_ACCESS_DENIED"` for a URL the app's capabilities do not grant. |
 | `onLoadEnd` | `.on_load_end(..)` | `() => void` | | After `onLoad` or `onError`. |
 
-`ImageStyle` adds `tintColor` to the view styles, which recolors a template image (an icon drawn in one color), and `objectPosition`, which places the image in its box ([Image position](../docs/images-and-assets.md#image-position)).
+`ImageStyle` adds `tintColor` to the view styles, which recolors a template image (an icon drawn in one color), `objectPosition`, which places the image in its box ([Image position](../docs/images-and-assets.md#image-position)), and `imageRendering`, which keeps enlarged pixel art crisp.
 
 ```tsx tabs
 <Image src={icon} style={{ width: 24, height: 24, tintColor: "#0969da" }} />
@@ -175,5 +175,6 @@ None of its own.
 - The cache key includes the decode size and the blur radius: the same URL shown at two sizes is decoded twice but
   downloaded once.
 - iOS plays animated images as a keyframe animation (up to 600 frames); a tinted animated image shows its first frame.
+- On macOS, GIF and WebP animations honor the file's loop count and stay on the last frame when playback ends.
 - Android plays animated images from API 28 (`AnimatedImageDrawable`) and GIFs from API 26, uncached and unblurred.
 - On Android borders are drawn above the image, as on iOS.

@@ -215,6 +215,20 @@ fn run_reports_the_signal_that_ended_the_child() {
 }
 
 #[test]
+fn run_names_every_common_signal_that_ends_the_child() {
+    let app = App::start(
+        r#"Promise.all(["USR1", "USR2", "ALRM"].map((name) =>
+  process.run("/bin/sh", ["-c", `kill -${name} $$`]).then((r) => `${r.code} ${r.signal}`)))
+  .then((all) => report(all.join("|")), (e) => report(String(e)));"#,
+        shell(),
+    );
+    assert_eq!(
+        app.shown("done"),
+        "done null SIGUSR1|null SIGUSR2|null SIGALRM"
+    );
+}
+
+#[test]
 fn a_refused_command_and_a_failed_launch_throw_and_run_rejects_both() {
     let app = App::start(
         r#"(async () => {

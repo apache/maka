@@ -82,6 +82,8 @@ import {
   type TrayIcon,
 } from './appearance';
 import { trayIconArtwork } from './trayIcon';
+import { trayMenuPreferences } from './trayMenuPreferences';
+import { TrayMenuSettings } from './TrayMenuSettings';
 import { unchanged } from './look';
 import { lookLabel, ThemeEditor, themeLabel } from './ThemeEditor';
 import { LoadingIndicator, SettingsSkeleton } from './Loading';
@@ -149,6 +151,7 @@ export function GeneralSettings(props: {
           if (request.kind === 'dictation')
             return <DictationSettings addConnection={props.addConnection} />;
           if (request.kind === 'appIcon') return <AppIconSettings />;
+          if (request.kind === 'trayMenu') return <TrayMenuSettings />;
           if (request.kind === 'theme') return <ThemeEditor />;
           if (request.kind === 'promptTemplates')
             return (
@@ -210,6 +213,10 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
               openAppIcon={inputAction(owner.openLocalEditor, {
                 request,
                 kind: 'appIcon' as const,
+              })}
+              openTrayMenu={inputAction(owner.openLocalEditor, {
+                request,
+                kind: 'trayMenu' as const,
               })}
             />
           </If>
@@ -1072,7 +1079,7 @@ function UpdatesSection() {
   );
 }
 
-function AppearanceRows(props: { openTheme(): void; openAppIcon(): void }) {
+function AppearanceRows(props: { openTheme(): void; openAppIcon(): void; openTrayMenu(): void }) {
   return (
     <>
       <SettingsAnchor id="appearance">
@@ -1194,20 +1201,41 @@ function AppearanceRows(props: { openTheme(): void; openAppIcon(): void }) {
           change={(value) => appearance.chooseExportImageTheme(value as ExportImageTheme)}
         />
       </SettingsAnchor>
-      <SettingsSelect
-        label={trayIconRowLabel()}
-        value={appearance.trayIcon()}
-        preview={<If when={trayIconShown()}>{(icon) => <TrayArtwork icon={icon()} />}</If>}
-        choicePreview={(value) =>
-          value === 'none' ? (
-            <View style={{ width: 18, height: 18 }} />
-          ) : (
-            <TrayArtwork icon={value as ShownTrayIcon} />
-          )
-        }
-        choices={trayIcons.map((icon) => ({ value: icon, title: trayIconLabel(icon) }))}
-        change={(value) => appearance.chooseTrayIcon(value as TrayIcon)}
-      />
+      <SettingsAnchor id="tray-icon">
+        <SettingsSelect
+          label={trayIconRowLabel()}
+          value={appearance.trayIcon()}
+          preview={<If when={trayIconShown()}>{(icon) => <TrayArtwork icon={icon()} />}</If>}
+          choicePreview={(value) =>
+            value === 'none' ? (
+              <View style={{ width: 18, height: 18 }} />
+            ) : (
+              <TrayArtwork icon={value as ShownTrayIcon} />
+            )
+          }
+          choices={trayIcons.map((icon) => ({ value: icon, title: trayIconLabel(icon) }))}
+          change={(value) => appearance.chooseTrayIcon(value as TrayIcon)}
+        />
+      </SettingsAnchor>
+      <If when={trayMenuPreferences.supported}>
+        <SettingsAnchor id="tray-menu">
+          <SettingsRow
+            label={platform.os === 'macos' ? tr('Menu bar menu') : tr('System tray menu')}
+            description={
+              appearance.trayIcon() === 'none'
+                ? tr('Shown when icon is visible')
+                : tr('{count} items', {
+                    count: String(
+                      trayMenuPreferences.items().filter((item) => item.kind !== 'separator')
+                        .length,
+                    ),
+                  })
+            }
+            opens
+            onPress={props.openTrayMenu}
+          />
+        </SettingsAnchor>
+      </If>
     </>
   );
 }

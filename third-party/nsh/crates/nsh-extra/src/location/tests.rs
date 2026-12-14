@@ -27,6 +27,21 @@ fn a_request_out_of_range_is_refused() {
 }
 
 #[test]
+fn a_timeout_beyond_the_clock_never_comes() {
+    let now = std::time::Instant::now();
+    assert_eq!(super::deadline(now, None), None);
+    assert_eq!(
+        super::deadline(now, Some(Duration::from_secs(2))),
+        Some(now + Duration::from_secs(2))
+    );
+    // A duration holds more seconds than an `Instant` does: `now + timeout`
+    // panics for these.
+    for timeout in [Duration::from_secs(u64::MAX), Duration::MAX] {
+        assert_eq!(super::deadline(now, Some(timeout)), None);
+    }
+}
+
+#[test]
 fn options_become_the_request() {
     let current = CurrentOptions {
         accuracy: Some(LocationAccuracy::High),
@@ -52,6 +67,21 @@ fn options_become_the_request() {
     .unwrap();
     assert_eq!(watch.accuracy, LocationAccuracy::Balanced);
     assert_eq!(watch.distance_filter, Some(5.0));
+}
+
+/// A timeout too long for a `Duration` is out of range, as a negative one is:
+/// it must not panic the VM's thread.
+#[test]
+fn a_timeout_too_long_for_a_duration_is_refused() {
+    for timeout in [1e300, f64::MAX] {
+        let error = CurrentOptions {
+            timeout: Some(timeout),
+            ..CurrentOptions::default()
+        }
+        .request()
+        .unwrap_err();
+        assert!(matches!(error, nsh_core::element::JsError::Range(_)));
+    }
 }
 
 #[test]

@@ -102,6 +102,8 @@ at the largest detent scrolls first and then brings the sheet down. On Android, 
 the content back to the top first, then lowers the sheet. Both happen in the same gesture; a scroll fling does
 not move the sheet. Mouse drags move the sheet on the desktops and the web.
 
+On the web, with a player configured with `dialogs: "viewport"`, detents use the dialog's presented viewport height.
+
 Without `detent`, the sheet keeps its own detent, starting from `defaultDetent` (the smallest by default). With
 `detent`, the app owns it: change it in `onDetentChange({ detent })`, which reports each detent the user moves it
 to; a detent the app keeps brings the panel back. `detents` may change while the sheet is open: given to a sheet

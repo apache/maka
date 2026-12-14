@@ -77,6 +77,7 @@ pub fn Progress(props: ProgressProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                 max: Some(MAX),
                 now: (!indeterminate.get()).then(clamped),
                 text: None,
+                ..Default::default()
             })
         })
         .child(match is_terminal() {

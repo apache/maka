@@ -19,6 +19,26 @@ thread_local! {
     /// The modifier keys the agent holds down (`keyboard.down`): the
     /// pointer events it makes until they are let go carry them.
     static HELD: std::cell::Cell<Modifiers> = std::cell::Cell::new(Modifiers::default());
+    /// The mouse buttons the agent's pointer holds down (bit `n` for
+    /// button `n`), from its last pointer event.
+    static BUTTONS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the agent's pointer holds a button down: between a press's
+/// down and up, and through a drag. The window then hears none of the
+/// user's pointer messages ([`crate::window`]): the system's motionless
+/// `WM_MOUSEMOVE` to a window raised over the resting pointer would move
+/// the agent's pointer, which shares the mouse's key, and cancel the press.
+pub(crate) fn agent_holds() -> bool {
+    BUTTONS.with(|b| b.get() != 0)
+}
+
+/// Forgets what the agent's pointer holds: the user pressed the mouse
+/// themselves. A press the agent never let go of (a session that ended
+/// within a `dragAndHold`, or whose window closed before the up) must not
+/// keep the user's mouse from the app.
+pub(crate) fn release_agent() {
+    BUTTONS.with(|b| b.set(0));
 }
 
 /// Holds the modifier keys `keys` (`mod+shift`) down or lets go of them.
@@ -71,6 +91,7 @@ pub(crate) fn pointer_clicks(
     held: u8,
     clicks: u32,
 ) {
+    BUTTONS.with(|b| b.set(held));
     crate::input::pointer(
         surface,
         PointerEvent {

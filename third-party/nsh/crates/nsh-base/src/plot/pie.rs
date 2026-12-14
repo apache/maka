@@ -575,6 +575,16 @@ pub(super) enum Var {
 }
 
 impl Var {
+    /// `a` on the way to `b` as `q` runs from 0 to 1: `a` itself where the
+    /// two are equal, so a number a move leaves alone takes no node of the
+    /// graph (a dot's x when only its value changes).
+    pub(super) fn between(a: f32, b: f32, q: &Var) -> Var {
+        if a == b {
+            return Var::Const(a);
+        }
+        Var::Const(b - a).mul(q).add(&Var::Const(a))
+    }
+
     pub(super) fn add(&self, other: &Var) -> Var {
         match (self, other) {
             (Var::Const(a), Var::Const(b)) => Var::Const(a + b),

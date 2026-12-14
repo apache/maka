@@ -268,6 +268,8 @@ Some nodes are several parts, which apply in order: a level 2 heading is `headin
 | `strikethrough` | `Strikethrough` | Struck-through text. |
 | `underline` | `Underline` | Underlined text (`<u>`, `<ins>`). |
 | `highlight` | `Highlight` | Highlighted text (`<mark>`, on a rounded yellow). |
+| `searchMatch` | `SearchMatch` | A search match (`searchMatches`, on a translucent amber). |
+| `currentSearchMatch` | `CurrentSearchMatch` | The current search match (`currentSearchMatch`, on a stronger amber), after `searchMatch`. |
 | `textStyle` | `TextStyle` | Text in the document's colors (`<span style="color: …">`, `<font color>`, a `textStyle` node), the same in both appearances. Its classes and styles win over them, so an app can keep its own colors: `classes={{ textStyle: "dark:text-foreground" }}` shows that text in the text's color in dark appearance. |
 | `superscript`, `subscript` | `Superscript`, `Subscript` | Superscript and subscript (smaller). |
 | `link` | `Link` | Links (in the theme's `primary` color, underlined). |
@@ -276,7 +278,7 @@ Some nodes are several parts, which apply in order: a level 2 heading is `headin
 | `mathBlock` | `MathBlock` | Formula blocks, typeset and centered when there is no `renderMath`. |
 | `table` | `Table` | Tables: `renderTableActions`' content, then the scroll view of the cells. |
 | `tableScroll` | `TableScroll` | The horizontal scroll view of a table's cells: columns fit their content when there is room, wrap down to a floor when the view is narrower, and past that the table scrolls. |
-| `tableGrid` | `TableGrid` | The grid of a table's cells, in `tableScroll`. It draws the table's top and left lines, each cell its right and bottom ones; a frame of the app's own (on every side, rounded) goes here. |
+| `tableGrid` | `TableGrid` | The grid of a table's cells, in `tableScroll`. It draws the table's top and left lines, each cell its right and bottom ones; a frame of the app's own (on every side, rounded) goes here. While a table streams in, its rows sit in blocks inside this view, so grid settings such as `gap` do not apply to them; style lines through `tableCell`. |
 | `tableRow` | `TableRow` | Every row of a table: a view behind its cells, for backgrounds and borders (text styles go on `tableCell`). |
 | `tableHead` | `TableHead` | The header row, after `tableRow`. |
 | `tableCell` | `TableCell` | Every cell. |
@@ -290,6 +292,36 @@ Some nodes are several parts, which apply in order: a level 2 heading is `headin
 | `footnoteLabel` | `FootnoteLabel` | The number of a footnote. |
 | `footnoteReference` | `FootnoteReference` | A reference to a footnote in text (its number, smaller). |
 | `custom` | `Custom` | Custom nodes shown as their content (when no render function shows them). |
+
+## Finding text
+
+`searchMatches` draws ranges of the document's plain text as search matches, the way a find bar shows its results:
+a background behind their glyphs (the `searchMatch` part, a translucent amber), and a stronger one behind
+`currentSearchMatch` (the `currentSearchMatch` part). The text keeps its own styling (bold, links, code spans), a
+match that wraps is drawn on each of its lines, and nothing is laid out again: changing the ranges or the current
+match only redraws the matches. Selection, copying and link presses work over them as elsewhere. The ref's
+`revealRange(range)` scrolls the scroll views around the view so the paragraph holding a range of the plain text
+(pass the current match's) shows in their middle.
+
+The ranges are offsets into `TextView.plainText(document)` in UTF-16 code units, which is how JS strings index, so the
+matches of a plain `indexOf` loop can be passed as they are. An emoji or another character of two code units is never
+split: a range that cuts one takes all of it. Ranges inside code blocks, formulas, images and custom nodes count
+toward the offsets but are not drawn. Ranges belong to the text they were given with: when the text changes, they stop
+showing until new ranges are given.
+
+```tsx
+const text = TextView.plainText(TextView.parse(reply));
+const matches = () => rangesOf(text, query()); // [{ start, end }, …]
+
+<TextView
+  ref={(r) => (view = r)}
+  markdown={reply}
+  searchMatches={matches()}
+  currentSearchMatch={current()}
+  styles={{ currentSearchMatch: { backgroundColor: "#facc15" } }}
+/>
+// Next: current.set(current() + 1); view.revealRange(matches()[current()]);
+```
 
 ## Streaming AI replies
 
@@ -961,6 +993,8 @@ impl Abbreviations {
 | `classes` | `.classes(..)` | `TextViewClasses` | `{}` | Tailwind classes by part. |
 | `styles` | `.styles(..)` | `TextViewStyles` | `{}` | Inline styles by part (each a `StyleProp<TextStyle>`), over the classes. |
 | `selectable` | `.selectable(..)` | `boolean` | `false` | The document is selectable as one: a selection runs across its paragraphs, headings, cells and code blocks ([Text selection](./text-selection.md)). |
+| `searchMatches` | `.search_matches(..)` | `TextViewRange[]` | `[]` | Ranges `{ start, end }` of `TextView.plainText(document)` in UTF-16 code units, drawn as search matches behind their glyphs ([Finding text](#finding-text)). |
+| `currentSearchMatch` | `.current_search_match(..)` | `number \| null` | `null` | Which of `searchMatches` (from 0) is the current one, drawn stronger. |
 | `links` | `.links(..)` | `"report" \| "open"` | `"report"` | What a press on a link does: reports it (`onLinkPress`), and with `"open"` also opens a link to another site or app outside the app ([Links](#links)). |
 | `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]` (`{ id, label? }`) | `[{ id: "openLink" }, { id: "copyLink" }]` | The items of the menu a right click opens on the desktops: the built-in `openLink`, `copyLink` (over links) and `copy`, and the app's ([Context menu](#context-menu)). |
 | `codeBlockScrollbar` | `.code_block_scrollbar(..)` | `boolean` | `true` | Code blocks show their horizontal scroll indicator. |
@@ -996,6 +1030,7 @@ parts with [`TextViewParts`](#typed-part-styles).
 
 | Method | Rust | Description |
 |---|---|---|
+| `revealRange(range)` | `reveal_range(TextViewRange)` | Scrolls the scroll views around the view so `range` of its plain text (as `searchMatches`) shows in their middle, from the next frame, so a `currentSearchMatch` set just before counts: the paragraph (heading, list item, table cell) of the first search match it meets, else the block it starts in. |
 | `selectedText({ format? })` | `selected_text(Option<TextSelectionOptions>)` | The selection of a `selectable` view: `format` `"plain"` (default, as Copy takes it), `"markdown"` or `"html"`, the selected nodes rebuilt; the source as written when all of it is selected ([As Markdown or HTML](./text-selection.md#as-markdown-or-html)). `""` when nothing is selected. |
 
 ## Accessibility
@@ -1003,6 +1038,8 @@ parts with [`TextViewParts`](#typed-part-styles).
 Screen readers read the document in order, text by text. `TextView` gives the structure its roles: headings are
 headers, links are links (their title is the hint), task markers are checkboxes with their checked state, a
 disclosure's summary is a button that says whether it is expanded, and images are read by their alt text.
+Search matches are drawn only: no platform's text exposes a span's background to assistive technologies, so a find
+bar should say the count and the current match itself (an announcement, its label).
 
 ## Related
 

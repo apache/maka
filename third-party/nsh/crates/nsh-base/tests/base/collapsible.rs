@@ -647,3 +647,135 @@ fn opening_reveal_does_not_override_blocked_ancestor_pointer_events() {
     );
     blocked_app.wait_for("text:hits:0").unwrap();
 }
+
+#[test]
+fn overdamped_reveal_spring_does_not_panic_and_uses_fallback_timeout() {
+    // Heavily overdamped: in f32, `(zeta * zeta - 1.0).sqrt() == zeta`, so
+    // `zeta - root == 0.0` and `Spring::settle_ms()` returns `f32::INFINITY`.
+    let spring = Spring {
+        stiffness: 100.0,
+        damping: 1e6,
+        mass: 1.0,
+        ..Spring::default()
+    };
+    assert!(!spring.settle_ms().is_finite());
+
+    let mut app = start_with(
+        HarnessProps {
+            reveal: true,
+            board: false,
+            spring: Some(spring),
+        },
+        false,
+    );
+    let first = app.items();
+    let opened = app.toggle();
+    assert!(app.app.shows("Details"));
+
+    let closed = app.toggle();
+    let inserts: Vec<MountItem> = first.iter().chain(&opened).cloned().collect();
+    let details = app.id(&inserts, "details");
+    assert!(!detaches(&closed, &inserts, details), "kept while closing");
+
+    // Non-finite settle times fall back to 1000 ms.
+    app.seen.lock().unwrap().clear();
+    app.app
+        .fast_forward(std::time::Duration::from_millis(900))
+        .unwrap();
+    assert!(
+        !detaches(&app.items(), &inserts, details),
+        "still mounted before the 1 s fallback timeout"
+    );
+    app.seen.lock().unwrap().clear();
+    app.app
+        .fast_forward(std::time::Duration::from_millis(200))
+        .unwrap();
+    assert!(
+        detaches(&app.items(), &inserts, details),
+        "unmounted once the 1 s fallback timeout elapses"
+    );
+}
+
+#[test]
+fn very_low_damping_reveal_spring_caps_close_timeout_at_ten_seconds() {
+    // Very low damping produces a huge finite `settle_ms()` (~1.38e34 ms)
+    // that saturates `as u64` to `u64::MAX` if unclamped.
+    let spring = Spring {
+        stiffness: 1.0,
+        damping: 1e-30,
+        mass: 1.0,
+        ..Spring::default()
+    };
+    assert!(spring.settle_ms().is_finite() && spring.settle_ms() > 10_000.0);
+
+    let mut app = start_with(
+        HarnessProps {
+            reveal: true,
+            board: false,
+            spring: Some(spring),
+        },
+        false,
+    );
+    let first = app.items();
+    let opened = app.toggle();
+    assert!(app.app.shows("Details"));
+
+    let closed = app.toggle();
+    let inserts: Vec<MountItem> = first.iter().chain(&opened).cloned().collect();
+    let details = app.id(&inserts, "details");
+    assert!(!detaches(&closed, &inserts, details), "kept while closing");
+
+    // Huge finite settle times are capped at 10 s.
+    app.seen.lock().unwrap().clear();
+    app.app
+        .fast_forward(std::time::Duration::from_millis(9_900))
+        .unwrap();
+    assert!(
+        !detaches(&app.items(), &inserts, details),
+        "still mounted before the 10 s cap"
+    );
+    app.seen.lock().unwrap().clear();
+    app.app
+        .fast_forward(std::time::Duration::from_millis(200))
+        .unwrap();
+    assert!(
+        detaches(&app.items(), &inserts, details),
+        "unmounted once the 10 s cap elapses"
+    );
+}
+
+#[test]
+fn zero_settle_reveal_spring_unmounts_without_fallback_delay() {
+    // Non-positive damping causes `Spring::settle_ms()` to return `0.0`,
+    // which must stay `0 ms` rather than falling back to 1 s.
+    let spring = Spring {
+        stiffness: 100.0,
+        damping: 0.0,
+        mass: 1.0,
+        ..Spring::default()
+    };
+    assert_eq!(spring.settle_ms(), 0.0);
+
+    let mut app = start_with(
+        HarnessProps {
+            reveal: true,
+            board: false,
+            spring: Some(spring),
+        },
+        false,
+    );
+    let first = app.items();
+    let opened = app.toggle();
+    assert!(app.app.shows("Details"));
+
+    app.toggle();
+    app.app
+        .fast_forward(std::time::Duration::from_millis(10))
+        .unwrap();
+    let inserts: Vec<MountItem> = first.iter().chain(&opened).cloned().collect();
+    let details = app.id(&inserts, "details");
+    assert!(
+        detaches(&app.items(), &inserts, details),
+        "0 ms settle time stays 0 ms instead of falling back to 1 s"
+    );
+}
