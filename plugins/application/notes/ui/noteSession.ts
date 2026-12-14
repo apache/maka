@@ -428,8 +428,14 @@ export function createNotesDocSession(options: {
     }
   };
 
-  const serializeCurrentMarkdown = (doc: LoadedDoc): string =>
-    doc.rawDraft !== null ? doc.rawDraft : joinFrontmatter(doc.frontmatter, editor.serializeBody());
+  const serializeCurrentMarkdown = (doc: LoadedDoc): string => {
+    if (doc.rawDraft !== null) return doc.rawDraft;
+    const body =
+      editor.getDocJson() === doc.lastSavedDocJson
+        ? splitFrontmatter(doc.diskText).body
+        : editor.serializeBody();
+    return joinFrontmatter(doc.frontmatter, body);
+  };
 
   const liveDraftToken = Symbol('live-note-session');
   const unregisterLiveDraft = backend
@@ -1061,9 +1067,9 @@ export function createNotesDocSession(options: {
     emit();
   };
 
-  const applyFrontmatterMarkdown = (nextMarkdown: string) => {
+  const applyFrontmatterMarkdown = (nextMarkdown: string): Promise<boolean> => {
     const doc = current;
-    if (!alive || !doc || opening !== null) return;
+    if (!alive || !doc || opening !== null) return Promise.resolve(false);
     doc.pendingExternalLoad = null;
     doc.frontmatter = splitFrontmatter(nextMarkdown).frontmatter;
     if (doc.rawDraft !== null) {
@@ -1074,11 +1080,11 @@ export function createNotesDocSession(options: {
     if (doc.save.kind === 'conflict') {
       doc.save = { ...doc.save, editVersion: v };
       emit();
-      return;
+      return Promise.resolve(false);
     }
     doc.save = { kind: 'dirty', editVersion: v };
     emit();
-    void flushSave();
+    return flushSave();
   };
 
   const replaceMarkdown = async (

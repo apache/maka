@@ -36,16 +36,21 @@ import type { Host } from '../../../../products/maka/workbench/app/host';
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
 import {
   extractDocumentTitle,
+  extractFrontmatterStatus,
   extractWikiLinks,
   parseFrontmatterMeta,
   type NoteFrontmatterMeta,
 } from './markdownCodec';
+import { normalizeNoteStatus } from './noteFilters.ts';
 import { createDraftVault, type DraftVault } from './noteSession.ts';
 
 export interface PersonalNote {
   id: string;
   title: string;
   uri: string;
+  status?: string;
+  hasExplicitStatus?: boolean;
+  priority?: string;
   tags: string[];
   links: string[];
   revision: string;
@@ -65,24 +70,52 @@ export interface CollectionDocSummary {
 }
 
 function summaryToPersonal(s: NoteSummary, cachedContent?: string): PersonalNote {
+  if (cachedContent !== undefined) {
+    const meta = parseFrontmatterMeta(cachedContent);
+    const rawStatus = extractFrontmatterStatus(cachedContent);
+    const normalizedStatus = normalizeNoteStatus(rawStatus);
+    return {
+      id: s.id,
+      title: s.title,
+      uri: s.uri,
+      ...(normalizedStatus ? { status: normalizedStatus } : {}),
+      hasExplicitStatus: normalizedStatus !== null,
+      ...(meta.priority ? { priority: meta.priority } : s.priority ? { priority: s.priority } : {}),
+      tags: meta.tags.length > 0 ? meta.tags : [...s.tags],
+      links: [...s.links],
+      revision: s.revision,
+      updatedAt: s.updatedAt,
+      content: cachedContent,
+    };
+  }
+  const normalizedSummaryStatus = normalizeNoteStatus(s.status);
   return {
     id: s.id,
     title: s.title,
     uri: s.uri,
+    ...(normalizedSummaryStatus ? { status: normalizedSummaryStatus } : {}),
+    ...(normalizedSummaryStatus && normalizedSummaryStatus !== 'todo'
+      ? { hasExplicitStatus: true }
+      : {}),
+    ...(s.priority ? { priority: s.priority } : {}),
     tags: [...s.tags],
     links: [...s.links],
     revision: s.revision,
     updatedAt: s.updatedAt,
-    ...(cachedContent !== undefined ? { content: cachedContent } : {}),
   };
 }
 
 function docToPersonal(doc: NoteDocument): PersonalNote {
   const meta = parseFrontmatterMeta(doc.content);
+  const rawStatus = extractFrontmatterStatus(doc.content);
+  const normalizedStatus = normalizeNoteStatus(rawStatus);
   return {
     id: doc.id,
     title: doc.title,
     uri: doc.uri,
+    ...(normalizedStatus ? { status: normalizedStatus } : {}),
+    hasExplicitStatus: normalizedStatus !== null,
+    ...(meta.priority ? { priority: meta.priority } : {}),
     tags: meta.tags,
     links: extractWikiLinks(doc.content),
     revision: doc.revision,
@@ -700,6 +733,7 @@ export interface WorkspaceMarkdownFile {
   label: string;
   title: string;
   meta: NoteFrontmatterMeta;
+  rawStatus?: string | null;
   links: string[];
 }
 
@@ -806,6 +840,7 @@ async function scanWorkspaceMarkdownFiles(
       const [label, path] = fileList[i]!;
       let title = titleFromMarkdownPath(label);
       let meta: NoteFrontmatterMeta = { status: 'todo', tags: [] };
+      let rawStatus: string | null = null;
       let links: string[] = [];
       try {
         const sub = await host.readFile({ sessionId, path });
@@ -815,6 +850,7 @@ async function scanWorkspaceMarkdownFiles(
             const raw = view.rows.originalText();
             title = extractDocumentTitle(raw, title);
             meta = parseFrontmatterMeta(raw);
+            rawStatus = normalizeNoteStatus(extractFrontmatterStatus(raw));
             links = extractWikiLinks(raw);
           }
         } finally {
@@ -823,7 +859,7 @@ async function scanWorkspaceMarkdownFiles(
       } catch {
         // Keep filename fallback if an individual file is unreadable.
       }
-      results[i] = { path, label, title, meta, links };
+      results[i] = { path, label, title, meta, rawStatus, links };
     }
   };
   await Promise.all(

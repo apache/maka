@@ -202,20 +202,265 @@ export function parseFrontmatterMeta(markdown: string): NoteFrontmatterMeta {
   return meta;
 }
 
-/** Update or insert `status:` inside YAML frontmatter without disturbing body or empty frontmatter. */
-export function updateFrontmatterStatus(markdown: string, nextStatus: NoteStatus): string {
-  const { frontmatter, body } = splitFrontmatter(markdown);
+function splitYamlInlineComment(valuePart: string): { value: string; comment: string } {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < valuePart.length; i += 1) {
+    const ch = valuePart[i]!;
+    if (inSingle) {
+      if (ch === "'") {
+        if (valuePart[i + 1] === "'") i += 1;
+        else inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === "'" && i === 0) {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"' && i === 0) {
+      inDouble = true;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || valuePart[i - 1] === ' ' || valuePart[i - 1] === '\t')) {
+      let start = i;
+      while (start > 0 && (valuePart[start - 1] === ' ' || valuePart[start - 1] === '\t')) {
+        start -= 1;
+      }
+      return {
+        value: valuePart.slice(0, start),
+        comment: valuePart.slice(start),
+      };
+    }
+  }
+  return { value: valuePart.trimEnd(), comment: '' };
+}
+
+function unquoteYamlScalar(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    let out = '';
+    for (let i = 1; i < trimmed.length - 1; i += 1) {
+      const ch = trimmed[i]!;
+      if (ch === '\\' && i + 1 < trimmed.length - 1) {
+        const next = trimmed[i + 1]!;
+        i += 1;
+        if (next === 'n') out += '\n';
+        else if (next === 'r') out += '\r';
+        else if (next === 't') out += '\t';
+        else out += next;
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replace(/''/g, "'");
+  }
+  return trimmed;
+}
+
+const YAML_BLOCK_SCALAR_RE = /^[|>][+-]?\d*$/;
+const YAML_RESERVED_LITERAL_RE = /^(?:true|false|yes|no|on|off|null|~)$/i;
+const YAML_UNSAFE_SCALAR_RE = /[\r\n\t:#\[\]{},&*!|>'"%@`\\]/;
+
+function formatYamlScalar(value: string): string {
+  const needsQuotes =
+    value.length === 0 ||
+    /^\s|\s$/.test(value) ||
+    YAML_UNSAFE_SCALAR_RE.test(value) ||
+    /^[-?](?:\s|$)/.test(value) ||
+    YAML_RESERVED_LITERAL_RE.test(value);
+  if (!needsQuotes) return value;
+  const escaped = value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\t/g, '\\t');
+  return `"${escaped}"`;
+}
+
+interface FrontmatterLine {
+  text: string;
+  eol: string;
+}
+
+function splitPreservingEol(text: string): FrontmatterLine[] {
+  if (!text) return [];
+  const matches = text.match(/[^\r\n]*(?:\r?\n|$)/g) ?? [];
+  const out: FrontmatterLine[] = [];
+  for (let i = 0; i < matches.length; i += 1) {
+    const chunk = matches[i]!;
+    if (i === matches.length - 1 && chunk === '') break;
+    const eol = chunk.endsWith('\r\n') ? '\r\n' : chunk.endsWith('\n') ? '\n' : '';
+    out.push({ text: eol ? chunk.slice(0, -eol.length) : chunk, eol });
+  }
+  return out;
+}
+
+function findContinuationEnd(
+  lines: readonly FrontmatterLine[],
+  startIdx: number,
+  value: string,
+): number {
+  const isBlockOrEmpty = value === '' || YAML_BLOCK_SCALAR_RE.test(value);
+  if (!isBlockOrEmpty) return startIdx;
+  let endIdx = startIdx;
+  let j = startIdx + 1;
+  while (j < lines.length) {
+    const lineText = lines[j]!.text;
+    if (/^[ \t]+\S/.test(lineText)) {
+      endIdx = j;
+      j += 1;
+      continue;
+    }
+    if (lineText.trim() === '') {
+      let look = j + 1;
+      while (look < lines.length && lines[look]!.text.trim() === '') look += 1;
+      if (look < lines.length && /^[ \t]+\S/.test(lines[look]!.text)) {
+        endIdx = look;
+        j = look + 1;
+        continue;
+      }
+      break;
+    }
+    break;
+  }
+  return endIdx;
+}
+
+/**
+ * Extract the exact raw top-level `status` string from YAML frontmatter (or `null` when absent).
+ * Skips comments, indented nested keys, and body content, and handles quoted/multiline values.
+ */
+export function extractFrontmatterStatus(markdown: string): string | null {
+  const { frontmatter } = splitFrontmatter(markdown);
+  if (!frontmatter || EMPTY_FRONTMATTER_RE.test(frontmatter)) return null;
+  const openMatch = /^---(\r?\n)/.exec(frontmatter);
+  const closeMatch = /(\r?\n)---(\r?\n?)$/.exec(frontmatter);
+  if (!openMatch || !closeMatch) return null;
+  const inner = frontmatter.slice(openMatch[0].length, closeMatch.index);
+  const lines = splitPreservingEol(inner);
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i]!.text;
+    if (!raw || raw.startsWith('#') || /^[ \t]/.test(raw)) continue;
+    const match = /^status:[ \t]*(.*)$/i.exec(raw);
+    if (!match) continue;
+    const { value } = splitYamlInlineComment(match[1] ?? '');
+    if (value === '' || YAML_BLOCK_SCALAR_RE.test(value)) {
+      const endIdx = findContinuationEnd(lines, i, value);
+      if (endIdx === i) return null;
+      const parts: string[] = [];
+      for (let j = i + 1; j <= endIdx; j += 1) {
+        const part = lines[j]!.text.trim();
+        if (part) parts.push(part);
+      }
+      const joined = parts.join(' ').trim();
+      return joined || null;
+    }
+    const clean = unquoteYamlScalar(value).trim();
+    return clean || null;
+  }
+  return null;
+}
+
+/**
+ * Update, insert, or clear top-level `status:` inside YAML frontmatter without disturbing
+ * the body, other frontmatter fields, comments, indentation, BOM, or CRLF line endings.
+ */
+export function updateFrontmatterStatus(markdown: string, nextStatus: string | null): string {
+  const bom = markdown.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const withoutBom = bom ? markdown.slice(1) : markdown;
+  const eol = withoutBom.includes('\r\n') ? '\r\n' : '\n';
+  const clean = nextStatus === null ? null : nextStatus.trim() || null;
+
+  const { frontmatter, body } = splitFrontmatter(withoutBom);
   if (!frontmatter) {
-    return `---\nstatus: ${nextStatus}\n---\n\n${body}`;
+    if (clean === null) return markdown;
+    const rendered = formatYamlScalar(clean);
+    if (!body) return `${bom}---${eol}status: ${rendered}${eol}---${eol}`;
+    if (body.startsWith('\r\n') || body.startsWith('\n')) {
+      return `${bom}---${eol}status: ${rendered}${eol}---${eol}${body}`;
+    }
+    return `${bom}---${eol}status: ${rendered}${eol}---${eol}${eol}${body}`;
   }
-  if (/^status:[ \t]*[^\r\n]*$/im.test(frontmatter)) {
-    const updated = frontmatter.replace(/^status:[ \t]*[^\r\n]*$/im, `status: ${nextStatus}`);
-    return `${updated}${body}`;
+
+  if (EMPTY_FRONTMATTER_RE.test(frontmatter)) {
+    if (clean === null) return markdown;
+    const m = /^---(\r?\n)---(\r?\n?)$/.exec(frontmatter);
+    const openEol = m?.[1] ?? eol;
+    const closeEol = m?.[2] || (body ? openEol : '');
+    return `${bom}---${openEol}status: ${formatYamlScalar(clean)}${openEol}---${closeEol}${body}`;
   }
-  const updated = EMPTY_FRONTMATTER_RE.test(frontmatter)
-    ? `---\nstatus: ${nextStatus}\n---\n`
-    : frontmatter.replace(/\r?\n---(\r?\n|$)/, `\nstatus: ${nextStatus}\n---$1`);
-  return `${updated}${body}`;
+
+  const openMatch = /^---(\r?\n)/.exec(frontmatter);
+  const closeMatch = /(\r?\n)---(\r?\n?)$/.exec(frontmatter);
+  if (!openMatch || !closeMatch) return markdown;
+  const openEol = openMatch[1]!;
+  const beforeCloseEol = closeMatch[1]!;
+  const afterCloseEol = closeMatch[2]!;
+  const inner = frontmatter.slice(openMatch[0].length, closeMatch.index);
+  const lines = splitPreservingEol(inner);
+
+  let foundIdx = -1;
+  let endIdx = -1;
+  let keyName = 'status';
+  let inlineComment = '';
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i]!.text;
+    if (!raw || raw.startsWith('#') || /^[ \t]/.test(raw)) continue;
+    const match = /^(status):[ \t]*(.*)$/i.exec(raw);
+    if (!match) continue;
+    foundIdx = i;
+    keyName = match[1]!;
+    const { value, comment } = splitYamlInlineComment(match[2] ?? '');
+    inlineComment = comment;
+    endIdx = findContinuationEnd(lines, i, value);
+    break;
+  }
+
+  if (foundIdx >= 0) {
+    if (clean === null) {
+      const remaining = [...lines.slice(0, foundIdx), ...lines.slice(endIdx + 1)];
+      if (remaining.length === 0) {
+        return `${bom}---${openEol}---${afterCloseEol}${body}`;
+      }
+      if (endIdx === lines.length - 1) {
+        remaining[remaining.length - 1] = {
+          text: remaining[remaining.length - 1]!.text,
+          eol: '',
+        };
+      }
+      const rebuilt = remaining.map((l) => l.text + l.eol).join('');
+      return `${bom}---${openEol}${rebuilt}${beforeCloseEol}---${afterCloseEol}${body}`;
+    }
+    const replacement: FrontmatterLine = {
+      text: `${keyName}: ${formatYamlScalar(clean)}${inlineComment}`,
+      eol: lines[endIdx]!.eol,
+    };
+    const nextLines = [...lines.slice(0, foundIdx), replacement, ...lines.slice(endIdx + 1)];
+    const rebuilt = nextLines.map((l) => l.text + l.eol).join('');
+    return `${bom}---${openEol}${rebuilt}${beforeCloseEol}---${afterCloseEol}${body}`;
+  }
+
+  if (clean === null) return markdown;
+  const nextLines = lines.map((l) => ({ ...l }));
+  if (nextLines.length > 0 && !nextLines[nextLines.length - 1]!.eol) {
+    nextLines[nextLines.length - 1]!.eol = openEol;
+  }
+  nextLines.push({ text: `status: ${formatYamlScalar(clean)}`, eol: '' });
+  const rebuilt = nextLines.map((l) => l.text + l.eol).join('');
+  return `${bom}---${openEol}${rebuilt}${beforeCloseEol}---${afterCloseEol}${body}`;
 }
 
 /** Update, insert, or clear `priority:` inside YAML frontmatter. */

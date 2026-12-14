@@ -36,8 +36,23 @@ import {
   menuRowStyle,
   radius,
   stateLayer,
+  textTooltip,
 } from '../../../../products/maka/workbench/app/ui';
 import type { OutlineHeading } from './markdownCodec';
+import {
+  clearNoteFilters,
+  countActiveNoteFilters,
+  DEFAULT_NOTE_FILTER_STATE,
+  effectiveNoteStatus,
+  extractNoteFilterFacets,
+  filterAndSortNotes,
+  formatPriorityBadge,
+  hasActiveMetadataFilter,
+  matchesNoteMetadataFilters,
+  prioritySortRank,
+  type NoteFilterState,
+  type NoteSortBy,
+} from './noteFilters.ts';
 import type { CollectionDocSummary, PersonalNote, WorkspaceMarkdownFile } from './store';
 
 export interface NotesDocListProps {
@@ -105,30 +120,60 @@ function addAncestors(set: Set<string>, folder: string) {
   }
 }
 
+function formatStatusLabel(status: string): string {
+  switch (status) {
+    case 'idea':
+      return tr('Idea');
+    case 'draft':
+      return tr('Draft');
+    case 'todo':
+      return tr('To Do');
+    case 'active':
+      return tr('Active');
+    case 'in-progress':
+      return tr('In Progress');
+    case 'done':
+      return tr('Done');
+    case 'archived':
+      return tr('Archived');
+    default:
+      return status;
+  }
+}
+
+function formatPriorityLabel(priority: string): string {
+  const lower = priority.toLowerCase();
+  if (lower === 'low') return tr('Low');
+  if (lower === 'medium') return tr('Medium');
+  if (lower === 'high') return tr('High');
+  return formatPriorityBadge(priority) ?? priority;
+}
+
+function formatSortLabel(sortBy: NoteSortBy): string {
+  if (sortBy === 'priority') return tr('Priority');
+  if (sortBy === 'title') return tr('Title');
+  return tr('Updated');
+}
+
 function buildPersonalRows(
   notes: readonly PersonalNote[],
   folders: readonly string[],
   collapsed: ReadonlySet<string>,
-  query: string,
+  filterState: NoteFilterState,
 ): PersonalRow[] {
-  const q = query.trim().toLowerCase();
-  const filteredNotes = q
-    ? notes.filter(
-        (n) =>
-          n.title.toLowerCase().includes(q) ||
-          n.id.toLowerCase().includes(q) ||
-          n.tags.some((t) => t.toLowerCase().includes(q)),
-      )
-    : notes;
+  const q = filterState.query.trim().toLowerCase();
+  const hasMeta = hasActiveMetadataFilter(filterState);
+  const isFiltered = Boolean(q || hasMeta);
+  const filteredNotes = filterAndSortNotes(notes, filterState);
 
   const folderSet = new Set<string>();
-  if (!q) {
+  if (!isFiltered) {
     for (const f of folders) addAncestors(folderSet, f);
   }
   for (const n of filteredNotes) {
     addAncestors(folderSet, folderOf(n.id));
   }
-  if (q) {
+  if (q && !hasMeta) {
     for (const f of folders) {
       if (f.toLowerCase().includes(q)) addAncestors(folderSet, f);
     }
@@ -142,7 +187,7 @@ function buildPersonalRows(
     else notesByFolder.set(dir, [n]);
   }
 
-  const allNotesByFolderPrefix = new Map<string, number>();
+  const folderCounts = new Map<string, number>();
   const childFoldersByParent = new Map<string, string[]>();
   for (const f of folderSet) {
     const parent = folderOf(f);
@@ -152,10 +197,11 @@ function buildPersonalRows(
   }
   for (const list of childFoldersByParent.values()) list.sort();
 
-  for (const n of notes) {
+  const countSource = isFiltered ? filteredNotes : notes;
+  for (const n of countSource) {
     let dir = folderOf(n.id);
     while (dir) {
-      allNotesByFolderPrefix.set(dir, (allNotesByFolderPrefix.get(dir) ?? 0) + 1);
+      folderCounts.set(dir, (folderCounts.get(dir) ?? 0) + 1);
       dir = folderOf(dir);
     }
   }
@@ -164,8 +210,8 @@ function buildPersonalRows(
   const emitDir = (dir: string, depth: number) => {
     const subFolders = childFoldersByParent.get(dir) ?? [];
     for (const sub of subFolders) {
-      const isCollapsed = !q && collapsed.has(sub);
-      const count = allNotesByFolderPrefix.get(sub) ?? 0;
+      const isCollapsed = !isFiltered && collapsed.has(sub);
+      const count = folderCounts.get(sub) ?? 0;
       const hasSubFolders = (childFoldersByParent.get(sub)?.length ?? 0) > 0;
       rows.push({
         kind: 'folder',
@@ -175,7 +221,7 @@ function buildPersonalRows(
         depth,
         collapsed: isCollapsed,
         noteCount: count,
-        empty: count === 0 && !hasSubFolders,
+        empty: !isFiltered && count === 0 && !hasSubFolders,
       });
       if (!isCollapsed) emitDir(sub, depth + 1);
     }
@@ -197,12 +243,33 @@ function buildWorkspaceRows(
   files: readonly WorkspaceMarkdownFile[],
   toggledFolders: ReadonlySet<string>,
   defaultCollapsed: boolean,
-  query: string,
+  filterState: NoteFilterState,
 ): WorkspaceRow[] {
-  const q = query.trim().toLowerCase();
-  const filtered = q
-    ? files.filter((f) => f.title.toLowerCase().includes(q) || f.label.toLowerCase().includes(q))
-    : files;
+  const q = filterState.query.trim().toLowerCase();
+  const hasMeta = hasActiveMetadataFilter(filterState);
+  const isFiltered = Boolean(q || hasMeta);
+  const filtered = files.filter((f) => {
+    if (
+      hasMeta &&
+      !matchesNoteMetadataFilters(
+        {
+          status: f.rawStatus ?? null,
+          hasExplicitStatus: Boolean(f.rawStatus),
+          priority: f.meta.priority ?? null,
+          tags: f.meta.tags,
+        },
+        filterState,
+      )
+    ) {
+      return false;
+    }
+    if (!q) return true;
+    return (
+      f.title.toLowerCase().includes(q) ||
+      f.label.toLowerCase().includes(q) ||
+      f.meta.tags.some((t) => t.toLowerCase().includes(q))
+    );
+  });
 
   const folderSet = new Set<string>();
   const filesByFolder = new Map<string, WorkspaceMarkdownFile[]>();
@@ -236,7 +303,7 @@ function buildWorkspaceRows(
     const subFolders = childFoldersByParent.get(dir) ?? [];
     for (const sub of subFolders) {
       const isCollapsed =
-        !q && (defaultCollapsed ? !toggledFolders.has(sub) : toggledFolders.has(sub));
+        !isFiltered && (defaultCollapsed ? !toggledFolders.has(sub) : toggledFolders.has(sub));
       rows.push({
         kind: 'folder',
         key: `wf:${sub}`,
@@ -263,12 +330,52 @@ function buildWorkspaceRows(
 }
 
 export function NotesDocList(props: NotesDocListProps) {
-  const filterQuery = signal('');
+  const filterState = signal<NoteFilterState>(DEFAULT_NOTE_FILTER_STATE);
+  const filtersExpanded = signal(false);
+  const showAllTags = signal(false);
   const personalCollapsed = signal<ReadonlySet<string>>(new Set());
   const workspaceToggled = signal<ReadonlySet<string>>(new Set());
   const creatingFolder = signal(false);
   const folderDraft = signal('');
   let folderCancelled = false;
+
+  const filterQuery = () => filterState().query;
+  const setFilterQuery = (query: string) => filterState.set({ ...filterState(), query });
+  const toggleStatusFilter = (status: string) => {
+    const cur = filterState();
+    filterState.set({ ...cur, status: cur.status === status ? null : status });
+  };
+  const togglePriorityFilter = (priority: string) => {
+    const cur = filterState();
+    filterState.set({ ...cur, priority: cur.priority === priority ? null : priority });
+  };
+  const toggleTagFilter = (tag: string) => {
+    const cur = filterState();
+    filterState.set({
+      ...cur,
+      tag: cur.tag?.toLowerCase() === tag.toLowerCase() ? null : tag,
+    });
+  };
+  const facets = computed(() => extractNoteFilterFacets(props.notes()));
+  const activeMetaCount = computed(() => countActiveNoteFilters(filterState()));
+  const hasFiltersAvailable = computed(() => facets().hasAnyMetadata || activeMetaCount() > 0);
+  const anyFilterActive = computed(() =>
+    Boolean(filterState().query.trim() || hasActiveMetadataFilter(filterState())),
+  );
+  const cycleSort = () => {
+    const cur = filterState();
+    const order: readonly NoteSortBy[] =
+      facets().priorities.length > 0 ? ['updated', 'priority', 'title'] : ['updated', 'title'];
+    const next = order[(order.indexOf(cur.sortBy) + 1) % order.length] ?? 'updated';
+    filterState.set({ ...cur, sortBy: next });
+  };
+  const resetMetadataFilters = () => {
+    filterState.set(clearNoteFilters(filterState(), { keepQuery: true, keepSort: false }));
+  };
+  const visibleTags = computed(() => {
+    const all = facets().tags;
+    return showAllTags() ? all : all.slice(0, 10);
+  });
 
   const togglePersonalFolder = (path: string) => {
     const next = new Set(personalCollapsed());
@@ -367,7 +474,7 @@ export function NotesDocList(props: NotesDocListProps) {
   };
 
   const personalRows = computed(() =>
-    buildPersonalRows(props.notes(), props.folders?.() ?? [], personalCollapsed(), filterQuery()),
+    buildPersonalRows(props.notes(), props.folders?.() ?? [], personalCollapsed(), filterState()),
   );
 
   const wsDefaultCollapsed = computed(() => props.workspaceDocs().length > 20);
@@ -376,12 +483,12 @@ export function NotesDocList(props: NotesDocListProps) {
       props.workspaceDocs(),
       workspaceToggled(),
       wsDefaultCollapsed(),
-      filterQuery(),
+      filterState(),
     ),
   );
 
   return (
-    <View style={{ gap: 10 }}>
+    <View style={{ gap: 8 }}>
       <DragGhostOverlay
         active={() => {
           const s = dropSession.state();
@@ -410,7 +517,7 @@ export function NotesDocList(props: NotesDocListProps) {
         <Icon name="search" size={12} color={C.muted} />
         <Input
           value={filterQuery()}
-          onChange={({ value }) => filterQuery.set(value)}
+          onChange={({ value }) => setFilterQuery(value)}
           placeholder={tr('Filter notes & Markdown…')}
           style={{
             ...captionTextStyle,
@@ -423,13 +530,267 @@ export function NotesDocList(props: NotesDocListProps) {
         <If when={filterQuery().length > 0}>
           <Button
             accessibilityLabel={tr('Clear filter')}
-            onPress={() => filterQuery.set('')}
+            onPress={() => setFilterQuery('')}
             style={{ width: 18, height: 18, alignItems: 'center', justifyContent: 'center' }}
           >
             <Icon name="close" size={11} color={C.muted} />
           </Button>
         </If>
       </View>
+
+      <If when={hasFiltersAvailable()}>
+        <View style={{ gap: 6 }}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 6,
+              paddingHorizontal: 2,
+            }}
+          >
+            <Button
+              accessibilityLabel={tr('Filters')}
+              onPress={() => filtersExpanded.set(!filtersExpanded())}
+              style={{
+                height: 22,
+                paddingHorizontal: 6,
+                borderRadius: radius(6),
+                backgroundColor:
+                  filtersExpanded() || activeMetaCount() > 0
+                    ? stateLayer('selected')
+                    : 'transparent',
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+              }}
+            >
+              <Icon
+                name={filtersExpanded() ? 'down' : 'right'}
+                size={10}
+                color={activeMetaCount() > 0 ? C.accentText : C.muted}
+              />
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  color: activeMetaCount() > 0 ? C.accentText : C.secondary,
+                }}
+              >
+                {tr('Filters')}
+              </Text>
+              <If when={activeMetaCount() > 0}>
+                <Text
+                  style={{
+                    ...captionTextStyle,
+                    color: C.accentText,
+                    fontWeight: fontWeights.medium,
+                  }}
+                >
+                  {activeMetaCount()}
+                </Text>
+              </If>
+            </Button>
+
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+              <If when={activeMetaCount() > 0 || filterState().sortBy !== 'updated'}>
+                <Button
+                  accessibilityLabel={tr('Clear filters')}
+                  onPress={resetMetadataFilters}
+                  style={{
+                    height: 22,
+                    paddingHorizontal: 6,
+                    borderRadius: radius(6),
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Reset')}</Text>
+                </Button>
+              </If>
+              <Button
+                accessibilityLabel={tr('Sort')}
+                tooltip={textTooltip(() => tr('Sort'))}
+                onPress={cycleSort}
+                style={{
+                  height: 22,
+                  paddingHorizontal: 6,
+                  borderRadius: radius(6),
+                  backgroundColor:
+                    filterState().sortBy !== 'updated' ? stateLayer('selected') : 'transparent',
+                  justifyContent: 'center',
+                }}
+              >
+                <Text
+                  style={{
+                    ...captionTextStyle,
+                    color: filterState().sortBy !== 'updated' ? C.accentText : C.muted,
+                  }}
+                >
+                  {formatSortLabel(filterState().sortBy)}
+                </Text>
+              </Button>
+            </View>
+          </View>
+
+          <If when={filtersExpanded()}>
+            <View
+              style={{
+                padding: 8,
+                gap: 8,
+                borderRadius: radius(8),
+                borderWidth: lineWidth(),
+                borderColor: C.lineSoft,
+                backgroundColor: C.card,
+              }}
+            >
+              <If when={facets().statuses.length > 0}>
+                <View style={{ gap: 4 }}>
+                  <Text style={{ ...captionTextStyle, fontSize: 10, color: C.muted }}>
+                    {tr('Status')}
+                  </Text>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
+                    <Each of={facets().statuses} key={(opt) => opt.value}>
+                      {(opt) => {
+                        const active = () => filterState().status === opt().value;
+                        return (
+                          <Button
+                            accessibilityLabel={formatStatusLabel(opt().value)}
+                            onPress={() => toggleStatusFilter(opt().value)}
+                            style={{
+                              height: 22,
+                              paddingHorizontal: 7,
+                              borderRadius: radius(6),
+                              borderWidth: lineWidth(),
+                              borderColor: active() ? C.accent : C.lineSoft,
+                              backgroundColor: active() ? stateLayer('selected') : 'transparent',
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 4,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                ...captionTextStyle,
+                                color: active() ? C.accentText : C.secondary,
+                              }}
+                            >
+                              {formatStatusLabel(opt().value)}
+                            </Text>
+                            <Text style={{ ...captionTextStyle, fontSize: 10, color: C.muted }}>
+                              {opt().count}
+                            </Text>
+                          </Button>
+                        );
+                      }}
+                    </Each>
+                  </View>
+                </View>
+              </If>
+
+              <If when={facets().priorities.length > 0}>
+                <View style={{ gap: 4 }}>
+                  <Text style={{ ...captionTextStyle, fontSize: 10, color: C.muted }}>
+                    {tr('Priority')}
+                  </Text>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
+                    <Each of={facets().priorities} key={(opt) => opt.value}>
+                      {(opt) => {
+                        const active = () => filterState().priority === opt().value;
+                        return (
+                          <Button
+                            accessibilityLabel={formatPriorityLabel(opt().value)}
+                            onPress={() => togglePriorityFilter(opt().value)}
+                            style={{
+                              height: 22,
+                              paddingHorizontal: 7,
+                              borderRadius: radius(6),
+                              borderWidth: lineWidth(),
+                              borderColor: active() ? C.accent : C.lineSoft,
+                              backgroundColor: active() ? stateLayer('selected') : 'transparent',
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 4,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                ...captionTextStyle,
+                                color: active() ? C.accentText : C.secondary,
+                              }}
+                            >
+                              {formatPriorityLabel(opt().value)}
+                            </Text>
+                            <Text style={{ ...captionTextStyle, fontSize: 10, color: C.muted }}>
+                              {opt().count}
+                            </Text>
+                          </Button>
+                        );
+                      }}
+                    </Each>
+                  </View>
+                </View>
+              </If>
+
+              <If when={facets().tags.length > 0}>
+                <View style={{ gap: 4 }}>
+                  <Text style={{ ...captionTextStyle, fontSize: 10, color: C.muted }}>
+                    {tr('Tags')}
+                  </Text>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
+                    <Each of={visibleTags()} key={(opt) => opt.value}>
+                      {(opt) => {
+                        const active = () =>
+                          filterState().tag?.toLowerCase() === opt().value.toLowerCase();
+                        return (
+                          <Button
+                            accessibilityLabel={`#${opt().value}`}
+                            onPress={() => toggleTagFilter(opt().value)}
+                            style={{
+                              height: 22,
+                              paddingHorizontal: 7,
+                              borderRadius: radius(6),
+                              borderWidth: lineWidth(),
+                              borderColor: active() ? C.accent : C.lineSoft,
+                              backgroundColor: active() ? stateLayer('selected') : 'transparent',
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 3,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                ...captionTextStyle,
+                                color: active() ? C.accentText : C.secondary,
+                              }}
+                            >
+                              {`#${opt().value}`}
+                            </Text>
+                          </Button>
+                        );
+                      }}
+                    </Each>
+                    <If when={facets().tags.length > 10}>
+                      <Button
+                        accessibilityLabel={showAllTags() ? tr('Show less') : tr('Show more')}
+                        onPress={() => showAllTags.set(!showAllTags())}
+                        style={{
+                          height: 22,
+                          paddingHorizontal: 6,
+                          borderRadius: radius(6),
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <Text style={{ ...captionTextStyle, color: C.muted }}>
+                          {showAllTags() ? '−' : `+${facets().tags.length - 10}`}
+                        </Text>
+                      </Button>
+                    </If>
+                  </View>
+                </View>
+              </If>
+            </View>
+          </If>
+        </View>
+      </If>
 
       <View
         ref={dropSession.registerTarget(
@@ -735,36 +1096,125 @@ export function NotesDocList(props: NotesDocListProps) {
                   opacity: dragged() ? 0.35 : 1,
                 }}
               >
-                <Button
-                  accessibilityLabel={noteRow().note.title}
-                  onPress={() => props.onOpenPersonal(noteRow().note.id)}
-                  style={{
-                    minHeight: 28,
-                    paddingLeft: 8 + noteRow().depth * 14,
-                    paddingRight: 8,
-                    borderRadius: radius(8),
-                    backgroundColor: selected() ? stateLayer('selected') : 'transparent',
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 6,
-                    cursor: props.onMoveNote ? (dragged() ? 'grabbing' : 'grab') : 'pointer',
-                  }}
-                >
-                  <Icon name="note" size={13} color={selected() ? C.accentText : C.muted} />
-                  <Text
-                    style={[
-                      {
-                        ...captionTextStyle,
-                        color: selected() ? C.text : C.secondary,
-                        flex: 1,
-                        minWidth: 0,
-                      },
-                      { numberOfLines: 1 },
-                    ]}
-                  >
-                    {noteRow().note.title}
-                  </Text>
-                </Button>
+                {(() => {
+                  const rowMeta = computed(() => {
+                    const note = noteRow().note;
+                    const eff = effectiveNoteStatus(note);
+                    const statusLabel =
+                      eff.explicit && eff.status ? formatStatusLabel(eff.status) : null;
+                    const priorityLabel = note.priority ? formatPriorityLabel(note.priority) : null;
+                    const isHighPriority = prioritySortRank(note.priority) <= 2;
+                    const previewTags = note.tags.slice(0, 2);
+                    const extraTags = Math.max(0, note.tags.length - previewTags.length);
+                    const hasMeta = Boolean(statusLabel || priorityLabel || previewTags.length > 0);
+                    return {
+                      statusLabel,
+                      priorityLabel,
+                      isHighPriority,
+                      previewTags,
+                      extraTags,
+                      hasMeta,
+                    };
+                  });
+                  return (
+                    <Button
+                      accessibilityLabel={noteRow().note.title}
+                      onPress={() => props.onOpenPersonal(noteRow().note.id)}
+                      style={{
+                        minHeight: 28,
+                        paddingLeft: 8 + noteRow().depth * 14,
+                        paddingRight: 8,
+                        paddingVertical: rowMeta().hasMeta ? 5 : 0,
+                        borderRadius: radius(8),
+                        backgroundColor: selected() ? stateLayer('selected') : 'transparent',
+                        flexDirection: 'column',
+                        justifyContent: 'center',
+                        gap: 2,
+                        cursor: props.onMoveNote ? (dragged() ? 'grabbing' : 'grab') : 'pointer',
+                      }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <Icon name="note" size={13} color={selected() ? C.accentText : C.muted} />
+                        <Text
+                          style={[
+                            {
+                              ...captionTextStyle,
+                              color: selected() ? C.text : C.secondary,
+                              flex: 1,
+                              minWidth: 0,
+                            },
+                            { numberOfLines: 1 },
+                          ]}
+                        >
+                          {noteRow().note.title}
+                        </Text>
+                      </View>
+                      <If when={rowMeta().hasMeta}>
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 5,
+                            paddingLeft: 19,
+                          }}
+                        >
+                          <If when={Boolean(rowMeta().statusLabel)}>
+                            <Text
+                              style={[
+                                {
+                                  ...captionTextStyle,
+                                  fontSize: 10,
+                                  color: C.secondary,
+                                  flexShrink: 0,
+                                },
+                                { numberOfLines: 1 },
+                              ]}
+                            >
+                              {rowMeta().statusLabel!}
+                            </Text>
+                          </If>
+                          <If when={Boolean(rowMeta().priorityLabel)}>
+                            <Text
+                              style={[
+                                {
+                                  ...captionTextStyle,
+                                  fontSize: 10,
+                                  color: rowMeta().isHighPriority ? C.accentText : C.muted,
+                                  fontWeight: rowMeta().isHighPriority
+                                    ? fontWeights.medium
+                                    : fontWeights.regular,
+                                  flexShrink: 0,
+                                },
+                                { numberOfLines: 1 },
+                              ]}
+                            >
+                              {rowMeta().priorityLabel!}
+                            </Text>
+                          </If>
+                          <If when={rowMeta().previewTags.length > 0}>
+                            <Text
+                              style={[
+                                {
+                                  ...captionTextStyle,
+                                  fontSize: 10,
+                                  color: C.muted,
+                                  flex: 1,
+                                  minWidth: 0,
+                                },
+                                { numberOfLines: 1 },
+                              ]}
+                            >
+                              {rowMeta()
+                                .previewTags.map((t) => `#${t}`)
+                                .join(' ') +
+                                (rowMeta().extraTags > 0 ? ` +${rowMeta().extraTags}` : '')}
+                            </Text>
+                          </If>
+                        </View>
+                      </If>
+                    </Button>
+                  );
+                })()}
               </View>
             );
             return (
@@ -805,17 +1255,35 @@ export function NotesDocList(props: NotesDocListProps) {
           }}
         </Each>
 
-        <If when={personalRows().length === 0 && filterQuery().trim().length > 0}>
-          <Text
+        <If when={personalRows().length === 0 && anyFilterActive()}>
+          <View
             style={{
-              ...captionTextStyle,
-              color: C.muted,
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 6,
               paddingHorizontal: 8,
               paddingVertical: 4,
             }}
           >
-            {tr('No matching notes')}
-          </Text>
+            <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('No matching notes')}</Text>
+            <If when={activeMetaCount() > 0}>
+              <Button
+                accessibilityLabel={tr('Clear filters')}
+                onPress={resetMetadataFilters}
+                style={{
+                  height: 22,
+                  paddingHorizontal: 6,
+                  borderRadius: radius(6),
+                  justifyContent: 'center',
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                  {tr('Clear filters')}
+                </Text>
+              </Button>
+            </If>
+          </View>
         </If>
       </View>
 

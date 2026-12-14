@@ -84,6 +84,7 @@ import {
   computeIncomingDiffHighlights,
   countDocumentStats,
   extractDocumentTitle,
+  extractFrontmatterStatus,
   extractOutline,
   extractWikiLinks,
   findTextRangesInDoc,
@@ -98,11 +99,11 @@ import {
   updateFrontmatterTags,
   type DiffSummary,
   type DocumentStats,
-  type NoteStatus,
   type OutlineHeading,
   type RichDocNode,
   type TextMatchRange,
 } from './markdownCodec';
+import { buildNoteSessionPrompt, normalizeNoteStatus, WORKFLOW_STATUSES } from './noteFilters.ts';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import { loadDiagramSvg } from '../../../../products/maka/workbench/app/MermaidView';
 import { buildNoteExportHtml, extractExportImageAssetUris } from './noteExport';
@@ -190,6 +191,9 @@ export function NotesStageView(props: {
   const switcherOpen = signal(false);
   const linksPopoverOpen = signal(false);
   const exportMenuOpen = signal(false);
+  const sendMenuOpen = signal(false);
+  const statusMenuOpen = signal(false);
+  const statusSaving = signal(false);
   const exporting = signal(false);
   const inTable = signal(false);
   const docStats = signal<DocumentStats>({ words: 0, chars: 0 });
@@ -229,10 +233,40 @@ export function NotesStageView(props: {
   const docMeta = computed(() => {
     const fm = frontmatter();
     const parsed = parseFrontmatterMeta(fm ?? '');
-    const hasExplicitStatus = Boolean(fm && /^status:\s*\S/im.test(fm));
+    const rawStatus = extractFrontmatterStatus(fm ?? '');
+    const status = normalizeNoteStatus(rawStatus);
+    const hasExplicitStatus = status !== null;
     const hasAnyProp = hasExplicitStatus || Boolean(parsed.priority) || parsed.tags.length > 0;
-    return { ...parsed, hasExplicitStatus, hasAnyProp };
+    return { ...parsed, status, rawStatus, hasExplicitStatus, hasAnyProp };
   });
+
+  const statusPickerOptions = computed<readonly string[]>(() => {
+    const cur = docMeta().status;
+    const options: string[] = [...WORKFLOW_STATUSES];
+    if (cur && !options.includes(cur)) options.push(cur);
+    return options;
+  });
+
+  const formatNoteStatusLabel = (status: string): string => {
+    switch (status) {
+      case 'idea':
+        return tr('Idea');
+      case 'draft':
+        return tr('Draft');
+      case 'todo':
+        return tr('To Do');
+      case 'active':
+        return tr('Active');
+      case 'in-progress':
+        return tr('In Progress');
+      case 'done':
+        return tr('Done');
+      case 'archived':
+        return tr('Archived');
+      default:
+        return status;
+    }
+  };
 
   // Maps runtime display/playback URLs (data:image/..., blob:..., or local file://...)
   // back to canonical note-asset://<sha256>.<ext> URIs on save and quote.
@@ -1400,6 +1434,102 @@ export function NotesStageView(props: {
     quoteToSession(quote, 'insert');
   };
 
+  const applyNoteStatus = async (nextStatus: string | null) => {
+    statusMenuOpen.set(false);
+    if (statusSaving() || !docSession.current) return;
+    if (incomingReview() !== null) {
+      toast.show({
+        tone: 'warning',
+        message: tr('Resolve the conflict before updating status'),
+      });
+      return;
+    }
+    const currentMd = docSession.serializeCurrentMarkdown();
+    const updatedMd = updateFrontmatterStatus(currentMd, nextStatus);
+    if (updatedMd === currentMd) return;
+    statusSaving.set(true);
+    try {
+      const saved = await docSession.applyFrontmatterMarkdown(updatedMd);
+      if (!alive) return;
+      if (
+        sourceMode() &&
+        docSession.current?.rawDraft !== null &&
+        docSession.current?.rawDraft !== undefined
+      ) {
+        sourceDraft.set(docSession.current.rawDraft);
+      }
+      if (!saved) {
+        if (incomingReview() !== null) {
+          toast.show({
+            tone: 'warning',
+            message: tr('Note changed externally — review conflict before saving'),
+          });
+        } else {
+          toast.show({
+            tone: 'danger',
+            message: saveError() ?? tr('Unable to save note.'),
+          });
+        }
+      }
+    } finally {
+      if (alive) statusSaving.set(false);
+    }
+  };
+
+  const sendCurrentNoteToSession = async (mode: 'insert' | 'send') => {
+    sendMenuOpen.set(false);
+    if (!sessionState().doc) return;
+    if (mode === 'send' && dirty() && incomingReview() === null) {
+      await docSession.flushSave();
+      if (!alive) return;
+    }
+    const title = currentTitle();
+    const uri = currentDocUri();
+    const quoteTitle =
+      docMode() === 'workspace'
+        ? (workspaceTarget()?.title ?? title)
+        : tr('Note: {title}', { title });
+    const excerpt = sourceMode()
+      ? splitFrontmatter(sourceDraft()).body.trim().slice(0, 400)
+      : editor.getText().trim().slice(0, 400);
+    const promptText =
+      mode === 'send'
+        ? uri
+          ? tr(
+              'Start working on note "{title}" ({uri}). Please read the full note and proceed with the next steps.',
+              { title, uri },
+            )
+          : tr(
+              'Start working on note "{title}". Please review the note and proceed with the next steps.',
+              { title },
+            )
+        : uri
+          ? tr('Refer to note "{title}" ({uri})', { title, uri })
+          : tr('Refer to note "{title}"', { title });
+    const payload = buildNoteSessionPrompt({
+      title,
+      uri,
+      revision: activeVersion() ?? undefined,
+      excerpt,
+      mode,
+      quoteTitle,
+      promptText,
+    });
+    const delivered = stageProps.stage.prompt(payload);
+    if (delivered) {
+      toast.show({
+        tone: 'info',
+        message:
+          mode === 'send' ? tr('Sent note to conversation') : tr('Added note to conversation'),
+      });
+    } else {
+      toast.show({
+        tone: 'warning',
+        message: tr('Open a conversation to send this note'),
+      });
+    }
+  };
+
   const openInlineAsk = () => {
     const base = buildSelectionQuote();
     if (!base) return;
@@ -1778,6 +1908,8 @@ export function NotesStageView(props: {
                 if (open) {
                   linksPopoverOpen.set(false);
                   exportMenuOpen.set(false);
+                  sendMenuOpen.set(false);
+                  statusMenuOpen.set(false);
                 }
               }}
               placement="bottom"
@@ -1918,6 +2050,8 @@ export function NotesStageView(props: {
               if (open) {
                 switcherOpen.set(false);
                 exportMenuOpen.set(false);
+                sendMenuOpen.set(false);
+                statusMenuOpen.set(false);
               }
             }}
             placement="bottom"
@@ -2120,6 +2254,8 @@ export function NotesStageView(props: {
               if (open) {
                 switcherOpen.set(false);
                 linksPopoverOpen.set(false);
+                sendMenuOpen.set(false);
+                statusMenuOpen.set(false);
               }
             }}
             placement="bottom"
@@ -2175,6 +2311,77 @@ export function NotesStageView(props: {
             >
               <Icon name="file" size={13} color={C.secondary} />
               <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Export as PDF')}</Text>
+            </Button>
+          </Popover>
+        </If>
+
+        <If when={sessionState().doc !== null}>
+          <Popover
+            open={sendMenuOpen()}
+            onOpenChange={({ open }) => {
+              sendMenuOpen.set(open);
+              if (open) {
+                switcherOpen.set(false);
+                linksPopoverOpen.set(false);
+                exportMenuOpen.set(false);
+                statusMenuOpen.set(false);
+              }
+            }}
+            placement="bottom"
+            align="end"
+            offset={6}
+            margin={8}
+            popupStyle={{ ...floatingStyle(), width: 210, padding: 6, gap: 2 }}
+            trigger={
+              <Button
+                accessibilityLabel={tr('Send to conversation')}
+                tooltip={textTooltip(() => tr('Send to conversation'))}
+                style={{
+                  width: 26,
+                  height: 26,
+                  borderRadius: radius(6),
+                  backgroundColor: sendMenuOpen() ? stateLayer('selected') : 'transparent',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Icon name="send" size={14} color={C.accentText} />
+              </Button>
+            }
+          >
+            <Button
+              accessibilityLabel={tr('Insert into conversation')}
+              onPress={() => void sendCurrentNoteToSession('insert')}
+              style={{
+                minHeight: 30,
+                paddingHorizontal: 10,
+                borderRadius: radius(6),
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+              }}
+            >
+              <Icon name="conversation" size={13} color={C.secondary} />
+              <Text style={{ ...captionTextStyle, color: C.text }}>
+                {tr('Insert into conversation')}
+              </Text>
+            </Button>
+            <Button
+              accessibilityLabel={tr('Start task from note')}
+              onPress={() => void sendCurrentNoteToSession('send')}
+              style={{
+                minHeight: 30,
+                paddingHorizontal: 10,
+                borderRadius: radius(6),
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+              }}
+            >
+              <Icon name="send" size={13} color={C.accentText} />
+              <Text style={{ ...captionTextStyle, color: C.text }}>
+                {tr('Start task from note')}
+              </Text>
             </Button>
           </Popover>
         </If>
@@ -2467,43 +2674,111 @@ export function NotesStageView(props: {
                   borderBottomColor: C.lineSoft,
                 }}
               >
-                <Button
-                  accessibilityLabel={tr('Cycle note status')}
-                  onPress={() => {
-                    const meta = docMeta();
-                    const order: readonly NoteStatus[] = ['todo', 'in-progress', 'done'];
-                    const next = meta.hasExplicitStatus
-                      ? order[(order.indexOf(meta.status) + 1) % order.length]!
-                      : 'todo';
-                    docSession.applyFrontmatterMarkdown(
-                      updateFrontmatterStatus(docSession.serializeCurrentMarkdown(), next),
-                    );
+                <Popover
+                  open={statusMenuOpen()}
+                  onOpenChange={({ open }) => {
+                    statusMenuOpen.set(open);
+                    if (open) {
+                      switcherOpen.set(false);
+                      linksPopoverOpen.set(false);
+                      exportMenuOpen.set(false);
+                      sendMenuOpen.set(false);
+                    }
                   }}
-                  style={{
-                    height: 22,
-                    paddingHorizontal: 8,
-                    borderRadius: radius(999),
-                    backgroundColor: C.card,
-                    borderWidth: lineWidth(),
-                    borderColor: C.lineSoft,
-                    justifyContent: 'center',
-                  }}
+                  placement="bottom"
+                  align="start"
+                  offset={4}
+                  margin={8}
+                  popupStyle={{ ...floatingStyle(), width: 168, padding: 6, gap: 2 }}
+                  trigger={
+                    <Button
+                      accessibilityLabel={tr('Change note status')}
+                      disabled={statusSaving()}
+                      style={{
+                        height: 22,
+                        paddingHorizontal: 8,
+                        borderRadius: radius(999),
+                        backgroundColor: statusMenuOpen() ? stateLayer('selected') : C.card,
+                        borderWidth: lineWidth(),
+                        borderColor: statusMenuOpen() ? C.accent : C.lineSoft,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 4,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          ...captionTextStyle,
+                          color: docMeta().hasExplicitStatus ? C.text : C.muted,
+                        }}
+                      >
+                        {docMeta().status ? formatNoteStatusLabel(docMeta().status!) : tr('Status')}
+                      </Text>
+                      <Icon name="down" size={10} color={C.muted} />
+                    </Button>
+                  }
                 >
-                  <Text
-                    style={{
-                      ...captionTextStyle,
-                      color: docMeta().hasExplicitStatus ? C.secondary : C.muted,
+                  <Each of={statusPickerOptions()} key={(s) => s}>
+                    {(statusOption) => {
+                      const active = () => docMeta().status === statusOption();
+                      return (
+                        <Button
+                          accessibilityLabel={formatNoteStatusLabel(statusOption())}
+                          onPress={() => void applyNoteStatus(statusOption())}
+                          style={{
+                            minHeight: 28,
+                            paddingHorizontal: 8,
+                            borderRadius: radius(6),
+                            backgroundColor: active() ? stateLayer('selected') : 'transparent',
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              ...captionTextStyle,
+                              color: active() ? C.accentText : C.text,
+                              fontWeight: active() ? fontWeights.medium : fontWeights.regular,
+                            }}
+                          >
+                            {formatNoteStatusLabel(statusOption())}
+                          </Text>
+                          <If when={active()}>
+                            <Icon name="check" size={12} color={C.accentText} />
+                          </If>
+                        </Button>
+                      );
                     }}
-                  >
-                    {!docMeta().hasExplicitStatus
-                      ? tr('Status')
-                      : docMeta().status === 'done'
-                        ? tr('Done')
-                        : docMeta().status === 'in-progress'
-                          ? tr('In Progress')
-                          : tr('To Do')}
-                  </Text>
-                </Button>
+                  </Each>
+                  <If when={docMeta().hasExplicitStatus}>
+                    <View
+                      style={{
+                        height: lineWidth(),
+                        backgroundColor: C.lineSoft,
+                        marginVertical: 2,
+                      }}
+                    />
+                    <Button
+                      accessibilityLabel={tr('Clear status')}
+                      onPress={() => void applyNoteStatus(null)}
+                      style={{
+                        minHeight: 26,
+                        paddingHorizontal: 8,
+                        borderRadius: radius(6),
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 6,
+                      }}
+                    >
+                      <Icon name="close" size={11} color={C.muted} />
+                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                        {tr('Clear status')}
+                      </Text>
+                    </Button>
+                  </If>
+                </Popover>
                 <Button
                   accessibilityLabel={tr('Cycle note priority')}
                   onPress={() => {

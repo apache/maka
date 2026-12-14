@@ -993,3 +993,36 @@ test('reopening a note while a disposed session is finishing its follow-up save 
   assert.equal(s2.session.current?.save.kind, 'clean');
   s2.session.dispose();
 });
+
+test('applyFrontmatterMarkdown preserves untouched body bytes verbatim and reports conflict or save error', async () => {
+  const untouchedBody = '* custom bullet\r\n<!-- keep comment -->\r\n';
+  const original = `---\r\n# header comment\r\nstatus: idea\r\n---\r\n${untouchedBody}`;
+  const personal = new Map([['a', { id: 'a', content: original, revision: 'r1' }]]);
+
+  // Simulate an editor whose serializeBody() would reformat "* " into "- " if mistakenly called.
+  const editor = makeFakeEditor();
+  editor.serializeBody = () => '- reformatted bullet\n';
+
+  const h = makeHarness({ editor, personal });
+  await h.session.openPersonal('a');
+
+  const updated = `---\r\n# header comment\r\nstatus: active\r\n---\r\n${untouchedBody}`;
+  const ok = await h.session.applyFrontmatterMarkdown(updated);
+  assert.equal(ok, true);
+  assert.equal(h.personal.get('a')?.content, updated);
+  assert.equal(h.session.current?.save.kind, 'clean');
+
+  // Concurrent revision change on Host causes applyFrontmatterMarkdown to return false and enter conflict.
+  h.personal.set('a', {
+    id: 'a',
+    content: `---\r\n# header comment\r\nstatus: done\r\n---\r\n${untouchedBody}`,
+    revision: 'rExternal',
+  });
+  const conflictRes = await h.session.applyFrontmatterMarkdown(
+    `---\r\n# header comment\r\nstatus: archived\r\n---\r\n${untouchedBody}`,
+  );
+  assert.equal(conflictRes, false);
+  assert.equal(h.session.current?.save.kind, 'conflict');
+  assert.equal(h.session.current?.save.externalVersion, 'rExternal');
+  h.session.dispose();
+});
