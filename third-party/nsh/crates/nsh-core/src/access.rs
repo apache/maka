@@ -3066,6 +3066,63 @@ mod tests {
         assert_eq!(got.last().map(String::as_str), Some("${homeDir}/docs"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn inside_matches_plain_and_verbatim_windows_prefixes() {
+        use super::inside;
+        // Disk vs VerbatimDisk (case-insensitive drive letter).
+        assert_eq!(
+            inside(
+                Path::new(r"\\?\c:\Users\a\docs\note.txt"),
+                Path::new(r"C:\Users\a"),
+            ),
+            Some(PathBuf::from(r"docs\note.txt")),
+        );
+        assert_eq!(
+            inside(
+                Path::new(r"C:\Users\a\docs\note.txt"),
+                Path::new(r"\\?\C:\Users\a"),
+            ),
+            Some(PathBuf::from(r"docs\note.txt")),
+        );
+        assert_eq!(
+            inside(
+                Path::new(r"\\?\D:\Users\a\docs\note.txt"),
+                Path::new(r"C:\Users\a"),
+            ),
+            None,
+        );
+        // UNC vs VerbatimUNC (case-insensitive server and share).
+        assert_eq!(
+            inside(
+                Path::new(r"\\?\UNC\SERVER\Share\root\docs\note.txt"),
+                Path::new(r"\\server\share\root"),
+            ),
+            Some(PathBuf::from(r"docs\note.txt")),
+        );
+        assert_eq!(
+            inside(
+                Path::new(r"\\server\share\root\docs\note.txt"),
+                Path::new(r"\\?\UNC\server\share\root"),
+            ),
+            Some(PathBuf::from(r"docs\note.txt")),
+        );
+        assert_eq!(
+            inside(
+                Path::new(r"\\?\UNC\other\share\root\docs\note.txt"),
+                Path::new(r"\\server\share\root"),
+            ),
+            None,
+        );
+        assert_eq!(
+            inside(
+                Path::new(r"\\?\UNC\server\other\root\docs\note.txt"),
+                Path::new(r"\\server\share\root"),
+            ),
+            None,
+        );
+    }
+
     #[test]
     fn verbatim_windows_paths_compare_in_their_plain_form() {
         use super::without_verbatim_prefix as plain;

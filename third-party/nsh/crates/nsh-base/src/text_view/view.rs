@@ -1728,7 +1728,7 @@ impl Cx {
                     .part(
                         view()
                             .flex_col()
-                            .border_l(px(2.0))
+                            .border_s(px(2.0))
                             .border_color(strong_border)
                             .ps(px(BODY_SIZE * 0.9))
                             .text_color(move || theme().foreground.opacity(0.8)),
@@ -2747,7 +2747,8 @@ impl Cx {
                 };
                 // In the indent before the content, its end against
                 // it, as a browser places CSS `::marker`: wider numbers
-                // reach further left and the content stays in line. Kept
+                // reach further into the indent and the content stays in
+                // line, on the right in a right-to-left layout. Kept
                 // out of text selection and pointer hit-testing so drags
                 // across the indent or past an item's end never capture
                 // the marker.
@@ -2755,10 +2756,10 @@ impl Cx {
                     .chrome(text(marker))
                     .absolute()
                     .top(px(0.0))
-                    .right(relative(1.0))
+                    .end(relative(1.0))
                     .w(px(MARKER_BOX))
                     .pe(px(6.0))
-                    .text_right()
+                    .text_end()
                     .pointer_events(PointerEvents::None)
                     .text_color(move || theme().muted_foreground);
                 self.part(marker, Part::ListMarker).into_element()
@@ -3122,6 +3123,7 @@ impl Cx {
         self.part(
             view()
                 .flex_col()
+                .direction(LayoutDirection::Ltr)
                 .rounded(px(8.0))
                 .border_1()
                 .border_color(move || theme().border)
@@ -3152,6 +3154,7 @@ impl Cx {
             };
             let body = body
                 .font_family(mono_font)
+                .writing_direction(WritingDirection::Ltr)
                 .px(px(16.0))
                 .py(px(14.0))
                 .min_w(px(0.0))

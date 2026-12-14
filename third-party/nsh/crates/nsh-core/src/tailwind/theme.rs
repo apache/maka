@@ -8,13 +8,14 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     css,
     effects::BoxShadow,
     element::AdaptiveColor,
-    style::{Color, TextShadow},
+    geometry::px,
+    style::{Color, LineHeight, TextShadow},
 };
 
 /// Tailwind's design tokens.
@@ -75,8 +76,11 @@ pub struct Theme {
 /// fonts `font-sans` and `font-mono` are what `font-sans` and `font-mono`
 /// set, as `--font-sans` and `--font-mono` are in Tailwind, and the numbers
 /// `radius-<step>` and `text-<step>` are the radius of `rounded-<step>` and
-/// the font size of `text-<step>`, as `--radius-*` and `--text-*` are, for
-/// the steps the Tailwind theme has ([`ClassTokens::step`]).
+/// the font size of `text-<step>`, as `--radius-*` and `--text-*` are, and
+/// `text-<step>--line-height` its line height, as `--text-*--line-height`
+/// is (a length, or a multiple of the size when written without a unit),
+/// for the steps the Tailwind theme has ([`ClassTokens::step`],
+/// [`ClassTokens::step_line_height`]).
 ///
 /// Classes naming them are parsed with each appearance's values (one rule
 /// per appearance when they differ), so applying them costs what a palette
@@ -86,6 +90,9 @@ pub struct Theme {
 pub(crate) struct ClassTokens {
     colors: FxHashMap<Box<str>, AdaptiveColor>,
     numbers: FxHashMap<Box<str>, f32>,
+    /// The numbers written without a length unit
+    /// ([`crate::element::Tokens::is_unitless`]).
+    unitless: FxHashSet<Box<str>>,
     fonts: FxHashMap<Box<str>, Arc<str>>,
     /// Whether a number is named `radius-*` or `text-*`, which may give a
     /// step its value: without one, no step reads the tokens.
@@ -105,6 +112,11 @@ impl ClassTokens {
             steps: numbers
                 .keys()
                 .any(|k| k.starts_with("radius-") || k.starts_with("text-")),
+            unitless: numbers
+                .keys()
+                .filter(|k| theme.is_unitless(k))
+                .cloned()
+                .collect(),
             numbers,
             fonts: theme.fonts().map(|(k, f)| (k.into(), f.clone())).collect(),
         }
@@ -128,6 +140,28 @@ impl ClassTokens {
         name.push('-');
         name.push_str(step);
         self.numbers.get(name.as_str()).copied()
+    }
+
+    /// The number `text-<step>--line-height`: the line height of a named
+    /// step of the Tailwind theme's `text` scale, as Tailwind 4's
+    /// `--text-sm--line-height` is `text-sm`'s. Written with a length unit
+    /// (`20px`, `1.25rem`) it is that length; without one (`1.4286`,
+    /// `calc(1.25 / 0.875)`) a multiple of the size, as CSS reads a unitless
+    /// `line-height`. A negative one is none.
+    pub(crate) fn step_line_height(&self, step: &str) -> Option<LineHeight> {
+        if !self.steps {
+            return None;
+        }
+        let name = format!("text-{step}--line-height");
+        let n = self.numbers.get(name.as_str()).copied()?;
+        if n < 0.0 {
+            return None;
+        }
+        Some(if self.unitless.contains(name.as_str()) {
+            LineHeight::Multiple(n)
+        } else {
+            LineHeight::Points(px(n))
+        })
     }
 
     /// The names of the colors, the numbers and the fonts.

@@ -337,7 +337,8 @@ enum Dialogs {
 /// What [`Headless::pump`] saw.
 enum Pumped {
     /// A batch, applied, or a stub route's function answered: something
-    /// came, so the caller looks again.
+    /// came, so the caller looks again. From
+    /// [`Headless::pump_unframed`], also a frame the app came to want.
     Batch,
     /// The app threw.
     Error,
@@ -346,6 +347,18 @@ enum Pumped {
     Timeout,
     /// The app left: nothing more comes.
     Exited,
+}
+
+/// How [`Headless::wait_for_route_answers`] ended.
+enum RouteWait {
+    /// No stub route function owed an answer.
+    NoneOwed,
+    /// Every owed answer came; what they set off has not run yet.
+    Answered,
+    /// An answer was still owed at the deadline.
+    TimedOut,
+    /// The engine's error channel closed: the engine stopped.
+    Stopped,
 }
 
 /// How soon a press follows the last on the same view to count as its next
@@ -1086,26 +1099,50 @@ impl Headless {
     /// function that holds its answer): the caller then waits for no
     /// answer, that one or a later request's, for the rest of its move.
     fn await_route_answers(&mut self, deadline: Instant) -> bool {
-        if !self.stub.as_ref().is_some_and(|(a, _)| a.elsewhere()) {
-            return true;
+        match self.wait_for_route_answers(deadline) {
+            RouteWait::NoneOwed | RouteWait::Stopped => true,
+            RouteWait::TimedOut => false,
+            RouteWait::Answered => {
+                self.flush(Instant::now() + SETTLE);
+                self.drain();
+                true
+            }
         }
+    }
+
+    /// Whether a stub route's function has not answered a request yet.
+    fn route_answer_owed(&self) -> bool {
+        self.stub.as_ref().is_some_and(|(a, _)| a.elsewhere())
+    }
+
+    /// Waits, in real time, until every stub route function owed answers,
+    /// without running what the answers set off.
+    fn wait_for_route_answers(&mut self, deadline: Instant) -> RouteWait {
         let Some((awaited, wake)) = self.stub.clone() else {
-            return true;
+            return RouteWait::NoneOwed;
         };
+        if !awaited.elsewhere() {
+            return RouteWait::NoneOwed;
+        }
         while awaited.elsewhere() && !self.exited && !self.engine_stopped() {
+            // Checked on every pass: a select with messages ready takes
+            // them before its timeout, so a stream of other answers or
+            // errors would otherwise keep the wait going past `deadline`.
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return RouteWait::TimedOut;
+            }
             crossbeam_channel::select_biased! {
                 recv(self.errors) -> error => match error {
                     // Kept for the step's check; the answer is still owed.
                     Ok(error) => self.seen.push(error),
-                    Err(_) => return true,
+                    Err(_) => return RouteWait::Stopped,
                 },
                 recv(wake) -> _ => {}
-                default(deadline.saturating_duration_since(Instant::now())) => return false,
+                default(left) => return RouteWait::TimedOut,
             }
         }
-        self.flush(Instant::now() + SETTLE);
-        self.drain();
-        true
+        RouteWait::Answered
     }
 
     /// The embedding app's channel with the app (`nsh/host`): its launch
@@ -1854,6 +1891,18 @@ impl Headless {
     /// native animations run frame by frame; the app's errors are kept for
     /// the next check.
     fn pump(&mut self, deadline: Instant) -> Pumped {
+        self.pump_framing(deadline, true)
+    }
+
+    /// As [`Headless::pump`], but a frame the app comes to want is not
+    /// run: it returns [`Pumped::Batch`], so a settle on a manual clock
+    /// runs its own checks (an owed route answer, a bundled file being
+    /// read) before the frame.
+    fn pump_unframed(&mut self, deadline: Instant) -> Pumped {
+        self.pump_framing(deadline, false)
+    }
+
+    fn pump_framing(&mut self, deadline: Instant, may_frame: bool) -> Pumped {
         loop {
             self.tick_held_press();
             if self.exited {
@@ -1867,6 +1916,9 @@ impl Headless {
             // On a manual clock a wanted frame comes at once; with no
             // batch from it, the caller looks again (and bounds the frames).
             let framed = self.wants_frames();
+            if framed && !may_frame {
+                return Pumped::Batch;
+            }
             if framed && !self.frame(FRAME) {
                 return Pumped::Error;
             }
@@ -1960,19 +2012,31 @@ impl Headless {
     /// and were applied, it wants no frame and no native animation that
     /// ends by itself runs. While the engine reads a bundled file, which
     /// ends by itself in real time, it waits for the read, `limit` at most.
+    /// Before a wanted frame it waits for a stub route function's answer
+    /// still owed and runs it, as a move does
+    /// ([`Headless::await_route_answers`]). These waits share `SETTLE` of
+    /// real time from the start, on top of `limit`; past it, the frames go
+    /// on without them.
     /// While a request is in flight (its answer comes from elsewhere) or
     /// work keeps coming, it waits for the batches to stop for [`QUIET`],
     /// as on the system's clock.
     fn idle_on_manual_clock(&mut self, limit: Duration) -> bool {
         let start = Instant::now();
-        let end = start + limit;
+        let mut end = start + limit;
         // While the engine is still running what it was sent, the clock
         // does not move and nothing else can end the wait: real time is
         // not a deterministic limit then, so the wait goes on, `BUSY` at
         // most (#5692).
-        let busy_end = start + BUSY.max(limit);
+        let mut busy_end = start + BUSY.max(limit);
         let clock_end = self.clock.now() + limit;
         let mut busy = false;
+        // Route function answers are waited for until `SETTLE` after the
+        // settle began, a limit all its waits share (a move's waits each
+        // get their own), and the answers that came are flushed before
+        // the next frame.
+        let route_end = start + SETTLE;
+        let mut patient = true;
+        let mut answered_first = false;
         self.busy_cut = false;
         loop {
             if self.exited || !self.errors.is_empty() || self.clock_failed() {
@@ -1983,7 +2047,8 @@ impl Headless {
                 self.busy_cut = busy;
                 return false;
             }
-            if self.wants_frames() {
+            if self.wants_frames() && !answered_first {
+                let routes_answered = self.stub.as_ref().map(|(a, _)| a.answered());
                 // A bundled file being read ends in real time: the frames
                 // wait for it, so it lands at the clock moment the step
                 // began however fast the host runs them (#5727).
@@ -1993,10 +2058,52 @@ impl Headless {
                     }
                     continue;
                 }
+                // Until the shared deadline, route function answers are
+                // run before the clock moves on; past it, frames go on as
+                // they did before.
+                patient = patient && Instant::now() < route_end;
+                // Read before the count: an answer is counted before it
+                // stops being owed (`Elsewhere`'s drop), so one that is no
+                // longer owed here is in the count read below.
+                let owed = patient && self.route_answer_owed();
+                // An answer that came while that flush ran may not have run
+                // yet (it waits on the engine's queue): the next pass's
+                // flush runs it, and what it sets off is looked at, before
+                // the clock moves.
+                if patient && self.stub.as_ref().map(|(a, _)| a.answered()) != routes_answered {
+                    continue;
+                }
+                // A route function's answer runs before the clock moves
+                // on, as in a move (`elapse`): it lands in the frame its
+                // request was made in however long the function takes in
+                // real time. Once the wait runs out (a function that holds
+                // its answer), this settle waits for no more. The clock
+                // stands still meanwhile, so the wait does not count against
+                // the settle's limits; the flush below runs the answers, and
+                // what they set off (a request, a file read, an error) is
+                // looked at before a frame runs.
+                if owed {
+                    let (from, seen) = (Instant::now(), self.seen.len());
+                    match self.wait_for_route_answers(route_end) {
+                        RouteWait::Stopped => return true,
+                        RouteWait::TimedOut => patient = false,
+                        RouteWait::NoneOwed | RouteWait::Answered => {}
+                    }
+                    let waited = from.elapsed();
+                    end += waited;
+                    busy_end += waited;
+                    // An error the app reported meanwhile ends the settle.
+                    if self.seen.len() != seen {
+                        return true;
+                    }
+                    answered_first = true;
+                    continue;
+                }
                 self.frame(FRAME);
                 self.drain();
                 continue;
             }
+            answered_first = false;
             let (applied, reported) = (self.applied, self.reported);
             let answered = self.host.calls_answered();
             let routes_answered = self.stub.as_ref().map(|(a, _)| a.answered());
@@ -2025,7 +2132,7 @@ impl Headless {
             // by itself, and what it sets off may draw nothing: the engine
             // is asked again a frame on.
             if own_work {
-                match self.pump((Instant::now() + FRAME).min(end)) {
+                match self.pump_unframed((Instant::now() + FRAME).min(end)) {
                     Pumped::Batch | Pumped::Timeout => continue,
                     Pumped::Error | Pumped::Exited => return true,
                 }
@@ -2044,7 +2151,7 @@ impl Headless {
                 return true;
             }
             // What comes from elsewhere comes in real time.
-            match self.pump((Instant::now() + QUIET).min(end)) {
+            match self.pump_unframed((Instant::now() + QUIET).min(end)) {
                 Pumped::Batch => {}
                 Pumped::Error | Pumped::Exited => return true,
                 // Nothing came for `QUIET` (no frame was wanted).
@@ -2064,7 +2171,9 @@ impl Headless {
 
     /// Applies batches until the app is done with a step, or for 2 s at
     /// most (an app updating all the time never is): false if the limit
-    /// ended it. Either clock asks the engine whether it is idle
+    /// ended it. On a manual clock with a stub network watched (the
+    /// runner's `open` routes), waiting for a route function's answer
+    /// before a frame can add up to 2 s more. Either clock asks the engine whether it is idle
     /// ([`EngineControl::flush`]) instead of waiting for the batches to
     /// stop; on the system's clock a timer due within 100 ms, a pending
     /// frame or a native animation that ends by itself is waited for
@@ -4368,6 +4477,93 @@ mod tests {
         // the move.
         app.run_for(Duration::from_millis(400)).unwrap();
         assert!(app.shows("Status: followed"), "{:?}", app.screen().texts());
+    }
+
+    /// A press that wants frames for 500 ms, as an animation does, and
+    /// fetches `https://api.test/x` meanwhile: it shows whether the clock
+    /// stood where it was asked when the answer came, and "followed" 200 ms
+    /// after it.
+    #[component]
+    fn MovingFetcher() -> impl IntoElement {
+        let status = signal(String::from("idle"));
+        // Whether the answer ran at the clock time its request was made.
+        let in_time = signal(None::<bool>);
+        view()
+            .child(text(move || format!("Status: {}", status.get())))
+            .child(text(move || match in_time.get() {
+                Some(same) => format!("Answered at the asking time: {same}"),
+                None => String::new(),
+            }))
+            .child(
+                view()
+                    .on_press(move || {
+                        spawn(async move {
+                            for _ in 0..30 {
+                                let _ = nsh_core::element::next_frame().await;
+                            }
+                        });
+                        spawn(async move {
+                            let asked = nsh_core::time::now();
+                            let _ = nsh_core::element::fetch("https://api.test/x").await;
+                            in_time.set(Some(nsh_core::time::now() == asked));
+                            status.set("answered".to_owned());
+                            timer(Duration::from_millis(200)).await;
+                            status.set("followed".to_owned());
+                        });
+                    })
+                    .child(text("Go")),
+            )
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_step_frames_wait_for_a_route_function_answer() {
+        let handler: StubHandler = Arc::new(|_request, reply: StubReply| {
+            // Answered from elsewhere, in more real time than the step's
+            // wanted frames take to run.
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                reply.send(StubResponse::default());
+            });
+        });
+        let mut app = on_stub::<MovingFetcher>(StubRoute::Handler(handler));
+        // The answer runs in the frame its request was made in, before any
+        // of the frames the press wants, so its follow-up is due inside
+        // them, not 200 ms after them.
+        app.press("Go").unwrap();
+        assert!(
+            app.shows("Answered at the asking time: true"),
+            "{:?}",
+            app.screen().texts()
+        );
+        assert!(app.shows("Status: followed"), "{:?}", app.screen().texts());
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_step_frames_go_on_after_a_route_function_holds_its_answer() {
+        let held: Arc<Mutex<Option<StubReply>>> = Arc::default();
+        let handler: StubHandler = {
+            let held = held.clone();
+            Arc::new(move |_request, reply: StubReply| {
+                *held.lock().unwrap() = Some(reply);
+            })
+        };
+        let mut app = on_stub::<MovingFetcher>(StubRoute::Handler(handler));
+        let before = app.clock.now();
+        let start = Instant::now();
+        // Waited for once (`SETTLE`), then the frames the press wants run
+        // to their end, as a move goes on after such a wait.
+        app.press("Go").unwrap();
+        let took = start.elapsed();
+        assert!(SETTLE <= took && took < SETTLE * 2, "{took:?}");
+        assert!(
+            app.clock.now() >= before + Duration::from_millis(500),
+            "{:?}",
+            app.clock.now() - before
+        );
+        assert!(app.shows("Status: idle"), "{:?}", app.screen().texts());
+        let reply = held.lock().unwrap().take().unwrap();
+        reply.send(StubResponse::default());
+        app.wait_for("Status: answered").unwrap();
     }
 
     /// A response that sends its body and stays open.

@@ -2133,3 +2133,109 @@ fn set_doc_json_empties_the_sink() {
     see(&mut app, &doc("second message"));
     assert_eq!(sink(&app).as_deref(), Some("second message"));
 }
+
+/// Plugin that submits on plain hardware Enter, as chat composers do.
+struct SubmitOnEnter(Signal<u64>);
+
+impl nsh_base::rich_editor::state::PluginSpec for SubmitOnEnter {
+    fn key(&self) -> nsh_base::rich_editor::state::PluginKey {
+        nsh_base::rich_editor::state::PluginKey::new("test-submit-on-enter")
+    }
+
+    fn handle_key_down(
+        &self,
+        _state: &EditorState,
+        event: &nsh_base::rich_editor::state::KeyEvent,
+        _dispatch: &mut dyn FnMut(nsh_base::rich_editor::state::Transaction),
+    ) -> bool {
+        let plain = !(event.mod_key || event.ctrl || event.alt || event.meta || event.shift);
+        if event.key == "Enter" && plain {
+            self.0.update(|n| *n += 1);
+            return true;
+        }
+        false
+    }
+}
+
+/// A composer-like editor whose `draft` signal is updated in `on_change`
+/// and submitted (then cleared via `set_doc_json`) when `SubmitOnEnter`
+/// fires.
+#[component]
+fn CoalescedSubmitHarness() -> impl IntoElement {
+    let r = component_ref::<nsh_base::rich_editor::view::RichEditor>();
+    let draft = signal(String::new());
+    let sent = signal(String::new());
+    let returned = signal(0_u64);
+
+    let schema = schema();
+    let mut plugins: Vec<nsh_base::rich_editor::state::Plugin> =
+        vec![Arc::new(SubmitOnEnter(returned))];
+    plugins.extend(starter::plugins(&schema));
+    let state =
+        EditorState::create(EditorStateConfig::new(schema).plugins(plugins)).expect("editor state");
+    let session = EditorSession::new(state, NodeViews::new());
+
+    effect(move || {
+        if returned.get() > 0 {
+            let text = draft.get_untracked();
+            sent.set(text);
+            draft.set(String::new());
+            if let Some(api) = r.api::<nsh_base::rich_editor::view::RichEditorApi>() {
+                let _ = api.set_doc_json(paragraphs(&[""]));
+            }
+        }
+    });
+
+    let read = session.clone();
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+                rich_editor()
+                    .editor(session)
+                    .size_full()
+                    .auto_focus(true)
+                    .component_ref(&r)
+                    .on_change(move |_: &_| {
+                        draft.set(doc_text(read.state().doc()));
+                    }),
+            ),
+        )
+        .child(text(move || format!("Draft {:?}", draft.get())))
+        .child(text(move || format!("Sent {:?}", sent.get())))
+        .child(text("Ready"))
+}
+
+/// Typing characters and pressing Enter in a single coalesced burst must
+/// emit `on_change` before the Enter plugin runs so trailing characters are
+/// not lost (#5900).
+#[test]
+fn coalesced_typing_before_enter_updates_on_change_before_submit() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<CoalescedSubmitHarness>());
+    config.environment.os = Os::MacOs;
+    config.viewport = Size::new(px(800.0), px(600.0));
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+
+    // Let the prefix settle, then type the trailing characters and Enter in one burst.
+    app.type_text("id:editor", "Remove this stri").unwrap();
+    see(&mut app, "Draft \"Remove this stri\"");
+    app.press_keys(&["n", "g", "enter"]).unwrap();
+    see(&mut app, "Sent \"Remove this string\"");
+    see(&mut app, "Draft \"\"");
+
+    // Full message + Enter in one coalesced burst.
+    app.press_keys(&["h", "e", "l", "l", "o", "enter"]).unwrap();
+    see(&mut app, "Sent \"hello\"");
+    see(&mut app, "Draft \"\"");
+
+    // Backspace coalesced with typing and Enter.
+    app.press_keys(&["t", "e", "s", "x", "backspace", "t", "enter"])
+        .unwrap();
+    see(&mut app, "Sent \"test\"");
+    see(&mut app, "Draft \"\"");
+
+    // Immediate follow-up burst right after submit cleared the doc.
+    app.press_keys(&["n", "e", "x", "t", "enter"]).unwrap();
+    see(&mut app, "Sent \"next\"");
+    see(&mut app, "Draft \"\"");
+}

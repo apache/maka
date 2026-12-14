@@ -81,6 +81,7 @@ use std::collections::BTreeMap;
 use rustc_hash::FxHashMap;
 
 use crate::{
+    geometry::{Points, Size},
     list_diff::ListDiff,
     ops::{CellSlot, ListAlignment, ListContentStyle, Viewability},
     text_source::{SourcePoint, SourcePosition},
@@ -902,6 +903,10 @@ pub(super) struct ListState {
     /// Ignored props set ([`ignored`] bits), and those already warned of.
     pub(super) ignored: u16,
     pub(super) warned: u16,
+    /// Last laid-out content size computed for `onContentSizeChange`.
+    pub(super) content_size: Option<Size<Points>>,
+    /// Last size `onContentSizeChange` reported.
+    pub(super) reported_content_size: Option<Size<Points>>,
 }
 
 impl ListState {
@@ -972,6 +977,8 @@ impl ListState {
             set_aside: None,
             ignored: 0,
             warned: 0,
+            content_size: None,
+            reported_content_size: None,
         }
     }
 
@@ -3089,7 +3096,13 @@ impl ListState {
         if end < body || start > body + self.items_len() {
             return None;
         }
-        let first_row = self.find_row((start - body).max(0.0) as f64);
+        let mut first_row = self.find_row((start - body).max(0.0) as f64);
+        // Rows of no stride share their offset, and the largest row found
+        // at one can sit after a row of no height that the window still
+        // covers: the walk goes back to the first of them (#5905).
+        while first_row > 0 && self.row_prefix(first_row - 1) == self.row_prefix(first_row) {
+            first_row -= 1;
+        }
         let last_row = self
             .find_row((end - body).max(0.0) as f64)
             .min(self.row_count() - 1);
@@ -3630,6 +3643,26 @@ mod tests {
         assert_eq!(indices.first(), Some(&976));
         assert_eq!(indices.last(), Some(&999));
         assert_eq!(l.slots.len(), 25);
+    }
+
+    #[test]
+    fn a_row_of_no_height_at_the_start_stays_in_the_window() {
+        // A heading measured at no height (its content has not arrived): the
+        // row after it shares its offset, and the largest row found at that
+        // offset is the later one (#5905). The window still covers the
+        // heading, and its cell is there to grow when content arrives.
+        let mut l = list(4, 32.0, 400.0);
+        l.set_columns(1);
+        l.measured(0, 0.0);
+        let window = |l: &ListState| {
+            let (start, end) = l.item_window(l.natural_offset());
+            l.items_in(start, end).unwrap()
+        };
+        assert_eq!(window(&l).0, 0);
+        // Content arrives: the heading grows and pushes the rows below it.
+        l.measured(0, 32.0);
+        assert_eq!(window(&l).0, 0);
+        assert!((l.rows_total() - (32.0 * 4.0 + 3.0 * l.main_gap() as f64)).abs() < 1e-6);
     }
 
     /// Content shrunk under the offset (a terminal's rows going from 24 to

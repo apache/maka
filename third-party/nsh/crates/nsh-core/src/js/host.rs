@@ -1128,6 +1128,12 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         "The size of the text (at the input's width when `multiline`; one empty line's while it is empty, whatever its placeholder): grow a multiline input with it.",
     ),
     (
+        EventKind::ContentSizeChange,
+        on::LIST,
+        "(e: { size: Size }) => void",
+        "The list's laid-out content size changed (in points): reported at most once per commit without requiring a scroll, after visible rows finish measuring.",
+    ),
+    (
         EventKind::Message,
         on::WEBVIEW,
         "(e: { data: string }) => void",

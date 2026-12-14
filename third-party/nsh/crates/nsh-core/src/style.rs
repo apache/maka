@@ -6105,8 +6105,43 @@ mod tests {
             s.set("textShadow", StyleValue::Str("inset 0 1px red")),
             Err(StyleError::InvalidValue)
         );
+        assert_eq!(
+            s.set("textShadow", StyleValue::Str("0 1px 2px 0px red")),
+            Err(StyleError::InvalidValue)
+        );
+        assert_eq!(
+            s.set("textShadow", StyleValue::Str("0 1px -2px red")),
+            Err(StyleError::InvalidValue)
+        );
         s.set("textShadow", StyleValue::Str("none")).unwrap();
         assert_eq!(s.text.shadow_radius, None);
+    }
+
+    #[test]
+    fn filters_reject_negative_arguments_and_invalid_drop_shadow() {
+        let mut s = Style::default();
+        for key in ["filter", "backdropFilter"] {
+            for bad in [
+                "blur(-4px)",
+                "brightness(-1)",
+                "contrast(-0.5)",
+                "grayscale(-0.5)",
+                "invert(-10%)",
+                "opacity(-0.2)",
+                "saturate(-2)",
+                "sepia(-1)",
+                "drop-shadow(inset 2px 2px 4px red)",
+                "drop-shadow(2px 2px 4px 0px red)",
+                "drop-shadow(2px 2px -4px red)",
+            ] {
+                assert_eq!(
+                    s.set(key, StyleValue::Str(bad)),
+                    Err(StyleError::InvalidValue),
+                    "{key}: {bad}"
+                );
+            }
+            s.set(key, StyleValue::Str("hue-rotate(-90deg)")).unwrap();
+        }
     }
 
     #[test]

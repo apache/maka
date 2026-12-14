@@ -1660,18 +1660,15 @@ pub fn config(
 /// the next frame, once the rest of the batch (the `ScrollBy` that keeps
 /// the visible content in place) is applied.
 pub fn content(host: &impl ScrollHost, content: Size<Points>) {
-    let Some((past, zooms)) = host.scroll_mut(|s, size| {
+    let Some(zooms) = host.scroll_mut(|s, _| {
         s.content = content;
-        (past_end(s, size), s.zooms())
+        s.zooms()
     }) else {
         return;
     };
     if zooms {
         // Centered content moves with its size.
         host.relayout();
-    }
-    if past {
-        ensure_ticking(host);
     }
     resized(host);
     host.redraw();

@@ -1548,13 +1548,18 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         return Math.max(min, Math.min(max, v));
     }
 
-    /** The child whose hit slop (but no child's bounds) contains the point. */
+    /**
+     * The child whose hit slop contains the point, where no child takes the touch: as UIKit's hit test passes
+     * over the views that take none there (pointerEvents none, a backdrop or a ring drawn over the stage) on to
+     * the view whose slop holds it.
+     */
     private View slopTarget(float x, float y) {
         ViewGroup group = container();
         float ox = group == this ? 0 : group.getLeft(), oy = group == this ? 0 : group.getTop();
         for (int i = group.getChildCount() - 1; i >= 0; i--) {
             View c = group.getChildAt(i);
-            if (c != shaderTexture && c != gpuTexture && c.getVisibility() == VISIBLE && contains(c, x - ox, y - oy, null)) return null;
+            if (c != shaderTexture && c != gpuTexture && c.getVisibility() == VISIBLE && contains(c, x - ox, y - oy, null)
+                    && takes(c, x - ox, y - oy)) return null;
         }
         for (int i = group.getChildCount() - 1; i >= 0; i--) {
             View c = group.getChildAt(i);
@@ -1563,6 +1568,21 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             if (slop != null && contains(c, x - ox, y - oy, slop)) return c;
         }
         return null;
+    }
+
+    /**
+     * Whether child {@code c}, or a view inside it, takes a touch at ({@code x}, {@code y}) of its parent. A view
+     * that is no node (a native component's own view) is taken to.
+     */
+    private static boolean takes(View c, float x, float y) {
+        if (!(c instanceof Node)) return true;
+        float[] pt = {x - c.getLeft(), y - c.getTop()};
+        android.graphics.Matrix m = c.getMatrix();
+        if (!m.isIdentity()) {
+            android.graphics.Matrix inverse = new android.graphics.Matrix();
+            if (m.invert(inverse)) inverse.mapPoints(pt);
+        }
+        return TouchTracker.deepest(c, pt[0], pt[1]) != null;
     }
 
     private static boolean contains(View c, float x, float y, float[] slop) {

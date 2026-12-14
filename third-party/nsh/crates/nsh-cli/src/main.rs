@@ -886,9 +886,6 @@ struct PackageArgs {
     /// Not for an app with Rust components or wasm-bindgen glue.
     #[arg(long)]
     shared_runtime: bool,
-    /// Web only: which precompressed sidecars to write (`all`, `gzip`, or `none`).
-    #[arg(long, value_enum)]
-    precompress: Option<web::Precompress>,
 }
 
 /// `nsh component`'s actions.
@@ -919,6 +916,21 @@ enum ComponentAction {
 }
 
 impl Command {
+    /// Whether the command builds or runs an app, whose components are
+    /// this executable's own ([`Self::entry_mut`]).
+    fn runs_an_app(&self) -> bool {
+        matches!(
+            self,
+            Command::Build { .. }
+                | Command::Test { .. }
+                | Command::Check { .. }
+                | Command::Dev { .. }
+                | Command::Run { .. }
+                | Command::Publish { .. }
+                | Command::Package(_)
+        )
+    }
+
     /// The entry argument of the commands that build an app.
     fn entry_mut(&mut self) -> Option<&mut PathBuf> {
         match self {
@@ -961,6 +973,9 @@ fn main() -> ExitCode {
     let cli = Cli::parse_from(args);
     ui::init(cli.verbose);
     logger::init();
+    if cli.command.runs_an_app() {
+        warn_of_stale_checkout();
+    }
     let json_check = matches!(
         cli.command,
         Command::Check {
@@ -987,6 +1002,61 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Warns when the executable is older than the checkout it was built from:
+/// the components of a TSX app are the CLI's own (`nsh/base` and the rest
+/// of `nsh-*`), and an app that has none builds no crate, so a command
+/// left behind runs the sources as they were built and nothing says so.
+/// Only a build from a checkout knows a revision (the build script's
+/// stamp), and only a checkout answers for its current one; anything else
+/// (an installed build, no git) stays silent. The comparison is of the
+/// committed revisions: sources edited without a commit leave `HEAD` where
+/// it was, and the stamp cannot carry a worktree's dirt (it refreshes only
+/// when cargo rebuilds the crate), so those stay silent too.
+fn warn_of_stale_checkout() {
+    const BUILT: &str = env!("NSH_GIT_SHA_FULL");
+    let exe = std::env::current_exe().ok();
+    let Some(dir) = exe.as_deref().and_then(checkout_of) else {
+        return;
+    };
+    let Ok(output) = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    let now = String::from_utf8_lossy(&output.stdout);
+    let now = now.trim();
+    if stale(BUILT, now) {
+        ui::warn(format!(
+            "this nsh was built from {} but its checkout is at {}: a TSX app's components are the CLI's own, so this command runs them as they were built; rebuild nsh-cli",
+            &BUILT[..7],
+            &now[..7]
+        ));
+    }
+}
+
+/// The checkout an executable was built from, when it runs out of a
+/// `target` directory of one: the nearest ancestor holding `.git` and
+/// `crates/nsh-cli`, as the build script judged its checkout.
+fn checkout_of(exe: &Path) -> Option<&Path> {
+    exe.ancestors()
+        .skip(1)
+        .find(|dir| dir.join(".git").exists() && dir.join("crates/nsh-cli").is_dir())
+}
+
+/// Whether a build of the revision `built` is behind the checkout at `now`:
+/// both revisions name one (`unknown` is a build without a revision, as a
+/// release archive's) and they differ.
+fn stale(built: &str, now: &str) -> bool {
+    let names_a_revision =
+        |sha: &str| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    !built.eq_ignore_ascii_case(now) && names_a_revision(built) && names_a_revision(now)
 }
 
 /// `--limits`' value ([`nsh_core::js::HostLimits::parse`]).
@@ -1506,7 +1576,6 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 device,
                 asset_url,
                 shared_runtime,
-                precompress,
             } = *args;
             check::advise(&entry);
             let mut config = package::read_config(&entry)?;
@@ -1537,7 +1606,6 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 device: device.as_deref(),
                 asset_url: asset_url.as_deref(),
                 shared_runtime,
-                precompress,
                 development: false,
             })
         }
@@ -1697,7 +1765,7 @@ mod command_tests {
 
     use clap::Parser as _;
 
-    use super::{Cli, Command, run::Target};
+    use super::{Cli, Command, checkout_of, run::Target, stale};
 
     #[test]
     fn extensions_publish_and_run_parse() {
@@ -2193,29 +2261,6 @@ mod command_tests {
     }
 
     #[test]
-    fn package_precompress_flag_defaults_to_none_and_accepts_all_gzip_and_none() {
-        use crate::web::Precompress;
-        let default = Cli::try_parse_from(["nsh", "package", "--target", "web"]).unwrap();
-        assert!(matches!(
-            default.command,
-            Command::Package(ref args) if args.precompress.is_none()
-        ));
-        for (flag, expected) in [
-            ("all", Precompress::All),
-            ("gzip", Precompress::Gzip),
-            ("none", Precompress::None),
-        ] {
-            let parsed =
-                Cli::try_parse_from(["nsh", "package", "--target", "web", "--precompress", flag])
-                    .unwrap();
-            assert!(matches!(
-                parsed.command,
-                Command::Package(ref args) if args.precompress == Some(expected)
-            ));
-        }
-    }
-
-    #[test]
     fn packages_do_not_share_a_dev_build_with_describe() {
         for target in ["macos", "linux", "windows", "ios", "android", "web"] {
             let cli = Cli::try_parse_from(["nsh", "package", "--target", target]).unwrap();
@@ -2234,5 +2279,75 @@ mod command_tests {
         assert!(!super::shares_dev_build(&run_web.command));
         let server_only = Cli::try_parse_from(["nsh", "dev", "--server-only"]).unwrap();
         assert!(!super::shares_dev_build(&server_only.command));
+    }
+
+    #[test]
+    fn an_app_command_is_one_that_runs_the_components() {
+        // The arguments each parse requires (`package` a target, `publish`
+        // its signing key and certificate).
+        let runs: [(&str, &[&str]); 7] = [
+            ("build", &[]),
+            ("test", &[]),
+            ("check", &[]),
+            ("dev", &[]),
+            ("run", &[]),
+            ("package", &["--target", "windows"]),
+            (
+                "publish",
+                &["Tools.tsx", "--key", "k.secret", "--cert", "k.cert"],
+            ),
+        ];
+        for (name, args) in runs {
+            let cli = Cli::try_parse_from(["nsh", name].iter().chain(args)).unwrap();
+            assert!(cli.command.runs_an_app(), "nsh {name} runs an app");
+        }
+        // The arguments each parse requires (`keygen` a key's name,
+        // `component` one of its subcommands; the rest parse bare).
+        let none: [(&str, &[&str]); 4] = [
+            ("init", &[]),
+            ("keygen", &["my-key"]),
+            ("component", &["list"]),
+            ("update", &[]),
+        ];
+        for (name, args) in none {
+            let cli = Cli::try_parse_from(["nsh", name].iter().chain(args)).unwrap();
+            assert!(!cli.command.runs_an_app(), "nsh {name} runs none");
+        }
+    }
+
+    #[test]
+    fn the_tests_own_binary_sits_in_the_checkouts_target() {
+        // A path in the checkout's `target`, as the executable's is when
+        // cargo built it there (`CARGO_TARGET_DIR` elsewhere included, the
+        // walk is over the path given, not where this test runs from).
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let exe = manifest
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target/debug/nsh-under-test.exe");
+        let dir = checkout_of(&exe).expect("the checkout is the manifest's grandparent");
+        assert!(
+            dir.join("Cargo.toml").is_file(),
+            "{} is the checkout",
+            dir.display()
+        );
+        assert!(dir.join("crates/nsh-cli").is_dir());
+    }
+
+    #[test]
+    fn a_checkout_is_behind_only_when_both_revisions_name_one_and_differ() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        assert!(stale(a.as_str(), b.as_str()));
+        assert!(!stale(a.as_str(), a.as_str()));
+        // Same revision, whatever case an answer spelled it in.
+        assert!(!stale(a.to_ascii_uppercase().as_str(), a.as_str()));
+        // `unknown` is a build without a revision (a release archive's).
+        assert!(!stale("unknown", b.as_str()));
+        assert!(!stale(a.as_str(), "unknown"));
+        // A short answer is no revision to compare with.
+        assert!(!stale("abc123", b.as_str()));
+        assert!(!stale(a.as_str(), "def456"));
     }
 }

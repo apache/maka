@@ -6565,6 +6565,93 @@ mod first_baseline {
             rects[0]
         );
     }
+
+    /// A truncated uniform-style pure-CJK text at a natural fixed `lineHeight`
+    /// exercises both the CJK last-line height deficit recovery and
+    /// `TruncationGrowthCache` reuse across repeated widths.
+    #[test]
+    fn truncated_cjk_natural_line_height_preserves_height_across_growth_cache_hits() {
+        let engine = CoreTextEngine::default();
+        let make_truncated = |content: &str, max_lines: u32| {
+            let mut text = AttributedText::default();
+            text.push(
+                content,
+                ResolvedTextStyle {
+                    font_size: Points(13.0),
+                    line_height: Points(16.0),
+                    ..Default::default()
+                },
+            );
+            text.max_lines = max_lines;
+            text.ellipsize = nsh_core::EllipsizeMode::Tail;
+            text
+        };
+
+        let mut baseline_text = AttributedText::default();
+        baseline_text.push(
+            "Hello gjpqy",
+            ResolvedTextStyle {
+                font_size: Points(13.0),
+                line_height: Points(16.0),
+                ..Default::default()
+            },
+        );
+        let ref_prep = engine.prepare(&baseline_text);
+        let ref_size = engine.measure(&ref_prep, Some(Points(300.0)));
+        let ref_layout = engine.layout(&ref_prep, ref_size);
+        let ref_core = ref_layout.downcast::<CoreTextLayout>().expect("layout");
+        let ref_baseline = ref_core.height - ref_core.lines[0].origin.y;
+
+        // Single-line truncated CJK: first width populates `TruncationGrowthCache`,
+        // second width hits the cache for the same resolved font set.
+        let one_line = make_truncated("用于新对话的较长中文截断标题文本", 1);
+        let prep1 = engine.prepare(&one_line);
+        for width in [72.0_f32, 96.0_f32] {
+            let size = engine.measure(&prep1, Some(Points(width)));
+            assert!(
+                (size.height.0 - 16.0).abs() < 0.01,
+                "1-line truncated CJK at width {width}: expected height 16.0, got {}",
+                size.height.0
+            );
+            let layout = engine.layout(&prep1, size);
+            let core = layout.downcast::<CoreTextLayout>().expect("layout");
+            assert_eq!(core.lines.len(), 1);
+            let baseline = core.height - core.lines[0].origin.y;
+            assert!(
+                (baseline - ref_baseline).abs() < 0.01,
+                "1-line truncated CJK baseline {baseline} drifted from ref {ref_baseline}"
+            );
+            let lines = engine.lines(&layout);
+            assert!(
+                (lines[0].height.0 - 16.0).abs() < 0.01 && lines[0].y.0.abs() < 0.01,
+                "1-line truncated CJK line box expected y=0, h=16, got {:?}",
+                lines[0]
+            );
+        }
+
+        // Two-line truncated CJK: last line still recovers the full 16pt height.
+        let two_lines = make_truncated(
+            "用于新对话的较长中文截断正文内容，确保第二行仍然以纯中文结尾并触发省略号截断",
+            2,
+        );
+        let prep2 = engine.prepare(&two_lines);
+        for width in [96.0_f32, 120.0_f32] {
+            let size = engine.measure(&prep2, Some(Points(width)));
+            assert!(
+                (size.height.0 - 32.0).abs() < 0.01,
+                "2-line truncated CJK at width {width}: expected height 32.0, got {}",
+                size.height.0
+            );
+            let layout = engine.layout(&prep2, size);
+            let lines = engine.lines(&layout);
+            assert_eq!(lines.len(), 2);
+            assert!(
+                (lines[1].height.0 - 16.0).abs() < 0.01 && (lines[1].y.0 - 16.0).abs() < 0.01,
+                "2-line truncated CJK last line expected y=16, h=16, got {:?}",
+                lines[1]
+            );
+        }
+    }
 }
 
 #[cfg(test)]

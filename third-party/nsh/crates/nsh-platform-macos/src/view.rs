@@ -4972,8 +4972,8 @@ impl NshView {
     }
 
     /// Detaches parent bookkeeping without calling `removeFromSuperview` or
-    /// blurring inputs when `self` holds inputs and moves to another visible
-    /// parent in the same `NSWindow`. AppKit's `addSubview:` transfers the view
+    /// blurring inputs when `self` holds inputs and moves to another parent
+    /// in the same `NSWindow`. AppKit's `addSubview:` then transfers the view
     /// directly so first responder, field editors, and active IME compositions
     /// stay intact. Returns `true` when detached in place.
     pub(crate) fn detach_for_same_window_insert(&self, parent: &NshView) -> bool {

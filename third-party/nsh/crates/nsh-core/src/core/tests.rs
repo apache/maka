@@ -29542,6 +29542,119 @@ mod painter {
     }
 }
 
+fn overflow(batch: &MountBatch, id: NodeId) -> Option<Option<Bounds<Points>>> {
+    batch.items.iter().rev().find_map(|i| match i {
+        MountItem::Overflow { id: i, extent } if *i == id => Some(*extent),
+        _ => None,
+    })
+}
+
+#[test]
+fn paced_list_buttons_mount_overflow_through_their_ancestors() {
+    let (mut c, _, _) = paced_cells();
+    let cell = cell_showing(&c, 2, 7);
+    // A row outside the viewport gets its layout before its views.
+    c.begin_mount_turn();
+    c.hold_paced_mounts();
+    views(
+        &mut c,
+        &[
+            (3, cell, "absolute left-0 top-0 w-[100px] h-10"),
+            (4, 3, "relative h-10"),
+            (5, 4, "absolute top-0 -right-8 size-8"),
+            (6, 4, "absolute top-0 -right-16 size-8"),
+        ],
+    );
+    c.commit();
+    assert!(!c.nodes[c.key(6).unwrap() as usize].created);
+
+    // Scrolling it into sight makes both buttons without a new layout.
+    c.begin_mount_turn();
+    c.set_scroll_offset(2, point(px(0.0), px(400.0)), 0);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 6), Some(rect(132.0, 0.0, 32.0, 32.0)));
+    for id in [3, 4] {
+        assert_eq!(
+            overflow(&batch, id),
+            Some(Some(rect(0.0, 0.0, 164.0, 40.0)))
+        );
+    }
+    assert_eq!(overflow(&batch, cell), None);
+
+    // Resizing used to be the first time these hit areas were sent.
+    c.set_viewport(size_pt(321.0, 480.0));
+    let batch = c.commit().unwrap();
+    assert_eq!(overflow(&batch, 3), None);
+    assert_eq!(overflow(&batch, 4), None);
+}
+
+#[test]
+fn scroll_overflow_shrinks_on_reclaim_and_returns_with_the_row() {
+    let mut c = core();
+    apply(&mut c, add_root_node(2, Tag::Scroll));
+    c.apply(class_op(2, "h-[100px]")).unwrap();
+    views(
+        &mut c,
+        &[
+            (3, 2, "w-[100px] h-[4000px]"),
+            (4, 3, "h-10"),
+            (5, 4, "absolute left-0 top-1 size-8"),
+        ],
+    );
+    c.apply(prop_op(5, Prop::HitSlop(EdgeInsets::all(px(4.0)))))
+        .unwrap();
+    let check = |batch: &MountBatch| {
+        assert_eq!(overflow(batch, 4), Some(Some(rect(-4.0, 0.0, 104.0, 40.0))));
+        assert_eq!(
+            overflow(batch, 3),
+            Some(Some(rect(-4.0, 0.0, 104.0, 4000.0)))
+        );
+        assert_eq!(overflow(batch, 2), None);
+    };
+    check(&c.commit().unwrap());
+    // The column stays mounted while its only row leaves the window.
+    c.set_scroll_offset(2, point(px(0.0), px(3000.0)), 0);
+    let away = c.commit().unwrap();
+    assert!(
+        away.items
+            .iter()
+            .any(|m| matches!(m, MountItem::Delete { id: 4 }))
+    );
+    assert_eq!(overflow(&away, 3), Some(None));
+    c.set_scroll_offset(2, point(px(0.0), px(0.0)), 0);
+    check(&c.commit().unwrap());
+}
+
+#[test]
+fn commands_unculling_buttons_extend_overflow_up_to_the_clip() {
+    let mut c = core();
+    apply(&mut c, add_root_node(2, Tag::Scroll));
+    c.apply(class_op(2, "h-[100px]")).unwrap();
+    views(
+        &mut c,
+        &[
+            (3, 2, "h-[250px]"),
+            (4, 2, "w-[140px] h-10 overflow-hidden"),
+            (5, 4, "w-[100px] h-10"),
+            (6, 5, "absolute top-0 -right-8 size-8"),
+            (7, 5, "absolute top-0 -right-16 size-8"),
+        ],
+    );
+    assert!(!created_in(&c.commit().unwrap()).contains(&5));
+    // Inside the reclaim margin, each button stays made after its command.
+    for (id, width) in [(6, 132.0), (7, 164.0)] {
+        c.apply(Op::Command {
+            id,
+            command: Command::Focus,
+        })
+        .unwrap();
+        let batch = c.commit().unwrap();
+        assert!(created_in(&batch).contains(&id));
+        assert_eq!(overflow(&batch, 5), Some(Some(rect(0.0, 0.0, width, 40.0))));
+        assert_eq!(overflow(&batch, 4), None);
+    }
+}
+
 /// A row (2) holding a field (3) whose absolutely placed menu (4) hangs
 /// below it, inside a card (5): row and card get the menu's area, the
 /// field does not reach out of the card, a clipping card stops it.
@@ -29578,12 +29691,6 @@ fn overflowing_children_mount_their_area() {
         ],
     );
     let batch = c.commit().unwrap();
-    let overflow = |batch: &MountBatch, id: NodeId| {
-        batch.items.iter().rev().find_map(|i| match i {
-            MountItem::Overflow { id: i, extent } if *i == id => Some(*extent),
-            _ => None,
-        })
-    };
     // The row is 300 wide (the card's padding), 40 tall: the menu reaches
     // 120 below it.
     assert_eq!(
@@ -29665,12 +29772,6 @@ fn hit_slop_outside_the_parent_reaches_the_child() {
         ],
     );
     let batch = c.commit().unwrap();
-    let overflow = |batch: &MountBatch, id: NodeId| {
-        batch.items.iter().rev().find_map(|i| match i {
-            MountItem::Overflow { id: i, extent } if *i == id => Some(*extent),
-            _ => None,
-        })
-    };
     // The row is 280 wide (the card's padding): the button's slop reaches
     // 10 above, left of and below it.
     let row = rect(-10.0, -10.0, 290.0, 44.0);
@@ -42586,6 +42687,88 @@ mod renders {
             let frame = frame_of(&batch, holder).expect("the holder is laid out");
             assert_eq!(frame.size.height.0, 16.0);
         }
+    }
+
+    #[test]
+    fn js_rendered_rust_list_rows_defer_content_size_change_until_holders_arrive() {
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<Picker>();
+        c.set_components(registry);
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Component(std::any::type_name::<Picker>().into()),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::RustProp(
+                        "renderItem",
+                        Some(AnyValue::new(Some(Renderer::<String>::__js_of(
+                            "renderItem",
+                            2,
+                        )))),
+                    ),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: rust_prop::<PickerProps>("items", Some(json!(["a:Apple", "b:Banana"]))),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        let _ = batch;
+        let list_id = c
+            .nodes
+            .iter()
+            .find_map(|(_, n)| n.list.as_ref().map(|_| n.id))
+            .expect("the list");
+        // Attach `onContentSizeChange` to the parent-viewport list while the
+        // render-slot holders are still pending.
+        apply(
+            &mut c,
+            vec![Op::Listen {
+                id: list_id,
+                event: EventKind::ContentSizeChange,
+                enabled: true,
+            }],
+        );
+        let content_sizes = |c: &mut Core<FakeEngine>| {
+            js_events(c)
+                .into_iter()
+                .filter_map(|(id, kind, p)| match (kind, p) {
+                    (EventKind::ContentSizeChange, EventPayload::Map(fields)) => fields
+                        .iter()
+                        .find(|(k, _)| *k == "height")
+                        .and_then(|(_, v)| match v {
+                            PayloadValue::Number(h) => Some((id, *h)),
+                            _ => None,
+                        }),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // Still awaiting JS holders: the list does not leak the transient 100 pt estimate.
+        c.commit();
+        assert!(content_sizes(&mut c).is_empty());
+
+        // JS holders arrive (16 pt each): the list reports the exact 32 pt height.
+        apply(&mut c, holder(10, "a", "Apple"));
+        apply(&mut c, holder(20, "b", "Banana"));
+        c.commit().unwrap();
+        let reported = content_sizes(&mut c);
+        assert_eq!(reported, vec![(list_id, 32.0)]);
     }
 
     #[test]
@@ -85389,4 +85572,417 @@ fn shared_element_duration_overflowing_delay_does_not_panic() {
 fn shared_element_instant_overflowing_delay_does_not_panic() {
     let (_c, batch) = shared_move_with_delay(1e22);
     assert!(animated_frames(&batch).iter().any(|(id, _)| *id == 10));
+}
+
+#[test]
+fn list_reports_measured_content_size_change_after_binds() {
+    let mut c = core();
+    let mut next_id = 10u32;
+    let mut cells = Vec::new();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            Op::SetStyle {
+                id: 2,
+                style: style(&[
+                    ("width", StyleValue::Number(300.0)),
+                    ("height", StyleValue::Number(200.0)),
+                ]),
+                patch: Default::default(),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::EstimatedItemSize(px(80.0)),
+            },
+            Op::Listen {
+                id: 2,
+                event: EventKind::ContentSizeChange,
+                enabled: true,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Splice(0, 0, 1),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let sizes = |c: &mut Core<FakeEngine>| {
+        js_events(c)
+            .into_iter()
+            .filter(|(id, kind, _)| *id == 2 && *kind == EventKind::ContentSizeChange)
+            .map(|(_, _, p)| p)
+            .collect::<Vec<_>>()
+    };
+    let size = |width: f64, height: f64| {
+        EventPayload::Map(vec![
+            ("width", PayloadValue::Number(width)),
+            ("height", PayloadValue::Number(height)),
+        ])
+    };
+
+    // Round 1 still has immediate `list_binds` queued: hold the transient
+    // 80 pt estimate instead of emitting it to JS.
+    c.commit().unwrap();
+    assert!(sizes(&mut c).is_empty());
+
+    // Round 2 binds the real 36 pt row and emits the exact measured height.
+    assert_eq!(
+        render_list_binds(&mut c, &mut next_id, &mut cells, 36.0, usize::MAX),
+        1
+    );
+    c.commit().unwrap();
+    assert_eq!(sizes(&mut c), vec![size(300.0, 36.0)]);
+
+    // Growing the already-bound row in small 20 pt steps emits each new size immediately.
+    let cell_id = cells[0];
+    for height in [56.0f32, 76.0, 96.0] {
+        apply(
+            &mut c,
+            vec![Op::SetStyle {
+                id: cell_id,
+                style: style(&[("height", StyleValue::Number(height))]),
+                patch: Default::default(),
+            }],
+        );
+        c.commit().unwrap();
+        assert_eq!(sizes(&mut c), vec![size(300.0, f64::from(height))]);
+    }
+
+    // Re-committing the same height emits nothing.
+    apply(
+        &mut c,
+        vec![Op::SetStyle {
+            id: cell_id,
+            style: style(&[("height", StyleValue::Number(96.0))]),
+            patch: Default::default(),
+        }],
+    );
+    c.commit();
+    assert!(sizes(&mut c).is_empty());
+
+    // Detaching and re-attaching the listener reports the current size once.
+    apply(
+        &mut c,
+        vec![Op::Listen {
+            id: 2,
+            event: EventKind::ContentSizeChange,
+            enabled: false,
+        }],
+    );
+    c.commit();
+    assert!(sizes(&mut c).is_empty());
+    apply(
+        &mut c,
+        vec![Op::Listen {
+            id: 2,
+            event: EventKind::ContentSizeChange,
+            enabled: true,
+        }],
+    );
+    c.commit();
+    assert_eq!(sizes(&mut c), vec![size(300.0, 96.0)]);
+}
+
+#[test]
+fn parent_viewport_list_waits_for_binds_before_reporting_content_size() {
+    let mut c = core();
+    let mut next_id = 20u32;
+    let mut cells = Vec::new();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            Op::SetStyle {
+                id: 2,
+                style: style(&[
+                    ("width", StyleValue::Number(300.0)),
+                    ("height", StyleValue::Number(200.0)),
+                ]),
+                patch: Default::default(),
+            },
+            Op::Listen {
+                id: 2,
+                event: EventKind::ContentSizeChange,
+                enabled: true,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::List,
+            },
+            Op::SetProp {
+                id: 3,
+                prop: Prop::ListViewport(crate::ListViewport::Parent),
+            },
+            Op::SetProp {
+                id: 3,
+                prop: Prop::EstimatedItemSize(px(80.0)),
+            },
+            Op::Listen {
+                id: 3,
+                event: EventKind::ContentSizeChange,
+                enabled: true,
+            },
+            Op::SetProp {
+                id: 3,
+                prop: Prop::Splice(0, 0, 2),
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let sizes_for = |c: &mut Core<FakeEngine>| {
+        let mut out: Vec<(NodeId, f64)> = Vec::new();
+        for (id, kind, p) in js_events(c) {
+            if kind == EventKind::ContentSizeChange
+                && let EventPayload::Map(fields) = p
+                && let Some((_, PayloadValue::Number(h))) =
+                    fields.iter().find(|(k, _)| *k == "height")
+            {
+                out.push((id, *h));
+            }
+        }
+        out
+    };
+
+    // Round 1 defers the parent-viewport list while binds are pending so it
+    // does not report the transient 160 pt estimate.
+    c.commit().unwrap();
+    assert!(sizes_for(&mut c).is_empty());
+
+    assert_eq!(
+        render_list_binds(&mut c, &mut next_id, &mut cells, 35.0, usize::MAX),
+        2
+    );
+    c.commit().unwrap();
+    // Only the `<List>` reports `ContentSizeChange`; `<Scroll>` does not.
+    assert_eq!(sizes_for(&mut c), vec![(3, 70.0)]);
+}
+
+#[test]
+fn nested_parent_viewport_list_defers_outer_list_content_size_change() {
+    let mut c = core();
+    let mut next_id = 100u32;
+    let mut inner_cells = Vec::new();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            Op::SetStyle {
+                id: 2,
+                style: style(&[
+                    ("width", StyleValue::Number(300.0)),
+                    ("height", StyleValue::Number(400.0)),
+                ]),
+                patch: Default::default(),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::EstimatedItemSize(px(80.0)),
+            },
+            Op::Listen {
+                id: 2,
+                event: EventKind::ContentSizeChange,
+                enabled: true,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Splice(0, 0, 1),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let sizes_for = |c: &mut Core<FakeEngine>| {
+        let mut out: Vec<(NodeId, f64)> = Vec::new();
+        for (id, kind, p) in js_events(c) {
+            if kind == EventKind::ContentSizeChange
+                && let EventPayload::Map(fields) = p
+                && let Some((_, PayloadValue::Number(h))) =
+                    fields.iter().find(|(k, _)| *k == "height")
+            {
+                out.push((id, *h));
+            }
+        }
+        out
+    };
+
+    // Round 1: outer list has its own bind pending.
+    c.commit().unwrap();
+    assert!(sizes_for(&mut c).is_empty());
+    let mut binds = Vec::new();
+    c.take_list_binds(&mut binds);
+    assert_eq!(binds.len(), 1);
+    assert_eq!(binds[0].list, 2);
+
+    // Round 2: bind outer cell 50 containing a nested `viewport="parent"` list
+    // with 2 rows (estimated 80 pt each = 160 pt transient spacer).
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 50,
+                tag: Tag::Cell,
+            },
+            Op::SetProp {
+                id: 50,
+                prop: Prop::Slot(CellSlot::Item(0)),
+            },
+            Op::Insert {
+                parent: 2,
+                child: 50,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::List,
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::ListViewport(crate::ListViewport::Parent),
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::EstimatedItemSize(px(80.0)),
+            },
+            Op::Listen {
+                id: 4,
+                event: EventKind::ContentSizeChange,
+                enabled: true,
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::Splice(0, 0, 2),
+            },
+            Op::Insert {
+                parent: 50,
+                child: 4,
+                before: None,
+            },
+            Op::SetProp {
+                id: 50,
+                prop: Prop::CellIndex(0),
+            },
+        ],
+    );
+    // Inner list still has immediate binds pending: neither outer nor inner
+    // may leak the transient 160 pt estimate.
+    c.commit().unwrap();
+    assert!(sizes_for(&mut c).is_empty());
+
+    // Round 3: bind the two 35 pt inner rows -> both lists settle on 70 pt.
+    assert_eq!(
+        render_list_binds(&mut c, &mut next_id, &mut inner_cells, 35.0, usize::MAX),
+        2
+    );
+    c.commit().unwrap();
+    let reported = sizes_for(&mut c);
+    assert!(reported.contains(&(4, 70.0)), "{reported:?}");
+    assert!(reported.contains(&(2, 70.0)), "{reported:?}");
+}
+
+/// An input shares the text measurement with text blocks, so one far from
+/// the screen through a resize waits like they do. Catching up re-measures
+/// it but never mounts it as a text block: the platform view draws its own
+/// value, and a text layer on top of it would paint it twice (#5971).
+#[test]
+fn an_input_far_off_screen_through_a_resize_is_not_mounted_as_text() {
+    let mut c = Core::new(
+        WordsEngine {
+            greedy: true,
+            ..WordsEngine::default()
+        },
+        size_pt(200.0, 100.0),
+    );
+    c.set_content_culling(false);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            style_op(2, &[("height", StyleValue::Number(100.0))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(3, &[("height", StyleValue::Number(3000.0))]),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::Input,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    c.input_changed(4, "aaaaaaaaaa bbbbbbbbbb", 1);
+    c.commit();
+    let texts = |batch: &MountBatch| {
+        batch
+            .items
+            .iter()
+            .filter(|item| matches!(item, MountItem::Text { id: 4, .. }))
+            .count()
+    };
+    c.set_resizing(true);
+    for width in [180.0, 150.0, 120.0, 90.0] {
+        c.set_viewport(size_pt(width, 100.0));
+        if let Some(batch) = c.commit() {
+            assert_eq!(texts(&batch), 0, "while it waits");
+        }
+    }
+    c.set_resizing(false);
+    if let Some(batch) = c.commit() {
+        assert_eq!(texts(&batch), 0, "when it catches up");
+    }
+    // Scrolled near, it is not mounted as text either.
+    c.set_scroll_offset(2, point(Points::ZERO, Points(2950.0)), 0);
+    c.set_resizing(true);
+    c.set_viewport(size_pt(200.0, 100.0));
+    if let Some(batch) = c.commit() {
+        assert_eq!(texts(&batch), 0, "near the screen");
+    }
+    c.set_resizing(false);
+    if let Some(batch) = c.commit() {
+        assert_eq!(texts(&batch), 0, "after the burst");
+    }
 }

@@ -1115,26 +1115,45 @@ final class Mounter {
         ViewGroup group = container(parent);
         if (group == null || child == null) return;
         Animator running = layoutAnimators.get(childId);
-        if (running != null) {
-            // Back before its removal finished animating.
+        // Back before its removal finished animating: the fade stops. A
+        // move of its frame goes on, since moving it among its siblings
+        // leaves its frame as it is: a shared element lifted above them,
+        // and the views of a layout-only parent with no Android view of its
+        // own (`nsh_core::flatten`) moving or restacking, are inserted again
+        // mid-move.
+        ViewGroup.LayoutParams params = child.getLayoutParams();
+        boolean sliding = params instanceof Box.Frame && ((Box.Frame) params).mover == running;
+        if (running != null && !sliding) {
             running.cancel();
             Dynamic d = statics.get(childId);
             if (d != null) applyDynamic(child, d);
         }
-        detach(child);
-        int index = -1;
-        if (beforeId >= 0) {
-            View before = views.get(beforeId);
-            if (before != null) index = group.indexOfChild(before);
+        // Moved with the focus inside (the views of a layout-only parent that gets an Android view, #5929):
+        // removing it gives the focus to the window's root, and the keys typed next with it. The focus is
+        // taken back once the view is in again, a move the app does not hear (`moving`).
+        View focus = child.getParent() != null ? child.findFocus() : null;
+        boolean wasMoving = moving;
+        if (focus != null) moving = true;
+        try {
+            detach(child);
+            int index = -1;
+            if (beforeId >= 0) {
+                View before = views.get(beforeId);
+                if (before != null) index = group.indexOfChild(before);
+            }
+            add(group, child, index);
+            if (focus != null && !focus.isFocused() && focus.isAttachedToWindow()) focus.requestFocus();
+        } finally {
+            moving = wasMoving;
         }
-        // A view never placed (just made: its `FRAME` follows in the same
-        // batch) gets its frame params before it joins, so adding it neither
-        // makes default params that `FRAME` then swaps nor measures and lays
-        // it out at 0x0 only to do both again at its frame.
-        boolean fresh = !(child.getLayoutParams() instanceof Box.Frame);
-        if (fresh) Box.frame(child);
-        group.addView(child, index);
-        if (!fresh) Box.place(child);
+        // The focus did not come back (moved into a parent not in the window): the app hears the blur that
+        // `moving` held back. A hosted native view's own listener was not held back.
+        if (focus != null && !focus.isFocused() && !moving) {
+            View.OnFocusChangeListener heard = focus.getOnFocusChangeListener();
+            if (heard != null && (heard == focusChange || focus.getParent() instanceof InputBox)) {
+                heard.onFocusChange(focus, false);
+            }
+        }
         // Cells of a mirrored list flip back.
         int mirror = parent instanceof ScrollBox && mirrors.get(parentId) == 1 ? 2 : 0;
         if (mirrors.get(childId) != mirror) {
@@ -1144,6 +1163,17 @@ final class Mounter {
             applyDynamic(child, d != null ? d : new Dynamic());
         }
         if (parent instanceof ScrollBox) markStickyDirty((ScrollBox) parent);
+    }
+
+    private static void add(ViewGroup group, View child, int index) {
+        // A view never placed (just made: its `FRAME` follows in the same
+        // batch) gets its frame params before it joins, so adding it neither
+        // makes default params that `FRAME` then swaps nor measures and lays
+        // it out at 0x0 only to do both again at its frame.
+        boolean fresh = !(child.getLayoutParams() instanceof Box.Frame);
+        if (fresh) Box.frame(child);
+        group.addView(child, index);
+        if (!fresh) Box.place(child);
     }
 
     private void markStickyDirty(ScrollBox box) {

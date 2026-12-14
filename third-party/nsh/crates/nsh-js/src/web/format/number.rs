@@ -433,13 +433,13 @@ impl Decimal {
         };
         let significant = |min: u8, max: u8| {
             let mut d = self.clone();
-            let magnitude = d.point - i32::from(max);
             d.round_with_mode(i32::from(max), mode);
-            let shown = if d.is_zero() {
-                i32::from(min) - 1
-            } else {
-                i32::from(min) - d.point
-            };
+            // ECMA-402 ToRawPrecision: zero uses exponent 0 (`point = 1`), and
+            // non-zero values use the post-rounding exponent (carry-over across
+            // a power of ten increments `d.point`).
+            let point = if d.is_zero() { 1 } else { d.point };
+            let magnitude = point - i32::from(max);
+            let shown = i32::from(min) - point;
             (d, shown.max(0) as usize, magnitude)
         };
         let (d, min, _) = match rounding {
@@ -1738,5 +1738,101 @@ mod tests {
         assert_eq!(text(parse("-1.5e3")), "-1,500");
         assert_eq!(text(parse(".5")), "0.5");
         assert!(Value::parse("12a").is_none());
+    }
+
+    /// Significant-digit rounding magnitude follows ECMA-402 `ToRawPrecision`:
+    /// carry-over across a power of ten increments `d.point`, making the
+    /// significant rounding magnitude one power coarser.
+    #[test]
+    fn rounding_priority_uses_post_rounding_significant_magnitude() {
+        let both = |min_f, max_f, min_s, max_s, more| {
+            with(|f| {
+                f.rounding = Rounding::Both {
+                    min_fraction: min_f,
+                    max_fraction: max_f,
+                    min_significant: min_s,
+                    max_significant: max_s,
+                    more,
+                };
+            })
+        };
+        let strip = |mut f: Format| {
+            f.strip_if_integer = true;
+            f
+        };
+
+        let more_3 = both(2, 2, 3, 3, true);
+        let less_3 = both(2, 2, 3, 3, false);
+        assert_eq!(fmt("en-US", 9.999, &more_3), "10.00");
+        assert_eq!(fmt("en-US", 9.999, &less_3), "10.0");
+        assert_eq!(fmt("en-US", -9.999, &more_3), "-10.00");
+        assert_eq!(fmt("en-US", -9.999, &less_3), "-10.0");
+
+        let more_small = both(4, 4, 2, 2, true);
+        let less_small = both(4, 4, 2, 2, false);
+        assert_eq!(fmt("en-US", 0.00999, &more_small), "0.0100");
+        assert_eq!(fmt("en-US", 0.00999, &less_small), "0.010");
+
+        let more_hundred = both(1, 1, 3, 3, true);
+        let less_hundred = both(1, 1, 3, 3, false);
+        assert_eq!(fmt("en-US", 99.95, &more_hundred), "100.0");
+        assert_eq!(fmt("en-US", 99.95, &less_hundred), "100");
+
+        // Equal post-rounding magnitudes (`s == f == -1`) pick significant for
+        // `morePrecision` and fraction for `lessPrecision`.
+        assert_eq!(fmt("en-US", 9.999, &both(0, 1, 3, 3, true)), "10.0");
+        assert_eq!(fmt("en-US", 9.999, &both(0, 1, 3, 3, false)), "10");
+
+        // `trailingZeroDisplay: "stripIfInteger"` and standalone `Significant`.
+        assert_eq!(fmt("en-US", 9.999, &strip(more_3)), "10");
+        assert_eq!(fmt("en-US", 9.999, &strip(less_3)), "10");
+        assert_eq!(fmt("en-US", 0.00999, &strip(more_small)), "0.0100");
+        assert_eq!(fmt("en-US", 0.00999, &strip(less_small)), "0.010");
+
+        let sig = with(|f| f.rounding = Rounding::Significant { min: 3, max: 3 });
+        assert_eq!(fmt("en-US", 9.999, &sig), "10.0");
+        assert_eq!(fmt("en-US", 9.999, &strip(sig)), "10");
+    }
+
+    /// Zero has exponent `0` (`point = 1`) in ECMA-402 `ToRawPrecision`, so
+    /// its significant rounding magnitude is `1 - max_significant`.
+    #[test]
+    fn rounding_priority_uses_zero_significant_magnitude() {
+        let both = |min_f, max_f, min_s, max_s, more| {
+            with(|f| {
+                f.rounding = Rounding::Both {
+                    min_fraction: min_f,
+                    max_fraction: max_f,
+                    min_significant: min_s,
+                    max_significant: max_s,
+                    more,
+                };
+            })
+        };
+        let strip = |mut f: Format| {
+            f.strip_if_integer = true;
+            f
+        };
+
+        let more_zero = both(2, 2, 2, 2, true);
+        let less_zero = both(2, 2, 2, 2, false);
+        assert_eq!(fmt("en-US", 0.0, &more_zero), "0.00");
+        assert_eq!(fmt("en-US", 0.0, &less_zero), "0.0");
+        assert_eq!(fmt("en-US", -0.0, &more_zero), "-0.00");
+        assert_eq!(fmt("en-US", -0.0, &less_zero), "-0.0");
+
+        // Equal rounding magnitudes (`s == f == -1`) pick significant for
+        // `morePrecision` and fraction for `lessPrecision`.
+        assert_eq!(fmt("en-US", 0.0, &both(0, 1, 2, 2, true)), "0.0");
+        assert_eq!(fmt("en-US", 0.0, &both(0, 1, 2, 2, false)), "0");
+
+        // `trailingZeroDisplay: "stripIfInteger"` and standalone `Significant`.
+        assert_eq!(fmt("en-US", 0.0, &strip(more_zero)), "0");
+        assert_eq!(fmt("en-US", 0.0, &strip(less_zero)), "0");
+
+        let sig = with(|f| f.rounding = Rounding::Significant { min: 3, max: 3 });
+        assert_eq!(fmt("en-US", 0.0, &sig), "0.00");
+        assert_eq!(fmt("en-US", -0.0, &sig), "-0.00");
+        assert_eq!(fmt("en-US", 0.0, &strip(sig)), "0");
     }
 }

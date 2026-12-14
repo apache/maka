@@ -72,10 +72,10 @@ pub(crate) fn length(s: &str) -> Option<f32> {
         return number(n);
     }
     if let Some(n) = s.strip_suffix("pt") {
-        return number(n).map(|n| n * 4.0 / 3.0);
+        return number(n).map(|n| n * 4.0 / 3.0).filter(|n| n.is_finite());
     }
     if let Some(n) = s.strip_suffix("rem") {
-        return number(n).map(|n| n * REM);
+        return number(n).map(|n| n * REM).filter(|n| n.is_finite());
     }
     number(s)
 }
@@ -98,10 +98,10 @@ pub(crate) fn angle(s: &str) -> Option<f32> {
         return number(n).map(|n| n * 0.9);
     }
     if let Some(n) = s.strip_suffix("rad") {
-        return number(n).map(f32::to_degrees);
+        return number(n).map(f32::to_degrees).filter(|n| n.is_finite());
     }
     if let Some(n) = s.strip_suffix("turn") {
-        return number(n).map(|n| n * 360.0);
+        return number(n).map(|n| n * 360.0).filter(|n| n.is_finite());
     }
     number(s).filter(|&n| n == 0.0)
 }
@@ -593,34 +593,45 @@ pub(crate) fn box_shadows(s: &str) -> Option<Vec<BoxShadow>> {
 /// A shadow list's layers, each with whether it names its color (else it
 /// is black here, CSS's `currentColor` for a style to fill in).
 pub(crate) fn shadow_layers(s: &str) -> Option<Vec<(BoxShadow, bool)>> {
+    shadow_layers_inner(s, true)
+}
+
+fn shadow_layers_inner(s: &str, allow_inset_spread: bool) -> Option<Vec<(BoxShadow, bool)>> {
     let s = s.trim();
     if s.is_empty() || s == "none" {
         return Some(Vec::new());
     }
-    split_top(s, ',').into_iter().map(shadow_layer).collect()
+    split_top(s, ',')
+        .into_iter()
+        .map(|layer| shadow_layer(layer, allow_inset_spread))
+        .collect()
 }
 
 /// A `text-shadow` list (`none` is empty): offsets, blur and color.
 pub(crate) fn text_shadows(s: &str) -> Option<Vec<(crate::style::TextShadow, bool)>> {
-    shadow_layers(s)?
-        .into_iter()
-        .map(|(l, colored)| {
-            (!l.inset && l.spread.0 == 0.0).then_some((
-                crate::style::TextShadow {
-                    color: l.color,
-                    offset_x: l.offset_x,
-                    offset_y: l.offset_y,
-                    radius: l.blur,
-                },
-                colored,
-            ))
-        })
-        .collect()
+    Some(
+        shadow_layers_inner(s, false)?
+            .into_iter()
+            .map(|(l, colored)| {
+                (
+                    crate::style::TextShadow {
+                        color: l.color,
+                        offset_x: l.offset_x,
+                        offset_y: l.offset_y,
+                        radius: l.blur,
+                    },
+                    colored,
+                )
+            })
+            .collect(),
+    )
 }
 
 /// One shadow, `[inset] <x> <y> [<blur> [<spread>]] [<color>]` (words in
-/// any order around the lengths), and whether it names its color.
-fn shadow_layer(s: &str) -> Option<(BoxShadow, bool)> {
+/// any order around the lengths), and whether it names its color. When
+/// `allow_inset_spread` is false (`text-shadow` and `drop-shadow()`),
+/// `inset` and a fourth `<spread>` length are rejected.
+fn shadow_layer(s: &str, allow_inset_spread: bool) -> Option<(BoxShadow, bool)> {
     let mut shadow = BoxShadow {
         color: Color(0x0000_00ff),
         ..BoxShadow::default()
@@ -629,6 +640,9 @@ fn shadow_layer(s: &str) -> Option<(BoxShadow, bool)> {
     let mut color_seen = false;
     for word in words(s) {
         if word == "inset" {
+            if !allow_inset_spread || shadow.inset {
+                return None;
+            }
             shadow.inset = true;
         } else if let Some(l) = length(word) {
             lengths.push(l);
@@ -641,12 +655,12 @@ fn shadow_layer(s: &str) -> Option<(BoxShadow, bool)> {
     }
     match lengths.as_slice() {
         [x, y] => (shadow.offset_x, shadow.offset_y) = (px(*x), px(*y)),
-        [x, y, blur] => {
-            (shadow.offset_x, shadow.offset_y, shadow.blur) = (px(*x), px(*y), px(blur.max(0.0)))
+        [x, y, blur] if *blur >= 0.0 => {
+            (shadow.offset_x, shadow.offset_y, shadow.blur) = (px(*x), px(*y), px(*blur))
         }
-        [x, y, blur, spread] => {
+        [x, y, blur, spread] if allow_inset_spread && *blur >= 0.0 => {
             (shadow.offset_x, shadow.offset_y, shadow.blur, shadow.spread) =
-                (px(*x), px(*y), px(blur.max(0.0)), px(*spread))
+                (px(*x), px(*y), px(*blur), px(*spread))
         }
         _ => return None,
     }
@@ -1330,22 +1344,27 @@ fn filter(s: &str) -> Option<(Filter, bool)> {
         if arg.is_empty() {
             Some(default)
         } else {
-            amount(arg)
+            // CSS Filter Effects 1 §5 forbids negative filter amounts.
+            amount(arg).filter(|n| n.is_finite() && *n >= 0.0)
         }
     };
     let mut named = true;
     let filter = match name {
-        "blur" => Filter::Blur(px(if arg.is_empty() { 0.0 } else { length(arg)? })),
+        "blur" => Filter::Blur(px(if arg.is_empty() {
+            0.0
+        } else {
+            length(arg).filter(|n| n.is_finite() && *n >= 0.0)?
+        })),
         "brightness" => Filter::Brightness(factor(1.0)?),
         "contrast" => Filter::Contrast(factor(1.0)?),
-        "grayscale" => Filter::Grayscale(factor(1.0)?.clamp(0.0, 1.0)),
+        "grayscale" => Filter::Grayscale(factor(1.0)?.min(1.0)),
         "hue-rotate" => Filter::HueRotate(deg(if arg.is_empty() { 0.0 } else { angle(arg)? })),
-        "invert" => Filter::Invert(factor(1.0)?.clamp(0.0, 1.0)),
-        "opacity" => Filter::Opacity(factor(1.0)?.clamp(0.0, 1.0)),
+        "invert" => Filter::Invert(factor(1.0)?.min(1.0)),
+        "opacity" => Filter::Opacity(factor(1.0)?.min(1.0)),
         "saturate" => Filter::Saturate(factor(1.0)?),
-        "sepia" => Filter::Sepia(factor(1.0)?.clamp(0.0, 1.0)),
+        "sepia" => Filter::Sepia(factor(1.0)?.min(1.0)),
         "drop-shadow" => {
-            let (s, colored) = shadow_layer(arg)?;
+            let (s, colored) = shadow_layer(arg, false)?;
             named = colored;
             Filter::DropShadow {
                 offset_x: s.offset_x,
@@ -2056,6 +2075,153 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn filter_rejects_negative_and_non_finite_arguments() {
+        for bad in [
+            "blur(-4px)",
+            "blur(-0.5rem)",
+            "blur(-1)",
+            "blur(NaN)",
+            "blur(inf)",
+            "blur(3e38rem)",
+            "brightness(-1)",
+            "brightness(-50%)",
+            "brightness(NaN)",
+            "brightness(inf)",
+            "brightness(-inf)",
+            "contrast(-0.5)",
+            "contrast(-10%)",
+            "contrast(NaN%)",
+            "grayscale(-0.5)",
+            "grayscale(-10%)",
+            "invert(-0.1)",
+            "invert(-10%)",
+            "opacity(-0.2)",
+            "opacity(-20%)",
+            "opacity(inf%)",
+            "saturate(-2)",
+            "saturate(-100%)",
+            "sepia(-1)",
+            "sepia(-100%)",
+            "hue-rotate(NaNdeg)",
+            "hue-rotate(3e38turn)",
+            "blur(4px) brightness(-0.5)",
+        ] {
+            assert_eq!(filters(bad), None, "{bad}");
+        }
+
+        // `hue-rotate()` allows negative angles (CSS Filter Effects 1 §5).
+        assert_eq!(
+            filters("hue-rotate(-90deg)"),
+            Some(vec![Filter::HueRotate(deg(-90.0))])
+        );
+        assert_eq!(
+            filters("hue-rotate(-0.25turn)"),
+            Some(vec![Filter::HueRotate(deg(-90.0))])
+        );
+
+        // Zero, empty defaults, and >100% clamping stay valid.
+        assert_eq!(
+            filters("blur() blur(0px) brightness(0) contrast(0%) saturate(0)"),
+            Some(vec![
+                Filter::Blur(px(0.0)),
+                Filter::Blur(px(0.0)),
+                Filter::Brightness(0.0),
+                Filter::Contrast(0.0),
+                Filter::Saturate(0.0),
+            ])
+        );
+        assert_eq!(
+            filters("grayscale(0) grayscale(150%) invert(2) opacity(150%) sepia(200%)"),
+            Some(vec![
+                Filter::Grayscale(0.0),
+                Filter::Grayscale(1.0),
+                Filter::Invert(1.0),
+                Filter::Opacity(1.0),
+                Filter::Sepia(1.0),
+            ])
+        );
+        assert_eq!(filter_list(""), Some(Vec::new()));
+        assert_eq!(filter_list("none"), Some(Vec::new()));
+    }
+
+    #[test]
+    fn shadow_syntax_validation() {
+        // `drop-shadow()` rejects `inset`, a 4th spread length (even `0px`),
+        // and negative blur radii (CSS Filter Effects 1 §5.4).
+        for bad in [
+            "drop-shadow(inset 2px 2px 4px red)",
+            "drop-shadow(inset 2px 2px 4px 8px red)",
+            "drop-shadow(2px 2px 4px 8px red)",
+            "drop-shadow(2px 2px 4px 0px red)",
+            "drop-shadow(2px 2px 4px 0 red)",
+            "drop-shadow(2px 2px -4px red)",
+            "drop-shadow(2px 2px 4px red) drop-shadow(2px 2px 4px 0px blue)",
+        ] {
+            assert_eq!(filters(bad), None, "{bad}");
+        }
+        assert_eq!(
+            filter_list("drop-shadow(-2px -3px 4px red)"),
+            Some(vec![(
+                Filter::DropShadow {
+                    offset_x: px(-2.0),
+                    offset_y: px(-3.0),
+                    blur: px(4.0),
+                    color: color("red").unwrap(),
+                },
+                true,
+            )])
+        );
+        assert_eq!(
+            filter_list("drop-shadow(2px 2px 0px)"),
+            Some(vec![(
+                Filter::DropShadow {
+                    offset_x: px(2.0),
+                    offset_y: px(2.0),
+                    blur: px(0.0),
+                    color: Color(0x0000_00ff),
+                },
+                false,
+            )])
+        );
+
+        // `text-shadow` rejects `inset`, a 4th spread length (even `0px`),
+        // and negative blur radii (CSS Text Decoration 3 §4).
+        for bad in [
+            "inset 0 1px 2px red",
+            "0 1px 2px 0px red",
+            "0 1px 2px 0 red",
+            "0 1px 2px 4px red",
+            "0 1px 2px red, 0 2px 4px 0px black",
+            "0 1px -2px red",
+        ] {
+            assert_eq!(text_shadows(bad), None, "{bad}");
+        }
+        assert_eq!(text_shadows("-2px -3px 0px red").unwrap().len(), 1);
+
+        // `box-shadow` still allows `inset`, 4 lengths, and negative spread,
+        // while rejecting negative blur radii and duplicate `inset`.
+        let valid = box_shadows("inset -2px 3px 0px -1px red").unwrap();
+        assert_eq!(valid.len(), 1);
+        assert!(valid[0].inset);
+        assert_eq!(
+            (
+                valid[0].offset_x,
+                valid[0].offset_y,
+                valid[0].blur,
+                valid[0].spread
+            ),
+            (px(-2.0), px(3.0), px(0.0), px(-1.0))
+        );
+        for bad in [
+            "0 1px -2px red",
+            "0 1px -2px 3px red",
+            "inset inset 0 1px red",
+        ] {
+            assert_eq!(box_shadows(bad), None, "{bad}");
+        }
     }
 
     #[test]

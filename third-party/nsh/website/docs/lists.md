@@ -207,6 +207,7 @@ A list takes every scrolling prop of the scroll view that makes sense for a list
 | `initialScrollIndex` | `.initial_scroll_index(i)` | `number` | | Scrolls to this item before the first frame. |
 | `initialScrollAtEnd` | `.initial_scroll_at_end()` | `boolean` | `false` | Opens at the end before the first frame and follows it while rows measure. Short content stays at the top. In TSX this takes precedence over `initialScrollIndex`; in Rust the last initial-scroll builder wins. |
 | `onLoadMore` | `.on_load_more(..)` | `() => void` | | The end is near (see below). |
+| `onContentSizeChange` | `.on_content_size_change(..)` | `(e: { size: Size }) => void` | | The laid-out content size changed (in points, after visible rows finish measuring; at most once per commit, without requiring a scroll). |
 | `loadMoreThreshold` | `.load_more_threshold(..)` | `number` | `1` | How close to the end, in viewports, `onLoadMore` fires. |
 | `onLoadMoreAtStart` | `.on_load_more_at_start(..)` | `() => void` | | The start is near, after a scroll (see below). |
 | `loadMoreAtStartThreshold` | `.load_more_at_start_threshold(..)` | `number` | `1` | How close to the start, in viewports, `onLoadMoreAtStart` fires. |

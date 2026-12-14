@@ -793,7 +793,6 @@ fn hunk_actions(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
                 return Vec::new();
             }
             let st = dv.st.borrow();
-            let hunks = st.hunks();
             rows.get()
                 .into_iter()
                 .filter_map(|row| {
@@ -812,8 +811,8 @@ fn hunk_actions(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
                         _ => true,
                     };
                     starts
-                        .then(|| (row, hunks.get(*h).copied()))
-                        .and_then(|(r, h)| Some((r, h?)))
+                        .then(|| st.hunk(*h).map(|hunk| (row, hunk)))
+                        .flatten()
                 })
                 .collect::<Vec<_>>()
         })

@@ -375,12 +375,14 @@ pub(crate) fn which(tool: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// `<out>/<name>-<arch>.AppImage` from the packaged directory `dir`, with
-/// `appimagetool`; the AppDir it is made of stays in `<out>/<name>.AppDir`.
+/// `<out>/<stem>-<arch>.AppImage` ([`crate::package::output_stem`]) from
+/// the packaged directory `dir`, with `appimagetool`; the AppDir it is
+/// made of stays in `<out>/<stem>.AppDir`.
 /// The AppImage runs on the system's GTK 4, like the `.tar.gz`.
 pub(crate) fn appimage(dir: &Path, out: &Path, app: &LinuxApp<'_>) -> anyhow::Result<PathBuf> {
     let id = app.id;
-    let appdir = out.join(format!("{}.AppDir", app.name));
+    let stem = crate::package::output_stem(app.name);
+    let appdir = out.join(format!("{stem}.AppDir"));
     if appdir.exists() {
         fs::remove_dir_all(&appdir)?;
     }
@@ -417,7 +419,7 @@ pub(crate) fn appimage(dir: &Path, out: &Path, app: &LinuxApp<'_>) -> anyhow::Re
             appdir.display()
         );
     };
-    let image = out.join(format!("{}-{}.AppImage", app.name, arch()));
+    let image = out.join(format!("{stem}-{}.AppImage", arch()));
     let _ = fs::remove_file(&image);
     let output = Command::new(&tool)
         .env("ARCH", arch())
@@ -597,7 +599,8 @@ fn update_manifest(text: &str, url: &str, sha256: &str, arch: &str) -> Option<St
 
 /// The Flatpak of the packaged directory `dir`: the manifest
 /// `<out>/flatpak/<id>.yml` building from the `.tar.gz` beside it and, with
-/// `flatpak-builder` installed, the bundle `<out>/<name>.flatpak`.
+/// `flatpak-builder` installed, the bundle `<out>/<stem>.flatpak`
+/// ([`crate::package::output_stem`]).
 pub(crate) fn flatpak(
     archive: &Path,
     out: &Path,
@@ -622,11 +625,11 @@ pub(crate) fn flatpak(
             icon,
         ),
     )?;
+    let stem = crate::package::output_stem(app.name);
     let (Some(builder), Some(flatpak)) = (which("flatpak-builder"), which("flatpak")) else {
         ui::warn(format!(
-            "flatpak-builder is not installed: wrote {} only; install flatpak-builder to build {}.flatpak",
+            "flatpak-builder is not installed: wrote {} only; install flatpak-builder to build {stem}.flatpak",
             ui::path(&manifest),
-            app.name
         ));
         return Ok(None);
     };
@@ -641,7 +644,7 @@ pub(crate) fn flatpak(
     if !status.success() {
         bail!("flatpak-builder failed");
     }
-    let bundle = out.join(format!("{}.flatpak", app.name));
+    let bundle = out.join(format!("{stem}.flatpak"));
     let status = Command::new(flatpak)
         .arg("build-bundle")
         .arg(&repo)

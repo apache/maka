@@ -290,6 +290,10 @@ mod tests {
             ("HostProps", "  onFocus?: () => void;"),
             ("HostProps", "  onBlur?: () => void;"),
             ("ListHostProps", "  contentStyle?: ListContentStyle;"),
+            (
+                "ListHostProps",
+                "  onContentSizeChange?: (e: { size: Size }) => void;",
+            ),
             ("DialogHostProps", "  presentation?: ModalPresentation;"),
             ("DialogHostProps", "  closeOnEscape?: boolean;"),
             ("NavPageHostProps", "  headerBackTitle?: string;"),

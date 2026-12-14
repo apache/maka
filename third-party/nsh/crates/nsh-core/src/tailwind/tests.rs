@@ -2308,6 +2308,132 @@ fn named_steps_read_their_tokens() {
     );
 }
 
+/// `text-<step>` takes its line height from `text-<step>--line-height`, as
+/// Tailwind 4's `--text-*--line-height`: a length when written with a unit,
+/// a multiple of the size when written without. A modifier or `leading-*`
+/// still wins, and without the token the step is as before.
+#[test]
+fn text_steps_read_their_line_height_tokens() {
+    let ratio = 1.25 / 0.875;
+    // Other step tokens, none of them a line height: as before.
+    let mut tokens = crate::element::Tokens::default();
+    tokens.set_number("text-sm", 13.0);
+    let mut theme = Theme::default();
+    theme.set_tokens(&tokens);
+    let s = styled_in(&theme, "text-sm");
+    assert_eq!(
+        (
+            s.text.font_size,
+            s.text.line_height,
+            s.text.line_height_multiple
+        ),
+        (Some(px(13.0)), None, Some(ratio))
+    );
+    let mut plain = Theme::default();
+    plain.set_tokens(&crate::element::Tokens::default());
+    for class in ["text-base", "text-lg/7", "leading-tight text-lg"] {
+        assert_eq!(
+            format!("{:?}", styled_in(&theme, class)),
+            format!("{:?}", styled_in(&plain, class)),
+            "{class}"
+        );
+        assert_eq!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+    }
+
+    // A length.
+    tokens.set_number("text-sm--line-height", 20.0);
+    // A unitless number: a multiple of the size.
+    tokens.set_number("text-lg--line-height", 1.5);
+    tokens.mark_unitless("text-lg--line-height");
+    // A negative one is none; a name that is no step makes no class.
+    tokens.set_number("text-xs--line-height", -4.0);
+    tokens.set_number("text-2xs--line-height", 12.0);
+    theme.set_tokens(&tokens);
+    let s = styled_in(&theme, "text-sm");
+    assert_eq!(
+        (
+            s.text.font_size,
+            s.text.line_height,
+            s.text.line_height_multiple
+        ),
+        (Some(px(13.0)), Some(px(20.0)), None)
+    );
+    // Without a size token, the step's size with the token's line height.
+    let s = styled_in(&theme, "text-lg");
+    assert_eq!(
+        (
+            s.text.font_size,
+            s.text.line_height,
+            s.text.line_height_multiple
+        ),
+        (Some(px(18.0)), None, Some(1.5))
+    );
+    let s = styled_in(&theme, "text-xs");
+    assert_eq!(s.text.line_height_multiple, Some(1.0 / 0.75));
+    assert!(parse(&theme, "text-2xs").unknown().len() == 1);
+    for class in ["text-sm", "text-lg", "text-sm/6"] {
+        assert_ne!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+    }
+    // `text-lg/7`'s line height is its own, and `text-base` has no token.
+    for class in ["text-lg/7", "text-base"] {
+        assert_eq!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+    }
+
+    // A modifier or any `leading-*` wins over the token.
+    let s = styled_in(&theme, "text-sm/6");
+    assert_eq!(
+        (s.text.line_height, s.text.line_height_multiple),
+        (Some(px(24.0)), None)
+    );
+    let s = styled_in(&theme, "leading-tight text-sm");
+    assert_eq!(
+        (s.text.line_height, s.text.line_height_multiple),
+        (None, Some(1.25))
+    );
+    let s = styled_in(&theme, "text-lg leading-[22px]");
+    assert_eq!(
+        (s.text.line_height, s.text.line_height_multiple),
+        (Some(px(22.0)), None)
+    );
+
+    // A token wins over `nsh.json` `"tailwind"`'s step, with or without a
+    // line height of its own.
+    let mut configured =
+        Theme::from_json(r#"{ "fontSize": { "sm": [15, 1.6], "body": 15 } }"#).unwrap();
+    tokens.set_number("text-body--line-height", 22.0);
+    configured.set_tokens(&tokens);
+    let s = styled_in(&configured, "text-sm");
+    assert_eq!(
+        (s.text.font_size, s.text.line_height),
+        (Some(px(13.0)), Some(px(20.0)))
+    );
+    let s = styled_in(&configured, "text-body");
+    assert_eq!(
+        (s.text.font_size, s.text.line_height),
+        (Some(px(15.0)), Some(px(22.0)))
+    );
+
+    // A changed value, or the same value of another kind, resolves them
+    // again.
+    let mut tailwind = Tailwind::new();
+    tailwind.set_tokens(&tokens);
+    let line = |tailwind: &mut Tailwind| {
+        let list = tailwind.get("text-sm").0;
+        let s = applied(tailwind.theme(), &list, false);
+        (s.text.line_height, s.text.line_height_multiple)
+    };
+    assert_eq!(line(&mut tailwind), (Some(px(20.0)), None));
+    tokens.set_number("text-sm--line-height", 1.5);
+    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    assert_eq!(line(&mut tailwind), (Some(px(1.5)), None));
+    tokens.mark_unitless("text-sm--line-height");
+    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    assert_eq!(line(&mut tailwind), (None, Some(1.5)));
+    tokens.set_number("text-sm--line-height", 24.0);
+    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    assert_eq!(line(&mut tailwind), (Some(px(24.0)), None));
+}
+
 /// `classes` applied with `theme`, in light appearance.
 fn styled_in(theme: &Theme, classes: &str) -> Style {
     let group = |_: &str| 0;

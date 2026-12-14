@@ -377,6 +377,84 @@ pub(crate) fn executable_name(name: &str) -> String {
     }
 }
 
+/// The stem a package's output files are named with: the app's name
+/// without what Windows does not allow in file names. A package is written
+/// wherever `nsh package` runs, Windows included, and copied to wherever it
+/// is installed or served from, so the same name makes the same files on
+/// every host; the name as written stays the app's display name
+/// (`CFBundleDisplayName`, `android:label`, the window's title).
+pub(crate) fn output_stem(name: &str) -> String {
+    let stem: String = name
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+        .collect();
+    // Nor may a name end in a dot or a space.
+    let stem = stem.trim_end_matches(['.', ' ']).trim_start();
+    if stem.is_empty() {
+        "App".to_owned()
+    } else if is_reserved_device(stem) {
+        format!("_{stem}")
+    } else {
+        stem.to_owned()
+    }
+}
+
+/// Whether Windows treats `stem` as a device (`CON`, `NUL`, `COM1`, ...):
+/// the part before the first dot, ignoring case and trailing spaces, names
+/// the device whatever extension follows, so `NUL.exe` cannot be created.
+fn is_reserved_device(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem).trim_end_matches(' ');
+    let base = base.to_ascii_uppercase();
+    if matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    ["COM", "LPT"].iter().any(|prefix| {
+        base.strip_prefix(prefix).is_some_and(|digit| {
+            matches!(
+                digit,
+                "1" | "2"
+                    | "3"
+                    | "4"
+                    | "5"
+                    | "6"
+                    | "7"
+                    | "8"
+                    | "9"
+                    | "\u{b9}"
+                    | "\u{b2}"
+                    | "\u{b3}"
+            )
+        })
+    })
+}
+
+/// The directory `<out>/<stem>` a packaged site (the web) is written in.
+pub(crate) fn output_dir(out: &Path, name: &str) -> PathBuf {
+    out.join(output_stem(name))
+}
+
+/// The package `<out>/<stem>.<extension>` (`apk` or `aab`) Android
+/// packaging writes and `nsh run --target android` installs: one path the
+/// two agree on.
+pub(crate) fn android_output_path(out: &Path, name: &str, extension: &str) -> PathBuf {
+    out.join(format!("{}.{}", output_stem(name), extension))
+}
+
+/// The directory `<out>/<stem>` a `.tar.gz` package (Linux, terminal) is
+/// written in, the archive `<out>/<stem>.tar.gz` of it, and the stem the
+/// archive's entries are under.
+pub(crate) fn tar_output_paths(out: &Path, name: &str) -> (String, PathBuf, PathBuf) {
+    let stem = output_stem(name);
+    let dir = out.join(&stem);
+    let archive = out.join(format!("{stem}.tar.gz"));
+    (stem, dir, archive)
+}
+
 /// Whether `text` is one component of a path, as the name of a file or
 /// directory to create: not empty, `.` or `..`, and no separator of either
 /// system or control character.
@@ -447,6 +525,15 @@ pub(crate) struct AndroidConfig {
     /// out everything (see [`crate::android::Apk::backup`]). Read through
     /// [`AndroidConfig::allow_backup`].
     allow_backup: Option<bool>,
+    /// Whether Android extracts native libraries to disk on install
+    /// (`android:extractNativeLibs`): `None` keeps the package format's
+    /// default (compressed in release APKs, stored uncompressed in
+    /// development APKs and App Bundles); `Some(true)` compresses and
+    /// extracts them in development builds, release APKs and App Bundles
+    /// (for apps that run bundled executables from `nativeLibraryDir`);
+    /// `Some(false)` stores them uncompressed with 16 KB alignment in
+    /// release APKs too.
+    pub(crate) extract_native_libs: Option<bool>,
     /// Java libraries the app ships (`"libraries"`: jar, AAR and dex files,
     /// relative to `nsh.json`), before the ones its crates list
     /// ([`crate::module_meta`]): packaged after the runtime's
@@ -1059,8 +1146,6 @@ pub(crate) struct PackageOptions<'a> {
     pub(crate) asset_url: Option<&'a str>,
     /// The web: package the shared runtime (`--shared-runtime`).
     pub(crate) shared_runtime: bool,
-    /// The web: which precompressed sidecars to emit (`--precompress`; `None` defaults to `All`).
-    pub(crate) precompress: Option<crate::web::Precompress>,
     /// A development build for `nsh run`. Android: the APK is debuggable,
     /// so `AppActivity` takes the environment `nsh run` passes it.
     pub(crate) development: bool,
@@ -1703,9 +1788,6 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     if options.asset_url.is_some() && options.target != PackageTarget::Web {
         bail!("--asset-url is where a web site's files are served from: package with --target web");
     }
-    if options.precompress.is_some() && options.target != PackageTarget::Web {
-        bail!("--precompress only applies to --target web");
-    }
     // `--shared-runtime` only means something for the web; other targets ignore it.
     if options.target != PackageTarget::Web {
         options.shared_runtime = false;
@@ -2298,9 +2380,7 @@ fn package_android(
     let min_sdk = config.android.min_sdk()?;
     let screen_orientation = config.android.screen_orientation()?;
     let permissions = config.android.permissions()?;
-    let apk_path = options
-        .out
-        .join(format!("{name}.{}", options.format.extension()));
+    let apk_path = android_output_path(options.out, name, options.format.extension());
     let version = config.version.as_deref().unwrap_or("1.0.0");
     // `android/res/` next to `nsh.json`: the app's own resources.
     let config_dir = nsh_bundler::app_dir::config_dir_of(options.entry);
@@ -2322,6 +2402,7 @@ fn package_android(
             dev: options.development,
             cleartext: config.android.uses_cleartext_traffic,
             backup: config.android.allow_backup(),
+            extract_native_libs: config.android.extract_native_libs,
             notifications: config.notifications(),
             microphone: config.web_media("microphone"),
             camera: config.web_media("camera"),
@@ -2380,11 +2461,12 @@ fn package_android(
     Ok(())
 }
 
-/// A directory `<out>/<name>`: the release runner as `<executable>`, the
-/// bundle and assets in `nsh/` (where the runner looks, next to itself),
-/// `nsh/app.json` (the window's title, the application id, the app's
-/// appearance, which the window opens in, and the main window's options), a
-/// `<id>.desktop` entry and the icon; then the same as `<name>.tar.gz`.
+/// A directory `<out>/<stem>` ([`output_stem`]): the release runner as
+/// `<executable>`, the bundle and assets in `nsh/` (where the runner
+/// looks, next to itself), `nsh/app.json` (the window's title, the
+/// application id, the app's appearance, which the window opens in, and
+/// the main window's options), a `<id>.desktop` entry and the icon; then
+/// the same as `<stem>.tar.gz`.
 fn package_linux(
     options: &PackageOptions<'_>,
     config: &AppConfig,
@@ -2428,7 +2510,7 @@ fn package_linux(
             }
         }
     }
-    let dir = options.out.join(name);
+    let (stem, dir, archive) = tar_output_paths(options.out, name);
     let step = ui::Step::start(format!("packaging {}", ui::path(&dir)));
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
@@ -2477,14 +2559,13 @@ fn package_linux(
         dir.join(format!("{id}.metainfo.xml")),
         crate::linux_store::metainfo(&store_app),
     )?;
-    let archive = options.out.join(format!("{name}.tar.gz"));
     let _ = fs::remove_file(&archive);
     let output = Command::new("tar")
         .arg("-czf")
         .arg(&archive)
         .arg("-C")
         .arg(options.out)
-        .arg(name)
+        .arg(&stem)
         .output()
         .context("run tar")?;
     if !output.status.success() {
@@ -2553,13 +2634,13 @@ fn package_linux(
     Ok(())
 }
 
-/// `<out>/<name>/`, a terminal app: the terminal host as the app's
-/// executable (lower case, as commands are typed) and the bundle and
-/// assets in `nsh/` beside it, where the host looks; `nsh/app.json` gives
-/// it the app's id, `"dataDir"` and `nsh.json` `tui.pointsPerCell`. The
-/// same as `<out>/<name>.tar.gz`. An app with Rust crates gets its own
-/// host, built optimized with them (as `nsh run --target tui` builds it);
-/// a TSX app gets the prebuilt one.
+/// `<out>/<stem>/` ([`output_stem`]), a terminal app: the terminal host
+/// as the app's executable (lower case, as commands are typed) and the
+/// bundle and assets in `nsh/` beside it, where the host looks;
+/// `nsh/app.json` gives it the app's id, `"dataDir"` and `nsh.json`
+/// `tui.pointsPerCell`. The same as `<out>/<stem>.tar.gz`. An app with
+/// Rust crates gets its own host, built optimized with them (as `nsh run
+/// --target tui` builds it); a TSX app gets the prebuilt one.
 fn package_tui(
     options: &PackageOptions<'_>,
     config: &AppConfig,
@@ -2582,7 +2663,7 @@ fn package_tui(
         executable_name(name).to_ascii_lowercase(),
         std::env::consts::EXE_SUFFIX
     );
-    let dir = options.out.join(name);
+    let (stem, dir, archive) = tar_output_paths(options.out, name);
     let step = ui::Step::start(format!("packaging {}", ui::path(&dir)));
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
@@ -2609,14 +2690,13 @@ fn package_tui(
         resources.join("app.json"),
         tui_app_json(config, name, id, version).to_string(),
     )?;
-    let archive = options.out.join(format!("{name}.tar.gz"));
     let _ = fs::remove_file(&archive);
     let output = Command::new("tar")
         .arg("-czf")
         .arg(&archive)
         .arg("-C")
         .arg(options.out)
-        .arg(name)
+        .arg(&stem)
         .output()
         .context("run tar")?;
     if !output.status.success() {
@@ -4293,7 +4373,6 @@ mod tests {
                 device: None,
                 asset_url: None,
                 shared_runtime: false,
-                precompress: None,
                 development: false,
             })
             .unwrap_err();
@@ -4336,7 +4415,6 @@ mod tests {
             device: None,
             asset_url: None,
             shared_runtime: false,
-            precompress: None,
             development: false,
         };
         let error = |options| package(options).unwrap_err().to_string();
@@ -4427,7 +4505,6 @@ mod tests {
             device: Some("emulator-5554"),
             asset_url: None,
             shared_runtime: false,
-            precompress: None,
             development: false,
         };
         for target in [
@@ -4447,46 +4524,6 @@ mod tests {
             assert_eq!(
                 package(options(target, false)).unwrap_err().to_string(),
                 "--device is where --run installs the app: add --run",
-                "{target:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn precompress_only_applies_to_web() {
-        for target in [
-            PackageTarget::Macos,
-            PackageTarget::Linux,
-            PackageTarget::Windows,
-            PackageTarget::Ios,
-            PackageTarget::IosSimulator,
-            PackageTarget::Android,
-            PackageTarget::Tui,
-        ] {
-            let err = package(PackageOptions {
-                entry: Path::new("App.tsx"),
-                target,
-                out: Path::new(".nsh/out"),
-                config: AppConfig::default(),
-                id: None,
-                sign: None,
-                profiles: &[],
-                installer_sign: None,
-                keystore: None,
-                abis: &[],
-                format: crate::android::Format::Apk,
-                arch: None,
-                run: false,
-                device: None,
-                asset_url: None,
-                shared_runtime: false,
-                precompress: Some(crate::web::Precompress::Gzip),
-                development: false,
-            })
-            .unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                "--precompress only applies to --target web",
                 "{target:?}"
             );
         }
@@ -4866,6 +4903,38 @@ mod tests {
         assert!(!backup(
             serde_json::json!({ "android": { "allowBackup": false } })
         ));
+    }
+
+    #[test]
+    fn android_extract_native_libs_defaults_to_none_and_parses_bool() {
+        let extract = |json: serde_json::Value| {
+            serde_json::from_value::<AppConfig>(json)
+                .unwrap()
+                .android
+                .extract_native_libs
+        };
+        assert_eq!(AppConfig::default().android.extract_native_libs, None);
+        assert_eq!(extract(serde_json::json!({})), None);
+        assert_eq!(
+            extract(serde_json::json!({ "android": { "targetSdk": 36 } })),
+            None
+        );
+        assert_eq!(
+            extract(serde_json::json!({ "android": { "extractNativeLibs": true } })),
+            Some(true)
+        );
+        assert_eq!(
+            extract(serde_json::json!({ "android": { "extractNativeLibs": false } })),
+            Some(false)
+        );
+        // Non-boolean values are left out with a warning, like other nsh.json keys.
+        let (config, ignored) =
+            parse_config(r#"{ "android": { "extractNativeLibs": "true" } }"#).unwrap();
+        assert_eq!(config.android.extract_native_libs, None);
+        assert!(
+            ignored.len() == 1 && ignored[0].starts_with("android.extractNativeLibs"),
+            "{ignored:?}"
+        );
     }
 
     #[test]
@@ -6060,6 +6129,63 @@ mod tests {
         assert_eq!(config.name.as_deref(), Some("AC DC: Live.."));
         assert_eq!(config.id.as_deref(), Some("com.acme.live"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Output files are named by the app's output stem, not its name, so
+    /// the same app packages to the same paths wherever `nsh package`
+    /// runs and the files copy anywhere; the name as written stays the
+    /// app's display name.
+    #[test]
+    fn output_stems_drop_what_windows_forbids() {
+        assert_eq!(output_stem("Hopper Lab"), "Hopper Lab");
+        assert_eq!(output_stem("My App"), "My App");
+        assert_eq!(output_stem("A/B: C?"), "AB C");
+        assert_eq!(output_stem("AC DC: Live.."), "AC DC Live");
+        assert_eq!(output_stem("Dots..."), "Dots");
+        assert_eq!(output_stem("<>"), "App");
+        assert_eq!(output_stem("My?App"), "MyApp");
+        assert_eq!(output_stem("App."), "App");
+        assert_eq!(output_stem("App "), "App");
+        assert_eq!(output_stem("C:escape"), "Cescape");
+        assert_eq!(output_stem("foo<bar>"), "foobar");
+        // A device name cannot be a file name, `.exe` or not.
+        assert_eq!(output_stem("NUL"), "_NUL");
+        assert_eq!(output_stem("NUL.txt"), "_NUL.txt");
+        assert_eq!(output_stem("con"), "_con");
+        assert_eq!(output_stem("Com1"), "_Com1");
+        assert_eq!(output_stem("aux.v2"), "_aux.v2");
+        assert_eq!(output_stem("Console"), "Console");
+        assert_eq!(output_stem("COM10"), "COM10");
+    }
+
+    /// The output paths of the targets a package is written for wherever
+    /// `nsh package` runs — the web's site directory, Android's package
+    /// (the one path `package_android` writes and `nsh run` installs) and
+    /// the Linux and terminal directory and archive — all use the output
+    /// stem.
+    #[test]
+    fn cross_platform_output_paths_use_the_output_stem() {
+        let out = Path::new("out");
+        for (name, stem) in [
+            ("C:escape", "Cescape"),
+            ("NUL", "_NUL"),
+            ("AC DC: Live..", "AC DC Live"),
+            ("My?App", "MyApp"),
+            ("My App", "My App"),
+        ] {
+            assert_eq!(output_dir(out, name), out.join(stem), "{name}");
+            for extension in ["apk", "aab"] {
+                assert_eq!(
+                    android_output_path(out, name, extension),
+                    out.join(format!("{stem}.{extension}")),
+                    "{name}"
+                );
+            }
+            let (tar_stem, dir, archive) = tar_output_paths(out, name);
+            assert_eq!(tar_stem, stem, "{name}");
+            assert_eq!(dir, out.join(stem), "{name}");
+            assert_eq!(archive, out.join(format!("{stem}.tar.gz")), "{name}");
+        }
     }
 
     #[test]

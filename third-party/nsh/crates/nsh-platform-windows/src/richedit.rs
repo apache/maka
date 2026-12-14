@@ -818,8 +818,9 @@ impl Editor {
     }
 
     /// Delivers `EN_STARTCOMPOSITION` through `tx_notify`, for tests that
-    /// exercise composition transitions without an IME.
-    #[cfg(test)]
+    /// exercise composition transitions without an IME (and the test
+    /// agent's `compose`).
+    #[cfg(any(test, feature = "dev"))]
     pub(crate) fn start_composition(&self) {
         // SAFETY: `self.host` is a live `Host` for the lifetime of `self`.
         unsafe {
@@ -832,7 +833,7 @@ impl Editor {
     }
 
     /// Delivers `EN_ENDCOMPOSITION` through `tx_notify`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "dev"))]
     pub(crate) fn end_composition(&self) {
         // SAFETY: `self.host` is a live `Host` for the lifetime of `self`.
         unsafe {

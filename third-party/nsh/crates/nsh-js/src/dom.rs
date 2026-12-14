@@ -892,6 +892,15 @@ fn new_node(cx: *mut JsContext, id: NodeId, text: bool, tag: Option<Tag>) -> JsV
     // the finalizer.
     let obj = unsafe {
         let obj = qjs::JS_NewObjectClass(cx, d.classes.node as _);
+        if qjs::JS_IsException(obj) {
+            // Out of memory: there is no object to hold the data, so none of
+            // it is kept; the pending exception goes to the caller.
+            if tag == Some(Tag::Modal) {
+                d.dialogs.set(d.dialogs.get() - 1);
+            }
+            drop(Box::from_raw(data));
+            return obj;
+        }
         qjs::JS_SetOpaque(obj, data as *mut c_void);
         (*data).object = obj;
         obj
@@ -2127,6 +2136,15 @@ fn instantiate(cx: *mut JsContext, template: Rc<nsh_core::Template>) -> Result<J
     for (i, (parent, tag)) in template.nodes().enumerate() {
         let obj = new_node(cx, id + 2 * i as NodeId, tag.is_none(), tag);
         let p = node_ptr(cx, obj);
+        if p.is_null() {
+            // No node object (the VM is out of memory): throw, and let go of
+            // the instance made so far, which owns the nodes linked under it.
+            nodes.clear();
+            d.template_nodes.set(nodes);
+            // SAFETY: `root` is an owned object or undefined.
+            unsafe { qjs::JS_FreeValue(cx, root) };
+            return Err(obj);
+        }
         match parent {
             // SAFETY: live, distinct node data (the parent came first, the
             // node is new and detached); the parent takes the new object's
@@ -6528,6 +6546,33 @@ mod tests {
     };
 
     use crate::Host;
+
+    /// A VM out of memory while an instance of a template is being made
+    /// fails the call, as any allocation does; it does not dereference the
+    /// node that could not be made. The template is wide, so the allocation
+    /// that fails first is a node's object, not the array holding the
+    /// instances.
+    #[test]
+    fn a_template_instance_that_runs_out_of_memory_stops_the_vm() {
+        let host = Host::with_options(crate::HostOptions {
+            limits: nsh_core::js::Limits {
+                memory_bytes: 4 << 20,
+                ..nsh_core::js::Limits::default()
+            },
+            ..crate::HostOptions::default()
+        })
+        .unwrap();
+        let _ = host.eval_source(
+            r#"
+            import { template, clone } from "nsh:rt";
+            const leaves = Array.from({ length: 64 }, () => ["view", null]);
+            const t = template(["view", null, ...leaves]);
+            const kept = [];
+            for (;;) kept.push(clone(t));
+            "#,
+        );
+        assert!(host.fatal().is_some());
+    }
 
     #[test]
     fn imported_asset_uris_keep_raw_names_and_scope_unicode_paths() {

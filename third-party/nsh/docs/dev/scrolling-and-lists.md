@@ -29,7 +29,10 @@
   the bottom where the platform avoids the keyboard. On Android an all-zero inset keeps the earlier track (within
   `contentInset`), since the bridge cannot tell it from an unset one. Snapping is decided
   by `ScrollBehavior::snap_target` (core) on iOS and its Java port on Android, from the release offset, the projected glide and
-  the velocity. Lists scrolled past their start keep the visible rows in place when items are inserted above them
+  the velocity. Lists report committed content-size changes through `onContentSizeChange` (`{ size }`, Rust
+  `List::on_content_size_change(|size: &Size<Points>| ..)`), raised at most once per commit from
+  `Core::flush_list_content_sizes` and deferred while immediate `list_binds` or `awaiting_renders` are pending so
+  transient `estimatedItemSize` totals are not exposed. Lists scrolled past their start keep the visible rows in place when items are inserted above them
   (`splice`) or rows above them are measured (`measured`), as a browser's scroll anchoring does, anchored on the first row
   that starts in the viewport (a row the viewport's start cuts through counts as above it, `ListState::reading_anchor`; for measurements only while it was never
   measured, since a row on screen is measured when it first shows); at their start the rows that arrive

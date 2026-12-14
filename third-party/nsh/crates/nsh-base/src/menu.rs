@@ -2728,7 +2728,9 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
         grabber_accessibility_label: props.grabber_accessibility_label,
         close_on_press_outside: Prop::from(true),
     };
-    let hold = stored(None::<(Spawned<()>, Point<Points>)>);
+    // The armed hold: its timer, where the finger went down, and the
+    // Start's timestamp (ms on the touch's own clock).
+    let hold = stored(None::<(Spawned<()>, Point<Points>, f64)>);
     let opener = change.clone();
     let disabled = props.disabled;
     view()
@@ -2768,6 +2770,20 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
                 // secondary button does).
                 .on_touch(move |e: &TouchEvent| {
                     let at = e.points.first().map(|p| p.page);
+                    // The hold came due: opens the menu at `page`.
+                    let held = {
+                        let on_hold = on_hold.clone();
+                        move |page: Point<Points>| {
+                            // The finger went to the menu: lifting it
+                            // presses nothing (no `onPress` or
+                            // `onPressUp`) and the trigger's `active:`
+                            // styles reset now.
+                            anchor.cancel_press();
+                            keyed.replace(None);
+                            point.set(Some(page));
+                            on_hold(true, OpenChangeReason::LongPress);
+                        }
+                    };
                     if is_system() {
                         preview.touched(e.phase);
                     }
@@ -2790,36 +2806,42 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
                         // iOS opens its system menu itself: the hold is
                         // taken, with no timer.
                         TouchPhase::Start if takes && !opens_itself() => {
-                            let on_hold = on_hold.clone();
                             let page = at.unwrap_or_default();
                             let task = set_timeout(HOLD, move || {
-                                hold.replace(None);
-                                // The finger went to the menu: lifting it
-                                // presses nothing (no `onPress` or
-                                // `onPressUp`) and the trigger's `active:`
-                                // styles reset now.
-                                anchor.cancel_press();
-                                keyed.replace(None);
-                                point.set(Some(page));
-                                on_hold(true, OpenChangeReason::LongPress);
+                                if let Some((_, page, _)) = hold.replace(None) {
+                                    held(page);
+                                }
                             });
-                            if let Some((old, _)) = hold.replace(Some((task, page))) {
+                            if let Some((old, ..)) = hold.replace(Some((task, page, e.timestamp))) {
                                 old.cancel();
                             }
                         }
                         TouchPhase::Move => {
                             let moved = hold.with(|h| {
-                                h.as_ref().zip(at).is_some_and(|((_, from), to)| {
+                                h.as_ref().zip(at).is_some_and(|((_, from, _), to)| {
                                     let (dx, dy) = (to.x.0 - from.x.0, to.y.0 - from.y.0);
                                     dx * dx + dy * dy > SLOP * SLOP
                                 })
                             });
-                            if moved && let Some((old, _)) = hold.replace(None) {
+                            if moved && let Some((old, ..)) = hold.replace(None) {
                                 old.cancel();
                             }
                         }
+                        // A release that comes after the hold was due opens
+                        // the menu even if the hold's timer has not run yet:
+                        // the engine handles queued input before the timers
+                        // that came due, so a slow frame would otherwise
+                        // lose the long press (#5966).
+                        TouchPhase::End => {
+                            if let Some((old, page, start)) = hold.replace(None) {
+                                old.cancel();
+                                if e.timestamp - start >= HOLD.as_secs_f64() * 1000.0 {
+                                    held(page);
+                                }
+                            }
+                        }
                         _ => {
-                            if let Some((old, _)) = hold.replace(None) {
+                            if let Some((old, ..)) = hold.replace(None) {
                                 old.cancel();
                             }
                         }

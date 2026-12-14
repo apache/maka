@@ -1633,7 +1633,7 @@ pub trait Native: Send + Sync {
     /// ends with nothing committed.
     fn compose(&self, text: &str) -> Result<(), String> {
         let _ = text;
-        Err("`compose` runs headless, on macOS, iOS and Android for now".into())
+        Err("`compose` runs headless, on macOS, Windows, iOS and Android for now".into())
     }
     /// Chooses the action of the open context menu (`Menu.popup`) at the
     /// end of `path`: the labels of the submenus on the way, then its own.

@@ -1149,6 +1149,8 @@ impl<M: TextEngine> Core<M> {
     /// Gives up the views of made `key`'s subtree: it is culled again, its
     /// layout and measurements kept, and made again as it comes near.
     fn reclaim(&mut self, key: Key) {
+        // The parent stays mounted and may lose its last overflowing child.
+        self.queue_parent_overflow(key);
         let id = self.nodes[key as usize].id;
         self.mount.push(MountItem::Remove { id });
         // Children first, each from the view it is in.

@@ -292,3 +292,83 @@ fn scroll_event_throttle_instant_overflow_does_not_panic() {
         assert!(deadlines[1].is_none());
     }
 }
+
+#[component]
+fn ListContentSizeApp() -> impl IntoElement {
+    let row_h = signal(40.0f32);
+    let list_seen = signal(Vec::<String>::new());
+    view()
+        .flex_1()
+        .child(view().test_id("grow-rows").on_press(move || {
+            row_h.update(|h| *h += 25.0);
+        }))
+        .child(
+            list(|| 2usize, move |_at| view().h(move || px(row_h.get())))
+                .estimated_item_size(|| px(90.0))
+                .w(px(260.0))
+                .h(px(120.0))
+                .on_content_size_change(move |size: &nsh_core::geometry::Size<Points>| {
+                    list_seen.update(|v| {
+                        v.push(format!(
+                            "{}x{}",
+                            size.width.0.round(),
+                            size.height.0.round()
+                        ))
+                    });
+                }),
+        )
+        .child(text(move || format!("list:{}", list_seen.get().join(","))))
+}
+
+#[test]
+fn rust_list_on_content_size_change_reports_growth() {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let root = Root::new::<ListContentSizeApp>(|| ());
+    let mut engine =
+        LocalEngine::start(EngineConfig::new(root), ApproxTextEngine, ChannelSink(tx)).unwrap();
+    let drain = |rx: &Receiver<MountBatch>| {
+        let mut texts = Vec::new();
+        let mut grow_id = None;
+        while let Ok(batch) = rx.try_recv() {
+            for item in batch.items {
+                match item {
+                    MountItem::ViewProps { id, props }
+                        if props.test_id.as_deref() == Some("grow-rows") =>
+                    {
+                        grow_id = Some(id);
+                    }
+                    MountItem::Text { text, .. } => texts.push(text.text.clone()),
+                    _ => {}
+                }
+            }
+        }
+        (texts, grow_id)
+    };
+    engine.pump();
+    let (initial, grow_id) = drain(&rx);
+    let grow_id = grow_id.expect("grow-rows view mounted");
+    assert_eq!(
+        initial
+            .iter()
+            .rfind(|t| t.starts_with("list:"))
+            .map(String::as_str),
+        Some("list:260x80"),
+        "{initial:?}"
+    );
+
+    engine.control().dispatch_event(
+        grow_id,
+        nsh_core::EventKind::Press,
+        nsh_core::EventPayload::None,
+    );
+    engine.pump();
+    let (after, _) = drain(&rx);
+    assert_eq!(
+        after
+            .iter()
+            .rfind(|t| t.starts_with("list:"))
+            .map(String::as_str),
+        Some("list:260x80,260x130"),
+        "{after:?}"
+    );
+}

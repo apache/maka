@@ -689,15 +689,8 @@ impl RootView {
         let Some(running) = running.as_ref() else {
             return;
         };
-        let mut env = self.environment();
         let previous = self.ivars().environment.get();
-        // UIKit samples both appearances for background snapshots. An asynchronous
-        // restyle can land after UIKit has already switched back.
-        if env.lifecycle == Lifecycle::Background
-            && let Some(previous) = previous
-        {
-            env.color_scheme = previous.color_scheme;
-        }
+        let env = published_environment(self.environment(), previous);
         if previous != Some(env) {
             self.ivars().environment.set(Some(env));
             running.engine.control().set_environment(env);
@@ -1826,5 +1819,49 @@ mod tests {
         let late_completion = resize.settle(|| docked_guide_inset(iphone, stale_guide, 20.0));
         assert_eq!(resize.inset(), 0.0);
         assert_eq!(late_completion, Keyboard::Hidden);
+    }
+}
+
+/// UIKit samples both appearances for background snapshots. An asynchronous
+/// restyle can land after UIKit has already switched back, so keep the last
+/// foreground color scheme while backgrounded.
+fn published_environment(mut env: Environment, previous: Option<Environment>) -> Environment {
+    if env.lifecycle == Lifecycle::Background
+        && let Some(previous) = previous
+    {
+        env.color_scheme = previous.color_scheme;
+    }
+    env
+}
+
+#[cfg(test)]
+mod background_color_tests {
+    use super::*;
+
+    #[test]
+    fn background_snapshot_retains_previous_color_scheme_until_foreground() {
+        let light_active = Environment {
+            lifecycle: Lifecycle::Active,
+            color_scheme: ColorScheme::Light,
+            ..Environment::default()
+        };
+        let dark_bg = Environment {
+            lifecycle: Lifecycle::Background,
+            color_scheme: ColorScheme::Dark,
+            ..Environment::default()
+        };
+        assert_eq!(
+            published_environment(dark_bg, Some(light_active)).color_scheme,
+            ColorScheme::Light
+        );
+        let dark_active = Environment {
+            lifecycle: Lifecycle::Active,
+            color_scheme: ColorScheme::Dark,
+            ..Environment::default()
+        };
+        assert_eq!(
+            published_environment(dark_active, Some(light_active)).color_scheme,
+            ColorScheme::Dark
+        );
     }
 }

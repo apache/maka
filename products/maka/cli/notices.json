@@ -700,6 +700,7 @@
     "cargo:objc2-io-kit@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "f1c5326b5eb7ecb732be95440b38dab946f7197c5e69f8a26fa920423ef5da21",
     "cargo:objc2-io-surface@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "e3f271c6748c23cd8d9fbd91b9203958fe5fbd5a5c1750b1820cc2e5bf114c17",
     "cargo:objc2-metal@0.2.2 registry+https://github.com/rust-lang/crates.io-index": "2c7b9885b90ba28dc660c84fc51945cc72cf5e946102e55d18e1e42fbf0af339",
+    "cargo:objc2-metal@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "712563427868f7145ac2bb1ea6637c0a38e40459f6ce1a164ada8a822530296e",
     "cargo:objc2-quartz-core@0.2.2 registry+https://github.com/rust-lang/crates.io-index": "2b5b159a6f255c7d2b06c1c86e74a9d9efb145ac6d793f0bf36f442d8efdb501",
     "cargo:objc2-quartz-core@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "b458bb9fe6c1821fc3b5205741928957f5e8e57d2fee1f95b66f52746e14deff",
     "cargo:objc2-screen-capture-kit@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "d3c7982a10d97534a9486f76284009dfac66cd48f4a6b783e6d8422551e13c48",
@@ -1343,5 +1344,5 @@
     "npm:preact@11.0.0-beta.0 https://registry.npmjs.org/preact/-/preact-11.0.0-beta.0.tgz sha512-IcODoASASYwJ9kxz7+MJeiJhvLriwSb4y4mHIyxdgaRZp6kPUud7xytrk/6GZw8U3y6EFJaRb5wi9SrEK+8+lg==": "da4f7ecf86f57891c776c0bef60deac13ff94c989832f12b1b5df88826fdf5eb",
     "npm:zod@4.6.7 https://registry.npmjs.org/zod/-/zod-4.6.7.tgz sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==": "8d405b2be44c8f37150acc9a7b5f1cf6103ddc26b043e56d34625b1c45d3a2ff"
   },
-  "sha256": "21a4c988971c494776958c6fe875702624db6e4141f27b4e621c6b3ce207b97a"
+  "sha256": "7cf53c9dc3bb8ed5955341ce469093e27452e995cc4ec52d3349b7b3fa95a1d4"
 }

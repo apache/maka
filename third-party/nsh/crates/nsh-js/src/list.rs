@@ -76,6 +76,7 @@ const FORWARDED: &[&str] = &[
     "scrollEventThrottle",
     "disableIntervalMomentum",
     "onScroll",
+    "onContentSizeChange",
     "onScrollDragStart",
     "onScrollDragEnd",
     "onMomentumStart",

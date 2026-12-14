@@ -1618,3 +1618,109 @@ mount(App);
     assert!(first > rendered + 6, "{next}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A `<List>` growing in small increments reports committed measured content
+/// sizes through `onContentSizeChange({ size })` without scrolling, skips
+/// transient `estimatedItemSize` values while new visible rows bind, and
+/// suppresses duplicate callbacks when the content size does not change.
+#[test]
+fn list_reports_on_content_size_change_in_small_steps() {
+    let app = r#"
+import { List, mount, signal, Text, View } from "nsh";
+const tailHeight = signal(36);
+const rows = signal<number[]>([]);
+const log = signal<string[]>([]);
+const bumps = signal(0);
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <Text>{`sizes:${log().join(",")}`}</Text>
+      <Text>{`bumps:${bumps()}`}</Text>
+      <View testID="append" onPress={() => rows.set([1])}>
+        <Text>append</Text>
+      </View>
+      <View testID="grow" onPress={() => tailHeight.update((h) => h + 20)}>
+        <Text>grow</Text>
+      </View>
+      <View testID="noop" onPress={() => bumps.update((n) => n + 1)}>
+        <Text>noop</Text>
+      </View>
+      <List
+        each={rows()}
+        estimatedItemSize={80}
+        style={{ width: 300, height: 200 }}
+        onContentSizeChange={({ size }) =>
+          log.update((items) => [...items, `${Math.round(size.width)}x${Math.round(size.height)}`])
+        }
+      >
+        {() => <View style={{ height: tailHeight() }}><Text>tail</Text></View>}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#;
+    let (engine, rx, dir) = start(app);
+    let drain = |wait: u64| {
+        std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(wait)).ok()).collect::<Vec<_>>()
+    };
+    let last_text = |batches: &[MountBatch], prefix: &str| {
+        batches
+            .iter()
+            .flat_map(texts)
+            .rfind(|t| t.starts_with(prefix))
+    };
+    let batches = drain(400);
+    let mut ids = rustc_hash::FxHashMap::default();
+    for item in batches.iter().flat_map(|b| &b.items) {
+        if let MountItem::ViewProps { id, props } = item
+            && let Some(test_id) = props.test_id.as_deref()
+        {
+            ids.insert(test_id.to_owned(), *id);
+        }
+    }
+    assert_eq!(
+        last_text(&batches, "sizes:").as_deref(),
+        Some("sizes:300x0"),
+        "initial empty list size"
+    );
+
+    // Append a 36 pt row with estimatedItemSize=80: must report 300x36 directly,
+    // never a transient 300x80 estimate.
+    engine.control().dispatch_event(
+        ids["append"],
+        nsh_core::EventKind::Press,
+        nsh_core::EventPayload::None,
+    );
+    let after_append = drain(400);
+    assert_eq!(
+        last_text(&after_append, "sizes:").as_deref(),
+        Some("sizes:300x0,300x36")
+    );
+
+    // Grow the tail row in small 20 pt steps (36 -> 56 -> 76 -> 96) without scrolling.
+    for expected in [
+        "sizes:300x0,300x36,300x56",
+        "sizes:300x0,300x36,300x56,300x76",
+        "sizes:300x0,300x36,300x56,300x76,300x96",
+    ] {
+        engine.control().dispatch_event(
+            ids["grow"],
+            nsh_core::EventKind::Press,
+            nsh_core::EventPayload::None,
+        );
+        let step = drain(300);
+        assert_eq!(last_text(&step, "sizes:").as_deref(), Some(expected));
+    }
+
+    // Unrelated update must not emit a duplicate `onContentSizeChange`.
+    engine.control().dispatch_event(
+        ids["noop"],
+        nsh_core::EventKind::Press,
+        nsh_core::EventPayload::None,
+    );
+    let after_noop = drain(300);
+    assert_eq!(last_text(&after_noop, "bumps:").as_deref(), Some("bumps:1"));
+    assert_eq!(last_text(&after_noop, "sizes:"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}

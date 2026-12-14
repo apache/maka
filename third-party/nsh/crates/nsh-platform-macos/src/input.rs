@@ -816,7 +816,13 @@ fn set_cursor_at(surface: &Surface, root: &NshView, x: f32, y: f32, always: bool
             .iter()
             .any(|view| view.state().style().cursor == Cursor::Grabbing)
             && cursor_at(&pointer.target) == Cursor::Grabbing;
+        // A native pan can close the hand once it starts (its view switches
+        // to the closed hand from `onPanStart`). The pan keeps the pointer
+        // wherever it goes, so its view's cursor counts, not the pick's.
+        let pan_hand =
+            matches!(&pointer.mode, Mode::Pan(view) if cursor_at(view) == Cursor::Grabbing);
         if pressed_hand
+            || pan_hand
             || (surface.input.js_block.get()
                 && pick(root, x, y).is_some_and(|hit| cursor_at(&hit.view) == Cursor::Grabbing))
         {
@@ -3026,7 +3032,7 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
                 if cancelled {
                     press_out(surface, &mut press, false, at);
                 } else {
-                    let inside = !press.view.state().props().accessibility.state.disabled
+                    let inside = can_release_press(surface, &press.view)
                         && (released_inside(surface, &press.view, p.x, p.y)
                             || released_inside_after_shift(surface, &press.view, &p));
                     press_out(surface, &mut press, inside, at);
@@ -3340,6 +3346,30 @@ pub(crate) fn modifiers(flags: NSEventModifierFlags) -> nsh_core::keymap::Modifi
         cmd: flags.contains(NSEventModifierFlags::Command),
         alt_graph: false,
     }
+}
+
+/// Whether `view` is still eligible to complete a press at pointer release:
+/// enabled, attached under the active event root, and neither itself nor any
+/// ancestor hidden, animating out, or blocking pointer events.
+fn can_release_press(surface: &Surface, view: &NshView) -> bool {
+    if view.state().props().accessibility.state.disabled {
+        return false;
+    }
+    let root = event_root(surface);
+    let mut at = Some(view.clone());
+    while let Some(v) = at {
+        if !v.can_target() {
+            return false;
+        }
+        if v != *view && v.state().props().pointer_events == PointerEvents::BoxOnly {
+            return false;
+        }
+        if v == root {
+            return true;
+        }
+        at = v.parent_view();
+    }
+    false
 }
 
 /// Whether a release at `(x, y)` (root coordinates) is on `view`, its hit
@@ -4979,5 +5009,165 @@ mod tests {
         let mut m = nsh_core::Matrix::IDENTITY;
         m.0[3] = -0.5;
         assert_eq!(project(&m, (2.0, 3.0)), None);
+    }
+
+    #[test]
+    fn release_suppresses_press_when_target_becomes_disabled_hidden_non_interactive_or_detached() {
+        use nsh_core::{
+            Bounds, EventKind, MountItem, Point, PointerEvents, Points, Size, ViewKind, ViewProps,
+            ViewStyle,
+        };
+        use nsh_engine::Environment;
+
+        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
+        let apply = |items: &[MountItem]| {
+            let mut m = surface.mounter.borrow_mut();
+            for item in items {
+                m.apply(&surface, item);
+            }
+        };
+        let rect = |x, y, w, h| {
+            Bounds::new(
+                Point::new(Points(x), Points(y)),
+                Size::new(Points(w), Points(h)),
+            )
+        };
+        surface.root.state_mut().frame = rect(0.0, 0.0, 300.0, 300.0);
+        surface.root.place();
+        apply(&[
+            MountItem::Create {
+                id: 40,
+                kind: ViewKind::View,
+            },
+            MountItem::Create {
+                id: 50,
+                kind: ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: 40,
+                before: None,
+            },
+            MountItem::Insert {
+                parent: 40,
+                child: 50,
+                before: None,
+            },
+            MountItem::Frame {
+                id: 40,
+                frame: rect(0.0, 0.0, 200.0, 200.0),
+            },
+            MountItem::Frame {
+                id: 50,
+                frame: rect(10.0, 10.0, 80.0, 40.0),
+            },
+        ]);
+        let button = surface
+            .mounter
+            .borrow()
+            .views
+            .get(&50)
+            .cloned()
+            .expect("button");
+        {
+            let mut st = button.state_mut();
+            st.events.set(EventKind::Press, true);
+            st.events.set(EventKind::PressDown, true);
+            st.events.set(EventKind::PressUp, true);
+        }
+
+        // Enabled, visible, attached button is eligible.
+        assert!(can_release_press(&surface, &button));
+
+        // pointerEvents="box-none" on the pressed container itself remains eligible
+        // (a child press can bubble to a box-none pressable ancestor).
+        apply(&[MountItem::ViewProps {
+            id: 50,
+            props: Box::new(ViewProps {
+                pointer_events: PointerEvents::BoxNone,
+                ..Default::default()
+            }),
+        }]);
+        assert!(can_release_press(&surface, &button));
+        apply(&[MountItem::ViewProps {
+            id: 50,
+            props: Box::new(ViewProps::default()),
+        }]);
+
+        // Becoming disabled before release blocks Press.
+        let mut disabled_props = ViewProps::default();
+        disabled_props.accessibility.state.disabled = true;
+        apply(&[MountItem::ViewProps {
+            id: 50,
+            props: Box::new(disabled_props),
+        }]);
+        assert!(!can_release_press(&surface, &button));
+        apply(&[MountItem::ViewProps {
+            id: 50,
+            props: Box::new(ViewProps::default()),
+        }]);
+
+        // Hiding either the button or an ancestor blocks Press.
+        apply(&[MountItem::ViewStyle {
+            id: 50,
+            style: Box::new(ViewStyle {
+                hidden: true,
+                ..Default::default()
+            }),
+        }]);
+        assert!(!can_release_press(&surface, &button));
+        apply(&[
+            MountItem::ViewStyle {
+                id: 50,
+                style: Box::new(ViewStyle::default()),
+            },
+            MountItem::ViewStyle {
+                id: 40,
+                style: Box::new(ViewStyle {
+                    hidden: true,
+                    ..Default::default()
+                }),
+            },
+        ]);
+        assert!(!can_release_press(&surface, &button));
+        apply(&[MountItem::ViewStyle {
+            id: 40,
+            style: Box::new(ViewStyle::default()),
+        }]);
+
+        // pointerEvents="none" on self or ancestor, or "box-only" on an ancestor, blocks Press.
+        apply(&[MountItem::ViewProps {
+            id: 50,
+            props: Box::new(ViewProps {
+                pointer_events: PointerEvents::None,
+                ..Default::default()
+            }),
+        }]);
+        assert!(!can_release_press(&surface, &button));
+        apply(&[
+            MountItem::ViewProps {
+                id: 50,
+                props: Box::new(ViewProps::default()),
+            },
+            MountItem::ViewProps {
+                id: 40,
+                props: Box::new(ViewProps {
+                    pointer_events: PointerEvents::BoxOnly,
+                    ..Default::default()
+                }),
+            },
+        ]);
+        assert!(!can_release_press(&surface, &button));
+        apply(&[MountItem::ViewProps {
+            id: 40,
+            props: Box::new(ViewProps::default()),
+        }]);
+        assert!(can_release_press(&surface, &button));
+
+        // Detaching the button before release blocks Press.
+        button.unparent();
+        assert!(!can_release_press(&surface, &button));
     }
 }

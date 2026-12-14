@@ -324,6 +324,10 @@ pub(crate) struct InputState {
     drawn: RefCell<Option<CachedDrawn>>,
     /// Bounded retry count when `record()` fails outside an IME composition.
     record_retries: Cell<u8>,
+    /// A composition the test agent opened (`app.compose`), with no IME
+    /// behind it: what would ask the IME to finish or drop it ends it here.
+    #[cfg(feature = "dev")]
+    test_composing: Cell<bool>,
     /// Number of times `record()` re-recorded RichEdit into a command list.
     #[cfg(test)]
     record_count: Cell<u32>,
@@ -444,6 +448,8 @@ impl InputState {
                 placeholder: RefCell::new(None),
                 drawn: RefCell::new(None),
                 record_retries: Cell::new(0),
+                #[cfg(feature = "dev")]
+                test_composing: Cell::new(false),
                 #[cfg(test)]
                 record_count: Cell::new(0),
             }
@@ -2049,6 +2055,13 @@ pub(crate) fn focused_view(surface: &Surface) -> Option<NshView> {
     None
 }
 
+/// Whether the focused field currently has an active IME composition.
+pub(crate) fn composing_focused(surface: &Surface) -> bool {
+    focused(surface)
+        .and_then(|view| input_of(&view))
+        .is_some_and(|input| input.is_composing())
+}
+
 /// Updates RichEdit's client origin and IME placement when the surface's
 /// focused field lies inside `ancestor` (used on motion-cache hits where
 /// descendant `draw` calls are skipped).
@@ -2094,7 +2107,6 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
         && crate::input::holds(view, &field)
     {
         drop_quietly(surface, &field);
-        crate::input::set_state(surface, &field, state::FOCUSED, false);
     }
 }
 
@@ -2630,6 +2642,10 @@ fn composition_hwnd(surface: &Surface, view: &NshView) -> HWND {
 /// Tells the IME to finish (`CPS_COMPLETE`) or drop (`CPS_CANCEL`) what it
 /// composes on the window showing `view`.
 fn notify_composition(surface: &Surface, view: &NshView, action: NOTIFY_IME_INDEX) {
+    #[cfg(feature = "dev")]
+    if end_test_composition(surface, action == CPS_CANCEL) {
+        return;
+    }
     let hwnd = composition_hwnd(surface, view);
     if hwnd.is_invalid() {
         return;
@@ -2663,6 +2679,80 @@ fn notify_composition(surface: &Surface, view: &NshView, action: NOTIFY_IME_INDE
             LPARAM(0),
         );
     }
+}
+
+/// Ends the composition the test agent opened in the focused field, as the
+/// IME would: committing what it composed, or (`cancel`) dropping it.
+/// `false` when the field has none.
+#[cfg(feature = "dev")]
+fn end_test_composition(surface: &Surface, cancel: bool) -> bool {
+    let Some(view) = focused(surface) else {
+        return false;
+    };
+    let Some(input) = input_of(&view) else {
+        return false;
+    };
+    if !input.test_composing.replace(false) {
+        return false;
+    }
+    if cancel {
+        let (start, end) = test_marked(&input);
+        input.send(EM_SETSEL, start as usize, end as isize);
+        replace_selection(&input, "");
+    }
+    input.with_editor(Editor::end_composition);
+    // What the IME's `WM_IME_ENDCOMPOSITION` would report.
+    process(surface, &view, &input);
+    view.changed();
+    true
+}
+
+/// The UTF-16 range of the composition in progress (the selection when
+/// none).
+#[cfg(feature = "dev")]
+fn test_marked(input: &InputState) -> (u32, u32) {
+    match input.composing.get() {
+        Some((start, from_end)) => {
+            let len = input.units().len() as u32;
+            (start, len.saturating_sub(from_end).max(start))
+        }
+        None => input.selection(),
+    }
+}
+
+/// The test agent's input method: composes `text` in the focused field, in
+/// place of what it composed, as marked text RichEdit holds (the app hears
+/// `onCompositionChange`, not `onChangeText`); empty, the composition ends
+/// with nothing committed. A return, an Escape or `commitComposition`
+/// ends it as they end an IME's.
+#[cfg(feature = "dev")]
+pub(crate) fn compose_focused(surface: &Surface, text: &str) -> Result<(), String> {
+    let view = focused(surface).ok_or("no input has the focus")?;
+    let input = input_of(&view).ok_or("the focused view is no input")?;
+    if !input.config.borrow().editable {
+        return Err("the focused input is read-only".into());
+    }
+    if input.is_composing() && !input.test_composing.get() {
+        return Err("an input method composes in the field already".into());
+    }
+    if !input.test_composing.get() && text.is_empty() {
+        // No composition to end.
+        return Ok(());
+    }
+    if !input.test_composing.replace(true) {
+        input.with_editor(Editor::start_composition);
+    } else {
+        let (start, end) = test_marked(&input);
+        input.send(EM_SETSEL, start as usize, end as isize);
+    }
+    replace_selection(&input, text);
+    if text.is_empty() {
+        input.test_composing.set(false);
+        input.with_editor(Editor::end_composition);
+    }
+    process(surface, &view, &input);
+    view.changed();
+    Ok(())
 }
 
 /// Keeps the focused field's RichEdit / IME geometry aligned when an ancestor
@@ -7122,5 +7212,73 @@ mod tests {
                 EventPayload::Value(PayloadValue::Number(2.0)),
             )]
         );
+    }
+
+    #[test]
+    fn keymap_yields_shortcuts_while_composing_and_fires_after_end() {
+        use nsh_core::{
+            EventKind, EventPayload, PayloadValue, ROOT_ID,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+        use std::sync::Arc;
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let view = NshView::new(40, nsh_core::ViewKind::Input);
+        view.insert_before(&surface.root, None);
+        create(&surface, &view);
+        config(&surface, &view, &InputConfig::default());
+        focus(&view);
+        let input = input_of(&view).unwrap();
+
+        let esc = Keystroke::parse("escape", Os::Windows).unwrap();
+        crate::keymap::set(
+            &surface,
+            Arc::new(Keymap::new(vec![KeyBinding::new(
+                2,
+                esc,
+                When::Always,
+                false,
+            )])),
+        );
+
+        let esc_event = crate::input::KeyEvent {
+            vk: VK_ESCAPE.0,
+            down: true,
+            repeat: false,
+            modifiers: Default::default(),
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+
+        // While composing, keymap yields Escape so text_input cancels composition first.
+        input.with_editor(Editor::start_composition);
+        replace_selection(&input, "ni");
+        process(&surface, &view, &input);
+        assert!(composing_focused(&surface));
+        surface.take_events();
+        assert!(!crate::keymap::key(&surface, &esc_event));
+        assert!(surface.take_events().is_empty());
+
+        // After composition ends, the next Escape fires the app shortcut.
+        input.with_editor(Editor::end_composition);
+        process(&surface, &view, &input);
+        assert!(!composing_focused(&surface));
+        surface.take_events();
+        assert!(crate::keymap::key(&surface, &esc_event));
+        assert_eq!(
+            surface.take_events(),
+            vec![(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(2.0)),
+            )]
+        );
+        stopped(&surface);
     }
 }

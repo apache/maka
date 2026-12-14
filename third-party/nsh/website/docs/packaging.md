@@ -11,6 +11,10 @@ group: publishing
 devices, a signed `.apk` or `.aab` (Android App Bundle, for Google Play) for Android, a signed `.app` (ad hoc without
 `--sign`) for macOS, a directory and `.tar.gz` for Linux, a directory, `.zip` and installer (`<Name>-setup.exe`, with Inno Setup) for Windows, or a static site for the web. It needs no Xcode project and no Gradle.
 
+The Android, Linux, Windows and web file and directory names are the same whatever machine packages them: the
+app's name without what Windows forbids in file names (trailing dots and spaces dropped, a device name such as `NUL`
+prefixed with `_`); the name as written stays the app's display name.
+
 - **A Rust app** (`nsh.json` names its `"root"`) is packaged from its directory. `nsh` builds the target's runner in
   release mode with your crate compiled in and the root mounted, with no QuickJS: Cargo, the Rust target of the
   platform (`rustup target add …`), and for Android the NDK.
@@ -64,7 +68,7 @@ TSX app adds its entry (`nsh package App.tsx --target …`).
 
 `nsh.json` also holds `rust` and `root` (the app's crates and its root component, [Building with Rust](./rust.md)),
 `theme` and `appearance`, `tailwind` (see [Tailwind](./tailwind.md)), `capabilities` (see
-[Sandbox and capabilities](./sandbox-and-capabilities.md)), `android` (`targetSdk`, `minSdk`, `screenOrientation`, `usesCleartextTraffic`, `allowBackup`, `permissions`, `libraries`, `manifestPlaceholders`, `queries` and `application`, [below](#target-api-level)), `ios` and `macos` (the `Info.plist` keys and entitlements
+[Sandbox and capabilities](./sandbox-and-capabilities.md)), `android` (`targetSdk`, `minSdk`, `screenOrientation`, `usesCleartextTraffic`, `allowBackup`, `extractNativeLibs`, `permissions`, `libraries`, `manifestPlaceholders`, `queries` and `application`, [below](#target-api-level)), `ios` and `macos` (the `Info.plist` keys and entitlements
 of their packages, [below](#infoplist-keys-and-entitlements); `ios.extensions` and `macos.extensions`, [iOS app extensions](#app-extensions) and [macOS app extensions](#macos-app-extensions); `macos.activationPolicy`, a [menu bar app](./macos.md#menu-bar-apps)) and `updater`, which makes desktop packages update themselves
 (see [App Updates](./app-updates.md)) and every native package take [OTA updates](./ota-updates.md); [Project structure](./project-structure.md#nshjson) lists
 every key. A key or value NSH cannot read is reported as a warning and left out, so an app written for a newer NSH
@@ -221,7 +225,7 @@ Each ABI carries its own copy of the native runtime, so an APK with two is about
 compresses its native libraries, which Android extracts when it installs the app: a download about the size of a
 desktop app's zipped package for each ABI. An app on Google Play goes up as an App Bundle (`--format aab`), which
 keeps them uncompressed: Google Play compresses the download itself and builds each device an APK of its own ABI
-alone.
+alone. Set `android.extractNativeLibs` to override either default ([Native library extraction](#native-library-extraction)).
 
 ### Signing for release
 
@@ -318,6 +322,34 @@ a new device whatever that attribute says, so an app that targets Android 12 or 
 [data extraction rules](https://developer.android.com/identity/data/autobackup) that leave
 all of its data out of both cloud backups and device-to-device transfers. The default, `true`, is Android's own
 behavior.
+
+### Native library extraction
+
+By default, NSH compresses native libraries in release APKs (`android:extractNativeLibs="true"`). Android extracts them
+to disk when it installs the app, which keeps the APK download small. Development APKs (`nsh run --target android`) and
+App Bundles (`--format aab`) store native libraries uncompressed (`android:extractNativeLibs="false"`), so Android maps
+them directly from the APK.
+
+Some apps bundle native executables or helper binaries under `lib/<abi>/` and launch them from `nativeLibraryDir`. Those
+files must exist on disk after installation, including in development builds and App Bundles. Set
+`android.extractNativeLibs` to `true` in `nsh.json` to extract native libraries in every build format:
+
+```json
+{
+  "android": { "extractNativeLibs": true }
+}
+```
+
+When set to `true`, NSH writes [`android:extractNativeLibs="true"`](https://developer.android.com/guide/topics/manifest/application-element#extractNativeLibs)
+and compresses `.so` files in development APKs, release APKs and App Bundles. In App Bundles, NSH also disables
+`uncompress_native_libraries` in `BundleConfig.pb` so Google Play preserves extraction in generated split APKs. Because
+Android keeps both the compressed APK and the extracted copy on disk and Google Play can no longer diff stored libraries
+between releases, setting `true` increases installed size and Play update downloads for App Bundles — enable it only
+when the app requires extracted files in `nativeLibraryDir`.
+
+Set `android.extractNativeLibs` to `false` to keep `.so` files stored uncompressed with 16 KB alignment in release APKs
+too. Leave the key unset to keep NSH's per-format defaults. `nsh test --target android` uses a shared test host and
+ignores per-app `android.extractNativeLibs`.
 
 ### Permissions
 

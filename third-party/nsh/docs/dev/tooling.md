@@ -414,6 +414,9 @@ views that report it:
   (`headless/selection.rs`: `nsh_core::selection::SelectionModel`, the backends' own, over `Screen::area_texts` laid
   out as `ApproxTextEngine` lays them; `SelectionChange` with `text`, `start` and `bounds` as the backends report it),
   and one that starts elsewhere clears the selection;
+- `wheel` (`headless/mod.rs`, `app.wheel`): a mouse wheel over the match's middle, its delta in DOM signs; the
+  nearest enabled `onWheel` listener hears it with the modifiers `hold_keys` holds, else the scroll view the platform's
+  rule picks moves. Headless only; the other drivers reject it.
 - `hover` (`headless/pointer.rs`): on a desktop environment the mouse comes over the match's middle: the views from it
   out that hovering matters to (`input::hoverable`: `hover:` styles or hover events) replace those hovered before
   (`Screen::set_hovered`), `input::hover_changes` says which hear `MouseLeave` and `MouseEnter` (with their `HOVERED`
@@ -520,8 +523,14 @@ applied brought none, and no frame is wanted. While a request is in flight (its 
 handler, the test's JS) or work keeps coming, it waits for 100 ms of quiet as on the system's clock. A bundled file
 the engine is reading (`fetch("asset:/…")`, read on the blocking pool; the flush's answer says so, `Net::reading`)
 ends by itself in real time: the step waits for it, by the 2 s settle limit at most, and neither the quiet window nor
-a stub network whose answers all wait for the clock or are held open ends the step before it lands. Work the app
-hands to other threads that has not woken the engine yet (the app's own file I/O, a task awaiting a thread) is not
+a stub network whose answers all wait for the clock or are held open ends the step before it lands. While a step
+settles on a manual clock, before each frame (an animation it started) it waits for a stub route function's answer
+still owed, runs it at the clock's present time and looks at what it set off (`Headless::wait_for_route_answers`).
+These waits share 2 s of real time from the start of the settle. After that, the settle's frames run without
+waiting for answers. The clock stands still while the step waits, so the time waited does not count against the
+settle's own limits. A move (`runFor`) waits the same way before each of its frames, with a deadline per frame.
+Work the app hands to other threads that has not woken the engine yet (the app's own file I/O,
+a task awaiting a thread) is not
 waited for: `waitFor` waits for what it shows. A wait for the screen (`wait_until`, so `waitFor`) moves the clock
 a frame at a time
 (`Headless::wait_frame`), looking after each frame, by its timeout at most; `FRAME_LOOK` gives work the clock does not
@@ -1130,7 +1139,10 @@ program that describes them, builds the hosts and runners with them, and does ev
   Requirements of another version, or crates taking nsh from two places, stop the command with what to change, rather
   than a build failing later on two `nsh-core`s. They build in the app's own `target/`, as a Cargo project in the app's
   directory does (`nsh init` ignores it), or in `CARGO_TARGET_DIR` when it is set (one directory several checkouts or
-  CI jobs share), and Cargo resolves and keeps the workspace's own `Cargo.lock`. Every crate those workspaces depend on
+  CI jobs share). When the app's own crates share one Cargo workspace and their dependencies are not retargeted,
+  NSH tries to start a new generated workspace with a copy of the app's `Cargo.lock`. Cargo can reuse compatible
+  versions and resolve additional host dependencies. Later changes to the app lock do not replace the generated lock.
+  Every crate those workspaces depend on
   is published by `release-crate.yml`, the hosts and runners included; the binaries are named after the app
   (`nsh-app-<package>-describe`; with several crates the first one's package and the first 8 hex digits of the SHA-256
   of all their packages, sorted, `nsh-app-charts-ef5aa537-test`, so the names stay short for Windows' 260-character

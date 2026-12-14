@@ -1318,6 +1318,12 @@ pub trait Styled: Sized {
         bottom => [Bottom],
         /// Distance from the parent's left edge
         left => [Left],
+        /// Distance from the parent's leading edge (left left to right,
+        /// right right to left)
+        start => [Start],
+        /// Distance from the parent's trailing edge (right left to right,
+        /// left right to left)
+        end => [End],
         /// Distance from every edge of the parent
         inset => [Top, Right, Bottom, Left],
         /// The flex basis
@@ -4350,6 +4356,26 @@ pub trait Styled: Sized {
         self.style().value(
             StyleKey::TextAlign,
             PropertyValue::TextAlign(Some(crate::TextAlign::Right), true),
+        );
+        self
+    }
+
+    /// Text aligned to the leading edge (left left to right, right right
+    /// to left).
+    fn text_start(mut self) -> Self {
+        self.style().value(
+            StyleKey::TextAlign,
+            PropertyValue::TextAlign(Some(crate::TextAlign::Left), false),
+        );
+        self
+    }
+
+    /// Text aligned to the trailing edge (right left to right, left right
+    /// to left).
+    fn text_end(mut self) -> Self {
+        self.style().value(
+            StyleKey::TextAlign,
+            PropertyValue::TextAlign(Some(crate::TextAlign::Right), false),
         );
         self
     }

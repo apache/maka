@@ -4252,7 +4252,7 @@ mod tests {
             assert_eq!(popup_screen_point(&surface, other, queued.at), anchor);
         }
 
-        crate::tray::remove();
+        crate::tray::set(&surface, None);
         app.stop();
         // SAFETY: both windows belong to this test thread.
         unsafe {

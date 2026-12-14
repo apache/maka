@@ -163,6 +163,7 @@ viewable rows, `changed()` the rows that came or went.
 | Event | Rust | Payload | When |
 |---|---|---|---|
 | `onScroll` | `.on_scroll` | `ScrollEvent` | The offset changed. |
+| `onContentSizeChange` | `.on_content_size_change` | `{ size }` (`Size<Points>`) | The laid-out content's size changed (at most once per commit, after visible rows finish measuring, without requiring a scroll). |
 | `onScrollDragStart` / `onScrollDragEnd` | `.on_scroll_drag_start` / `.on_scroll_drag_end` | `{ offset }` | Dragging started / stopped. |
 | `onMomentumStart` / `onMomentumEnd` | `.on_momentum_start` / `.on_momentum_end` | `{ offset }` | A glide started / stopped. |
 | `onScrollEnd` | `.on_scroll_end` | `{ offset }` | Scrolling came to rest. |

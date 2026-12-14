@@ -415,11 +415,25 @@ fn compile_with(
 /// app as one script plus the modules, to compute later updates. Its
 /// `bytecode` is empty: the dev server sends the update first and compiles
 /// the script with [`hot_bytecode`] after (`nsh_dev::DevServer::publish_hot`).
+#[cfg(test)]
 pub(crate) fn compile_hot(entry: &Path) -> Result<(Built, nsh_bundler::HotBundle), BuildError> {
     let start = Instant::now();
     let hot = nsh_bundler::bundle_hot(entry, &crate::ui_sets())?;
     let (code, source_map) = hot.script();
-    let built = Built {
+    let built = hot_built(&hot, code, source_map, start.elapsed());
+    Ok((built, hot))
+}
+
+/// Assembles [`Built`] metadata around a [`nsh_bundler::HotBundle`] and its
+/// already-joined script (allowing callers to skip `HotBundle::script()` when
+/// an incremental rebuild produced [`nsh_bundler::HotPatch::Unchanged`]).
+pub(crate) fn hot_built(
+    hot: &nsh_bundler::HotBundle,
+    code: String,
+    source_map: Option<String>,
+    elapsed: Duration,
+) -> Built {
+    Built {
         code,
         bytecode: Vec::new(),
         source_map,
@@ -433,10 +447,9 @@ pub(crate) fn compile_hot(entry: &Path) -> Result<(Built, nsh_bundler::HotBundle
         ui_sets: imported_sets(hot.natives()),
         native_use: None,
         entry_native_use: None,
-        elapsed: start.elapsed(),
+        elapsed,
         rust_root: false,
-    };
-    Ok((built, hot))
+    }
 }
 
 /// The QuickJS bytecode of a development script ([`compile_hot`]'s `code`):

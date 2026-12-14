@@ -27,6 +27,28 @@ RichEditor code blocks, TableMap, and `Cmd+A` selection hot paths (`nsh-base` `r
 | `TableMap` 128×8 `bench_table_map_keystroke` | 285.5 µs | 190.5 µs | 1.50× |
 | `RichEditor` `Cmd+A` 2,000 paras (`shallowest` / `deepest` / `None`) | 114.7 / 127.9 / 58.1 µs | 25.4 / 25.5 / 30.6 µs | 4.5× / 5.0× / 1.9× |
 
+`TextView` non-paragraph streaming boundaries and link-definition appends (`nsh-base` `text_view/markdown/incremental.rs`, 2026-12-13, Linux x86_64, release, against `1958117d6`):
+
+- `boundary()` and `Edit::apply` previously only settled blocks after a `Paragraph`, leaving `boundary == 0` for
+  alternating headings/code blocks/lists and preventing `CodePrefix`, `ListPrefix` and `TablePrefix` from activating
+  when a heading precedes a long code block, list, or table. `clean_boundaries` now settles headings, closed fenced
+  code blocks, tables, thematic breaks, display math and frontmatter whenever no prior blockquote in the tail has left
+  container state dirty.
+- `Edit::apply` now prepends link-only reference definitions before the tail when appending at EOF so unclosed fenced
+  code blocks no longer swallow trailing definitions and trigger full re-parses.
+- Verified across 50,000 random non-definition documents (1,175,403 incremental reads, 0 mismatches against whole parses).
+
+| Workload (24-byte chunks) | Before | After | Speedup |
+|---|---:|---:|---:|
+| `heading+code 40 KB` (1,667 updates) | 7,765.1 ms (11.532 ms tail) | 19.0 ms (0.011 ms tail) | 409× / 1,048× |
+| `heading+list 40 KB` (1,667 updates) | 11,453.8 ms (14.992 ms tail) | 43.5 ms (0.028 ms tail) | 263× / 535× |
+| `def + heading+code 40 KB` (1,669 updates) | 7,971.5 ms (11.675 ms tail) | 169.3 ms (0.186 ms tail) | 47.1× / 62.8× |
+| `a definition first, 40 KB` (`bench_streaming`) | 2,359.6 ms (1.981 ms tail) | 113.8 ms (0.108 ms tail) | 20.7× / 18.3× |
+| `typical, 40 KB` (`bench_streaming`) | 72.5 ms (0.046 ms tail) | 43.3 ms (0.028 ms tail) | 1.67× |
+| `heading -> 400-line code` (893 updates) | 371.5 ms (0.828 ms tail) | 10.3 ms (0.022 ms tail) | 36.1× / 37.6× |
+| `heading -> 400-item list` (680 updates) | 1,013.4 ms (2.851 ms tail) | 65.7 ms (0.172 ms tail) | 15.4× / 16.6× |
+| `heading -> 400-row table` (748 updates) | 2,418.8 ms (7.863 ms tail) | 69.5 ms (0.164 ms tail) | 34.8× / 47.9× |
+
 `nsh test examples/counter/App.tsx --trace` (debug) keeps its exact counts (50 ops, 50 mount items, 15 nodes; first commit 735 µs, first frame 5,025 µs).
 
 Shared typesetting (`nsh-core` `core/mod.rs`, `text.rs`; `nsh-platform-macos` `text.rs`): equal texts in a commit

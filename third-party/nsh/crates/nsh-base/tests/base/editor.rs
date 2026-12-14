@@ -1657,6 +1657,84 @@ fn a_label_box_is_kept_only_for_the_same_label() {
     assert_ne!(now, first);
 }
 
+#[test]
+fn an_empty_range_label_inserts_inline_and_stays_under_the_caret() {
+    use nsh_base::editor::{EditorDecoration, EditorPosition, EditorRange};
+
+    #[component]
+    fn InlineHints() -> impl IntoElement {
+        let mut hint = EditorDecoration::default();
+        hint.range = EditorRange::new(EditorPosition::new(0, 4), EditorPosition::new(0, 4));
+        hint.label = Some("x: ".into());
+        hint.label_class = Some("text-muted-foreground".into());
+        let mut eol = EditorDecoration::default();
+        eol.range = EditorRange::new(EditorPosition::new(0, 13), EditorPosition::new(0, 13));
+        eol.label = Some("  unknown".into());
+        view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+            editor()
+                .default_value("arc(0.0, 1.5)")
+                .decorations(vec![hint, eol])
+                .size_full(),
+        )
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<InlineHints>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "x: ");
+    see(&mut app, "  unknown");
+    assert!(
+        app.screen().texts().iter().any(|t| t.contains("0.0, 1.5)")),
+        "inline labels do not hide buffer text"
+    );
+    focus(&mut app);
+    // Moving the caret onto the empty range keeps the inline label shown.
+    keys(&mut app, &["right", "right", "right", "right"]);
+    assert!(app.shows("x:"));
+    // Moving to EOL keeps the end-of-line label shown.
+    keys(&mut app, &["end"]);
+    assert!(app.shows("unknown"));
+    assert_eq!(
+        app.screen().input_text("id:editor"),
+        Ok(Some("arc(0.0, 1.5)"))
+    );
+}
+
+#[test]
+fn a_deleted_replacing_label_does_not_become_an_inline_label() {
+    use nsh_base::editor::{EditorDecoration, EditorPosition, EditorRange};
+
+    #[component]
+    fn DeletableLabel() -> impl IntoElement {
+        let mut due = EditorDecoration::default();
+        due.range = EditorRange::new(EditorPosition::new(0, 4), EditorPosition::new(0, 15));
+        due.label = Some("Tomorrow".into());
+        view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+            editor()
+                .default_value("due @2026-11-25 ok\nnext")
+                .decorations(vec![due])
+                .size_full(),
+        )
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DeletableLabel>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "Tomorrow");
+    focus(&mut app);
+    // Select the first line and delete it, collapsing 4..15 to 0..0.
+    keys(&mut app, &["shift+end", "backspace", "down"]);
+    assert!(!app.shows("Tomorrow"));
+}
+
 /// A block stands between its line and the next, holding what
 /// `renderBlock` renders for it: the next line's row is lower by its
 /// height, a press on its content is the content's (the caret stays), and

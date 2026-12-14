@@ -10,6 +10,8 @@ group: publishing
 `nsh package` 把应用变成可以安装的产物：用于 iOS 模拟器的 `.app`、用于 iOS 真机的已签名 `.ipa`、用于 Android 的已签名
 `.apk` 或 `.aab`（Android App Bundle，用于 Google Play）、用于 macOS 的已签名 `.app`（不带 `--sign` 时为 ad hoc 签名）、用于 Linux 的目录和 `.tar.gz`、用于 Windows 的目录、`.zip` 和安装程序（`<Name>-setup.exe`，需 Inno Setup），或用于 Web 的静态站点。它不需要 Xcode 项目，也不需要 Gradle。
 
+Android、Linux、Windows 和 Web 的文件和目录名在任何机器上打包都相同：应用名去掉 Windows 文件名禁止字符后的形式（末尾的点和空格也会去掉，`NUL` 这类设备名会加上 `_` 前缀）；原始名称仍是应用的显示名。
+
 - **Rust 应用**（`nsh.json` 写明 `"root"`）在自己的目录里打包。`nsh` 以 release 模式为目标构建 runner，编译进你的 crate 并挂载根组件，
   不带 QuickJS：需要 Cargo、该平台的 Rust 目标（`rustup target add …`），Android 还需要 NDK。
 - **TSX 应用**写明入口。它的 release 构建（压缩并编译为 QuickJS 字节码，与 `nsh build --release` 的构建结果完全相同）与 NSH 自带的
@@ -56,7 +58,7 @@ nsh package App.tsx --target ios-simulator --run
 | `build` | number | `1` | 构建号（`CFBundleVersion`、`versionCode`）。每次上传新版本都要递增。 |
 | `icon` | string \| object | 无 | 一张正方形 PNG，最好是 1024×1024，路径相对于 `nsh.json`；也可按平台分别提供（[图标](#图标)）。 |
 
-`nsh.json` 还包含 `rust` 和 `root`（应用的 crate 和根组件，见[用 Rust 开发](./rust.md)）、`theme` 和 `appearance`、`tailwind`（见 [Tailwind](./tailwind.md)）、`capabilities`（见[沙箱与能力](./sandbox-and-capabilities.md)）、`android`（`targetSdk`、`minSdk`、`screenOrientation`、`usesCleartextTraffic`、`allowBackup`、`permissions`、`libraries`、`manifestPlaceholders`、`queries` 和 `application`，见下文“目标 API 级别”“最低 API 级别”“屏幕方向”“明文 HTTP”“备份”“权限”“Java 代码”和“组件与 queries”）、`ios` 和 `macos`（对应包的 `Info.plist` 键和 entitlements，见[下文](#infoplist-键与-entitlements)；`ios.extensions` 和 `macos.extensions` 分别是 [iOS 应用扩展](#应用扩展)和 [macOS 应用扩展](#macos-应用扩展)；`macos.activationPolicy` 用于[菜单栏应用](./macos.md#菜单栏应用)）以及让桌面包自我更新、让所有原生包接收 [OTA 更新](./ota-updates.md)的 `updater`（见[应用更新](./app-updates.md)）；[项目结构](./project-structure.md#nshjson)列出了所有键。NSH 读不懂的键或值会给出警告并被略过：为更新的 NSH 写的应用在较旧的 NSH 上照样能构建，拼写错误也会在警告里看到。
+`nsh.json` 还包含 `rust` 和 `root`（应用的 crate 和根组件，见[用 Rust 开发](./rust.md)）、`theme` 和 `appearance`、`tailwind`（见 [Tailwind](./tailwind.md)）、`capabilities`（见[沙箱与能力](./sandbox-and-capabilities.md)）、`android`（`targetSdk`、`minSdk`、`screenOrientation`、`usesCleartextTraffic`、`allowBackup`、`extractNativeLibs`、`permissions`、`libraries`、`manifestPlaceholders`、`queries` 和 `application`，见下文“目标 API 级别”“最低 API 级别”“屏幕方向”“明文 HTTP”“备份”“原生库解压”“权限”“Java 代码”和“组件与 queries”）、`ios` 和 `macos`（对应包的 `Info.plist` 键和 entitlements，见[下文](#infoplist-键与-entitlements)；`ios.extensions` 和 `macos.extensions` 分别是 [iOS 应用扩展](#应用扩展)和 [macOS 应用扩展](#macos-应用扩展)；`macos.activationPolicy` 用于[菜单栏应用](./macos.md#菜单栏应用)）以及让桌面包自我更新、让所有原生包接收 [OTA 更新](./ota-updates.md)的 `updater`（见[应用更新](./app-updates.md)）；[项目结构](./project-structure.md#nshjson)列出了所有键。NSH 读不懂的键或值会给出警告并被略过：为更新的 NSH 写的应用在较旧的 NSH 上照样能构建，拼写错误也会在警告里看到。
 
 上表中的每个键都可以在命令行上覆盖，这在 CI 中很方便：
 
@@ -196,7 +198,7 @@ nsh package --target android --abi arm64-v8a
 
 每个 ABI 都带一份原生运行时，所以包含两个 ABI 的 APK 大约是一个的两倍。APK 中的原生库经过压缩，由 Android 在安装应用时解出：
 每个 ABI 的下载大小与桌面应用压缩后的安装包相当。上架 Google Play 的应用以 App Bundle（`--format aab`）上传，其中的原生库不压缩：
-Google Play 会自行压缩下载内容，并为每台设备生成只含其 ABI 的 APK。
+Google Play 会自行压缩下载内容，并为每台设备生成只含其 ABI 的 APK。需要覆盖任一默认行为时，可设置 `android.extractNativeLibs`（见[原生库解压](#原生库解压)）。
 
 ### 发布签名
 
@@ -280,6 +282,22 @@ manifest 会写入 [`android:allowBackup="false"`](https://developer.android.com
 把数据排除在云备份和 `adb backup` 之外。在 Android 12 及更高版本上，一些设备换机迁移时不看这个属性，所以面向
 Android 12 及更高版本（`targetSdk` 31 及以上）的应用还会带上[数据提取规则](https://developer.android.com/identity/data/autobackup)，
 把全部数据排除在云备份和设备间迁移之外。默认值是 `true`，也就是 Android 自己的行为。
+
+### 原生库解压
+
+默认情况下，NSH 会压缩 release APK 里的原生库（`android:extractNativeLibs="true"`）。Android 在安装应用时把它们解压到磁盘，这样 APK 下载体积更小。开发 APK（`nsh run --target android`）和 App Bundle（`--format aab`）则不压缩原生库（`android:extractNativeLibs="false"`），由 Android 直接从 APK 映射加载。
+
+有些应用会在 `lib/<abi>/` 下附带原生可执行文件或辅助工具，并在运行时从 `nativeLibraryDir` 启动它们。这类文件必须在安装后落盘，在开发构建和 App Bundle 里也不例外。在 `nsh.json` 中把 `android.extractNativeLibs` 设为 `true`，即可在所有构建格式中强制解压原生库：
+
+```json
+{
+  "android": { "extractNativeLibs": true }
+}
+```
+
+设为 `true` 后，NSH 会在开发 APK、release APK 和 App Bundle 中写入 [`android:extractNativeLibs="true"`](https://developer.android.com/guide/topics/manifest/application-element#extractNativeLibs) 并压缩 `.so` 文件。打包 App Bundle 时，NSH 还会在 `BundleConfig.pb` 中关闭 `uncompress_native_libraries`，让 Google Play 生成的分发 APK 同样保持解压行为。由于 Android 会同时保留压缩后的 APK 和解压到磁盘的副本，且 Google Play 无法再对未压缩库做版本差分，开启 `true` 会增大 App Bundle 在设备上的安装占用以及 Play 增量更新包体积——仅在应用确实需要 `nativeLibraryDir` 中落盘文件时启用。
+
+把 `android.extractNativeLibs` 设为 `false`，可以让 release APK 中的 `.so` 文件也以不压缩、16 KB 对齐的方式存放。不设置该键时，保持 NSH 按格式的默认行为。`nsh test --target android` 使用共用测试宿主，不读取单个应用的 `android.extractNativeLibs`。
 
 ### 权限
 

@@ -132,10 +132,19 @@
   preflight). The numbers `radius-<step>` and `text-<step>` are the values of the steps of the same names of the
   Tailwind theme's `radius` and `text` scales (`ClassTokens::step`, read by `utilities.rs` `radius` / `text`), as
   Tailwind 4's `--radius-*` and `--text-*`: a token wins over `nsh.json` `"tailwind"`'s step, which wins over
-  Tailwind's; `rounded` and the bare sides read `radius-sm`; a `text-<step>` token sets only the font size, the line
-  height staying the step's multiple (a `Decl::Default`, as before). Such a rule is one rule (numbers have one value)
-  marked `theme` (`utilities::reads_token`), so it depends on `deps::THEME` only when such a token exists; without
-  one the step resolves as before. Typed methods keep Tailwind's default scales. Such a utility is parsed with the light and the dark values as arbitrary ones (two rules of its rank
+  Tailwind's; `rounded` and the bare sides read `radius-sm`; a `text-<step>` token sets the font size and
+  `text-<step>--line-height` (`ClassTokens::step_line_height`) the line height, as Tailwind 4's
+  `--text-*--line-height`, in the step's `Decl::Default` (so `text-sm/6` and any `leading-*` still win): a length when
+  the theme wrote it with a unit (`20px`, `1.25rem`), a multiple of the size when it wrote none (`1.4286`,
+  `calc(1.25 / 0.875)`); without it the line height is the step's, as before. Whether a number was written without a
+  unit is kept beside it in `element::Tokens` (`unitless`, set by the theme reader through the hidden
+  `Tokens::mark_unitless` and read by `Tokens::is_unitless`; `set_number` makes a length, so a Rust host's numbers are
+  lengths), `number()` and `token()` still give the bare value. nsh-base's theme reader works the kind out with the
+  value: `px` / `rem` literals are lengths, bare ones unitless, `+ - min() max() clamp()` keep a common kind, `*` and
+  `/` follow CSS's typed arithmetic (length × number and length / number are lengths, length / length a number), a
+  `var()` has its token's kind, and a mix CSS would reject is kept a length, as every number was before. Such a rule
+  is one rule (numbers have one value) marked `theme` (`utilities::reads_token`), so it depends on `deps::THEME` only
+  when such a token exists; without one the step resolves as before. Typed methods keep Tailwind's default scales. Such a utility is parsed with the light and the dark values as arbitrary ones (two rules of its rank
   when they differ, so it follows the appearance with no `dark:`) and depends on `deps::THEME`. A number becomes
   a length in pixels (`[12px]`), except to the utilities that take a factor (`scale-*`, `takes_factor`) and after a
   `number:` hint, where it stays bare (`scale-(--press)` is `scale-[0.97]`). A `var(--name)` inside an arbitrary

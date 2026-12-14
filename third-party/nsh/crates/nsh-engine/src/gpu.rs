@@ -99,14 +99,20 @@ fn open_device() -> Option<Device> {
                     continue;
                 }
             };
-        if !crate::shader::takes(&adapter.get_info(), i + 1 == order.len()) {
+        let info = adapter.get_info();
+        if !crate::shader::takes(&info, i + 1 == order.len()) {
             continue;
         }
         // Every stable feature: experimental ones need an opt-in wgpu
-        // refuses a device without.
+        // refuses a device without. Exclude `MAPPABLE_PRIMARY_BUFFERS` on
+        // discrete GPUs where wgpu warns that it is a performance footgun.
+        let mut required_features = adapter.features() - wgpu::Features::all_experimental_mask();
+        if info.device_type == wgpu::DeviceType::DiscreteGpu {
+            required_features.remove(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+        }
         let descriptor = wgpu::DeviceDescriptor {
             label: Some("nsh GPU views"),
-            required_features: adapter.features() - wgpu::Features::all_experimental_mask(),
+            required_features,
             required_limits: adapter.limits(),
             // The default (`Performance`) reserves memory in blocks of 64 MB
             // and more; a view's buffers and textures rarely fill one, and
@@ -126,7 +132,7 @@ fn open_device() -> Option<Device> {
                     lost_cb.store(true, Ordering::Release);
                     log::warn!("GPU views: device lost ({reason:?}): {msg}");
                 });
-                log::debug!("GPU views: {:?}", adapter.get_info());
+                log::debug!("GPU views: {info:?}");
                 return Some(Device {
                     device,
                     queue,

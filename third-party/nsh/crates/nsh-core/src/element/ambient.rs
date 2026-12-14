@@ -1936,6 +1936,25 @@ pub fn on_key(keystroke: &str, handler: impl Fn(&str) + 'static) {
     on_key_with(keystroke, KeyOptions::default(), handler);
 }
 
+/// Handle to an active [`on_key_with_handle`] binding for updating
+/// `pass_through` in place without churning its binding id.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct KeyBindingHandle {
+    keys: std::rc::Weak<std::cell::RefCell<super::keys::ViewKeys>>,
+    id: u32,
+}
+
+impl KeyBindingHandle {
+    /// Updates `pass_through` on this binding while keeping its binding id stable.
+    #[doc(hidden)]
+    pub fn set_pass_through(&self, pass_through: bool) {
+        if let Some(keys) = self.keys.upgrade() {
+            keys.borrow_mut().set_pass_through(self.id, pass_through);
+        }
+    }
+}
+
 /// [`on_key`] that fires as `options` say.
 ///
 /// # Panics
@@ -1943,6 +1962,17 @@ pub fn on_key(keystroke: &str, handler: impl Fn(&str) + 'static) {
 /// As [`on_key`].
 #[track_caller]
 pub fn on_key_with(keystroke: &str, options: KeyOptions, handler: impl Fn(&str) + 'static) {
+    let _ = on_key_with_handle(keystroke, options, handler);
+}
+
+/// [`on_key_with`] returning a handle that can update `pass_through` in place.
+#[doc(hidden)]
+#[track_caller]
+pub fn on_key_with_handle(
+    keystroke: &str,
+    options: KeyOptions,
+    handler: impl Fn(&str) + 'static,
+) -> KeyBindingHandle {
     let os = os();
     let parsed = crate::keymap::Keystroke::parse_with(keystroke, apple_keys())
         .unwrap_or_else(|e| panic!("on_key: {e}"));
@@ -1978,12 +2008,17 @@ pub fn on_key_with(keystroke: &str, options: KeyOptions, handler: impl Fn(&str) 
         false,
     );
     let weak = Rc::downgrade(&keys);
+    let handle = KeyBindingHandle {
+        keys: weak.clone(),
+        id,
+    };
     cleanup(move || {
         if let Some(keys) = weak.upgrade() {
             let removed = keys.borrow_mut().remove(id);
             drop(removed);
         }
     });
+    handle
 }
 
 /// Runs `handler` with the characters a key types while no text input

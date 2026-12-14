@@ -206,6 +206,7 @@ list(move || lines.with(Vec::len), move |at| {
 | `initialScrollIndex` | `.initial_scroll_index(i)` | `number` | | 第一帧之前滚动到该条目。 |
 | `initialScrollAtEnd` | `.initial_scroll_at_end()` | `boolean` | `false` | 首帧前滚动到末尾并在行高测量时保持末尾位置。短内容从顶部排列；TSX 中优先于 `initialScrollIndex`；Rust 中最后调用的初始滚动方法生效。 |
 | `onLoadMore` | `.on_load_more(..)` | `() => void` | | 接近末尾（见下文）。 |
+| `onContentSizeChange` | `.on_content_size_change(..)` | `(e: { size: Size }) => void` | | 排版后的内容尺寸变化（点坐标，在可见行完成测量后触发，每次提交最多一次，无需发生滚动）。 |
 | `loadMoreThreshold` | `.load_more_threshold(..)` | `number` | `1` | 距离末尾多少个视口时触发 `onLoadMore`。 |
 | `onLoadMoreAtStart` | `.on_load_more_at_start(..)` | `() => void` | | 滚动后接近开头（见下文）。 |
 | `loadMoreAtStartThreshold` | `.load_more_at_start_threshold(..)` | `number` | `1` | 距离开头多少个视口时触发 `onLoadMoreAtStart`。 |

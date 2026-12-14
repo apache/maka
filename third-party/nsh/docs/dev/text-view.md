@@ -301,13 +301,16 @@ The boundary moves to the start of a line when all of these hold:
   settled when it ends, not while its characters arrive (`#` is a heading, `#a` goes on with the paragraph above);
 - in the tail's syntax tree a block of the top level starts on that line and every block before it ends before it,
   so a blank line inside a list, a quote, fenced code, a formula, an HTML block or indented code is no boundary;
-- the block before it is a paragraph. markdown-rs carries state from line to line that a blank line does not always
-  clear, and a block read after it is then not read as the first block of a text is: a list item, and a quote whose
-  paragraph went on without its `>`, are closed only by the first line that does not go on with them, which is then
-  read as a line that might have (it starts no table and underlines no heading, an HTML block ends at another line,
-  what may interrupt its paragraph differs); a row of cells cut short by a quote (`| a |` then `>`) leaves the quote
-  open across the code, headings and rules after it. A paragraph of the top level is where this ends, so the
-  boundary waits for the block after the next paragraph: the tail is a few blocks, not one;
+- markdown-rs is back in its clean start-of-document state after the blocks before it and the blank line
+  (`clean_boundaries`): markdown-rs carries state from line to line that a blank line does not always clear, and a
+  block read after it is then not read as the first block of a text is: a list item, and a quote whose paragraph went
+  on without its `>`, are closed only by the first line that does not go on with them, which is then read as a line
+  that might have (it starts no table and underlines no heading, an HTML block ends at another line, what may interrupt
+  its paragraph differs); a row of cells cut short by a quote (`| a |` then `>`) leaves the quote open across the code,
+  headings and rules after it. A top-level paragraph always clears this state; a heading, closed fenced code block,
+  table, thematic break, display math block or frontmatter block is also a clean boundary whenever no prior blockquote
+  (or container holding one) in the tail has left container state dirty, so alternating headings, code blocks, lists and
+  tables settle continuously and activate the tail checkpoints (`CodePrefix`, `ListPrefix`, `TablePrefix`);
 - no HTML element is open across it: `<details>` on lines of its own takes the blocks up to its closing tag as its
   content when that arrives, so nothing after a tag still waiting for one is final.
 

@@ -83,33 +83,78 @@ pub fn compile_bytecode_with(
 /// `(id, source)`) to bytecode, in their order, for
 /// [`crate::Host::add_chunk_bytecode`]. A chunk's imports resolve while it
 /// compiles, so `entry` (the bundle's code) and the other chunks are
-/// compiled with it (each chunk's bytecode holds only its own module).
+/// available in one shared QuickJS VM so each chunk and `entry` compile at
+/// most once (each chunk's bytecode holds only its own module).
 pub fn compile_chunk_bytecode(
     entry: &str,
     chunks: &[(&str, &str)],
     strip: impl Into<Strip>,
     ui_sets: &[SetDescription],
 ) -> Result<Vec<Vec<u8>>, JsError> {
+    if chunks.is_empty() {
+        return Ok(Vec::new());
+    }
     let strip = strip.into();
-    chunks
-        .iter()
-        .map(|&(id, source)| {
-            let table = crate::modules::ModuleTable::compiling(ui_sets);
-            {
-                let mut code = table.chunks.borrow_mut();
-                let others = chunks.iter().filter(|(other, _)| *other != id);
-                for (other, source) in std::iter::once(&(BUNDLE_NAME, entry)).chain(others) {
-                    let source = crate::modules::ChunkModule {
-                        code: crate::modules::ChunkCode::Source((*source).to_owned()),
-                        asset_base: None,
-                    };
-                    code.code.insert((*other).to_owned(), source);
-                }
+    let table = crate::modules::ModuleTable::compiling(ui_sets);
+    {
+        let mut code = table.chunks.borrow_mut();
+        code.code.reserve(chunks.len() + 1);
+        code.code.insert(
+            BUNDLE_NAME.to_owned(),
+            crate::modules::ChunkModule {
+                code: crate::modules::ChunkCode::Source(entry.to_owned()),
+                asset_base: None,
+            },
+        );
+        for &(id, source) in chunks {
+            code.code.insert(
+                id.to_owned(),
+                crate::modules::ChunkModule {
+                    code: crate::modules::ChunkCode::Source(source.to_owned()),
+                    asset_base: None,
+                },
+            );
+        }
+    }
+    let rt = Runtime::new()?;
+    rt.set_loader(crate::modules::Resolver, crate::modules::Loader);
+    let cx = Context::full(&rt)?;
+    cx.with(|cx| {
+        crate::modules::install(&cx, &table);
+        let mut out: Vec<Vec<u8>> = Vec::with_capacity(chunks.len());
+        let mut written: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::with_capacity(chunks.len());
+        for &(id, source) in chunks {
+            if let Some(&prev_idx) = written.get(id) {
+                out.push(out[prev_idx].clone());
+                continue;
             }
-            compile(id, source, table, strip)
-                .map_err(|e| JsError::new(format!("chunk {id}: {}", e.message)))
-        })
-        .collect()
+            let module = match crate::modules::compiled_chunk_module(&cx, id) {
+                Some(module) => module,
+                None => {
+                    // Remove before declaring so a self-reference cannot re-enter the loader.
+                    table.chunks.borrow_mut().code.remove(id);
+                    Module::declare(cx.clone(), id, source)
+                        .catch(&cx)
+                        .map_err(JsError::caught)
+                        .map_err(|e| JsError::new(format!("chunk {id}: {}", e.message)))?
+                }
+            };
+            let options = WriteOptions {
+                endianness: WriteOptionsEndianness::Little,
+                strip_source: strip != Strip::Nothing,
+                strip_debug: strip == Strip::All && !has_dynamic_import(source),
+                ..WriteOptions::default()
+            };
+            let bytes = module
+                .write(options)
+                .map_err(|e| JsError::from_engine(&cx, e))
+                .map_err(|e| JsError::new(format!("chunk {id}: {}", e.message)))?;
+            written.insert(id, out.len());
+            out.push(bytes);
+        }
+        Ok(out)
+    })
 }
 
 /// Compiles the code of extension `id` (`nsh-bundler`'s extension build:
@@ -340,6 +385,122 @@ mod tests {
             assert!(
                 lock.contains(&entry),
                 "Cargo.lock has no {package} {version}: check its QuickJS-NG against BYTECODE_VERSION ({BYTECODE_VERSION}), then update ENGINES"
+            );
+        }
+    }
+
+    #[test]
+    fn chunk_bytecode_shares_one_vm_across_transitive_and_cyclic_chunks() {
+        let entry = "export const base = 10;";
+        let chunk_a = r#"
+            import { base } from './bundle.js';
+            import { fromB } from './b.js';
+            export const fromA = () => base + 1;
+            export const total = () => base + fromB();
+        "#;
+        let chunk_b = r#"
+            import { base } from './bundle.js';
+            import { fromA } from './a.js';
+            export const fromB = () => base + 2;
+            export const roundtrip = () => fromA() + 100;
+        "#;
+        let sources = [(BUNDLE_NAME, entry), ("a.js", chunk_a), ("b.js", chunk_b)];
+        let mut compiled = compile_chunk_bytecode(entry, &sources, Strip::All, &[]).unwrap();
+        assert_eq!(compiled.len(), 3);
+
+        let host = crate::Host::new().unwrap();
+        host.eval_bytecode(&compiled.remove(0)).unwrap();
+        // SAFETY: compiled above with this linked engine.
+        unsafe {
+            host.add_chunk_bytecode("a.js", compiled.remove(0), None);
+            host.add_chunk_bytecode("b.js", compiled.remove(0), None);
+        }
+        host.eval_source(
+            r#"
+            const a = await __nsh_import('a.js');
+            const b = await __nsh_import('b.js');
+            globalThis.ok = a.total() === 22 && b.roundtrip() === 111;
+            "#,
+        )
+        .unwrap();
+        host.run_jobs();
+        assert!(host.eval_script("check", "globalThis.ok === true").unwrap());
+    }
+
+    /// Run with `cargo test --release -p nsh-js --lib bytecode::tests::bench_compile_chunk_bytecode -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_compile_chunk_bytecode() {
+        use std::{hint::black_box, time::Instant};
+
+        // Realistic ~150 KB entry bundle shared by K split chunks.
+        let mut entry = String::from("export const shared = 42;\n");
+        for i in 0..2_000 {
+            entry.push_str(&format!(
+                "export function fn_{i}(a, b) {{ return (a + b + {i}) * 2; }}\n"
+            ));
+        }
+        for &k in &[20usize, 50] {
+            let chunk_sources: Vec<(String, String)> = (0..k)
+                .map(|i| {
+                    let prev = if i > 0 {
+                        format!("import {{ c_{} }} from './chunk_{}.js';\n", i - 1, i - 1)
+                    } else {
+                        String::new()
+                    };
+                    (
+                        format!("chunk_{i}.js"),
+                        format!(
+                            "import {{ shared, fn_0, fn_1 }} from './bundle.js';\n{prev}export const c_{i} = () => shared + fn_0({i}, 1) + fn_1(2, {i});\n"
+                        ),
+                    )
+                })
+                .collect();
+            let mut refs: Vec<(&str, &str)> = Vec::with_capacity(k + 1);
+            refs.push((BUNDLE_NAME, entry.as_str()));
+            for (id, src) in &chunk_sources {
+                refs.push((id.as_str(), src.as_str()));
+            }
+
+            // Old O(K^2) per-chunk fresh VM baseline.
+            let t0 = Instant::now();
+            let old_res: Vec<Vec<u8>> = refs
+                .iter()
+                .map(|&(id, source)| {
+                    let table = crate::modules::ModuleTable::compiling(&[]);
+                    {
+                        let mut code = table.chunks.borrow_mut();
+                        let others = refs.iter().filter(|(other, _)| *other != id);
+                        for (other, source) in
+                            std::iter::once(&(BUNDLE_NAME, entry.as_str())).chain(others)
+                        {
+                            let source = crate::modules::ChunkCode::Source((*source).to_owned());
+                            code.code.insert(
+                                (*other).to_owned(),
+                                crate::modules::ChunkModule {
+                                    code: source,
+                                    asset_base: None,
+                                },
+                            );
+                        }
+                    }
+                    compile(id, source, table, Strip::Source).unwrap()
+                })
+                .collect();
+            let old_dt = t0.elapsed();
+            black_box(&old_res);
+
+            // New single-VM O(K) compilation.
+            let t1 = Instant::now();
+            let new_res = compile_chunk_bytecode(&entry, &refs, Strip::Source, &[]).unwrap();
+            let new_dt = t1.elapsed();
+            assert_eq!(old_res.len(), new_res.len());
+            black_box(&new_res);
+
+            println!(
+                "compile_chunk_bytecode K={k} (entry={} KB): old_per_chunk_vm={old_dt:?}, single_vm={new_dt:?}, speedup={:.1}x",
+                entry.len() / 1024,
+                old_dt.as_secs_f64() / new_dt.as_secs_f64().max(1e-12)
             );
         }
     }

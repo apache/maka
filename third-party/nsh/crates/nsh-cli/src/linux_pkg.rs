@@ -202,9 +202,10 @@ impl<'a> Meta<'a> {
 }
 
 /// Lays out the packaged directory `dir` as the packages install it, in
-/// `<out>/<name>.pkgroot`, and reads it back.
+/// `<out>/<stem>.pkgroot` ([`crate::package::output_stem`]), and reads it
+/// back.
 fn stage(dir: &Path, out: &Path, app: &LinuxApp<'_>) -> anyhow::Result<Vec<Entry>> {
-    let root = out.join(format!("{}.pkgroot", app.name));
+    let root = out.join(format!("{}.pkgroot", crate::package::output_stem(app.name)));
     if root.exists() {
         fs::remove_dir_all(&root)?;
     }

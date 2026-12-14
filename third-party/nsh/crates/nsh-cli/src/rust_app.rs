@@ -1745,7 +1745,10 @@ pub(crate) fn of(
     // The nshm the app's own crates depend on through Cargo: linked after
     // those `nsh.json` lists, so their entries run as an installed nshm's
     // do.
-    let found = cargo_nshm(&crates)?;
+    let CargoModules {
+        modules: found,
+        app_root,
+    } = cargo_nshm(&crates)?;
     if !modules.is_empty() || !found.is_empty() {
         let mut named: Vec<(String, AppCrate)> = crates
             .iter()
@@ -1820,6 +1823,17 @@ pub(crate) fn of(
         ios_simulator,
         shared,
     };
+    // Only the app's own crates contribute roots. Installed modules alone
+    // have none, and retargeted crates use rewritten dependencies.
+    // Seed before write_workspace invokes Cargo for patches and feature
+    // unification. If staging or publishing fails, Cargo can still resolve
+    // the workspace from scratch.
+    if !retargeted
+        && let Some(root) = &app_root
+        && let Err(error) = seed_lock(&app.workspace, root)
+    {
+        ui::debug(format!("could not seed the generated Cargo.lock: {error}"));
+    }
     app.write_workspace()?;
     Ok(Some(app))
 }
@@ -1896,6 +1910,37 @@ const PREBUILD_LOG: &str = "prebuild.log";
 /// The file a background build ([`prebuild_shared`]) holds locked in the
 /// shared build while it builds.
 const PREBUILD_LOCK: &str = ".prebuild.lock";
+
+/// The lock [`RustApp::describe`] holds while it builds and runs the
+/// describing program, in the generated workspace.
+const DESCRIBE_LOCK: &str = ".describe.lock";
+
+/// Opens `path` (created when missing) and waits until this process holds
+/// it alone; released when the returned file is dropped.
+fn lock_file(path: &Path) -> anyhow::Result<fs::File> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => return Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {}
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("lock {}", path.display()));
+        }
+    }
+    // Held by another nsh building the same app, or by a development
+    // session waiting for a fix to its code: say so, then wait.
+    ui::note(format!("waiting for another nsh using {}", ui::path(path)));
+    file.lock()
+        .with_context(|| format!("lock {}", path.display()))?;
+    Ok(file)
+}
 
 /// Starts building, in the background, what `nsh run` builds for the app
 /// in `app_dir` when its Rust is installed nshm only ([`shared_workspace`]),
@@ -2427,6 +2472,11 @@ fn closing_bracket(attr: &str) -> Option<usize> {
     None
 }
 
+struct CargoModules {
+    modules: Vec<(String, AppCrate)>,
+    app_root: Option<PathBuf>,
+}
+
 /// The nshm the app's `crates` depend on through Cargo, transitively,
 /// each with how errors name it: the packages of their dependency graph
 /// (normal dependencies, on any target; not nsh's own crates) that depend
@@ -2434,9 +2484,10 @@ fn closing_bracket(attr: &str) -> Option<usize> {
 /// how `nsh add` tells an nshm ([`specifier_of`]). Each package once, in
 /// the order of their names (then of Cargo's ids: versions and sources),
 /// linked from where Cargo takes it for the app's crates ([`Link::Cargo`]).
-fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<Vec<(String, AppCrate)>> {
+fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<CargoModules> {
+    let mut app_root = None;
     let mut found: Vec<(String, String, AppCrate)> = Vec::new();
-    for c in crates {
+    for (i, c) in crates.iter().enumerate() {
         let manifest = c.dir.join("Cargo.toml");
         let output = Command::new(cargo())
             .args(["metadata", "--format-version", "1", "--manifest-path"])
@@ -2455,6 +2506,13 @@ fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<Vec<(String, AppCrate)>> {
         if let Some(message) = stale_nsh_core(&metadata, env!("CARGO_PKG_VERSION")) {
             bail!("{message}");
         }
+        // A missing root or any disagreement rules out sharing the lock.
+        let root = metadata["workspace_root"].as_str().map(Path::new);
+        if i == 0 {
+            app_root = root.filter(|path| path.is_absolute()).map(Path::to_owned);
+        } else if root != app_root.as_deref() {
+            app_root = None;
+        }
         for (id, label, krate) in nshm_in(&metadata, &manifest)? {
             if !found.iter().any(|(seen, ..)| *seen == id) {
                 found.push((id, label, krate));
@@ -2462,10 +2520,11 @@ fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<Vec<(String, AppCrate)>> {
         }
     }
     found.sort_by(|(a, _, x), (b, _, y)| (&x.package, a).cmp(&(&y.package, b)));
-    Ok(found
+    let modules = found
         .into_iter()
         .map(|(_, label, krate)| (label, krate))
-        .collect())
+        .collect();
+    Ok(CargoModules { modules, app_root })
 }
 
 /// [`stale_nsh_core`] for the workspace at `workspace`, `None` when Cargo
@@ -3530,6 +3589,34 @@ fn bin_name(packages: &[&str], what: &str) -> String {
     }
 }
 
+/// Start Cargo from versions the app already built. Once the workspace
+/// has its own lock, even a changed app lock must leave the runner's
+/// additional dependencies alone.
+fn seed_lock(workspace: &Path, root: &Path) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write as _};
+
+    let lock = workspace.join("Cargo.lock");
+    if lock.try_exists()? {
+        return Ok(());
+    }
+    let source = root.join("Cargo.lock");
+    let contents = match fs::read(&source) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    fs::create_dir_all(workspace)?;
+    // Publish a complete, independent copy without replacing a lock a
+    // concurrent build has already created. Never link the app lock itself.
+    let partial = partial_path(&lock);
+    let mut file = fs::File::create_new(&partial)?;
+    let written = file.write_all(&contents);
+    drop(file);
+    let result = written.and_then(|()| fs::hard_link(&partial, &lock));
+    let _ = fs::remove_file(partial);
+    result
+}
+
 /// Writes `path` when its contents differ (Cargo rebuilds on changes).
 ///
 /// The contents go to a file beside `path` first, then renamed over it:
@@ -3807,6 +3894,12 @@ impl RustApp {
     /// runtime made for a TSX app links it ([`SetSplit`]).
     pub(crate) fn describe(&self) -> anyhow::Result<(Vec<SetDescription>, Vec<SetSplit>)> {
         let what = self.crates_what();
+        // Another `nsh` describing the same app (parallel `nsh test`) builds
+        // the same program in the same target directory: Cargo relinks it
+        // there, removing the former file first, so between this build and
+        // the run below the program may be missing (#5950). Building,
+        // stamping and running it hold the workspace's describe lock.
+        let _lock = lock_file(&self.workspace.join(DESCRIBE_LOCK))?;
         let program = self.build_profiled(
             &self.workspace,
             &self.bin("describe"),
@@ -5553,7 +5646,13 @@ opt-level = \"s\"
                 .chain([workspace.join("target")])
                 .map(place)
                 .find(|candidate| candidate.exists())
-                .unwrap_or(path)
+                .with_context(|| {
+                    format!(
+                        "Cargo built {package} but {} is missing (another build \
+                         in the same target directory may have replaced it)",
+                        path.display()
+                    )
+                })?
         };
         if let Some(once) = once {
             once.record(&path);
@@ -6689,7 +6788,8 @@ impl BuiltOnce {
         if let Some(dir) = self.record.parent()
             && fs::create_dir_all(dir).is_ok()
         {
-            let _ = fs::write(&self.record, record.to_string());
+            // Renamed into place: a reader never sees a record cut short.
+            let _ = write(&self.record, &record.to_string());
         }
     }
 }
@@ -6959,6 +7059,103 @@ fn web_profile(kind: crate::runtime::WebKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    /// Parallel `nsh test` runs describing one app (#5950): a peer's Cargo
+    /// relinks the describing program (removes it, then links the new
+    /// one) while this run stamps and runs it. Holding the describe lock
+    /// on both sides, this run never finds it missing; without it, it does.
+    #[test]
+    fn the_describe_lock_keeps_a_peers_relink_out_of_a_run() {
+        fn race(locked: bool) -> usize {
+            let dir = std::env::temp_dir()
+                .join(format!("nsh-describe-lock-{}-{locked}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("deps")).unwrap();
+            let (built, program) = (dir.join("deps/describe"), dir.join("describe"));
+            std::fs::write(&built, "program").unwrap();
+            std::fs::hard_link(&built, &program).unwrap();
+            let lock = dir.join(super::DESCRIBE_LOCK);
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let peer = {
+                let (lock, built, program, stop) =
+                    (lock.clone(), built.clone(), program.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _held = locked.then(|| super::lock_file(&lock).unwrap());
+                        // Cargo's uplift: remove, then link the new one.
+                        std::fs::remove_file(&program).unwrap();
+                        std::thread::yield_now();
+                        std::fs::hard_link(&built, &program).unwrap();
+                    }
+                })
+            };
+            let mut missing = 0;
+            for _ in 0..5000 {
+                let _held = locked.then(|| super::lock_file(&lock).unwrap());
+                if super::stamp(&program).is_err() || std::fs::read(&program).is_err() {
+                    missing += 1;
+                }
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            peer.join().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            missing
+        }
+        // Windows refuses to remove a file open for reading: no race to
+        // show there without the lock.
+        if cfg!(unix) {
+            assert!(
+                race(false) > 0,
+                "the unlocked race should show the missing program"
+            );
+        }
+        assert_eq!(race(true), 0);
+    }
+
+    #[test]
+    fn only_a_new_workspace_starts_from_the_app_lock() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("nsh-app-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let app = dir.join("app");
+        let entry = app.join("App.tsx");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(&entry, "").unwrap();
+        fs::write(app.join("nsh.json"), r#"{"rust":["../a","../b"]}"#).unwrap();
+        write_crate(&dir.join("a"), "a", "", "");
+        write_crate(&dir.join("b"), "b", "", "");
+        let generate = || {
+            super::of(&entry, false, None)
+                .unwrap()
+                .unwrap()
+                .workspace
+                .join("Cargo.lock")
+        };
+
+        // No root lock to inherit, then two crates with separate locks.
+        super::seed_lock(&app, &dir).unwrap();
+        assert!(!app.join("Cargo.lock").exists());
+        assert!(!generate().exists());
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"3\"\n",
+        )
+        .unwrap();
+        let generated = generate();
+        let source = dir.join("Cargo.lock");
+        let initial = fs::read(&source).unwrap();
+        assert_eq!(fs::read(&generated).unwrap(), initial);
+
+        // A later app change must not discard the runner's own resolution.
+        let runner = "version = 4\n\n[[package]]\nname = \"runner\"\nversion = \"0.1.0\"\n";
+        fs::write(&generated, runner).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), initial);
+        write_crate(&dir.join("a"), "a", "", "b = { path = \"../b\" }\n");
+        assert_eq!(fs::read_to_string(generate()).unwrap(), runner);
+        assert_ne!(fs::read(&source).unwrap(), initial);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn an_unreadable_config_is_an_error() {
         let dir =
@@ -11184,7 +11381,7 @@ panic = \"abort\"
         let mut zeta = AppCrate::new("zeta".into(), canonical("zeta"));
         zeta.link = Link::Cargo(None);
         assert_eq!(
-            found,
+            found.modules,
             vec![
                 ("probe 0.1.0 (a Cargo dependency of app)".to_owned(), probe),
                 ("zeta 0.1.0 (a Cargo dependency of app)".to_owned(), zeta),
@@ -11192,7 +11389,7 @@ panic = \"abort\"
         );
         // A crate whose graph has no nshm links nothing more.
         let shared = AppCrate::new("probe".into(), canonical("probe"));
-        assert_eq!(super::cargo_nshm(&[shared]).unwrap(), Vec::new());
+        assert!(super::cargo_nshm(&[shared]).unwrap().modules.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

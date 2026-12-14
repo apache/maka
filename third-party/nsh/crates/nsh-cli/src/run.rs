@@ -655,7 +655,7 @@ fn run_rust_app(
                 config,
                 std::slice::from_ref(&abi),
             )?;
-            let apk = out.join(format!("{name}.apk"));
+            let apk = crate::package::android_output_path(&out, &name, "apk");
             let step = ui::Step::start(format!("installing {id} on {serial}"));
             android::install(&sdk, &serial, &apk, &id, &["-r"], android::AppData::Kept)?;
             let activity = format!("{id}/com.longbridge.nsh.AppActivity");
@@ -704,7 +704,6 @@ fn package_for_run(
         device: None,
         asset_url: None,
         shared_runtime: false,
-        precompress: None,
         development: true,
     })
 }
@@ -974,6 +973,7 @@ fn run_android(
             target_sdk: config.android.target_sdk()?,
             min_sdk: config.android.min_sdk()?,
             screen_orientation: config.android.screen_orientation()?,
+            extract_native_libs: config.android.extract_native_libs,
             schemes: &config.schemes,
             uses_cleartext_traffic: config.android.uses_cleartext_traffic,
         }),
@@ -1016,6 +1016,11 @@ pub(crate) struct AndroidHostConfig<'a> {
     /// `nsh.json` `android.screenOrientation`: the orientation declared on
     /// the host's `<activity>` (`android:screenOrientation`).
     pub(crate) screen_orientation: Option<&'a str>,
+    /// `nsh.json` `android.extractNativeLibs`: when set, the development host
+    /// follows the app's native-library extraction setting (so apps that run
+    /// bundled native executables from `nativeLibraryDir` work under `nsh run`
+    /// too).
+    pub(crate) extract_native_libs: Option<bool>,
     /// `nsh.json` `schemes`: the host opens for their links, as the
     /// packaged app does, so a flow that comes back through one (a sign-in
     /// redirect) reaches the app in development too.
@@ -1077,6 +1082,9 @@ fn android_host_version(
     }
     if let Some(orientation) = app.and_then(|app| app.screen_orientation) {
         version.push_str(&format!("\nscreenOrientation {orientation}"));
+    }
+    if let Some(extract) = app.and_then(|app| app.extract_native_libs) {
+        version.push_str(&format!("\nextractNativeLibs {extract}"));
     }
     for (name, value) in app.map(|app| app.placeholders).into_iter().flatten() {
         version.push_str(&format!("\n${{{name}}}={value}"));
@@ -1142,6 +1150,7 @@ pub(crate) fn install_android_host(
     // it targets, so no higher than the host's either).
     let min_sdk = app.map_or(android::MIN_SDK, |app| app.min_sdk);
     let screen_orientation = app.and_then(|app| app.screen_orientation);
+    let extract_native_libs = app.and_then(|app| app.extract_native_libs);
     let placeholders = app.map(|app| app.placeholders);
     // The manifest's intent filters: another app's schemes need a new host.
     let schemes = app.map_or(&[][..], |app| app.schemes);
@@ -1165,6 +1174,7 @@ pub(crate) fn install_android_host(
                 dev: true,
                 cleartext,
                 backup: true,
+                extract_native_libs,
                 notifications: true,
                 // The host runs any app: its pages may capture media.
                 microphone: true,
@@ -3081,6 +3091,7 @@ mod tests {
             target_sdk: crate::android::DEFAULT_TARGET_SDK,
             min_sdk: crate::android::MIN_SDK,
             screen_orientation: None,
+            extract_native_libs: None,
             schemes: &[],
             uses_cleartext_traffic,
         };
@@ -3116,6 +3127,7 @@ mod tests {
             target_sdk: crate::android::DEFAULT_TARGET_SDK,
             min_sdk: crate::android::MIN_SDK,
             screen_orientation,
+            extract_native_libs: None,
             schemes: &[],
             uses_cleartext_traffic: false,
         };
@@ -3147,5 +3159,37 @@ mod tests {
             sensor_landscape.contains("\nscreenOrientation sensorLandscape\n"),
             "{sensor_landscape}"
         );
+    }
+
+    #[test]
+    fn android_host_stamp_records_extract_native_libs_only_when_set() {
+        let meta = crate::module_meta::ModuleMeta::default();
+        let placeholders = std::collections::BTreeMap::new();
+        let host = |extract_native_libs| super::AndroidHostConfig {
+            package: super::BUNDLE_ID,
+            libraries: &[],
+            placeholders: &placeholders,
+            target_sdk: crate::android::DEFAULT_TARGET_SDK,
+            min_sdk: crate::android::MIN_SDK,
+            screen_orientation: None,
+            extract_native_libs,
+            schemes: &[],
+            uses_cleartext_traffic: false,
+        };
+        let base = "runtime-v1".to_owned();
+        let shared = super::android_host_version(base.clone(), &meta, &[], None);
+        let unset = super::android_host_version(base.clone(), &meta, &[], Some(&host(None)));
+        let enabled =
+            super::android_host_version(base.clone(), &meta, &[], Some(&host(Some(true))));
+        let disabled = super::android_host_version(base, &meta, &[], Some(&host(Some(false))));
+        assert_eq!(unset, shared);
+        assert!(!unset.contains("extractNativeLibs"), "{unset}");
+        assert!(enabled.contains("\nextractNativeLibs true\n"), "{enabled}");
+        assert!(
+            disabled.contains("\nextractNativeLibs false\n"),
+            "{disabled}"
+        );
+        assert_ne!(enabled, unset);
+        assert_ne!(enabled, disabled);
     }
 }

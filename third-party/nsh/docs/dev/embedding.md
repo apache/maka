@@ -17,11 +17,15 @@
   `--profile` per bundle, chosen by bundle identifier (`crates/nsh-cli/src/provisioning.rs`). `nsh run --target ios`
   copies them into the simulator's development host as well (`run.rs` `dev_host_extensions`), each identifier's app
   prefix replaced by the host's, since iOS installs an extension only under its containing bundle's. NSH builds no Swift.
-  Android: an APK assembled without Gradle (`aapt2 link`, native libraries compressed in release APKs (`extractNativeLibs="true"`), stored and 16 KB ZIP aligned in development APKs and App Bundles, `apksigner`;
-  the debug key unless `--keystore`; `android.launchScreen` becomes a generated launch theme). Linux: a directory `<name>/` with the release runner (`crates/nsh-linux-app`) as
+  Android's package, the web's site directory and the Linux, Windows and terminal directories, archives and installer
+  are named `<stem>`, the app's name without what Windows forbids in file names (trailing dots and spaces dropped, a
+  device name such as `NUL` prefixed with `_`), since they are written wherever `nsh package` runs and copied anywhere
+  (`package.rs` `output_stem`); display metadata keeps the name as written.
+  Android: an APK assembled without Gradle (`aapt2 link`, native libraries compressed in release APKs (`extractNativeLibs="true"`), stored and 16 KB ZIP aligned in development APKs and App Bundles unless `android.extractNativeLibs` overrides it — in App Bundles, `true` also disables `uncompress_native_libraries` in `BundleConfig.pb`, `apksigner`;
+  the debug key unless `--keystore`; `android.launchScreen` becomes a generated launch theme). Linux: a directory `<stem>/` with the release runner (`crates/nsh-linux-app`) as
   the executable, `nsh/bundle.nshc`, `nsh/assets/` and `nsh/app.json` (the window title, the GTK application id and
   nsh.json `window`, the main window's options, which the runner reads next to itself), `<id>.desktop` (`StartupWMClass`
-  is the id, which GTK makes the window's app id) and `<id>.png`, plus the same as `<name>.tar.gz`; GTK 4, Pango and
+  is the id, which GTK makes the window's app id) and `<id>.png`, plus the same as `<stem>.tar.gz`; GTK 4, Pango and
   WebKitGTK 6.0 (the runner's default `webview` feature, `linux.md`) must be installed where it runs. macOS:
   `<name>.app` with the release runner (`crates/nsh-macos-app`) as `Contents/MacOS/<executable>`,
   `Contents/Resources/nsh/` holding `bundle.nshc`, `assets/` and `app.json` (the window title, appearance and nsh.json
@@ -34,13 +38,13 @@
   cleared (App Store Connect refuses quarantined files), then `productbuild --component <name>.app /Applications`
   signed with `--installer-sign`; its options are checked first, the sandbox and category once the app's crates
   have added theirs.
-  Windows: a directory `<name>\` with the release runner (`crates/nsh-windows-app`, a windowed program: no console)
-  as `<name>.exe` (characters Windows forbids in file names dropped), the icon embedded as its icon group 1 (which the
-  window class loads, and Explorer and the taskbar show) with Windows' resource update API (`crates/nsh-cli/src/windows.rs`:
-  16 to 64 pixels as DIBs plus a 256-pixel PNG; packaging off Windows keeps the runner's icon, with a warning), and
-  `nsh\bundle.nshc`, `nsh\assets\` and `nsh\app.json` (the window title, the app id, which groups the app's windows in
-  the taskbar, the version, the appearance, which the window opens in, and nsh.json `window`, the main window's
-  options); plus the same as `<name>.zip`. No tools are needed; `--run` launches the executable.
+  Windows: a directory `<stem>\` with the release runner (`crates/nsh-windows-app`, a windowed program: no console)
+  as `<stem>.exe`, the icon embedded as its icon group 1 (which the window class loads, and Explorer and the taskbar
+  show) with Windows' resource update API (`crates/nsh-cli/src/windows.rs`: 16 to 64 pixels as DIBs plus a 256-pixel
+  PNG; packaging off Windows keeps the runner's icon, with a warning), and `nsh\bundle.nshc`, `nsh\assets\` and
+  `nsh\app.json` (the window title, the app id, which groups the app's windows in the taskbar, the version, the
+  appearance, which the window opens in, and nsh.json `window`, the main window's options); plus the same as
+  `<stem>.zip`. No tools are needed; `--run` launches the executable.
   GPUI is the backend for embedding in GPUI and GPUI Kit apps (below), which ship it in their own executable: `nsh
   package` refuses `--target gpui` and names this OS's target, the one backend each desktop packages apps with.
 - iOS device packages check that the runner contains an `arm64` slice and default

@@ -293,7 +293,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 # issued roots work without NSH shipping them. Android's host initializes it over JNI.
 rustls-platform-verifier = "0.7"
 
-rolldown = "=1.2.13"
+rolldown = { version = "=1.2.13", features = ["experimental"] }
 rolldown_common = "=1.2.13"
 # These five `rolldown_*` leaf crates lack an `oxc` dependency to anchor them
 # via `oxc = "=0.153.0"`, so unlocked builds float them to `1.2.14+` or `1.3+`

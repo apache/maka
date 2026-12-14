@@ -190,6 +190,7 @@ fn tag_picker() -> impl IntoElement {
 | `groupClass`、`groupStyle` | `.group_class(..)`、`.group_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 每个分组的标题。 |
 | `inputClass`、`inputStyle` | `.input_class(..)`、`.input_style(..)` | `string`、`StyleProp<InputStyle>` | 无 | 输入框：编辑时应用 `focus:`，组合框禁用时应用 `disabled:`。 |
 | `inputTestID` | `.input_test_id(..)` | `string` | 无 | UI 测试查找输入框所用的 id（`nsh/test` 的 `id:`），与 `testID` 指向组合框自己的视图一样。 |
+| `autoFocus` | `.auto_focus(..)` | `boolean` | false | 显示后输入框立即取得键盘焦点（同 `Input` 的 `autoFocus`），用于桌面端：表单对话框的第一个字段往往就是组合框。在手机上聚焦输入框会像点击那样打开列表、并叠在软键盘之上，手机上请保持未设置。 |
 | `footerClass`、`footerStyle` | `.footer_class(..)`、`.footer_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 行下方的底部区域。 |
 | `clearButtonClass`、`clearButtonStyle` | `.clear_button_class(..)`、`.clear_button_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 清除按钮（`cleanable`）。 |
 | `clearButton` | `.clear_button(..)` | `JSX.Element` | 无 | 清除按钮的内容。 |

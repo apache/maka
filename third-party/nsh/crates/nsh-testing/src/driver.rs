@@ -76,6 +76,13 @@ pub(crate) trait Driver: Send {
         }))
     }
     fn hover(&mut self, selector: &str) -> Result<(), String>;
+    /// A mouse wheel turns over the middle of `selector` by `delta` points
+    /// (positive: content moves up / left, as DOM's `deltaY`/`deltaX`),
+    /// carrying the modifier keys `hold_keys` holds.
+    fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), String> {
+        let _ = (selector, delta);
+        Err(headless_only("wheel"))
+    }
     fn right_click(&mut self, selector: &str) -> Result<(), String>;
     /// Pastes `content` into the input `selector` names, as the user's
     /// paste does with it on the clipboard.
@@ -342,6 +349,9 @@ impl Driver for Headless {
     }
     fn hover(&mut self, selector: &str) -> Result<(), String> {
         Headless::hover(self, selector)
+    }
+    fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), String> {
+        Headless::wheel(self, selector, delta)
     }
     fn right_click(&mut self, selector: &str) -> Result<(), String> {
         Headless::right_click(self, selector)

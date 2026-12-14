@@ -335,6 +335,14 @@ pub(crate) struct Apk<'a> {
     /// ([`DATA_EXTRACTION_RULES`]): on Android 12+ some devices transfer
     /// an app's data to a new device whatever `allowBackup` says.
     pub(crate) backup: bool,
+    /// Whether native libraries are compressed in the package and extracted
+    /// to disk on install (`android:extractNativeLibs`): `None` keeps the
+    /// default of [`compressed_libraries`] (compressed in release APKs,
+    /// stored uncompressed in development APKs and App Bundles); `Some(true)`
+    /// forces extraction in development builds, release APKs and App Bundles
+    /// (disabling `uncompress_native_libraries` in `BundleConfig.pb`);
+    /// `Some(false)` stores them uncompressed even in release APKs.
+    pub(crate) extract_native_libs: Option<bool>,
     /// The app may show notifications: `POST_NOTIFICATIONS` is declared.
     pub(crate) notifications: bool,
     /// Web pages may use the microphone and the camera
@@ -788,7 +796,7 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
 
     if format == Format::Aab {
         let unsigned = work.join("unsigned.aab");
-        write_bundle(&base, &unsigned, apk, &java)?;
+        write_bundle(&base, &unsigned, apk, &java, compressed)?;
         sign_bundle(&apk.signing, &unsigned)?;
         fs::rename(&unsigned, out)?;
         fs::remove_dir_all(&work)?;
@@ -812,14 +820,17 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
 
 /// Whether the native libraries go into `format` compressed, the system
 /// extracting them when it installs the app (`extractNativeLibs="true"`),
-/// rather than stored and mapped in place: a release APK, which people
-/// download and install themselves, at about 40% of the size of its stored
-/// libraries (a `libnsh.so` of 53 MB deflates to 21 MB). A development APK
-/// keeps them stored, quicker to write and reinstall on each change; so
-/// does a bundle: Google Play compresses the download itself and its
-/// updates stay small with stored libraries.
+/// rather than stored and mapped in place. When `nsh.json` sets
+/// `android.extractNativeLibs`, that value wins for every format (including
+/// development APKs and App Bundles); otherwise a release APK compresses
+/// them, at about 40% of the size of its stored libraries (a `libnsh.so` of
+/// 53 MB deflates to 21 MB), while a development APK keeps them stored,
+/// quicker to write and reinstall on each change, and a bundle keeps them
+/// stored so Google Play compresses the download itself and its updates stay
+/// small.
 fn compressed_libraries(apk: &Apk<'_>, format: Format) -> bool {
-    format == Format::Apk && !apk.dev
+    apk.extract_native_libs
+        .unwrap_or(format == Format::Apk && !apk.dev)
 }
 
 /// The theme of the application: the launch theme ([`LAUNCH_THEME`]) when
@@ -1361,9 +1372,17 @@ fn write_bundle(
     out: &Path,
     apk: &Apk<'_>,
     java: &libraries::Contents,
+    compressed_libraries: bool,
 ) -> anyhow::Result<()> {
     let files = work_file(out, "files.zip");
-    let abis = add_files(linked, &files, apk, java, &Layout::BUNDLE, false)?;
+    let abis = add_files(
+        linked,
+        &files,
+        apk,
+        java,
+        &Layout::BUNDLE,
+        compressed_libraries,
+    )?;
     use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
     let mut input = ZipArchive::new(fs::File::open(&files)?)?;
     let mut zip = ZipWriter::new(fs::File::create(out)?);
@@ -1380,7 +1399,7 @@ fn write_bundle(
         .filter(|(path, _)| libraries::stored_asset(path))
         .map(|(path, _)| format!("assets/{path}"))
         .collect();
-    zip.write_all(&bundle_config_pb(&stored))?;
+    zip.write_all(&bundle_config_pb(&stored, compressed_libraries))?;
     zip.finish()?;
     fs::remove_file(&files)?;
     Ok(())
@@ -1416,18 +1435,33 @@ mod pb {
 
 /// The bundletool version the bundle says built it, which picks the
 /// defaults Google Play builds the APKs with (native libraries stay
-/// uncompressed, as `extractNativeLibs="false"` needs).
+/// uncompressed by default, unless [`bundle_config_pb`] disables
+/// `uncompress_native_libraries` for `android.extractNativeLibs: true`).
 const BUNDLETOOL_VERSION: &str = "1.18.1";
 
-/// `BundleConfig { bundletool { version } compression { uncompressed_glob } }`
+/// `BundleConfig { bundletool { version } optimizations { ... } compression { uncompressed_glob } }`
 /// (bundletool's `config.proto`). Google Play compresses the APKs' assets
 /// as it decides, not as the bundle stores them: the module's `uncompressed`
-/// paths (`assets/...`) are named here to stay stored.
-fn bundle_config_pb(uncompressed: &[String]) -> Vec<u8> {
+/// paths (`assets/...`) are named here to stay stored. When
+/// `compressed_libraries` is set (`android.extractNativeLibs: true`),
+/// `optimizations.uncompress_native_libraries` is written as an empty
+/// submessage (`enabled = false`, its proto3 default) so bundletool 1.18.1
+/// keeps native libraries compressed and `android:extractNativeLibs="true"`
+/// in the split APKs it generates instead of applying its default.
+fn bundle_config_pb(uncompressed: &[String], compressed_libraries: bool) -> Vec<u8> {
     let mut bundletool = Vec::new();
     pb::bytes(&mut bundletool, 2, BUNDLETOOL_VERSION.as_bytes());
     let mut config = Vec::new();
     pb::bytes(&mut config, 1, &bundletool);
+    if compressed_libraries {
+        let mut optimizations = Vec::new();
+        // `Optimizations.uncompress_native_libraries = 2`: an explicit
+        // empty `UncompressNativeLibraries` message (`enabled = false` in
+        // proto3); bundletool's `OptimizationsMerger` checks
+        // `hasUncompressNativeLibraries()` and reads `getEnabled()` = false.
+        pb::bytes(&mut optimizations, 2, &[]);
+        pb::bytes(&mut config, 2, &optimizations);
+    }
     if !uncompressed.is_empty() {
         let mut compression = Vec::new();
         for path in uncompressed {
@@ -2338,6 +2372,7 @@ mod tests {
             dev: false,
             cleartext: false,
             backup: true,
+            extract_native_libs: None,
             notifications,
             microphone: false,
             camera: false,
@@ -2753,22 +2788,51 @@ mod tests {
             dev: true,
             ..apk(false, false)
         };
+        // Defaults when `android.extractNativeLibs` is unset.
         assert!(compressed_libraries(&release, Format::Apk));
         assert!(!compressed_libraries(&dev, Format::Apk));
         assert!(!compressed_libraries(&release, Format::Aab));
 
+        // Explicit `android.extractNativeLibs` overrides every format.
+        for extract in [true, false] {
+            let release_override = super::Apk {
+                extract_native_libs: Some(extract),
+                ..apk(false, false)
+            };
+            let dev_override = super::Apk {
+                dev: true,
+                extract_native_libs: Some(extract),
+                ..apk(false, false)
+            };
+            assert_eq!(
+                compressed_libraries(&release_override, Format::Apk),
+                extract
+            );
+            assert_eq!(compressed_libraries(&dev_override, Format::Apk), extract);
+            assert_eq!(
+                compressed_libraries(&release_override, Format::Aab),
+                extract
+            );
+        }
+
         let (dir, base) = runtime_and_base("compressed");
         let runtime = dir.join("runtime");
-        let apk = super::Apk {
-            runtime: &runtime,
-            ..apk(false, false)
-        };
         let java = super::libraries::Contents::default();
         let out = dir.join("out.zip");
-        for (compressed, method) in [
-            (true, zip::CompressionMethod::Deflated),
-            (false, zip::CompressionMethod::Stored),
+        for (dev_build, extract_native_libs, expected_compressed, method) in [
+            (false, None, true, zip::CompressionMethod::Deflated),
+            (true, None, false, zip::CompressionMethod::Stored),
+            (true, Some(true), true, zip::CompressionMethod::Deflated),
+            (false, Some(false), false, zip::CompressionMethod::Stored),
         ] {
+            let apk = super::Apk {
+                dev: dev_build,
+                extract_native_libs,
+                runtime: &runtime,
+                ..apk(false, false)
+            };
+            let compressed = compressed_libraries(&apk, Format::Apk);
+            assert_eq!(compressed, expected_compressed);
             super::add_files(&base, &out, &apk, &java, &super::Layout::APK, compressed).unwrap();
             let mut archive = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
             let lib = archive.by_name("lib/arm64-v8a/libnsh.so").unwrap();
@@ -3555,18 +3619,79 @@ mod tests {
     fn bundle_metadata_is_what_bundletool_writes() {
         // `bundletool build-bundle` 1.18.1's own `BundleConfig.pb` and, for
         // a module with these two ABIs, `base/native.pb`.
-        assert_eq!(super::bundle_config_pb(&[]), b"\x0a\x08\x12\x061.18.1");
+        assert_eq!(
+            super::bundle_config_pb(&[], false),
+            b"\x0a\x08\x12\x061.18.1"
+        );
         // Libraries' assets of the kinds `aapt2` stores stay stored, by
         // their own paths, escaped as globs.
         let stored = ["assets/a[1].mp3".to_owned()];
         assert_eq!(
-            super::bundle_config_pb(&stored),
+            super::bundle_config_pb(&stored, false),
             b"\x0a\x08\x12\x061.18.1\x1a\x13\x0a\x11assets/a\\[1\\].mp3"
+        );
+        // `android.extractNativeLibs: true` sets
+        // `optimizations { uncompress_native_libraries {} }` (`enabled = false`
+        // in proto3) so bundletool 1.18.1 keeps `.so` files compressed and
+        // `extractNativeLibs="true"` in generated split APKs.
+        assert_eq!(
+            super::bundle_config_pb(&[], true),
+            b"\x0a\x08\x12\x061.18.1\x12\x02\x12\x00"
+        );
+        assert_eq!(
+            super::bundle_config_pb(&stored, true),
+            b"\x0a\x08\x12\x061.18.1\x12\x02\x12\x00\x1a\x13\x0a\x11assets/a\\[1\\].mp3"
         );
         let abis = ["arm64-v8a".to_owned(), "armeabi-v7a".to_owned()];
         let mut expected = b"\x0a\x15\x0a\x0dlib/arm64-v8a\x12\x04\x0a\x02\x08\x03".to_vec();
         expected.extend_from_slice(b"\x0a\x17\x0a\x0flib/armeabi-v7a\x12\x04\x0a\x02\x08\x02");
         assert_eq!(super::native_pb(&abis).unwrap(), expected);
+
+        // `write_bundle` wires both `.so` compression and `BundleConfig.pb`.
+        let (dir, base) = runtime_and_base("bundle-extract");
+        let runtime = dir.join("runtime");
+        let java = super::libraries::Contents::default();
+        for (extract_native_libs, method, expected_config) in [
+            (
+                None,
+                zip::CompressionMethod::Stored,
+                &b"\x0a\x08\x12\x061.18.1"[..],
+            ),
+            (
+                Some(false),
+                zip::CompressionMethod::Stored,
+                &b"\x0a\x08\x12\x061.18.1"[..],
+            ),
+            (
+                Some(true),
+                zip::CompressionMethod::Deflated,
+                &b"\x0a\x08\x12\x061.18.1\x12\x02\x12\x00"[..],
+            ),
+        ] {
+            let apk = super::Apk {
+                extract_native_libs,
+                runtime: &runtime,
+                ..apk(false, false)
+            };
+            let compressed = super::compressed_libraries(&apk, super::Format::Aab);
+            let aab = dir.join("out.aab");
+            super::write_bundle(&base, &aab, &apk, &java, compressed).unwrap();
+            let mut archive = zip::ZipArchive::new(std::fs::File::open(&aab).unwrap()).unwrap();
+            assert_eq!(
+                archive
+                    .by_name("base/lib/arm64-v8a/libnsh.so")
+                    .unwrap()
+                    .compression(),
+                method
+            );
+            assert_eq!(read(&aab, "BundleConfig.pb"), expected_config);
+            let manifest = super::manifest_xml(&apk, &java.manifest, compressed);
+            assert!(
+                manifest.contains(&format!("android:extractNativeLibs=\"{compressed}\"")),
+                "{manifest}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// An update the device has no room for: the development host's old

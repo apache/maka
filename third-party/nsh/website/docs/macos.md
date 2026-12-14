@@ -351,6 +351,8 @@ The environment is a desktop's: the safe area and the keyboard height are 0, `id
 
 Input is a desktop's: the mouse, the trackpad (scrolling, a flick's glide, stretching past the edges and springing back, all as in AppKit's scroll views; pinch and rotation) and the keyboard.
 A view with a `grabbing` pressed style shows the closed hand as soon as the mouse button is held, even before the pointer moves.
+A native pan whose view switches to `cursor: "grabbing"` when the pan starts (from `onPanStart`) shows the closed hand
+until the button is released, wherever the pointer goes; the release shows the cursor of what is underneath.
 During a drag handled by a JS responder, a view under the pointer with `cursor: "grabbing"` can show the
 closed hand while the button is held. When the drag ends and that view is removed, the cursor refreshes
 for what is underneath.

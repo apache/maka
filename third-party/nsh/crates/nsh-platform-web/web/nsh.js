@@ -564,7 +564,7 @@ a.nsh-link { color: inherit; text-decoration: none; outline: none; }
 .nsh-dialog h3 { font-size: 17px; font-weight: 600; margin: 18px 16px 4px; }
 .nsh-dialog p { margin: 0 16px 18px; }
 .nsh-dialog button { display: block; width: 100%; border: 0; border-top: 0.5px solid rgba(0,0,0,.2); background: none;
-  font: 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #007aff; padding: 11px; cursor: default; }
+  font: 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #005fcc; padding: 11px; cursor: default; }
 /* Dialogs on desktop browsers: the in-surface cards of the Linux and macOS backends. */
 /* A desktop alert sits over the window undimmed, as a macOS sheet does: its card's shadow sets it apart. */
 .nsh-desktop .nsh-dialog-backdrop { background: none; }
@@ -583,8 +583,8 @@ a.nsh-link { color: inherit; text-decoration: none; outline: none; }
 .nsh-desktop .nsh-dialog button:active { background: #e5e5e5; }
 .nsh-desktop .nsh-dialog button.default { background: #171717; color: #fafafa; border-color: #171717; }
 .nsh-desktop .nsh-dialog button.default:hover { background: #262626; }
-.nsh-desktop .nsh-dialog button.destructive { background: #ef4444; color: #fff; border-color: #ef4444; }
-.nsh-desktop .nsh-dialog button.destructive:hover { background: #dc2626; }
+.nsh-desktop .nsh-dialog button.destructive { background: #dc2626; color: #fff; border-color: #dc2626; }
+.nsh-desktop .nsh-dialog button.destructive:hover { background: #b91c1c; }
 .nsh-desktop.nsh-dark .nsh-dialog { background: #171717; color: #fafafa; border-color: #262626; }
 .nsh-desktop.nsh-dark .nsh-dialog p { color: #a3a3a3; }
 .nsh-desktop.nsh-dark .nsh-dialog button { background: #171717; color: #fafafa; border-color: #262626; }
@@ -597,7 +597,7 @@ a.nsh-link { color: inherit; text-decoration: none; outline: none; }
 .nsh-dialog-actions.row button + button { border-left: 0.5px solid rgba(0,0,0,.2); }
 .nsh-dialog button.cancel { font-weight: 600; }
 .nsh-desktop .nsh-dialog button.cancel { font-weight: 500; }
-.nsh-dialog button.destructive { color: #ff3b30; }
+.nsh-dialog button.destructive { color: #c4001f; }
 .nsh-dialog button:disabled { opacity: .4; }
 .nsh-dialog-input { display: block; box-sizing: border-box; width: calc(100% - 32px); margin: 0 16px 16px; padding: 6px 8px;
   border: 0.5px solid rgba(0,0,0,.25); border-radius: 7px; background: #fff; color: inherit; outline: none;
@@ -609,8 +609,8 @@ a.nsh-link { color: inherit; text-decoration: none; outline: none; }
 .nsh-dark .nsh-dialog-input { background: rgba(28,28,30,.9); border-color: rgba(255,255,255,.2); }
 .nsh-desktop.nsh-dark .nsh-dialog-input { background: #0a0a0a; border-color: #262626; }
 .nsh-dark .nsh-dialog { background: rgba(44,44,46,.97); color: #fff; }
-.nsh-dark .nsh-dialog button { border-top-color: rgba(255,255,255,.15); color: #0a84ff; }
-.nsh-dark .nsh-dialog button.destructive { color: #ff453a; }
+.nsh-dark .nsh-dialog button { border-top-color: rgba(255,255,255,.15); color: #5ea8ff; }
+.nsh-dark .nsh-dialog button.destructive { color: #ff7b73; }
 .nsh-dark .nsh-dialog-actions.row button + button { border-left-color: rgba(255,255,255,.15); }
 /* Action sheets: cards at the bottom. */
 .nsh-sheet-backdrop { align-items: flex-end; }
@@ -620,13 +620,13 @@ a.nsh-link { color: inherit; text-decoration: none; outline: none; }
 .nsh-sheet .nsh-sheet-head { padding: 12px 16px; color: #8a8a8e; border-bottom: 0.5px solid rgba(0,0,0,.2); }
 .nsh-sheet .nsh-sheet-head b { display: block; font-weight: 600; }
 .nsh-sheet button { display: block; width: 100%; border: 0; background: none; padding: 16px; cursor: default;
-  font: 19px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #007aff; }
+  font: 19px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #005fcc; }
 .nsh-sheet button + button { border-top: 0.5px solid rgba(0,0,0,.2); }
 .nsh-sheet button.cancel { font-weight: 600; }
-.nsh-sheet button.destructive { color: #ff3b30; }
+.nsh-sheet button.destructive { color: #c4001f; }
 .nsh-dark .nsh-sheet > div { background: rgba(44,44,46,.97); color: #fff; }
-.nsh-dark .nsh-sheet button { color: #0a84ff; border-top-color: rgba(255,255,255,.15); }
-.nsh-dark .nsh-sheet button.destructive { color: #ff453a; }
+.nsh-dark .nsh-sheet button { color: #5ea8ff; border-top-color: rgba(255,255,255,.15); }
+.nsh-dark .nsh-sheet button.destructive { color: #ff7b73; }
 /* Alert and sheet buttons take focus when they open: no browser outline.
    Keyboard focus shows as a pressed tint on phones, a ring on desktop. */
 .nsh-dialog button:focus, .nsh-sheet button:focus { outline: none; }
@@ -636,7 +636,7 @@ a.nsh-link { color: inherit; text-decoration: none; outline: none; }
 .nsh-desktop .nsh-sheet .nsh-sheet-head { color: #737373; border-bottom: 1px solid #e5e5e5; margin-bottom: 4px; padding: 8px 12px 12px; }
 .nsh-desktop .nsh-sheet button { border: 0; border-radius: 8px; padding: 11px 16px; font-size: 16px; color: inherit; }
 .nsh-desktop .nsh-sheet button:hover { background: rgba(128,128,128,.12); }
-.nsh-desktop .nsh-sheet button.destructive { color: #ef4444; }
+.nsh-desktop .nsh-sheet button.destructive { color: #b91c1c; }
 .nsh-desktop.nsh-dark .nsh-sheet > div { background: #171717; color: #fafafa; border-color: #262626; }
 .nsh-desktop.nsh-dark .nsh-sheet .nsh-sheet-head { color: #a3a3a3; border-bottom-color: #262626; }
 .nsh-desktop.nsh-dark .nsh-sheet button.destructive { color: #f87171; }

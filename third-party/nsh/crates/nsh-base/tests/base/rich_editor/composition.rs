@@ -273,3 +273,78 @@ fn the_views_own_commit_does_not_ask_the_sink_to_commit() {
     assert!(editor.composing());
     assert!(!commit_sent(&app));
 }
+
+#[component]
+fn CompositionShortcutProbe(props: CompositionProps) -> impl IntoElement {
+    let editor = props.session.expect("session");
+    let outer_enters = signal(0u32);
+    let composing = signal(false);
+    on_key_with(
+        "enter",
+        KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            ..Default::default()
+        },
+        move |_| outer_enters.update(|n| *n += 1),
+    );
+    view()
+        .w(px(500.0))
+        .h(px(200.0))
+        .child(
+            view()
+                .test_id("composition-editor")
+                .w(px(400.0))
+                .h(px(120.0))
+                .child(
+                    rich_editor()
+                        .editor(editor)
+                        .size_full()
+                        .on_composition_change(move |active: &bool| composing.set(*active)),
+                ),
+        )
+        .child(text(move || format!("OuterEnter {}", outer_enters.get())))
+        .child(text(move || format!("Composing {}", composing.get())))
+}
+
+#[test]
+fn shortcuts_are_released_while_composing_and_rebound_after() {
+    let editor = session(paragraphs(&["Seed"]));
+    let shown = editor.clone();
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root_with::<
+        CompositionShortcutProbe,
+    >(move || CompositionProps {
+        session: Some(shown.clone()),
+        close_on_end: false,
+    })))
+    .unwrap();
+    app.wait_for("text:OuterEnter 0").unwrap();
+    app.type_text("id:composition-editor", "").unwrap();
+
+    // Focused, not composing: RichEditor holds Enter and splits the paragraph.
+    keys(&mut app, &["enter"]);
+    app.wait_until("Enter splits while focused", Duration::from_secs(5), |_| {
+        editor.state().doc().child_count() == 2
+    })
+    .unwrap();
+    see(&mut app, "OuterEnter 0");
+
+    // While composing, RichEditor must release its shortcuts so the key is not
+    // swallowed by its keymap (allowing the IME / lower-priority handlers to receive it).
+    compose(&mut app, true, "nihao");
+    see(&mut app, "Composing true");
+    keys(&mut app, &["enter"]);
+    see(&mut app, "OuterEnter 1");
+    assert_eq!(editor.state().doc().child_count(), 2);
+
+    // Ending composition rebinds RichEditor shortcuts again.
+    compose(&mut app, false, "");
+    see(&mut app, "Composing false");
+    keys(&mut app, &["enter"]);
+    app.wait_until(
+        "Enter splits again after composition",
+        Duration::from_secs(5),
+        |_| editor.state().doc().child_count() == 3,
+    )
+    .unwrap();
+    see(&mut app, "OuterEnter 1");
+}

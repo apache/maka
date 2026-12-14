@@ -479,25 +479,27 @@ impl Dv {
 
     /// Annotation `id` laid out `height` tall: the rows below it move.
     pub(crate) fn annotation_laid_out(&self, id: &SharedString, height: Points) {
-        {
-            let mut st = self.st.borrow_mut();
-            let known = st.annotation_heights.get(id).copied();
-            if known.is_some_and(|h| (h - height).abs() < px(0.5)) {
-                return;
-            }
-            st.annotation_heights.insert(id.clone(), height);
-            st.place();
+        if !self.st.borrow_mut().update_annotation_height(id, height) {
+            return;
         }
-        self.geo.update(|g| *g += 1);
+        // Coalesce bursts of `on_layout` callbacks from one layout pass into
+        // one reactive geometry bump instead of cascading across every
+        // annotation on each callback.
+        if !self.geo_pending.replace(true) {
+            let dv = self.clone();
+            self.spawn(async move {
+                if dv.geo_pending.replace(false) {
+                    dv.geo.update(|g| *g += 1);
+                }
+            });
+        }
     }
 
     /// The top of annotation `id`, `None` while it does not show.
     pub(crate) fn annotation_top(&self, id: &SharedString) -> Option<Points> {
         self.rev.get();
         self.geo.get();
-        let st = self.st.borrow();
-        let index = st.annotations.iter().position(|a| a.id == *id)?;
-        st.placed.get(index).copied().flatten().map(|(_, top)| top)
+        self.st.borrow().annotation_top(id)
     }
 
     // Scrolling.

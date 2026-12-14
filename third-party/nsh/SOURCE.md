@@ -20,7 +20,7 @@
 # Native Shell (NSH)
 
 This directory contains NSH from [`longbridge/nsh`](https://github.com/longbridge/nsh),
-synchronized through revision `ca5e3ec5a5375f62b813e8cdd7d6c81964353b03`.
+synchronized through revision `f5cbc77258bf011e2cc331349369e2a89fd0d6f2`.
 The original import came from `M4n5ter/nsh`, branch
 `tui/terminal-backend`, at `de176695240d550f2b303643b8019146c7989e7f`.
 
@@ -101,12 +101,6 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   provide Kitty, Sixel and iTerm2 pixel transport, shared with the AppKit and
   Direct2D offscreen terminal surfaces and the TUI image store. GPUI and its
   embed example remain retired.
-- **macOS terminal input:** Caret and candidate bounds use AppKit's input
-  client so a narrow RichEditor sink still reports the IME anchor when its
-  text wraps outside the TextKit viewport.
-- **macOS inline attachments:** When a text leaf gains an inline child,
-  materialize its enclosing layer-only box before promoting the text so
-  the paragraph and its attachments join the AppKit view hierarchy.
 - **Linux embedded loading:** both configured and default engine loading read the standalone flag from the owning surface, matching the upstream ownership move.
 - **Embedding and packages:** `EmbeddedHost` binds the main `AppView` window to
   `ROOT_ID` and already mounts plain JS roots inline (#3528). Configured host loading, lazy plugin chunks,
@@ -137,14 +131,32 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   soft-keyboard suppression (#4560), browser DOM `IdTable` / generational
   `Rows` reclamation (#4463), reactive memo/effect throw fixes (#4459,
   #4460, #4464, #4470), macOS IME prefix preservation after clearing editor
-  input (#5767), and macOS active-focus-window control focus release (#5768).
+  input (#5767), macOS active-focus-window control focus release (#5768),
+  `Graph::parent` generation guard (#5913), VM callback ownership guard (#5915),
+  Apple CoreText CJK `lineHeight` (#5916), Windows verbatim path matching (#5917),
+  Windows `SendMessageTimeoutW` rollback (#5918), Windows tray/edit popup screen
+  anchoring (#5919), `zh-TW`/`zh-HK`/`zh-MO` traditional hour suffix (#5920),
+  shader readback clear test (#5921), `DiffView` root scroll view (#5922),
+  scroll cross-axis clamping (#5923), recycled list cell `Position::is_bound`
+  (#5924), TUI bare `Ctrl+C` selection copy (#5925), RichEditor IME shortcut
+  release (#5930), non-text `LineEdge` navigation (#5932), parallel Brotli-8 web
+  precompression (#5935), desktop inline-link context-menu hit-testing (#5936),
+  iOS background color-scheme guard (#5937), iOS docked keyboard layout guide
+  reconciliation (#5938), macOS paste non-TIFF fallback (#5939), macOS inline
+  attachment cell-box materialization (#5940), macOS narrow-sink IME anchor
+  guard (#5941), macOS reparent in-tree pad & composition finish (#5942),
+  macOS hidden leaf test-agent bounds suppression (#5943), Windows single-line
+  RichEdit vertical centering (#5944), Windows IME window targeting & composing
+  shortcut yield (#5945), Windows per-window modal focus scope (#5947), and
+  cross-desktop pointer release invalidation guards (#5948).
   Declined upstream `Image.retainPrevious` (#4200) is
-  removed; Maka's `LiveImage` uses double-`<Image>` A/B slots instead.
-  Retained local extensions include `reactive.rs` `parent()` slot-reuse cycle
-  guard, `nsh-updater` `Staged::scratch_dir()`, video `captureFrame`, global
-  `font_weight_offset`, desktop UI hot-reload fences, overlay focus-loss
-  dismissal, macOS optional `ControlsOffset.y`, Windows per-root single
-  instance / tray handoff, and CoreText CJK line-height padding.
+  removed; Maka's `LiveImage` uses keyed `<Image>` frame slots instead.
+  Retained local extensions include `nsh-updater` `Staged::scratch_dir()`,
+  video `captureFrame`, global `font_weight_offset`, desktop UI hot-reload
+  fences, overlay focus-loss dismissal, macOS optional `ControlsOffset.y`,
+  Windows per-root single instance / tray handoff, macOS/Windows passive-shift
+  press recovery, and in-place `pass_through` updates on `RichEditor` copy
+  bindings for coalesced `SelectAll`+`Copy` key bursts.
 - **Localization and TUI:** Maka's CJK locale and international formatting
   support and bandless selection and focus marks remain local extensions.
 - **Native lifecycle:** terminal surfaces keep host ownership of windows and
@@ -159,24 +171,11 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   transitions off the frame clock, and platform layout hooks clear displayed
   surfaces and child masks immediately (including UIKit and desktop root
   resizes for screen shaders).
-- **iOS background snapshots:** keep the last visible color scheme while UIKit
-  samples background appearances. Foreground entry publishes the current
-  scheme again without delaying other environment changes.
-- **iOS keyboard geometry:** `nsh-platform-ios` ignores floating or undocked
-  keyboard frames that leave the bottom edge clear when the docked guide covers
-  only the safe area. Animated updates start from the notification's end
-  frame and reconcile visible occlusion with the docked guide once UIKit
-  finishes the change. UIKit can omit a late input accessory from the frame
-  after modal dismissal. Instantaneous docked frames still use the guide,
-  and a completion cannot undo a hide. An idle surface resize also reconciles
-  against the docked guide when UIKit sends no new keyboard notification.
-  A docked keyboard remains visible to the platform even if the resized
-  surface temporarily has zero overlap.
 - **iOS navigation:** the persistent system tab bar reconciles directly with
   the visible stack at `didShow`, even when UIKit still exposes the finished
   transition coordinator. A coordinator that refuses an animation does not
   drop the bar update. (Earlier backports `#5502`, `#5326`, and `#5316` are
-  now part of the synced upstream baseline `ca5e3ec5a`, including Android
+  now part of the synced upstream baseline `f5cbc7725`, including Android
   `CoverDecode.java`.)
 - **iOS image decoding:** ImageIO selects a bounded single-frame raster size
   and uses a 64 MiB decoded-frame budget. Animations that don't fit show their

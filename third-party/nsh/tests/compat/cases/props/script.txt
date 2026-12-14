@@ -86,8 +86,12 @@ prop scroll:text:"Feed 19" refreshing false
 prop scroll:text:"Jump 5" contentOffset y=200
 expect Jump 5
 expect Keys: k5,k6,k7
+expect ContentSize: 300x80
+tap id:append-sized
+expect ContentSize: 300x120
 covers [props] List.loadMoreThreshold
 covers [events] onLoadMore
+covers [events] onContentSizeChange
 covers [events] onRefresh
 covers [props] refreshing
 covers [props] List.initialScrollIndex

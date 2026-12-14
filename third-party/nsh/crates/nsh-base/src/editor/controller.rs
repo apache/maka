@@ -441,14 +441,16 @@ impl Ed {
         let ed = self.clone();
         effect(move || {
             let items = ed.props.decorations.get();
-            {
+            let relaid = {
                 let mut st = ed.st.borrow_mut();
                 let indexes: Vec<usize> = (0..items.len()).collect();
                 let marks = diagnostics::resolve(&st.buffer, &indexes, |i| items[*i].range);
-                st.set_decorations(marks, items);
-            }
+                st.set_decorations(marks, items)
+            };
             ed.marks_rev.update(|r| *r += 1);
-            ed.bump_text();
+            if relaid {
+                ed.bump_text();
+            }
         });
         let ed = self.clone();
         effect(move || {

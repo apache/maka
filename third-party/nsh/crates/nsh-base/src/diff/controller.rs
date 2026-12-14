@@ -252,9 +252,13 @@ pub(crate) struct State {
     row_lines: Vec<u32>,
     /// The app's annotations.
     pub(crate) annotations: Vec<DiffAnnotation>,
-    /// Where each annotation shows: its row and its top; `None` while its
-    /// line is collapsed (or not in the texts).
+    /// Where each annotation shows: its row and its offset below that row's
+    /// text; `None` while its line is collapsed (or not in the texts).
     pub(crate) placed: Vec<Option<(usize, Points)>>,
+    /// First index in `annotations` for each annotation id, for O(1) lookups.
+    annotation_index: FxHashMap<SharedString, usize>,
+    /// Indices of placed annotations grouped by row, in `annotations` order.
+    row_annotations: FxHashMap<usize, Vec<usize>>,
     /// The annotations' heights as they laid out, by id.
     pub(crate) annotation_heights: HashMap<SharedString, Points>,
     /// A patch's files (none for two texts).
@@ -288,6 +292,8 @@ impl State {
             row_lines: Vec::new(),
             annotations: Vec::new(),
             placed: Vec::new(),
+            annotation_index: FxHashMap::default(),
+            row_annotations: FxHashMap::default(),
             annotation_heights: HashMap::new(),
             files: Files::default(),
             ignore_whitespace: false,
@@ -457,13 +463,17 @@ impl State {
     pub(crate) fn place(&mut self) {
         let mut extra = vec![Points::ZERO; self.rows.len()];
         self.placed = vec![None; self.annotations.len()];
+        self.annotation_index.clear();
+        self.row_annotations.clear();
         if !self.annotations.is_empty() {
+            self.annotation_index.reserve(self.annotations.len());
             // The row of every annotated line.
-            let mut at: HashMap<(DiffSide, usize), usize> = self
-                .annotations
-                .iter()
-                .map(|a| ((a.side, a.line as usize), usize::MAX))
-                .collect();
+            let mut at: FxHashMap<(DiffSide, usize), usize> = FxHashMap::default();
+            at.reserve(self.annotations.len());
+            for (index, a) in self.annotations.iter().enumerate() {
+                self.annotation_index.entry(a.id.clone()).or_insert(index);
+                at.insert((a.side, a.line as usize), usize::MAX);
+            }
             for (index, row) in self.rows.iter().enumerate() {
                 if let Row::Line { old, new, .. } = row {
                     for key in [
@@ -479,7 +489,7 @@ impl State {
                     }
                 }
             }
-            let mut stacks: HashMap<(usize, DiffSide), Points> = HashMap::new();
+            let mut stacks: FxHashMap<(usize, DiffSide), Points> = FxHashMap::default();
             for (index, annotation) in self.annotations.iter().enumerate() {
                 let row = at[&(annotation.side, annotation.line as usize)];
                 if row == usize::MAX {
@@ -492,6 +502,7 @@ impl State {
                 };
                 let below = stacks.entry((row, stack)).or_default();
                 self.placed[index] = Some((row, *below));
+                self.row_annotations.entry(row).or_default().push(index);
                 *below += self
                     .annotation_heights
                     .get(&annotation.id)
@@ -502,18 +513,74 @@ impl State {
         }
         if self.action_rows {
             for (row, height) in extra.iter_mut().enumerate().take(self.rows.len()) {
-                if let Some(Row::Line { hunk: Some(h), .. }) = self.rows.get(row) {
-                    let ends = !matches!(self.rows.get(row + 1), Some(Row::Line { hunk: Some(n), .. }) if n == h);
-                    if ends {
-                        *height += self.font.line_height;
-                    }
-                }
+                *height += self.action_row_extra(row);
             }
         }
         self.geometry = Geometry::new(&self.row_lines, &extra, self.font.line_height);
-        for (row, top) in self.placed.iter_mut().flatten() {
-            *top += self.geometry.top(*row) + self.geometry.text_height(*row);
+    }
+
+    fn action_row_extra(&self, row: usize) -> Points {
+        if !self.action_rows {
+            return Points::ZERO;
         }
+        if let Some(Row::Line { hunk: Some(h), .. }) = self.rows.get(row) {
+            let ends =
+                !matches!(self.rows.get(row + 1), Some(Row::Line { hunk: Some(n), .. }) if n == h);
+            if ends {
+                return self.font.line_height;
+            }
+        }
+        Points::ZERO
+    }
+
+    /// Updates one annotation's measured height and adjusts only its row in
+    /// `geometry` (O(log N) instead of a full O(N + A) `place()`). Returns
+    /// whether the height changed.
+    pub(crate) fn update_annotation_height(&mut self, id: &SharedString, height: Points) -> bool {
+        let known = self.annotation_heights.get(id).copied();
+        if known.is_some_and(|h| (h - height).abs() < px(0.5)) {
+            return false;
+        }
+        self.annotation_heights.insert(id.clone(), height);
+        // Duplicate ids across rows fall back to full placement.
+        if self.annotation_index.len() != self.annotations.len() {
+            self.place();
+            return true;
+        }
+        let Some(&index) = self.annotation_index.get(id) else {
+            return true;
+        };
+        let Some((row, _)) = self.placed.get(index).copied().flatten() else {
+            return true;
+        };
+        let mut old_below = Points::ZERO;
+        let mut new_below = Points::ZERO;
+        if let Some(indices) = self.row_annotations.get(&row) {
+            for &idx in indices {
+                let a = &self.annotations[idx];
+                let below = if self.split && a.side == DiffSide::Old {
+                    &mut old_below
+                } else {
+                    &mut new_below
+                };
+                self.placed[idx] = Some((row, *below));
+                *below += self
+                    .annotation_heights
+                    .get(&a.id)
+                    .copied()
+                    .unwrap_or_default();
+            }
+        }
+        let extra = old_below.max(new_below) + self.action_row_extra(row);
+        self.geometry.set_extra(row, extra);
+        true
+    }
+
+    /// The top of annotation `id`, `None` while it does not show (O(log N)).
+    pub(crate) fn annotation_top(&self, id: &SharedString) -> Option<Points> {
+        let &index = self.annotation_index.get(id)?;
+        let (row, offset) = self.placed.get(index).copied().flatten()?;
+        Some(self.geometry.top(row) + self.geometry.text_height(row) + offset)
     }
 
     /// The row showing line `line` of `side`, `None` while none does (it
@@ -633,6 +700,22 @@ impl State {
             .collect::<Vec<_>>();
         self.files.localize(&mut hunks);
         hunks
+    }
+
+    /// One hunk by index, localized to its file (for visible hunk actions,
+    /// avoiding building and localizing every hunk on each scroll).
+    pub(crate) fn hunk(&self, index: usize) -> Option<DiffHunk> {
+        let h = self.model.hunks.get(index)?;
+        let mut hunk = DiffHunk {
+            index: index as u32,
+            old_start: h.old.start as u32,
+            old_lines: h.old.len() as u32,
+            new_start: h.new.start as u32,
+            new_lines: h.new.len() as u32,
+            ..Default::default()
+        };
+        self.files.localize(std::slice::from_mut(&mut hunk));
+        Some(hunk)
     }
 
     /// The width of a side's text box.
@@ -875,6 +958,8 @@ pub(crate) struct Dv {
     pub(crate) vscroll: ElementRef,
     /// The rows moved without changing (wrapping, annotations' heights).
     pub(crate) geo: Signal<u64>,
+    /// Whether an annotation layout burst has scheduled a coalesced `geo` bump.
+    pub(crate) geo_pending: Rc<Cell<bool>>,
     /// The lines selected on the line numbers.
     pub(crate) selection: Signal<Option<DiffLineRange>>,
     /// The press selecting lines, while it lasts.
@@ -930,6 +1015,7 @@ impl Dv {
             reported: Rc::default(),
             vscroll: element_ref(),
             geo: signal(0),
+            geo_pending: Rc::default(),
             selection: signal(None),
             line_drag: Rc::default(),
             anchor: Rc::default(),
@@ -948,11 +1034,12 @@ impl Dv {
     }
 
     fn bump(&self) {
+        self.geo_pending.set(false);
         self.rev.update(|r| *r += 1);
     }
 
     /// Keeps the parser and its task alive through prop and view updates.
-    fn spawn(&self, task: impl Future<Output = ()> + 'static) {
+    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + 'static) {
         self.owner.run(|| {
             spawn(task);
         });
@@ -1783,6 +1870,8 @@ mod tests {
             row_lines: Vec::new(),
             annotations: Vec::new(),
             placed: Vec::new(),
+            annotation_index: FxHashMap::default(),
+            row_annotations: FxHashMap::default(),
             annotation_heights: HashMap::new(),
             files: Files::default(),
             ignore_whitespace: false,
@@ -1853,6 +1942,260 @@ mod tests {
             cold_med.as_secs_f64() * 1000.0,
             warm_all_med.as_secs_f64() * 1000.0,
             frame_med.as_secs_f64() * 1000.0,
+        );
+    }
+
+    fn layout_state(st: &mut State) {
+        let options = Options {
+            layout: if st.split {
+                Layout::Split
+            } else {
+                Layout::Unified
+            },
+            context: 3,
+            expand_all: true,
+            headers: Vec::new(),
+        };
+        st.rows = layout::rows(
+            &st.model,
+            &st.old.text,
+            &st.new.text,
+            &options,
+            &st.expansions,
+        );
+        st.measure_rows();
+    }
+
+    #[test]
+    fn incremental_annotation_height_matches_full_place() {
+        let mut old = String::new();
+        let mut new = String::new();
+        for i in 0..80 {
+            old.push_str(&format!("old line {i}\n"));
+            if i % 10 == 3 {
+                new.push_str(&format!("changed line {i}\n"));
+            } else {
+                new.push_str(&format!("old line {i}\n"));
+            }
+        }
+        let font = Font {
+            family: "monospace".into(),
+            size: px(14.0),
+            line_height: px(20.0),
+        };
+        for &(split, action_rows) in &[(true, false), (false, false), (true, true), (false, true)] {
+            let mut st = State::new(font.clone(), px(8.0));
+            st.split = split;
+            st.action_rows = action_rows;
+            st.set_texts(&old, &new, false);
+            layout_state(&mut st);
+
+            // Place multiple annotations, including stacked on the same row and both sides.
+            st.annotations = vec![
+                DiffAnnotation {
+                    id: "a1".into(),
+                    side: DiffSide::Old,
+                    line: 3,
+                    ..Default::default()
+                },
+                DiffAnnotation {
+                    id: "a2".into(),
+                    side: DiffSide::New,
+                    line: 3,
+                    ..Default::default()
+                },
+                DiffAnnotation {
+                    id: "a3".into(),
+                    side: DiffSide::New,
+                    line: 3,
+                    ..Default::default()
+                },
+                DiffAnnotation {
+                    id: "a4".into(),
+                    side: DiffSide::New,
+                    line: 23,
+                    ..Default::default()
+                },
+            ];
+            st.place();
+            let updates = [
+                ("a1", px(40.0)),
+                ("a2", px(60.0)),
+                ("a3", px(30.0)),
+                ("a4", px(55.0)),
+                ("a2", px(90.0)),
+            ];
+            for (id, height) in updates {
+                let id = SharedString::from(id);
+                assert!(st.update_annotation_height(&id, height));
+                let mut ref_st = State::new(font.clone(), px(8.0));
+                ref_st.split = split;
+                ref_st.action_rows = action_rows;
+                ref_st.set_texts(&old, &new, false);
+                layout_state(&mut ref_st);
+                ref_st.annotations = st.annotations.clone();
+                ref_st.annotation_heights = st.annotation_heights.clone();
+                ref_st.place();
+                assert_eq!(st.geometry, ref_st.geometry);
+                for a in &st.annotations {
+                    assert_eq!(
+                        st.annotation_top(&a.id),
+                        ref_st.annotation_top(&a.id),
+                        "split={split} action_rows={action_rows} id={}",
+                        a.id
+                    );
+                }
+            }
+        }
+    }
+
+    /// Run with `cargo test --release -p nsh-base --lib diff::controller::tests::bench_diff_annotations -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_diff_annotations() {
+        use std::{hint::black_box, time::Instant};
+
+        let mut old = String::new();
+        let mut new = String::new();
+        for i in 0..10_000 {
+            old.push_str(&format!("line {i} unchanged content\n"));
+            if i % 10 == 5 {
+                new.push_str(&format!("line {i} MODIFIED content\n"));
+            } else {
+                new.push_str(&format!("line {i} unchanged content\n"));
+            }
+        }
+        let font = Font {
+            family: "monospace".into(),
+            size: px(14.0),
+            line_height: px(20.0),
+        };
+
+        // annotation_laid_out cascade benchmark: N=10,000 rows, A=500 annotations.
+        let a_count = 500usize;
+        let annotations: Vec<DiffAnnotation> = (0..a_count)
+            .map(|i| DiffAnnotation {
+                id: format!("ann-{i}").into(),
+                side: DiffSide::New,
+                line: (i * 20) as u32,
+                ..Default::default()
+            })
+            .collect();
+
+        // Simulate old cascade: each layout calls full place() + wakes all A annotations doing linear position() scan.
+        let mut old_st = State::new(font.clone(), px(8.0));
+        old_st.set_texts(&old, &new, false);
+        layout_state(&mut old_st);
+        old_st.annotations = annotations.clone();
+        old_st.place();
+        let t2 = Instant::now();
+        for a in &annotations {
+            old_st.annotation_heights.insert(a.id.clone(), px(48.0));
+            old_st.place();
+            for other in &annotations {
+                let idx = old_st.annotations.iter().position(|x| x.id == other.id);
+                let top = idx.and_then(|i| {
+                    let (row, off) = old_st.placed.get(i).copied().flatten()?;
+                    Some(old_st.geometry.top(row) + old_st.geometry.text_height(row) + off)
+                });
+                black_box(top);
+            }
+        }
+        let old_ann_dt = t2.elapsed();
+
+        // New: each layout does O(log N) incremental update, then coalesced single geo bump reads all A tops in O(log N).
+        let mut new_st = State::new(font, px(8.0));
+        new_st.set_texts(&old, &new, false);
+        layout_state(&mut new_st);
+        new_st.annotations = annotations.clone();
+        new_st.place();
+        let t3 = Instant::now();
+        for a in &annotations {
+            new_st.update_annotation_height(&a.id, px(48.0));
+        }
+        for other in &annotations {
+            black_box(new_st.annotation_top(&other.id));
+        }
+        let new_ann_dt = t3.elapsed();
+        println!(
+            "diff annotation_laid_out (N={}, A={a_count}): old_cascade={old_ann_dt:?}, incremental_coalesced={new_ann_dt:?}, speedup={:.1}x",
+            new_st.rows.len(),
+            old_ann_dt.as_secs_f64() / new_ann_dt.as_secs_f64().max(1e-12)
+        );
+    }
+
+    #[test]
+    fn single_hunk_matches_hunks() {
+        let mut old = String::new();
+        let mut new = String::new();
+        for i in 0..80 {
+            old.push_str(&format!("old line {i}\n"));
+            if i % 10 == 3 {
+                new.push_str(&format!("changed line {i}\n"));
+            } else {
+                new.push_str(&format!("old line {i}\n"));
+            }
+        }
+        let font = Font {
+            family: "monospace".into(),
+            size: px(14.0),
+            line_height: px(20.0),
+        };
+        let mut st = State::new(font, px(8.0));
+        st.set_texts(&old, &new, false);
+        let all = st.hunks();
+        for (i, expected) in all.iter().enumerate() {
+            assert_eq!(st.hunk(i), Some(*expected));
+        }
+        assert_eq!(st.hunk(all.len()), None);
+    }
+
+    /// Run with `cargo test --release -p nsh-base --lib diff::controller::tests::bench_diff_hunk_actions -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_diff_hunk_actions() {
+        use std::{hint::black_box, time::Instant};
+
+        let mut old = String::new();
+        let mut new = String::new();
+        for i in 0..10_000 {
+            old.push_str(&format!("line {i} unchanged content\n"));
+            if i % 10 == 5 {
+                new.push_str(&format!("line {i} MODIFIED content\n"));
+            } else {
+                new.push_str(&format!("line {i} unchanged content\n"));
+            }
+        }
+        let font = Font {
+            family: "monospace".into(),
+            size: px(14.0),
+            line_height: px(20.0),
+        };
+        let mut st = State::new(font, px(8.0));
+        st.set_texts(&old, &new, false);
+        let h_count = st.model.hunks.len();
+
+        let t0 = Instant::now();
+        for frame in 0..200 {
+            let hunks = st.hunks();
+            let base = (frame * 3) % h_count;
+            for k in 0..3 {
+                black_box(hunks.get((base + k) % h_count).copied());
+            }
+        }
+        let old_dt = t0.elapsed();
+
+        let t1 = Instant::now();
+        for frame in 0..200 {
+            let base = (frame * 3) % h_count;
+            for k in 0..3 {
+                black_box(st.hunk((base + k) % h_count));
+            }
+        }
+        let new_dt = t1.elapsed();
+        println!(
+            "diff hunk_actions (H={h_count}, 200 scrolls): full_hunks={old_dt:?}, single_hunk={new_dt:?}, speedup={:.1}x",
+            old_dt.as_secs_f64() / new_dt.as_secs_f64().max(1e-12)
         );
     }
 }

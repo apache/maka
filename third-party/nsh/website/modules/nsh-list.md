@@ -157,6 +157,7 @@ interface ViewabilityConfig {
 | Event | Payload | When |
 |---|---|---|
 | `onScroll` | `ScrollEvent`: `{ offset, contentSize, size, zoomScale }` | While scrolling. |
+| `onContentSizeChange` | `{ size }`: `{ width, height }` | The laid-out content's size changed, after visible rows finish measuring. |
 | `onScrollDragStart` | `{ offset }` | A drag starts. |
 | `onScrollDragEnd` | `{ offset }` | The finger lifts. |
 | `onMomentumStart` | `{ offset }` | A glide starts after the drag. |

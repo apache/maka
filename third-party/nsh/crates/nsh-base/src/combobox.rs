@@ -167,6 +167,12 @@ pub struct ComboboxProps {
     /// names the combobox's own view).
     #[prop(rename = "inputTestID")]
     pub input_test_id: Prop<Option<SharedString>>,
+    /// The input takes the keyboard focus once shown (`Input`'s
+    /// `autoFocus`): on the desktops, where a form dialog's first field is
+    /// often a combobox. On a phone, focusing the input opens the list as
+    /// a tap does, over the software keyboard, so leave it unset there.
+    #[prop(default)]
+    pub auto_focus: Prop<bool>,
     /// The classes of the footer, below the rows.
     pub footer_class: Prop<Option<SharedString>>,
     /// The inline style of the footer, over its classes.
@@ -689,6 +695,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
                 .map(|p| p.to_string())
                 .unwrap_or_default()
         })
+        .auto_focus(props.auto_focus)
         .auto_correct(false)
         .readonly(move || props.disabled.get())
         .disabled(props.disabled)

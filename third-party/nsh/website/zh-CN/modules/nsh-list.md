@@ -154,6 +154,7 @@ interface ViewabilityConfig {
 | 事件 | 数据 | 时机 |
 |---|---|---|
 | `onScroll` | `ScrollEvent`：`{ offset, contentSize, size, zoomScale }` | 滚动过程中。 |
+| `onContentSizeChange` | `{ size }`：`{ width, height }` | 可见行完成测量后，排版内容尺寸发生变化。 |
 | `onScrollDragStart` | `{ offset }` | 开始拖动。 |
 | `onScrollDragEnd` | `{ offset }` | 手指抬起。 |
 | `onMomentumStart` | `{ offset }` | 拖动后开始惯性滑动。 |

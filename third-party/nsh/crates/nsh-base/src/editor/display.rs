@@ -227,26 +227,27 @@ impl DisplayMap {
     /// The fonts the app's decorations set (`fonts`, their measures made
     /// by `measure` unless kept from before) and the stretches in them
     /// (`runs`, sorted, not overlapping): the lines whose fonts changed are
-    /// laid out again.
+    /// laid out again. Returns whether any lines were laid out again.
     pub(crate) fn set_fonts(
         &mut self,
         buffer: &Buffer,
         fonts: Vec<Font>,
         runs: Vec<FontRun>,
         measure: impl Fn(&Font) -> Rc<dyn Fn(&str) -> Points>,
-    ) {
+    ) -> bool {
         let old_fonts = self.install_faces(fonts, measure);
         let old_runs = std::mem::replace(&mut self.fonts.runs, runs);
         let Some(changed) = changed_bytes(&old_runs, &old_fonts, &self.fonts) else {
-            return;
+            return false;
         };
         if self.dirty {
             self.rebuild(buffer);
-            return;
+            return true;
         }
         let first = buffer.line_of(changed.start);
         let last = buffer.line_of(changed.end);
         self.relayout_lines(buffer, first..last + 1);
+        true
     }
 
     /// The fonts and runs the next [`Self::rebuild`] lays everything out
@@ -703,7 +704,11 @@ impl DisplayMap {
                 for chunk in rope.byte_slice(row.range.clone()).chunks() {
                     self.scratch.push_str(chunk);
                 }
-                *width = row.indent.0 + self.fonts.run_width(row.range.start, &self.scratch);
+                let last_of_line = index + 1 >= self.rows.len() || self.rows[index + 1].first;
+                *width = row.indent.0
+                    + self
+                        .fonts
+                        .row_width(row.range.start, &self.scratch, last_of_line);
             }
             new_max = new_max.max(*width);
         }
@@ -1025,6 +1030,11 @@ impl DisplayMap {
             .copied()
     }
 
+    /// Whether `row` is the last display row of its buffer line.
+    fn row_is_last_of_line(&self, row: usize) -> bool {
+        row + 1 >= self.rows.len() || self.rows[row + 1].first
+    }
+
     /// The row's text as shown: tabs as spaces and replaced ranges left
     /// out, plus where those are, so the view turns buffer ranges (tokens,
     /// decorations, matches) into ranges of this string and puts the
@@ -1037,14 +1047,17 @@ impl DisplayMap {
         let mut labels = Vec::new();
         let mut faced = self.fonts.from(range.start);
         let mut x = 0.0;
-        for (at, unit, label) in units(&source, range.start, &self.fonts.replaced) {
+        let include_end = self.row_is_last_of_line(row);
+        for (at, unit, label) in units(&source, range.start, &self.fonts.replaced, include_end) {
             let buffer_range = range.start + at..range.start + at + unit.len();
             if let Some(label) = label {
-                let display = text.len();
-                swaps.push(Swap {
-                    buffer: buffer_range.clone(),
-                    display: display..display,
-                });
+                if !buffer_range.is_empty() {
+                    let display = text.len();
+                    swaps.push(Swap {
+                        buffer: buffer_range.clone(),
+                        display: display..display,
+                    });
+                }
                 labels.push((buffer_range, label.item));
                 x += label.width;
                 continue;
@@ -1116,8 +1129,9 @@ impl DisplayMap {
         let mut faced = self.fonts.from(row.range.start);
         let mut cx = 0.0;
         let mut last = None;
+        let include_end = self.row_is_last_of_line(index);
         // A label is one unit: a press is before or after it.
-        for (at, unit, label) in units(&text, row.range.start, &self.fonts.replaced) {
+        for (at, unit, label) in units(&text, row.range.start, &self.fonts.replaced, include_end) {
             let width = match label {
                 Some(label) => label.width,
                 None => faced.advance(row.range.start + at, unit, cx),
@@ -1151,7 +1165,7 @@ impl DisplayMap {
         let mut text = String::new();
         let mut widest = 0.0f32;
         let eager = self.rows.len() <= EAGER_ROWS;
-        for (row, width) in self.rows.iter().zip(widths.iter_mut()) {
+        for (index, (row, width)) in self.rows.iter().zip(widths.iter_mut()).enumerate() {
             if width.is_nan() {
                 if !eager {
                     // Measured once shown (`measure_rows`).
@@ -1161,7 +1175,10 @@ impl DisplayMap {
                 for chunk in self.rope.byte_slice(row.range.clone()).chunks() {
                     text.push_str(chunk);
                 }
-                *width = row.indent.0 + self.fonts.run_width(row.range.start, &text);
+                *width = row.indent.0
+                    + self
+                        .fonts
+                        .row_width(row.range.start, &text, self.row_is_last_of_line(index));
             }
             widest = widest.max(*width);
         }
@@ -1189,7 +1206,10 @@ impl DisplayMap {
             for chunk in self.rope.byte_slice(row.range.clone()).chunks() {
                 text.push_str(chunk);
             }
-            *width = row.indent.0 + self.fonts.run_width(row.range.start, &text);
+            *width = row.indent.0
+                + self
+                    .fonts
+                    .row_width(row.range.start, &text, self.row_is_last_of_line(index));
             if let Some(widest) = self.widest.get()
                 && *width > widest
             {
@@ -1279,7 +1299,8 @@ impl DisplayMap {
         // The previous grapheme was a space: a space extends its run.
         let mut after_space = false;
         let mut faced = self.fonts.from(info.range.start);
-        for (at, unit, label) in units(&text, info.range.start, &self.fonts.replaced) {
+        let include_end = self.row_is_last_of_line(row);
+        for (at, unit, label) in units(&text, info.range.start, &self.fonts.replaced, include_end) {
             if let Some(label) = label {
                 after_space = false;
                 x += label.width;
@@ -1620,28 +1641,40 @@ fn wrap<const ASCII: bool>(
     // the x there. Other lines look for theirs when a row overflows
     // ([`last_break`]): most lines fit, and pay nothing for it.
     let mut break_at: Option<(usize, f32)> = None;
-    for (at, unit, label) in Units::new(text, ascii, start, &fonts.replaced) {
+    let mut at_offset = 0;
+    let mut at_start_x = 0.0;
+    for (at, unit, label) in Units::new(text, ascii, start, &fonts.replaced, true) {
+        if at != at_offset {
+            at_offset = at;
+            at_start_x = x;
+        }
         let blank = label.is_none() && unit.chars().all(char::is_whitespace);
         let advance = match label {
             Some(label) => label.width,
             None => faced.advance(start + at, unit, x),
         };
-        while !blank && at > row_start && x + advance > available {
+        // `at < text.len()` keeps end-of-line empty-range labels on the last
+        // visual row: they never soft-wrap, so a long EOL label overflows the
+        // wrap width and triggers horizontal scroll.
+        while !blank && at > row_start && at < text.len() && x + advance > available {
             let found = if ascii {
                 break_at.filter(|&(offset, _)| offset > row_start)
             } else {
-                overflow_break(fonts, start, text, row_start, lead, at, x)
+                overflow_break(fonts, start, text, row_start, lead, at, at_start_x)
             };
-            let (end, end_x) = found.unwrap_or((at, x));
+            let (end, end_x) = found.unwrap_or((at, at_start_x));
             push(row_start..end, row_indent, end_x);
             // The new row starts at `end`: what lies before `at` moves
             // along, and a tab among it advances from the new start.
             let moved = &text[end..at];
-            x = if moved.contains('\t') {
+            let moved_x = if moved.contains('\t') {
                 moved_width(fonts, start + end, moved)
             } else {
-                x - end_x
+                at_start_x - end_x
             };
+            // Empty-range labels already accumulated at `at` move with `at`.
+            x = moved_x + (x - at_start_x);
+            at_start_x = moved_x;
             row_start = end;
             row_indent = indent;
             available = width - indent;
@@ -1862,7 +1895,7 @@ fn x_before(
         return fonts.run_width(start + row_start, &text[row_start..offset]);
     }
     let mut faced = fonts.from(start + offset);
-    x - units(between, start + offset, &fonts.replaced)
+    x - units(between, start + offset, &fonts.replaced, false)
         .map(|(i, unit, label)| match label {
             Some(label) => label.width,
             None => faced.at(start + offset + i).width(unit),
@@ -1993,14 +2026,21 @@ impl Fonts {
     }
 
     /// The width of `text`, at byte `start` of the text, from x 0: its
-    /// replaced ranges as wide as their labels.
+    /// replaced ranges as wide as their labels (excluding empty-range labels
+    /// at `start + text.len()`).
     fn run_width(&self, start: usize, text: &str) -> f32 {
+        self.row_width(start, text, false)
+    }
+
+    /// The width of `text`, at byte `start` of the text, from x 0,
+    /// optionally including empty-range labels at `start + text.len()`.
+    fn row_width(&self, start: usize, text: &str, include_end: bool) -> f32 {
         if self.runs.is_empty() && self.replaced.is_empty() {
             return self.base.run_width(text);
         }
         let mut faced = self.from(start);
         let mut x = 0.0;
-        for (at, unit, label) in units(text, start, &self.replaced) {
+        for (at, unit, label) in units(text, start, &self.replaced, include_end) {
             x += match label {
                 Some(label) => label.width,
                 None => faced.advance(start + at, unit, x),
@@ -2135,31 +2175,44 @@ impl<'a> Iterator for Graphemes<'a> {
 /// map's) that lies whole in it as one unit with its label. A range
 /// crossing the text's start or end, or overlapping an earlier one, is not
 /// replaced here.
-fn units<'a>(text: &'a str, base: usize, replaced: &'a [Replaced]) -> Units<'a> {
-    Units::new(text, text.is_ascii(), base, replaced)
+fn units<'a>(text: &'a str, base: usize, replaced: &'a [Replaced], include_end: bool) -> Units<'a> {
+    Units::new(text, text.is_ascii(), base, replaced, include_end)
 }
 
 struct Units<'a> {
     text: &'a str,
     base: usize,
     graphemes: Graphemes<'a>,
-    /// The replaced ranges from the next unit on.
+    /// The next grapheme kept aside while yielding empty-range labels before it.
+    pending: Option<(usize, &'a str)>,
+    /// The replaced and inline-label ranges from the next unit on.
     replaced: &'a [Replaced],
     /// The end of the last replaced range: the graphemes before it are in
     /// it.
     skip_to: usize,
+    /// Whether empty-range labels at `base + text.len()` are yielded after
+    /// the last grapheme.
+    include_end: bool,
 }
 
 impl<'a> Units<'a> {
     /// [`units`] of `text`, known to be ASCII or not.
-    fn new(text: &'a str, ascii: bool, base: usize, replaced: &'a [Replaced]) -> Self {
+    fn new(
+        text: &'a str,
+        ascii: bool,
+        base: usize,
+        replaced: &'a [Replaced],
+        include_end: bool,
+    ) -> Self {
         let from = replaced.partition_point(|m| m.range.start < base);
         Units {
             text,
             base,
             graphemes: Graphemes::new(text, ascii),
+            pending: None,
             replaced: &replaced[from..],
             skip_to: 0,
+            include_end,
         }
     }
 }
@@ -2168,32 +2221,66 @@ impl<'a> Iterator for Units<'a> {
     type Item = (usize, &'a str, Option<Label>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let (at, grapheme) = self.graphemes.next()?;
-            if at < self.skip_to {
-                continue;
+        let next_grapheme = match self.pending.take() {
+            Some(g) => Some(g),
+            None => loop {
+                match self.graphemes.next() {
+                    Some((at, _)) if at < self.skip_to => continue,
+                    other => break other,
+                }
+            },
+        };
+        let (at, grapheme) = match next_grapheme {
+            Some(g) => g,
+            None => {
+                if !self.include_end {
+                    return None;
+                }
+                let end_offset = self.base + self.text.len();
+                while self
+                    .replaced
+                    .first()
+                    .is_some_and(|m| m.range.start < end_offset)
+                {
+                    self.replaced = &self.replaced[1..];
+                }
+                if let Some(m) = self.replaced.first()
+                    && m.range.start == end_offset
+                    && m.range.end == end_offset
+                {
+                    let label = m.item;
+                    self.replaced = &self.replaced[1..];
+                    return Some((self.text.len(), "", Some(label)));
+                }
+                return None;
             }
-            let offset = self.base + at;
-            while self
-                .replaced
-                .first()
-                .is_some_and(|m| m.range.start < offset)
-            {
+        };
+        let offset = self.base + at;
+        while self
+            .replaced
+            .first()
+            .is_some_and(|m| m.range.start < offset)
+        {
+            self.replaced = &self.replaced[1..];
+        }
+        if let Some(m) = self.replaced.first()
+            && m.range.start == offset
+        {
+            if m.range.end == offset {
+                let label = m.item;
                 self.replaced = &self.replaced[1..];
+                self.pending = Some((at, grapheme));
+                return Some((at, "", Some(label)));
             }
-            if let Some(m) = self.replaced.first()
-                && m.range.start == offset
-                && m.range.end > offset
-                && m.range.end <= self.base + self.text.len()
-            {
+            if m.range.end <= self.base + self.text.len() {
                 let end = m.range.end - self.base;
                 let label = m.item;
                 self.replaced = &self.replaced[1..];
                 self.skip_to = end;
                 return Some((at, &self.text[at..end], Some(label)));
             }
-            return Some((at, grapheme, None));
         }
+        Some((at, grapheme, None))
     }
 }
 
@@ -2733,6 +2820,65 @@ mod tests {
         fresh.rebuild(&buffer);
         assert_eq!(wrapped.rows, fresh.rows);
         assert_eq!(wrapped.line_rows, fresh.line_rows);
+    }
+
+    #[test]
+    fn an_empty_range_label_inserts_inline_width_without_hiding_text() {
+        let buffer = Buffer::new("arc(0.0)");
+        let label = |range: Range<usize>, item: usize, width: f32| Replaced {
+            range,
+            item: Label { item, width },
+        };
+        let mut map = map(&buffer, None, vec![]);
+        // Inline label at 4..4 (before "0.0") and end-of-line label at 8..8.
+        assert!(map.set_replaced(&buffer, vec![label(4..4, 0, 20.0), label(8..8, 1, 30.0)]));
+        // Caret at 4 stands before the inline label; caret at 5 stands after it and '0'.
+        assert_eq!(map.x_of(&buffer, 4), px(40.0));
+        assert_eq!(map.x_of(&buffer, 5), px(70.0));
+        // Caret at EOL stands before the end-of-line label.
+        assert_eq!(map.x_of(&buffer, 8), px(100.0));
+        // Row width includes both inline and end-of-line labels.
+        assert_eq!(map.widest_row(), px(130.0));
+        // Clicking anywhere on the inline label lands at offset 4.
+        assert_eq!(map.offset_at(&buffer, 0, px(45.0)), 4);
+        assert_eq!(map.offset_at(&buffer, 0, px(55.0)), 4);
+        assert_eq!(map.offset_at(&buffer, 0, px(62.0)), 4);
+        assert_eq!(map.offset_at(&buffer, 0, px(68.0)), 5);
+        // Clicking on the end-of-line label lands at EOL.
+        assert_eq!(map.offset_at(&buffer, 0, px(115.0)), 8);
+        let text = map.row_text(&buffer, 0);
+        assert_eq!(text.text, "arc(0.0)");
+        assert_eq!(text.labels, vec![(4..4, 0), (8..8, 1)]);
+        assert_eq!(text.display_range(4..7), 4..7);
+
+        // Multiple empty-range labels at the same offset render in order.
+        assert!(map.set_replaced(&buffer, vec![label(4..4, 0, 15.0), label(4..4, 1, 10.0)]));
+        assert_eq!(map.x_of(&buffer, 4), px(40.0));
+        assert_eq!(map.x_of(&buffer, 5), px(75.0));
+        assert_eq!(map.row_text(&buffer, 0).labels, vec![(4..4, 0), (4..4, 1)]);
+
+        // Empty line with an inline label.
+        let empty = Buffer::new("");
+        let mut empty_map = self::map(&empty, None, vec![]);
+        assert!(empty_map.set_replaced(&empty, vec![label(0..0, 0, 25.0)]));
+        assert_eq!(empty_map.x_of(&empty, 0), px(0.0));
+        assert_eq!(empty_map.widest_row(), px(25.0));
+        assert_eq!(empty_map.row_text(&empty, 0).labels, vec![(0..0, 0)]);
+
+        // Soft wrap: an inline label moves with the text after it, and an EOL
+        // label stays on the last row without creating an empty trailing row.
+        let wrapped_buf = Buffer::new("ab cd");
+        let mut wrapped = self::map(&wrapped_buf, Some(50.0), vec![]);
+        assert!(wrapped.set_replaced(
+            &wrapped_buf,
+            vec![label(3..3, 0, 25.0), label(5..5, 1, 40.0)]
+        ));
+        assert_eq!(ranges(&wrapped), vec![0..3, 3..5]);
+        assert!(wrapped.row_text(&wrapped_buf, 0).labels.is_empty());
+        assert_eq!(
+            wrapped.row_text(&wrapped_buf, 1).labels,
+            vec![(3..3, 0), (5..5, 1)]
+        );
     }
 
     #[test]

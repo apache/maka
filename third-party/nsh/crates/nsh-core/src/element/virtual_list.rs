@@ -20,7 +20,7 @@ use super::{
 use crate::{
     CellSlot, Command, EventKind, EventPayload, ListContentStyle, ListViewport, PayloadValue, Prop,
     Tag, Viewability,
-    geometry::{Percentage, Points},
+    geometry::{Percentage, Points, Size},
 };
 
 crate::static_reactive!(ListContentStyle: ListContentStyle);
@@ -448,6 +448,16 @@ impl List {
         self.on(
             EventKind::ViewableItemsChange,
             events::typed(listener.into_listener(), viewable),
+        )
+    }
+
+    /// The list's laid-out content size changed (in points; TS:
+    /// `onContentSizeChange`): reported at most once per commit without
+    /// requiring a scroll, after visible rows finish measuring.
+    pub fn on_content_size_change<M>(self, listener: impl IntoListener<Size<Points>, M>) -> Self {
+        self.on(
+            EventKind::ContentSizeChange,
+            events::typed(listener.into_listener(), events::size),
         )
     }
 

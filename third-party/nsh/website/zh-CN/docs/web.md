@@ -330,6 +330,10 @@ cargo xtask web --out target/play     # 输出到其他目录
 
 [在线试用](/zh-CN/playground)页面可以在浏览器里编辑并运行应用：页面用 NSH 自己的 JSX 编译器（编进 `nsh-playground.wasm`，不需要 rolldown）编译 TSX，每次停止输入后立即在浏览器的 JavaScript 引擎上运行。本站每个演示都有「在线编辑」链接；「分享」会把代码直接放进链接里，不经过任何服务器存储。
 
+链接带走的是源码。预览运行时的值留在当前页面。比如，代码里设置从零开始的计数器，即使你分享前点了几次，读者打开后也会从零开始。
+
+打开分享链接时，编辑器优先显示链接里的源码。只要没编辑这份源码，从普通的「在线试用」入口打开就能回到原来的草稿。
+
 在线试用的应用只有一个模块：可以导入 NSH 的模块（`nsh` 和 `nsh/*`），但不能导入其他文件或包。`console.log` 的输出和错误显示在手机下方。
 
 编译器也是一个 Rust 函数：`nsh_bundler::compile_module(name, source, ui_sets)`，不开启该 crate 的 `bundle` 特性也能使用。

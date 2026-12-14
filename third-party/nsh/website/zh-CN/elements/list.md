@@ -144,6 +144,7 @@ list(move || messages.with(|m| m.len()), move |at| {
 | 事件 | Rust | 载荷 | 时机 |
 |---|---|---|---|
 | `onScroll` | `.on_scroll` | `ScrollEvent` | 偏移发生变化。 |
+| `onContentSizeChange` | `.on_content_size_change` | `{ size }`（`Size<Points>`） | 排版后的内容尺寸变化（在可见行完成测量后触发，每次提交最多一次，无需发生滚动）。 |
 | `onScrollDragStart` / `onScrollDragEnd` | `.on_scroll_drag_start` / `.on_scroll_drag_end` | `{ offset }` | 开始 / 结束拖动。 |
 | `onMomentumStart` / `onMomentumEnd` | `.on_momentum_start` / `.on_momentum_end` | `{ offset }` | 惯性滑动开始 / 结束。 |
 | `onScrollEnd` | `.on_scroll_end` | `{ offset }` | 滚动停止。 |

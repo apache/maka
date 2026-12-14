@@ -444,7 +444,13 @@ pub(crate) struct Rv {
     pub(crate) doc_frames_rev: Signal<u64>,
     doc_frames_pending: Rc<Cell<bool>>,
     /// The session has a state the view has not taken yet.
-    pub(crate) notified: Signal<u64>,
+    notified: Signal<u64>,
+    /// True while [`Self::sync_state`] is applying session states, preventing
+    /// re-entrant `take_state` calls from `on_change` / `on_selection_change`.
+    taking_state: Rc<Cell<bool>>,
+    /// True while [`Self::sink_edited`] is replaying an input edit into the
+    /// session, deferring [`Self::sync_state`] until sink bookkeeping finishes.
+    in_sink_edit: Rc<Cell<bool>>,
     pub(crate) focused: Signal<bool>,
     pub(crate) blink: Signal<bool>,
     pub(crate) composition: Signal<Option<String>>,
@@ -586,6 +592,8 @@ impl Rv {
             doc_frames_rev: signal(0),
             doc_frames_pending: Rc::default(),
             notified: signal(0),
+            taking_state: Rc::default(),
+            in_sink_edit: Rc::default(),
             focused: signal(false),
             blink: signal(true),
             composition: signal(None),
@@ -691,8 +699,7 @@ impl Rv {
             let requests: Vec<ViewRequest> =
                 std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
             untracked(|| {
-                let state = rv.session.state();
-                rv.take_state(state);
+                rv.sync_state();
                 for request in requests {
                     match request {
                         ViewRequest::Focus => rv.focus(),
@@ -762,21 +769,30 @@ impl Rv {
             if !rv.focused.get() || rv.composition.get().is_some() {
                 return;
             }
-            let empty = empty.get();
-            for spec in &copy_keys {
-                let rv = rv.clone();
-                let event = spec.event.clone();
-                on_key_with(
-                    &spec.keystroke,
-                    KeyOptions {
-                        when: When::Always,
-                        for_focus: true,
-                        pass_through: empty,
-                        ..Default::default()
-                    },
-                    move |_| rv.key(&event),
-                );
-            }
+            let initial_empty = untracked(|| empty.get());
+            let handles: Vec<_> = copy_keys
+                .iter()
+                .map(|spec| {
+                    let rv = rv.clone();
+                    let event = spec.event.clone();
+                    nsh_core::element::on_key_with_handle(
+                        &spec.keystroke,
+                        KeyOptions {
+                            when: When::Always,
+                            for_focus: true,
+                            pass_through: initial_empty,
+                            ..Default::default()
+                        },
+                        move |_| rv.key(&event),
+                    )
+                })
+                .collect();
+            effect(move || {
+                let pass_through = empty.get();
+                for handle in &handles {
+                    handle.set_pass_through(pass_through);
+                }
+            });
         });
         // Retries a pending scroll once initial viewport sizing or a newly
         // windowed block's layout lands.
@@ -823,6 +839,32 @@ impl Rv {
                         .emit(RichEditorEvent::ContentSizeChange { content_size: size });
                 })
             });
+        });
+    }
+
+    /// Synchronizes the view with any session state not yet applied by
+    /// [`Self::take_state`]. Runs in a bounded loop so transactions dispatched
+    /// by `on_change` / `on_selection_change` listeners are also reflected
+    /// before the next event in the same turn.
+    pub(crate) fn sync_state(&self) {
+        if self.in_sink_edit.get() || self.taking_state.replace(true) {
+            return;
+        }
+        struct Reset<'a>(&'a Cell<bool>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let _reset = Reset(&self.taking_state);
+        batch(|| {
+            for _ in 0..16 {
+                let state = self.session.state();
+                if self.st.borrow().ptr_eq(&state) {
+                    break;
+                }
+                self.take_state(state);
+            }
         });
     }
 
@@ -1417,6 +1459,14 @@ impl Rv {
         if !edit.inserted.is_empty() && !self.editable() {
             self.cx.emit(RichEditorEvent::ReadonlyInput);
         }
+        let was_in_sink_edit = self.in_sink_edit.replace(true);
+        struct ResetSinkEdit<'a>(&'a Cell<bool>, bool);
+        impl Drop for ResetSinkEdit<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let sink_edit_guard = ResetSinkEdit(&self.in_sink_edit, was_in_sink_edit);
         let edit = match replaced {
             Some((before, after))
                 if self.sink_replace(&before, &after, &edit.inserted, composed) =>
@@ -1464,6 +1514,8 @@ impl Rv {
         if refill {
             self.empty_sink();
         }
+        drop(sink_edit_guard);
+        self.sync_state();
     }
 
     /// A change of the sink that replaces its text `before` the caret and
@@ -1685,6 +1737,8 @@ impl Rv {
         // caret that edit leaves would not be followed (`sink_selection`).
         sink.deletion = None;
         sink.replacement = None;
+        drop(sink);
+        self.sync_state();
     }
 
     /// Empties the sink, unless an input method is composing there or its
@@ -1927,6 +1981,12 @@ impl Rv {
         if self.sink.borrow().composing {
             return;
         }
+        self.sync_state();
+        self.key_inner(event);
+        self.sync_state();
+    }
+
+    fn key_inner(&self, event: &KeyEvent) {
         let state = self.session.state();
         if let Some(node) = state.selection().as_node()
             && let Some(view) = self.node_view(node.node().ty().name())
@@ -2119,6 +2179,7 @@ impl Rv {
         tr.delete_selection();
         tr.scroll_into_view();
         self.dispatch(tr);
+        self.sync_state();
     }
 
     pub(crate) fn select_all(&self) {
@@ -2126,6 +2187,7 @@ impl Rv {
         let mut tr = state.tr();
         tr.set_selection(crate::rich_editor::state::AllSelection::new(state.doc()).into());
         self.dispatch(tr);
+        self.sync_state();
     }
 
     /// Moves (or extends) the selection.
@@ -2661,6 +2723,7 @@ impl Rv {
             slice = plugin.transform_pasted(&state, slice);
         }
         if self.some_hook(&state, |p, d| p.handle_paste(&state, &slice, d)) {
+            self.sync_state();
             return;
         }
         self.insert_paste(&state, slice);
@@ -2688,6 +2751,7 @@ impl Rv {
     fn insert_paste(&self, state: &EditorState, slice: Slice) {
         self.dispatch(paste_transaction(state, slice));
         self.empty_sink();
+        self.sync_state();
     }
 
     /// Pastes the waiting pastes in order, each once its JS hooks answered.
@@ -2779,6 +2843,7 @@ impl Rv {
                     }
                 };
                 if handled {
+                    self.sync_state();
                     return;
                 }
             }

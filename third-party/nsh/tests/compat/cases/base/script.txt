@@ -4475,6 +4475,34 @@ tap id:unset-steps
 style id:step-md borderRadius 6
 style id:step-text fontSize 14
 
+# base-token-line-heights
+# `text-<step>` takes the theme's `text-<step>--line-height`: a length, or
+# a multiple of the size when written without a unit; without it, the
+# step's line height.
+tap id:case-base-token-line-heights
+expect A step's line height
+style id:line-step lineHeight 20
+style id:line-large lineHeight 28
+style id:line-modifier lineHeight 24
+style id:line-leading lineHeight 17.5
+# Lengths, in `px` and `rem`; the modifier and `leading-*` keep theirs.
+tap id:set-lengths
+style id:line-step lineHeight 22
+style id:line-large lineHeight 32
+style id:line-modifier lineHeight 24
+style id:line-leading lineHeight 17.5
+# Multiples of the size, one through `calc()` and `var()`.
+tap id:set-multiples
+style id:line-step fontSize 12
+style id:line-step lineHeight 18
+style id:line-large lineHeight 54
+style id:line-modifier lineHeight 24
+style id:line-leading lineHeight 15
+tap id:unset-line-heights
+style id:line-step fontSize 14
+style id:line-step lineHeight 20
+style id:line-large lineHeight 28
+
 # base-resizable
 tap id:case-base-resizable
 # The sidebar starts at its `size`, the main panel takes the rest; the

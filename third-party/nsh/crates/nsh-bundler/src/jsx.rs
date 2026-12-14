@@ -290,10 +290,11 @@ fn key(name: &str) -> String {
     if ident { name.to_owned() } else { quote(name) }
 }
 
-/// JSX text as React and Solid render it (Babel's algorithm): lines
-/// trimmed except at the text's ends, whitespace-only lines dropped, the
-/// rest joined with a space; entities decoded. One line keeps its spaces
-/// (`{a} {b}`).
+/// JSX text as React and Solid render it (Babel's algorithm): ASCII spaces
+/// and tabs trimmed around line breaks except at the text's ends, lines of
+/// only ASCII spaces/tabs dropped, the rest joined with a space; entities
+/// decoded. Non-ASCII whitespace (such as `\u{00A0}` and `\u{3000}`) is
+/// preserved. One line keeps its spaces (`{a} {b}`).
 fn clean_text(raw: &str) -> Option<String> {
     let lines: Vec<&str> = raw.split(['\n', '\r']).collect();
     let last_non_empty = lines
@@ -305,10 +306,10 @@ fn clean_text(raw: &str) -> Option<String> {
         let line = line.replace('\t', " ");
         let mut t: &str = &line;
         if i != 0 {
-            t = t.trim_start();
+            t = t.trim_start_matches(' ');
         }
         if i != lines.len() - 1 {
-            t = t.trim_end();
+            t = t.trim_end_matches(' ');
         }
         if t.is_empty() {
             continue;
@@ -368,10 +369,10 @@ fn decode_entities(s: &str) -> String {
     out
 }
 
-/// Whether cleaned JSX text is only spacing: what is left of whitespace
-/// written on one line between children (`<Text>a</Text> <Text>b</Text>`).
+/// Whether cleaned JSX text is only spacing: what is left of ASCII spaces or
+/// tabs written on one line between children (`<Text>a</Text> <Text>b</Text>`).
 fn is_spacing(text: &str) -> bool {
-    text.trim().is_empty()
+    text.bytes().all(|b| matches!(b, b' ' | b'\t'))
 }
 
 /// How many values `children` give (text that is not only whitespace,
@@ -402,15 +403,25 @@ fn without_wrappers(e: Expression<'_>) -> Expression<'_> {
     }
 }
 
-/// The part of `span` (`raw`'s, the source text) without the whitespace
+/// ASCII whitespace treated as JSX layout formatting (`clean_text` splits on
+/// `\n` / `\r` and trims `' '` / `'\t'`, preserving non-ASCII whitespace).
+fn is_jsx_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
+/// The part of `span` (`raw`'s, the source text) without the JSX whitespace
 /// around it: what a label points at.
 fn trimmed_span(span: Span, raw: &str) -> Span {
     if span.size() as usize != raw.len() {
         return span;
     }
-    let lead = (raw.len() - raw.trim_start().len()) as u32;
-    let trail = (raw.len() - raw.trim_end().len()) as u32;
-    Span::new(span.start + lead, span.end - trail)
+    let trimmed_start = raw.trim_start_matches(is_jsx_whitespace);
+    if trimmed_start.is_empty() {
+        return span;
+    }
+    let lead = (raw.len() - trimmed_start.len()) as u32;
+    let trimmed = trimmed_start.trim_end_matches(is_jsx_whitespace);
+    Span::new(span.start + lead, span.start + lead + trimmed.len() as u32)
 }
 
 /// Whether an expression's value may change: it calls something or reads a
@@ -1095,7 +1106,7 @@ impl<'a> Compiler<'a, '_> {
                 },
                 _ => continue,
             };
-            let text = text.trim();
+            let text = text.trim_matches(is_jsx_whitespace);
             let shown: String = text.chars().take(24).collect();
             let more = if shown.len() < text.len() { "…" } else { "" };
             self.error(
@@ -2379,6 +2390,77 @@ mod tests {
             clean_text("a &amp; b &#65;&#x42;").as_deref(),
             Some("a & b AB")
         );
+    }
+
+    #[test]
+    fn jsx_text_preserves_non_ascii_whitespace() {
+        assert_eq!(
+            clean_text("\n  \u{3000}\u{3000}段落\n").as_deref(),
+            Some("\u{3000}\u{3000}段落")
+        );
+        assert_eq!(
+            clean_text("hello\n  \u{00A0}").as_deref(),
+            Some("hello \u{00A0}")
+        );
+        assert_eq!(clean_text("\n  \u{00A0}  \n").as_deref(), Some("\u{00A0}"));
+        assert_eq!(
+            clean_text("\u{3000}\r\n  world\r\n").as_deref(),
+            Some("\u{3000} world")
+        );
+        assert_eq!(
+            clean_text("a\n\t\u{00A0}\t\nb").as_deref(),
+            Some("a \u{00A0} b")
+        );
+        assert_eq!(clean_text("\n\t  \n  "), None);
+
+        assert!(is_spacing(" "));
+        assert!(is_spacing("  \t "));
+        assert!(!is_spacing("\n"));
+        assert!(!is_spacing("\r"));
+        assert!(!is_spacing("\u{00A0}"));
+        assert!(!is_spacing("\u{3000}"));
+        assert!(!is_spacing(" \u{00A0} "));
+
+        let code = compile(
+            "import { Text } from \"nsh\";\n\
+             declare const onPress: () => void;\n\
+             export const a = <Text>\n  \u{3000}\u{3000}段落\n</Text>;\n\
+             export const b = <Text>hello\n  \u{00A0}</Text>;\n\
+             export const c = <Text onPress={onPress}>\n  \u{3000}段落\n  \u{00A0}\n</Text>;",
+        )
+        .unwrap();
+        assert!(
+            code.contains("\"\u{3000}\u{3000}段落\""),
+            "expected fullwidth spaces preserved: {code}"
+        );
+        assert!(
+            code.contains("\"hello \\xA0\""),
+            "expected NBSP preserved without dangling space: {code}"
+        );
+        assert!(
+            code.contains("_$text(\"\u{3000}段落 \\xA0\")"),
+            "expected dynamic host text to preserve non-ASCII whitespace: {code}"
+        );
+
+        // Non-ASCII whitespace inside a non-Text host is not ignorable layout
+        // spacing: report it as unshown text without panicking on its label span.
+        for (raw, expected) in [
+            ("\u{00A0}", "\u{00A0}"),
+            ("\u{3000}", "\u{3000}"),
+            ("\n  \u{3000}\n  ", "\u{3000}"),
+        ] {
+            let err = error(&format!(
+                "import {{ View }} from \"nsh\";\nexport const a = <View>{raw}</View>;"
+            ));
+            assert!(
+                err.contains("text in <View> is not shown"),
+                "expected unshown text error for {raw:?}: {err}"
+            );
+            assert!(
+                err.contains(&format!("<Text>{expected}</Text>")),
+                "expected suggestion to keep {expected:?}: {err}"
+            );
+        }
     }
 
     /// Static subtrees of views and texts become one template each,
