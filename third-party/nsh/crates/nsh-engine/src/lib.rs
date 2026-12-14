@@ -71,7 +71,10 @@ use crossbeam_channel::{Receiver, Sender};
 pub use local_storage::local_storage_prefix;
 use nsh_core::{
     ApplyError, Core, EdgeInsets, EventKind, EventPayload, ListBind, MountBatch, NodeId, Op,
-    PayloadValue, TextEngine, element::JsEvent, platform::content_type, time::Instant,
+    PayloadValue, TextEngine,
+    element::{JsEvent, header::MenuLifetime},
+    platform::content_type,
+    time::Instant,
 };
 pub use nsh_core::{
     JsonValue,
@@ -1916,7 +1919,7 @@ const MAX_ADVANCE_ROUNDS: usize = 100_000;
 const MAX_FLUSH_ROUNDS: usize = 64;
 
 enum Message {
-    Event(NodeId, EventKind, EventPayload),
+    Event(NodeId, EventKind, EventPayload, Option<Arc<MenuLifetime>>),
     Scroll(NodeId, Point<Points>, u32),
     KeyScrolled(NodeId, nsh_core::scroll::KeyMove),
     Kept(Vec<NodeId>),
@@ -2142,6 +2145,27 @@ pub struct EngineControl {
 impl EngineControl {
     /// Delivers an input event (and its data) to a node.
     pub fn dispatch_event(&self, id: NodeId, event: EventKind, payload: EventPayload) {
+        self.enqueue_event(id, event, payload, None);
+    }
+
+    /// Retain the originating menu until the script has handled its selection.
+    #[doc(hidden)]
+    pub fn dispatch_header_action(&self, id: u32, lifetime: Option<Arc<MenuLifetime>>) {
+        self.enqueue_event(
+            nsh_core::ROOT_ID,
+            EventKind::Menu,
+            EventPayload::Map(vec![("id", PayloadValue::Number(id as f64))]),
+            lifetime,
+        );
+    }
+
+    fn enqueue_event(
+        &self,
+        id: NodeId,
+        event: EventKind,
+        payload: EventPayload,
+        lifetime: Option<Arc<MenuLifetime>>,
+    ) {
         // A download's stop acknowledgement is recorded with the cleanup
         // sink before it is queued: the engine may stop after the send but
         // before it consumes the event, and that fact must not be lost.
@@ -2150,7 +2174,11 @@ impl EngineControl {
         self.downloads.dispatch(id, event, &payload);
         self.events_sent
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        if self.tx.send(Message::Event(id, event, payload)).is_err() {
+        if self
+            .tx
+            .send(Message::Event(id, event, payload, lifetime))
+            .is_err()
+        {
             self.events_sent
                 .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         }
@@ -3004,7 +3032,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
                 _ => false,
             };
             self.driver
-                .handle(Message::Event(id, kind, payload), &self.rx);
+                .handle(Message::Event(id, kind, payload, None), &self.rx);
             prevented
         })
     }
@@ -3409,7 +3437,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                     core.set_displays(list.clone());
                     displays = list;
                 }
-                Message::Event(nsh_core::ROOT_ID, EventKind::UrlScheme, payload) => {
+                Message::Event(nsh_core::ROOT_ID, EventKind::UrlScheme, payload, _) => {
                     core.component_event(nsh_core::ROOT_ID, EventKind::UrlScheme, &payload);
                     early_events_handled += 1;
                 }
@@ -4278,6 +4306,39 @@ impl ScrollEvent {
     fn due(&self) -> Option<Instant> {
         self.last?.checked_add(self.throttle?)
     }
+
+    fn dispatch<M: TextEngine>(
+        &mut self,
+        script: Option<&Script>,
+        core: &mut Core<M>,
+        events: &mut Vec<JsEvent>,
+        id: NodeId,
+        now: Instant,
+    ) {
+        self.pending = false;
+        self.last = Some(now);
+        let (dx, dy) = (std::mem::take(&mut self.dx), std::mem::take(&mut self.dy));
+        let n = |v: f32| PayloadValue::Number(v as f64);
+        let payload = EventPayload::Map(vec![
+            (
+                "offset",
+                PayloadValue::Point(geometry::point(Points(self.x), Points(self.y))),
+            ),
+            (
+                "delta",
+                PayloadValue::Point(geometry::point(Points(dx), Points(dy))),
+            ),
+            ("contentSize", PayloadValue::Size(self.content)),
+            ("size", PayloadValue::Size(self.viewport)),
+            ("zoomScale", n(self.zoom)),
+        ]);
+        // A Rust component's scroll view is the component's.
+        if !deliver_component_event(script, core, events, id, EventKind::Scroll, &payload)
+            && let Some(script) = script
+        {
+            script.dispatch_event(id, EventKind::Scroll, &payload);
+        }
+    }
 }
 
 /// A scroll event throttle in milliseconds as a duration. Non-positive and
@@ -4395,8 +4456,7 @@ struct State<M: TextEngine> {
     chunks: Option<chunks::Loads>,
     /// Development updates to apply.
     hot: Vec<HotUpdate>,
-    /// `onScroll` events: the latest offset per scroll view, sent once per
-    /// frame at most (and not more often than the view's throttle).
+    /// Latest offset and accumulated delta per view, coalesced within a scroll phase.
     scroll_events: FxHashMap<NodeId, ScrollEvent>,
     /// Touch moves not delivered yet: those queued in one frame become one.
     touch_move: Option<(NodeId, Box<nsh_core::TouchEvent>)>,
@@ -5051,35 +5111,7 @@ impl<M: TextEngine> State<M> {
             if e.last.is_some() && e.due().is_none_or(|due| now < due) {
                 continue;
             }
-            e.pending = false;
-            e.last = Some(now);
-            let (dx, dy) = (std::mem::take(&mut e.dx), std::mem::take(&mut e.dy));
-            let n = |v: f32| PayloadValue::Number(v as f64);
-            let payload = EventPayload::Map(vec![
-                (
-                    "offset",
-                    PayloadValue::Point(geometry::point(Points(e.x), Points(e.y))),
-                ),
-                (
-                    "delta",
-                    PayloadValue::Point(geometry::point(Points(dx), Points(dy))),
-                ),
-                ("contentSize", PayloadValue::Size(e.content)),
-                ("size", PayloadValue::Size(e.viewport)),
-                ("zoomScale", n(e.zoom)),
-            ]);
-            // A Rust component's scroll view is the component's.
-            if !deliver_component_event(
-                script,
-                &mut self.core,
-                &mut self.events,
-                id,
-                EventKind::Scroll,
-                &payload,
-            ) && let Some(script) = script
-            {
-                script.dispatch_event(id, EventKind::Scroll, &payload);
-            }
+            e.dispatch(script, &mut self.core, &mut self.events, id, now);
         }
     }
 
@@ -5800,7 +5832,7 @@ fn note_resize_burst<M: TextEngine>(state: &mut State<M>, now: Instant) {
 /// Returns false on shutdown.
 fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message: Message) -> bool {
     match message {
-        Message::Event(id, event, mut payload) => {
+        Message::Event(id, event, mut payload, _lifetime) => {
             if event == EventKind::Press
                 && let Some(env) = state.window_state.take_pending()
             {
@@ -5834,6 +5866,28 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             if !matches!(&payload, EventPayload::Touch(t) if t.phase == nsh_core::TouchPhase::Move)
             {
                 state.dispatch_mouse_moves(script);
+            }
+            // A listener must see the old phase's last delta before it changes phase,
+            // even if the throttle would hold that delta until a later turn.
+            if matches!(
+                event,
+                EventKind::ScrollDragStart
+                    | EventKind::ScrollDragEnd
+                    | EventKind::MomentumStart
+                    | EventKind::MomentumEnd
+                    | EventKind::ScrollEnd
+            ) && let Some(scroll) = state.scroll_events.get_mut(&id)
+                && scroll.pending
+                && state.core.listens(id, event)
+                && state.core.listens(id, EventKind::Scroll)
+            {
+                scroll.dispatch(
+                    script,
+                    &mut state.core,
+                    &mut state.events,
+                    id,
+                    nsh_core::time::now(),
+                );
             }
             // The core tracks input text for layout and to recognize stale
             // values (from JS and from Rust components alike).

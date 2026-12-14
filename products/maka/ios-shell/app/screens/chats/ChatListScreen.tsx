@@ -18,7 +18,9 @@
  */
 
 import {
+  type AnimatedValue,
   cleanup,
+  createAnimatedValue,
   fontScale,
   computed,
   effect,
@@ -88,6 +90,7 @@ import {
   BannerNotice,
   Button,
   EmptyState,
+  glassSurfaceStyle,
   GroupDivider,
   GroupRow,
   Icon,
@@ -102,7 +105,7 @@ import { HostListNotices } from '../../ui/HostListNotices';
 import { ListSkeleton } from '../../ui/Skeleton';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 import { createChatProjects } from '../../state/chatProjects';
-import { ProjectFilter } from './ProjectFilter';
+import { ProjectFilter, projectMenu } from './ProjectFilter';
 import { NewChatSheet } from './NewChatSheet';
 
 const catalogEdge = 160;
@@ -119,11 +122,22 @@ const categories = [
 type Category = (typeof categories)[number]['id'];
 
 function ChatTabs(props: {
+  scroll: AnimatedValue;
   selected: Category;
   counts: Partial<Record<Category, number>>;
   onSelect: (category: Category) => void;
 }) {
   const insets = safeAreaInsets();
+  const origin = signal<number | null>(null);
+  const glassOpacity = computed(() => {
+    const y = origin();
+    if (y === null) return 0;
+    const edge = y - insets().top;
+    return props.scroll.interpolate({
+      inputRange: [edge, edge + (reduceMotion() ? 1 : 12)],
+      outputRange: [0, 1],
+    });
+  });
   const width = signal(0);
   let strip: ScrollRef | undefined;
   const frames = new Map<Category, Bounds>();
@@ -138,14 +152,29 @@ function ChatTabs(props: {
   };
   return (
     <View
+      onLayout={({ bounds }) => origin.set(bounds.origin.y)}
       style={{
         position: 'sticky',
         top: insets().top,
         backgroundColor: token('grouped-bg'),
-        marginBottom: 12,
+        paddingBottom: 4,
+        marginBottom: 8,
       }}
     >
+      <View
+        style={{
+          ...glassSurfaceStyle(spacing.controlRadius),
+          position: 'absolute',
+          top: 0,
+          bottom: 4,
+          left: 8,
+          right: 8,
+          pointerEvents: 'none',
+          opacity: glassOpacity(),
+        }}
+      />
       <Scroll
+        style={{ marginHorizontal: 8, borderRadius: spacing.controlRadius, overflow: 'hidden' }}
         horizontal
         scrollsToTop={false}
         ref={(ref) => (strip = ref)}
@@ -159,7 +188,7 @@ function ChatTabs(props: {
         <Tabs
           orientation="horizontal"
           accessibilityLabel={tr('Chats')}
-          style={{ flexDirection: 'row', paddingHorizontal: 8 }}
+          style={{ flexDirection: 'row' }}
           indicatorStyle={{
             bottom: 0,
             marginHorizontal: 8,
@@ -512,6 +541,9 @@ export function ChatListScreen(props: {
   const renamingBusy = signal(false);
 
   const category = signal<Category>('all');
+  // NavPage can report its header inset before UIKit sends the first offset.
+  // Start below every sticky threshold with a value that stays finite in f32.
+  const catalogOffset = createAnimatedValue(-Number.MAX_SAFE_INTEGER);
   let catalog: ScrollRef | undefined;
   const positions = new Map<Category, number>();
   const projects = createChatProjects();
@@ -720,6 +752,45 @@ export function ChatListScreen(props: {
     }
   };
 
+  const headerLeftItems = computed(() => [
+    {
+      key: 'chat-projects',
+      symbol: projects.selectionKey() ? 'folder.fill' : 'folder',
+      label: tr('Projects'),
+      title: windowSize().width < 320 * fontScale() ? undefined : tr('Projects'),
+      menu: projectMenu(projects),
+    },
+  ]);
+  const headerRightItems = computed(() => {
+    const archived = showingArchivedSessions();
+    return [
+      {
+        key: 'compose',
+        symbol: 'square.and.pencil',
+        label: tr('New Chat'),
+        onPress: () => {
+          if (canCompose()) newChatOpen.set(true);
+          else openAddComputerFlow();
+        },
+      },
+      {
+        key: 'filter-menu',
+        symbol: 'ellipsis.circle',
+        label: tr('More'),
+        menu: [
+          {
+            label: archived ? tr('Show active chats') : tr('Show archived chats'),
+            onSelect: () => setShowingArchivedSessions(!archived),
+          },
+          {
+            label: tr('Add Computer…'),
+            onSelect: openAddComputerFlow,
+          },
+        ],
+      },
+    ];
+  });
+
   return (
     <NavPage
       style={{ flex: 1 }}
@@ -729,43 +800,8 @@ export function ChatListScreen(props: {
       headerBackgroundOnScroll
       headerShadowVisible={false}
       ios={{
-        headerLeftItems: [
-          {
-            key: 'chat-projects',
-            symbol: projects.selectionKey() ? 'folder.fill' : 'folder',
-            label: tr('Projects'),
-            title: windowSize().width < 320 * fontScale() ? undefined : tr('Projects'),
-            onPress: () => projects.open.set(true),
-          },
-        ],
-        headerRightItems: [
-          {
-            key: 'compose',
-            symbol: 'square.and.pencil',
-            label: tr('New Chat'),
-            onPress: () => {
-              if (canCompose()) newChatOpen.set(true);
-              else openAddComputerFlow();
-            },
-          },
-          {
-            key: 'filter-menu',
-            symbol: 'ellipsis.circle',
-            label: tr('More'),
-            menu: [
-              {
-                label: showingArchivedSessions()
-                  ? tr('Show active chats')
-                  : tr('Show archived chats'),
-                onSelect: () => setShowingArchivedSessions(!showingArchivedSessions()),
-              },
-              {
-                label: tr('Add Computer…'),
-                onSelect: openAddComputerFlow,
-              },
-            ],
-          },
-        ],
+        headerLeftItems: headerLeftItems(),
+        headerRightItems: headerRightItems(),
       }}
       header={
         <ScreenHeader
@@ -795,6 +831,7 @@ export function ChatListScreen(props: {
         <Scroll
           ref={(ref) => (catalog = ref)}
           testID="chat-catalog"
+          scrollValue={catalogOffset}
           refreshing={pullRefreshing()}
           onRefresh={handleRefresh}
           style={{ flex: 1 }}
@@ -846,7 +883,12 @@ export function ChatListScreen(props: {
             onChange={setSessionSearchQuery}
           />
 
-          <ChatTabs selected={category()} counts={sections().counts} onSelect={category.set} />
+          <ChatTabs
+            scroll={catalogOffset}
+            selected={category()}
+            counts={sections().counts}
+            onSelect={category.set}
+          />
           <ProjectFilter projects={projects} />
 
           <If when={savedHosts().length > 1}>
