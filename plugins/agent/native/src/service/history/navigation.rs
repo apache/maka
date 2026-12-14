@@ -100,10 +100,12 @@ pub(crate) async fn landmarks(
     let tree = maka_agent_state::session_history::source_tree::SourceTree::live(&history, &cut)
         .await
         .map_err(|error| error.to_string())?;
-    let bot_turn_labels = owner.bot_turn_landmark_labels(&input.session_id).await?;
-    let extra_turns: Vec<String> = bot_turn_labels.keys().cloned().collect();
+    let bot_turn_labels = owner
+        .bot_turn_landmark_labels(&input.session_id, &scope.cancellation)
+        .await?;
+    let extra_turns: Vec<&str> = bot_turn_labels.keys().map(String::as_str).collect();
     let landmarks = tree
-        .landmarks_with_extra_turns(64, &extra_turns, scope.cancellation.clone())
+        .landmarks(64, &extra_turns, scope.cancellation.clone())
         .await
         .map_err(|error| error.to_string())?;
     authorize(owner, scope, &input.session_id).await?;

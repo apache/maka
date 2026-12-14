@@ -163,21 +163,16 @@ impl SourceTree {
     pub async fn landmarks(
         &self,
         limit: u32,
-        stop: CancellationToken,
-    ) -> Result<Vec<SourceLandmark>, StoreError> {
-        self.landmarks_with_extra_turns(limit, &[], stop).await
-    }
-    pub async fn landmarks_with_extra_turns(
-        &self,
-        limit: u32,
-        extra_turns: &[String],
+        extra_turns: &[&str],
         stop: CancellationToken,
     ) -> Result<Vec<SourceLandmark>, StoreError> {
         cancelled(&stop)?;
         if !(1..=64).contains(&limit) {
             return Err(invalid("landmark limit must be 1..=64"));
         }
-        let extra = std::sync::Arc::new(extra_turns.to_vec());
+        let extra: Option<std::sync::Arc<str>> = (!extra_turns.is_empty())
+            .then(|| serde_json::to_string(extra_turns).map(std::sync::Arc::<str>::from))
+            .transpose()?;
         let mut counts = Vec::with_capacity(self.sections().len());
         let mut total = 0u64;
         for section in self.sections() {
@@ -395,13 +390,13 @@ struct LiveLandmarkCount(
     HistoryNamespace,
     HistoryCut,
     u64,
-    std::sync::Arc<Vec<String>>,
+    Option<std::sync::Arc<str>>,
 );
 impl Query for LiveLandmarkCount {
     type Output = u64;
     fn execute(self, c: &Connection) -> Result<u64, StoreError> {
         let owner = live_scope(c, &self.0, &self.1)?;
-        recall::landmarks_count_index(c, &owner, &self.1, self.2, &self.3)
+        recall::landmarks_count_index(c, &owner, &self.1, self.2, self.3.as_deref())
     }
 }
 struct LiveLandmarks(
@@ -409,13 +404,13 @@ struct LiveLandmarks(
     HistoryCut,
     u64,
     Vec<u64>,
-    std::sync::Arc<Vec<String>>,
+    Option<std::sync::Arc<str>>,
     CancellationToken,
 );
 impl Query for LiveLandmarks {
     type Output = Vec<LocalLandmark>;
     fn execute(self, c: &Connection) -> Result<Vec<LocalLandmark>, StoreError> {
-        let Self(scope, cut, min_admission, ranks, extra_turns, stop) = self;
+        let Self(scope, cut, min_admission, ranks, extra_turns_json, stop) = self;
         let owner = live_scope(c, &scope, &cut)?;
         let limit =
             u32::try_from(ranks.len()).map_err(|_| invalid("landmark selection too large"))?;
@@ -427,7 +422,7 @@ impl Query for LiveLandmarks {
             &stop,
             min_admission,
             Some(&ranks),
-            &extra_turns,
+            extra_turns_json.as_deref(),
         )?
         .into_iter()
         .map(|item| {

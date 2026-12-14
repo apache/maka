@@ -469,7 +469,7 @@ pub(crate) fn landmarks_index(
     stop: &CancellationToken,
     min_admission: u64,
 ) -> Result<Vec<Landmark>, StoreError> {
-    landmarks_selected_index(c, owner_key, cut, limit, stop, min_admission, None, &[])
+    landmarks_selected_index(c, owner_key, cut, limit, stop, min_admission, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -481,7 +481,7 @@ pub(crate) fn landmarks_selected_index(
     stop: &CancellationToken,
     min_admission: u64,
     ranks: Option<&[u64]>,
-    extra_turns: &[String],
+    extra_turns_json: Option<&str>,
 ) -> Result<Vec<Landmark>, StoreError> {
     check(stop)?;
     if !(1..=64).contains(&limit) {
@@ -490,12 +490,7 @@ pub(crate) fn landmarks_selected_index(
     let Some(ns_id) = crate::namespace::find_id(c, owner_key, &cut.session)? else {
         return Ok(vec![]);
     };
-    let has_extra = !extra_turns.is_empty();
-    let extra_json = has_extra
-        .then(|| serde_json::to_string(extra_turns))
-        .transpose()?;
-    let sql = if has_extra {
-        "WITH prompts AS (
+    let sql = "WITH prompts AS (
         SELECT d.turn,
                COALESCE(
                    MIN(CASE WHEN d.origin_json IS NULL THEN d.sequence END),
@@ -504,7 +499,8 @@ pub(crate) fn landmarks_selected_index(
         FROM agent_recall_messages d
         WHERE d.namespace_id=?1 AND d.sequence<=?2 AND d.internal=0
           AND d.role='\"user\"'
-          AND (d.origin_json IS NULL OR d.turn IN (SELECT value FROM json_each(?6)))
+          AND (d.origin_json IS NULL
+               OR (?6 IS NOT NULL AND d.turn IN (SELECT value FROM json_each(?6))))
           AND EXISTS(SELECT 1 FROM agent_session_history h
                      WHERE h.namespace_id=d.namespace_id AND h.sequence=d.sequence
                        AND h.admission_sequence>?4)
@@ -527,57 +523,17 @@ pub(crate) fn landmarks_selected_index(
                        AND h.admission_sequence>?4)
         ORDER BY d.sequence DESC LIMIT 1
     )
-    FROM sampled s ORDER BY s.first,s.turn"
-    } else {
-        "WITH prompts AS (
-        SELECT d.turn, MIN(d.sequence) AS first
-        FROM agent_recall_messages d
-        WHERE d.namespace_id=?1 AND d.sequence<=?2 AND d.internal=0
-          AND d.role='\"user\"' AND d.origin_json IS NULL
-          AND EXISTS(SELECT 1 FROM agent_session_history h
-                     WHERE h.namespace_id=d.namespace_id AND h.sequence=d.sequence
-                       AND h.admission_sequence>?4)
-        GROUP BY d.turn
-    ), ranked AS (
-        SELECT *, row_number() OVER(ORDER BY first,turn)-1 AS ordinal, count(*) OVER() AS total
-        FROM prompts
-    ), sampled AS (
-        SELECT * FROM ranked
-        WHERE (?5 IS NULL AND (total<=?3 OR ordinal=0 OR ordinal=total-1
-               OR (ordinal*(?3-1)/(total-1))<>((ordinal-1)*(?3-1)/(total-1))))
-           OR ordinal IN(SELECT value FROM json_each(?5))
-        ORDER BY first,turn LIMIT ?3
-    )
-    SELECT s.turn, s.first, (
-        SELECT d.sequence FROM agent_recall_messages d INDEXED BY agent_recall_turn
-        WHERE d.namespace_id=?1 AND d.turn=s.turn AND d.sequence<=?2 AND d.internal=0
-          AND EXISTS(SELECT 1 FROM agent_session_history h
-                     WHERE h.namespace_id=d.namespace_id AND h.sequence=d.sequence
-                       AND h.admission_sequence>?4)
-        ORDER BY d.sequence DESC LIMIT 1
-    )
-    FROM sampled s ORDER BY s.first,s.turn"
-    };
+    FROM sampled s ORDER BY s.first,s.turn";
     let mut statement = c.prepare_cached(sql)?;
     let ranks_json = ranks.map(serde_json::to_string).transpose()?;
-    let mut rows = if has_extra {
-        statement.query(params![
-            ns_id,
-            number(cut.through_sequence)?,
-            i64::from(limit),
-            number(min_admission)?,
-            ranks_json,
-            extra_json,
-        ])?
-    } else {
-        statement.query(params![
-            ns_id,
-            number(cut.through_sequence)?,
-            i64::from(limit),
-            number(min_admission)?,
-            ranks_json,
-        ])?
-    };
+    let mut rows = statement.query(params![
+        ns_id,
+        number(cut.through_sequence)?,
+        i64::from(limit),
+        number(min_admission)?,
+        ranks_json,
+        extra_turns_json,
+    ])?;
     let unsealed =
         index::unsealed_external_segment_headers(c, ns_id, cut.through_sequence, min_admission)?;
     let mut out = vec![];
@@ -586,20 +542,18 @@ pub(crate) fn landmarks_selected_index(
         let turn: String = row.get(0)?;
         let first: i64 = row.get(1)?;
         let last: i64 = row.get(2)?;
-        let detail_sql = if has_extra {
-            r#"SELECT ordinal,substr(maka_content_text(body,body_encoding),1,96),origin_json,block_id,block_slot FROM agent_recall_messages WHERE namespace_id=? AND turn=? AND sequence=? AND internal=0 AND role='"user"' ORDER BY (origin_json IS NULL) DESC, ordinal LIMIT 1"#
-        } else {
-            r#"SELECT ordinal,substr(maka_content_text(body,body_encoding),1,96),origin_json,block_id,block_slot FROM agent_recall_messages WHERE namespace_id=? AND turn=? AND sequence=? AND internal=0 AND role='"user"' AND origin_json IS NULL ORDER BY ordinal LIMIT 1"#
-        };
+        let detail_sql = r#"SELECT ordinal,substr(maka_content_text(body,body_encoding),1,96),origin_json,block_id,block_slot FROM agent_recall_messages WHERE namespace_id=?1 AND turn=?2 AND sequence=?3 AND internal=0 AND role='"user"' AND (origin_json IS NULL OR ?4 IS NOT NULL) ORDER BY (origin_json IS NULL) DESC, ordinal LIMIT 1"#;
         let (ordinal, inline_body, origin_raw, block_id, block_slot): (
             i64,
             String,
             Option<String>,
             Option<i64>,
             Option<i64>,
-        ) = c.query_row(detail_sql, params![ns_id, turn, first], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })?;
+        ) = c.query_row(
+            detail_sql,
+            params![ns_id, turn, first, extra_turns_json],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
         let origin: Option<maka_agent_facts::message::MessageOrigin> =
             origin_raw.map(|s| serde_json::from_str(&s)).transpose()?;
         let label = if origin.is_some() {
@@ -773,30 +727,21 @@ pub(crate) fn landmarks_count_index(
     owner_key: &str,
     cut: &HistoryCut,
     min_admission: u64,
-    extra_turns: &[String],
+    extra_turns_json: Option<&str>,
 ) -> Result<u64, StoreError> {
     let Some(ns_id) = crate::namespace::find_id(c, owner_key, &cut.session)? else {
         return Ok(0);
     };
-    let count: i64 = if extra_turns.is_empty() {
-        c.query_row(
-            "SELECT COUNT(*) FROM(SELECT d.turn FROM agent_recall_messages d JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence WHERE d.namespace_id=? AND d.sequence<=? AND h.admission_sequence>? AND d.internal=0 AND d.role='\"user\"' AND d.origin_json IS NULL GROUP BY d.turn)",
-            params![ns_id, number(cut.through_sequence)?, number(min_admission)?],
-            |r| r.get(0),
-        )?
-    } else {
-        let extra_json = serde_json::to_string(extra_turns)?;
-        c.query_row(
-            "SELECT COUNT(*) FROM(SELECT d.turn FROM agent_recall_messages d JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence WHERE d.namespace_id=?1 AND d.sequence<=?2 AND h.admission_sequence>?3 AND d.internal=0 AND d.role='\"user\"' AND (d.origin_json IS NULL OR d.turn IN (SELECT value FROM json_each(?4))) GROUP BY d.turn)",
-            params![
-                ns_id,
-                number(cut.through_sequence)?,
-                number(min_admission)?,
-                extra_json,
-            ],
-            |r| r.get(0),
-        )?
-    };
+    let count: i64 = c.query_row(
+        "SELECT COUNT(*) FROM(SELECT d.turn FROM agent_recall_messages d JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence WHERE d.namespace_id=?1 AND d.sequence<=?2 AND h.admission_sequence>?3 AND d.internal=0 AND d.role='\"user\"' AND (d.origin_json IS NULL OR (?4 IS NOT NULL AND d.turn IN (SELECT value FROM json_each(?4)))) GROUP BY d.turn)",
+        params![
+            ns_id,
+            number(cut.through_sequence)?,
+            number(min_admission)?,
+            extra_turns_json,
+        ],
+        |r| r.get(0),
+    )?;
     unsigned(count)
 }
 pub(crate) fn landmark_ranks(total: u64, limit: u32) -> Vec<u64> {

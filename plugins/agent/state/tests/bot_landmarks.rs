@@ -271,7 +271,7 @@ async fn live_landmarks_with_extra_turns_includes_bot_reports_without_exposing_h
     let tree = SourceTree::live(&history, &cut).await.unwrap();
 
     // Ordinary landmarks (no extra turns) remain human-only.
-    let ordinary = tree.landmarks(64, stop.clone()).await.unwrap();
+    let ordinary = tree.landmarks(64, &[], stop.clone()).await.unwrap();
     let ordinary_ids: Vec<&str> = ordinary
         .iter()
         .filter_map(|item| item.turn_id.as_deref())
@@ -280,16 +280,13 @@ async fn live_landmarks_with_extra_turns_includes_bot_reports_without_exposing_h
 
     // Bot landmarks include visible SendUser extra turns (with human turn deduplicated),
     // exclude silent wake-up turns, preserve chronological order, and blank out raw origin labels.
-    let extra = vec![
-        "t-1-human".to_owned(),
-        "t-3-async".to_owned(),
-        "t-4-automation".to_owned(),
-        "t-missing-off-history".to_owned(),
+    let extra = [
+        "t-1-human",
+        "t-3-async",
+        "t-4-automation",
+        "t-missing-off-history",
     ];
-    let bot_landmarks = tree
-        .landmarks_with_extra_turns(64, &extra, stop)
-        .await
-        .unwrap();
+    let bot_landmarks = tree.landmarks(64, &extra, stop).await.unwrap();
     let bot_ids: Vec<&str> = bot_landmarks
         .iter()
         .filter_map(|item| item.turn_id.as_deref())

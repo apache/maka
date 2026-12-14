@@ -62,7 +62,6 @@ export type NavigationRowInput = Pick<
   | 'fragments'
   | 'turnId'
   | 'importedTurn'
-  | 'work'
 >;
 
 export type BuildTurnNavigationItemsInput = {
@@ -112,22 +111,8 @@ type BotTurnAnchor = {
 function selectBotTurnAnchorRow(rows: readonly NavigationRowInput[]): BotTurnAnchor | null {
   let earliestBody: BotTurnAnchor | null = null;
   let earliestThinking: BotTurnAnchor | null = null;
-  let earliestWork: BotTurnAnchor | null = null;
   for (const row of rows) {
     if (!row.order || !row.position) continue;
-    if (row.work) {
-      const endField = row.work.end.field;
-      if (endField === 'body' || endField === 'thinking') {
-        if (!earliestWork || compareHistoryOrder(row.order, earliestWork.order) < 0) {
-          earliestWork = {
-            order: row.order,
-            position: row.work.end.position,
-            field: endField,
-          };
-        }
-      }
-      continue;
-    }
     if (row.field === 'body') {
       if (!earliestBody || compareHistoryOrder(row.order, earliestBody.order) < 0) {
         earliestBody = { order: row.order, position: row.position, field: 'body' };
@@ -138,7 +123,7 @@ function selectBotTurnAnchorRow(rows: readonly NavigationRowInput[]): BotTurnAnc
       }
     }
   }
-  return earliestBody ?? earliestThinking ?? earliestWork;
+  return earliestBody ?? earliestThinking;
 }
 
 /**
@@ -160,11 +145,14 @@ export function buildTurnNavigationItems(
     if (item.origin != null) {
       if (!isBotView) continue;
       const messages = input.botMessagesForTurn?.(turnKey) ?? [];
-      if (messages.length === 0) continue;
+      const label =
+        messages.length > 0
+          ? botReplyNavigationLabel(messages) || normalizeNavigationLabel(item.label)
+          : normalizeNavigationLabel(item.label);
       items.set(turnKey, {
         turnKey,
         order: item.order,
-        label: botReplyNavigationLabel(messages),
+        label,
         botReply: true,
         anchor: {
           kind: 'landmark',
@@ -273,12 +261,6 @@ export function botNavigationCardReply(
   return botTurnReply(messages);
 }
 
-/**
- * Resolve the synchronous preview text for a Rail hover card when available.
- * Returns `null` only when an unloaded human landmark needs an async `historyPrompt` fetch.
- * Standalone Bot report items always return their clean `SendUser` label and never expose
- * internal host wake-up prompts.
- */
 /** Build the canonical `Position::Row` payload for `resetHistory`, preserving anchor field. */
 export function navigationHistoryPosition(item: TurnNavigationItem): {
   readonly kind: 'row';
@@ -292,6 +274,12 @@ export function navigationHistoryPosition(item: TurnNavigationItem): {
   };
 }
 
+/**
+ * Resolve the synchronous preview text for a Rail hover card when available.
+ * Returns `null` only when an unloaded human landmark needs an async `historyPrompt` fetch.
+ * Standalone Bot report items always return their clean `SendUser` label and never expose
+ * internal host wake-up prompts.
+ */
 export function resolveNavigationPreviewSync(
   item: TurnNavigationItem,
   loadedUserRow: Pick<NavigationRowInput, 'text' | 'origin'> | undefined,

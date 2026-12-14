@@ -684,24 +684,47 @@ impl Bot {
         Ok((head, messages, more))
     }
 
-    async fn all_messages(&self, session: &str) -> Result<Vec<BotMessage>, StoreError> {
+    /// Fold outbox pages directly into `turn_id -> <=96B preview` without buffering
+    /// full `BotMessage` payloads across pages, honoring request cancellation.
+    async fn landmark_labels(
+        &self,
+        session: &str,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<HashMap<String, String>, String> {
         let prefix = messages_prefix(session);
         let mut cursor = None;
-        let mut messages = Vec::new();
+        let mut labels = HashMap::new();
         loop {
-            let page = self
-                .storage
-                .scan(Scan {
+            if stop.is_cancelled() {
+                return Err("bot landmark scan cancelled".into());
+            }
+            let page = tokio::select! {
+                biased;
+                _ = stop.cancelled() => {
+                    return Err("bot landmark scan cancelled".into());
+                }
+                page = self.storage.scan(Scan {
                     prefix: prefix.clone(),
                     after: cursor.clone(),
-                })
-                .await?;
+                }) => page.map_err(|error| error.to_string())?,
+            };
             for entry in page.entries {
-                if let Some(value) = entry.record.data.value() {
-                    messages.push(
-                        serde_json::from_value::<BotMessage>(value.clone())
-                            .map_err(|error| StoreError::Unavailable(error.to_string()))?,
-                    );
+                if stop.is_cancelled() {
+                    return Err("bot landmark scan cancelled".into());
+                }
+                let Data::Present(value) = entry.record.data else {
+                    continue;
+                };
+                let message: BotLandmarkEntry =
+                    serde_json::from_value(value).map_err(|error| error.to_string())?;
+                let Some(turn_id) = message.turn_id.filter(|id| !id.is_empty()) else {
+                    continue;
+                };
+                let label = landmark_preview_fields(&message.text, &message.attachments);
+                if !label.is_empty() {
+                    labels.insert(turn_id, label);
+                } else {
+                    labels.entry(turn_id).or_default();
                 }
             }
             if page.next_after.is_none() {
@@ -709,7 +732,7 @@ impl Bot {
             }
             cursor = page.next_after;
         }
-        Ok(messages)
+        Ok(labels)
     }
 
     pub(super) async fn recent_messages(
@@ -1399,34 +1422,26 @@ impl Owner {
         self.bot.is_or_was(session).await
     }
 
-    /// Sanitized `SendUser` previews (<= 96 bytes) keyed by `turn_id` for a Bot session.
-    /// Returns empty for ordinary sessions so landmark queries stay on their fast path.
+    /// Sanitized `SendUser` previews (<= 96 bytes) keyed by `turn_id` for sessions that
+    /// render in Bot view: the active Bot or an archived former Bot. Ordinary sessions
+    /// and restored former Bots return empty without scanning the outbox or calling `load()`.
     pub(crate) async fn bot_turn_landmark_labels(
         &self,
         session: &str,
+        stop: &tokio_util::sync::CancellationToken,
     ) -> Result<HashMap<String, String>, String> {
-        self.bot.load().await.map_err(|error| error.to_string())?;
-        if !self.bot.is_or_was(session).await? {
-            return Ok(HashMap::new());
+        if stop.is_cancelled() {
+            return Err("bot landmark scan cancelled".into());
         }
-        let messages = self
-            .bot
-            .all_messages(session)
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut labels = HashMap::new();
-        for message in messages {
-            let Some(turn_id) = message.turn_id.as_deref().filter(|id| !id.is_empty()) else {
-                continue;
-            };
-            let label = landmark_preview_message(&message);
-            if !label.is_empty() {
-                labels.insert(turn_id.to_owned(), label);
-            } else {
-                labels.entry(turn_id.to_owned()).or_default();
+        if !self.bot.is(session) {
+            if !self.bot.is_or_was(session).await? {
+                return Ok(HashMap::new());
+            }
+            if !self.session(session).await?.archived {
+                return Ok(HashMap::new());
             }
         }
-        Ok(labels)
+        self.bot.landmark_labels(session, stop).await
     }
 
     pub async fn bot_outbox(&self, input: &BotOutboxRead) -> Result<BotOutbox, String> {
@@ -1499,9 +1514,32 @@ pub(super) fn preview_message(message: &BotMessage) -> String {
     }
 }
 
-fn landmark_preview_message(message: &BotMessage) -> String {
-    let text = preview_message(message);
-    text[..text.floor_char_boundary(text.len().min(96))]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BotLandmarkAttachment {
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BotLandmarkEntry {
+    text: String,
+    #[serde(default)]
+    attachments: Vec<BotLandmarkAttachment>,
+    #[serde(default)]
+    turn_id: Option<String>,
+}
+
+fn landmark_preview_fields(text: &str, attachments: &[BotLandmarkAttachment]) -> String {
+    let mut summary = preview(text);
+    if summary.is_empty() {
+        summary = match attachments {
+            [] => String::new(),
+            [only] => preview(&format!("[{}]", only.name)),
+            [first, rest @ ..] => preview(&format!("[{} +{}]", first.name, rest.len())),
+        };
+    }
+    summary[..summary.floor_char_boundary(summary.len().min(96))]
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
@@ -2057,17 +2095,8 @@ mod prompt_tests {
 
     #[test]
     fn landmark_preview_message_caps_utf8_bytes_and_falls_back_to_attachments() {
-        let long_cjk = BotMessage {
-            discovery: None,
-            sequence: 1,
-            message_id: "m1".into(),
-            index: 0,
-            text: format!("## 调研报告\n\n{}", "核心指标分析".repeat(20)),
-            attachments: Vec::new(),
-            at: 1,
-            turn_id: Some("t1".into()),
-        };
-        let preview = landmark_preview_message(&long_cjk);
+        let long_cjk = format!("## 调研报告\n\n{}", "核心指标分析".repeat(20));
+        let preview = landmark_preview_fields(&long_cjk, &[]);
         assert!(
             preview.len() <= 96,
             "byte length exceeded 96: {}",
@@ -2075,31 +2104,590 @@ mod prompt_tests {
         );
         assert!(preview.starts_with("## 调研报告 核心指标分析"));
 
-        let att_only = BotMessage {
-            discovery: None,
-            sequence: 2,
-            message_id: "m2".into(),
-            index: 0,
-            text: "   \n\t  ".into(),
-            attachments: vec![
-                BotAttachment {
-                    id: "att1".into(),
-                    name: "summary.pdf".into(),
-                    mime_type: "application/pdf".into(),
-                    bytes: 128,
-                    kind: maka_agent_facts::attachment::AttachmentKind::Pdf,
-                },
-                BotAttachment {
-                    id: "att2".into(),
-                    name: "chart.png".into(),
-                    mime_type: "image/png".into(),
-                    bytes: 64,
-                    kind: maka_agent_facts::attachment::AttachmentKind::Image,
-                },
-            ],
-            at: 2,
-            turn_id: Some("t2".into()),
+        let attachments = vec![
+            BotLandmarkAttachment {
+                name: "summary.pdf".into(),
+            },
+            BotLandmarkAttachment {
+                name: "chart.png".into(),
+            },
+        ];
+        assert_eq!(
+            landmark_preview_fields("   \n\t  ", &attachments),
+            "[summary.pdf +1]"
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_landmarks_respect_archived_vs_restored_former_bot_and_cancellation() {
+        use maka_agent_facts::{
+            durable::{
+                BackendSpec, Budget, Fact, RunId, RunOrigin, RunOwner, RunSpec, SCHEMA_VERSION,
+                Terminal, Trigger, UnixMillis,
+            },
+            execution::{CollaborationMode, ModelBinding},
+            input::{DeliveredMessage, MessageInput, RunInput},
+            message::{MessageDisposition, MessageOrigin, Placement, RootSourceMessage},
         };
-        assert_eq!(landmark_preview_message(&att_only), "[summary.pdf +1]");
+        use maka_agent_state::{Admission, Change, ContentBlob, DriverDomain};
+        use maka_capabilities::call::Identity;
+        use maka_event_log::{
+            ROOT_MIGRATIONS, RootStore,
+            root::{RootNamespaces, RootOwner},
+        };
+        use maka_host_runtime::application::{
+            Attachments, NativeActivation, NativeRegistry, NativeServices,
+            host::{Configuration as HostConfiguration, Host, LifecycleMode, Options},
+        };
+        use maka_packages::Package;
+        use maka_plugin_core::{
+            contract::{Availability, Cardinality, Export, Import},
+            operation::{OperationOutcome, OperationResult, Receipt},
+            package::{Declaration, EntryDeclaration, Implementation},
+        };
+        use serde_json::{Value, json};
+        use std::collections::BTreeMap;
+        use tokio::sync::Mutex;
+        use tokio_util::sync::CancellationToken;
+
+        fn test_pkg(id: &str, declaration: Declaration) -> Package {
+            let manifest = json!({
+                "schemaVersion": 1,
+                "id": id,
+                "displayName": id,
+                "description": "test",
+                "application": declaration,
+            });
+            let files = BTreeMap::from([(
+                "maka.extension.json".into(),
+                serde_json::to_vec(&manifest).expect("manifest json"),
+            )]);
+            Package::new(files).expect("test package")
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root_owner = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let mut migrations = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let root_store = Arc::new(
+            RootStore::open(root_owner, &migrations)
+                .await
+                .expect("open root store"),
+        );
+        let data = root_store.data_writer().expect("data writer");
+        let state = maka_agent_state::Store::new(
+            data.clone(),
+            DriverDomain::new(data).expect("driver domain"),
+        )
+        .expect("agent state");
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<NativeServices>();
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        let mut native = NativeRegistry::default();
+        crate::provide(
+            &mut native,
+            Arc::new(maka_providers::catalog::Catalog::new(
+                maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
+            )),
+            state.clone(),
+            std::env::current_exe().expect("current exe"),
+        )
+        .expect("provide agent");
+        native
+            .insert(
+                "test.gateway".into(),
+                Arc::new(move |ctx, _| {
+                    let tx = tx.clone();
+                    Box::pin(async move {
+                        if let Some(sender) = tx.lock().await.take() {
+                            let _ = sender.send(ctx.services());
+                        }
+                        NativeActivation {
+                            exports: Ok(BTreeMap::new()),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .expect("insert gateway");
+
+        let agent_pkg = test_pkg(
+            "test.agent",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: crate::IMPLEMENTATION.into(),
+                    },
+                    configuration: crate::configuration_schema().into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        crate::EXPORT.into(),
+                        Export {
+                            contract: crate::contract(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+        let gateway_pkg = test_pkg(
+            "test.gateway",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.gateway".into(),
+                    },
+                    configuration: json!({ "type": "object" }).into(),
+                    imports: BTreeMap::from([(
+                        "agent".into(),
+                        Import {
+                            contract: crate::contract(),
+                            cardinality: Cardinality::One,
+                        },
+                    )]),
+                    exports: BTreeMap::new(),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+
+        let deployment = Uuid::new_v4();
+        let gateway_key = Uuid::from_u128(1);
+        let agent_key = Uuid::from_u128(2);
+        let source = root_store
+            .commit_application(
+                deployment,
+                0,
+                serde_json::from_value(json!({
+                    "instances": {
+                        "agent": {
+                            "key": agent_key,
+                            "package": { "source": "pinned", "package": agent_pkg.application_ref() },
+                            "usePackage": "host",
+                            "configuration": {
+                                "values": {
+                                    "bot": true,
+                                    "permissions": {
+                                        "access": "read_only",
+                                        "requestPermissions": false
+                                    },
+                                    "tools": []
+                                }
+                            }
+                        },
+                        "gateway": {
+                            "key": gateway_key,
+                            "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                            "usePackage": "host",
+                            "bindings": {
+                                "agent": [{ "kind": "instance", "path": ["agent"], "export": crate::EXPORT }]
+                            }
+                        }
+                    }
+                }))
+                .expect("application spec"),
+                vec![],
+                vec![agent_pkg, gateway_pkg],
+            )
+            .await
+            .expect("commit application");
+
+        let configuration = HostConfiguration::PublicHost {
+            endpoints: serde_json::from_value(json!({
+                "agent": {
+                    "consumer": [gateway_key],
+                    "import": "agent",
+                    "grant": {
+                        "methods": [
+                            "openBot",
+                            "sessionRead",
+                            "changeSession",
+                            "history",
+                            "historyLandmarks"
+                        ],
+                        "recovery": false
+                    }
+                }
+            }))
+            .expect("endpoints"),
+            product_methods: Default::default(),
+        };
+        root_store
+            .select_committed_application_launch(
+                source,
+                serde_json::to_value(&configuration).expect("host config json"),
+            )
+            .await
+            .expect("select launch");
+
+        let host = Host::open_with_options(
+            root_store.clone(),
+            deployment,
+            native,
+            None,
+            configuration,
+            Options {
+                lifecycle_mode: LifecycleMode::Ephemeral,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("open host");
+        let services = rx.await.expect("gateway services");
+
+        let query = |method: &str, payload: Value| {
+            let services = services.clone();
+            let method = method.to_owned();
+            async move {
+                let req = services
+                    .request(
+                        Identity::Remote {
+                            request_id: Uuid::new_v4(),
+                        },
+                        CancellationToken::new(),
+                    )
+                    .expect("request");
+                req.call("agent", 0, method, payload, Attachments::new())
+                    .expect("query")
+                    .await
+                    .expect("reply")
+            }
+        };
+        let mutate = |method: &str, payload: Value| {
+            let services = services.clone();
+            let method = method.to_owned();
+            async move {
+                let req = services
+                    .request(
+                        Identity::Remote {
+                            request_id: Uuid::new_v4(),
+                        },
+                        CancellationToken::new(),
+                    )
+                    .expect("request");
+                let reply = req
+                    .mutate(
+                        "agent",
+                        0,
+                        method,
+                        payload,
+                        Uuid::new_v4(),
+                        json!({}),
+                        Attachments::new(),
+                    )
+                    .expect("mutate")
+                    .await
+                    .expect("mutate reply");
+                match reply.receipt {
+                    Receipt::Recorded {
+                        outcome:
+                            OperationOutcome::Returned {
+                                result: OperationResult::Success { value },
+                            },
+                        ..
+                    } => value,
+                    other => panic!("unexpected mutation receipt: {other:?}"),
+                }
+            }
+        };
+
+        // 1. Open active Bot A.
+        let opened_a = mutate("openBot", json!({ "title": "Bot A" })).await;
+        assert_eq!(opened_a["kind"], "opened", "{opened_a}");
+        let bot_a = opened_a["sessionId"].as_str().expect("bot A id").to_owned();
+
+        // Derive Bot A's exact RunOwner + storage prefix from the minted session ID.
+        let run_owner: RunOwner = serde_json::from_value(json!({
+            "deployment": deployment,
+            "namespace": [agent_key],
+        }))
+        .expect("run owner");
+        let prefix = bot_a
+            .rsplit_once('_')
+            .map(|(head, _)| format!("{head}_"))
+            .expect("session prefix");
+        let bot_helper = Bot::new(root_store.clone(), prefix);
+
+        // Append one human turn and one async session_completion turn to Bot A's history.
+        let empty = ContentBlob::json(&json!({})).unwrap();
+        let model_binding = ModelBinding {
+            connection_id: "conn-1".into(),
+            connection_slug: "fixture".into(),
+            model: "fixture".into(),
+        };
+        let model_descriptor = ContentBlob::json(&json!({
+            "binding": model_binding,
+            "thinking_level": null,
+            "tool_mode": maka_agent_facts::execution::ToolMode::Direct,
+            "editing_tools": null,
+            "public_model": null,
+            "provider": {
+                "packageId": "maka.providers",
+                "entryId": "maka.providers",
+                "scope": "profile",
+                "name": "openai-compatible"
+            },
+            "route": {
+                "adapter": "openai-compatible",
+                "protocol": maka_agent_facts::model::request::ProviderKind::Anthropic,
+                "base_url": "http://127.0.0.1:1"
+            },
+            "model_override": null,
+            "body_overlay": null
+        }))
+        .unwrap();
+        let append_turn =
+            |turn_id: &str, prompt: &str, origin: Option<MessageOrigin>, at_ms: i64| {
+                let state = state.clone();
+                let bot_a = bot_a.clone();
+                let run_owner = run_owner.clone();
+                let empty = empty.clone();
+                let model_binding = model_binding.clone();
+                let model_descriptor = model_descriptor.clone();
+                let turn_id = turn_id.to_owned();
+                let prompt = prompt.to_owned();
+                async move {
+                    let input_text = MessageInput::from(prompt);
+                    let msg = RootSourceMessage {
+                        message: DeliveredMessage {
+                            message_id: format!("m-{}", Uuid::new_v4()),
+                            submitted_content_digest: input_text.content_digest().unwrap(),
+                            content: input_text.clone(),
+                            origin,
+                        },
+                        unprepared_content: input_text,
+                        submitted_placement: Placement::CurrentTurn,
+                        disposition: MessageDisposition::Steering,
+                        submitted_intent: None,
+                        from_channel: false,
+                    };
+                    let input = ContentBlob::json(&RunInput::Message {
+                        content: msg.message.content.clone(),
+                        request_fingerprint: None,
+                        source_messages: vec![msg],
+                    })
+                    .unwrap();
+                    let blob = empty.reference().clone();
+                    let spec = RunSpec {
+                        schema_version: SCHEMA_VERSION,
+                        session_id: bot_a,
+                        owner: run_owner,
+                        turn_id,
+                        origin: RunOrigin::Local,
+                        trigger: Trigger::Message {
+                            message_id: format!("m-{}", Uuid::new_v4()),
+                        },
+                        workspace: "/tmp".into(),
+                        permission_basis: maka_sandbox::workspace::PermissionBasis {
+                            boundary_revision: 1,
+                            binding: maka_sandbox::workspace::BindingStamp {
+                                id: Uuid::new_v4(),
+                                permission_epoch: 1,
+                            },
+                        },
+                        permission_ceiling: maka_sandbox::Permissions {
+                            sandbox: maka_sandbox::Sandbox::Disabled,
+                            approval: maka_sandbox::Approval::Never,
+                        },
+                        network_approval_ceiling: None,
+                        filesystem_approval_ceiling: None,
+                        backend: BackendSpec::Model {
+                            binding: model_binding,
+                            descriptor: model_descriptor.reference().clone(),
+                        },
+                        collaboration: CollaborationMode::Agent,
+                        language: Language::EN,
+                        tool_discovery: false,
+                        allowed_tools: None,
+                        mcp_revision: None,
+                        compaction_prompt: None,
+                        memory_projection: None,
+                        memory_admission: Default::default(),
+                        automatic_memory_epoch: None,
+                        system_prompt: blob.clone(),
+                        tool_selection: blob,
+                        input: input.reference().clone(),
+                        budget: Budget {
+                            tokens: None,
+                            retries: 2,
+                            deadline: None,
+                        },
+                        budget_basis: None,
+                    };
+                    let run = RunId::new();
+                    let head = state
+                        .admit(Admission::with_identity(
+                            run,
+                            spec,
+                            UnixMillis(at_ms),
+                            vec![input, empty, model_descriptor],
+                        ))
+                        .await
+                        .unwrap()
+                        .head;
+                    let claim = state.claim(run).await.unwrap();
+                    state
+                        .append(
+                            &claim,
+                            head,
+                            vec![Change::new(
+                                Fact::RunTerminated {
+                                    terminal: Terminal::Completed,
+                                    diagnostic: None,
+                                },
+                                UnixMillis(at_ms + 50),
+                            )],
+                            Vec::new(),
+                        )
+                        .await
+                        .unwrap();
+                }
+            };
+
+        append_turn("t-human", "Kick off research", None, 2_000).await;
+        append_turn(
+            "t-async",
+            "[Host internal] session_completion wake-up prompt",
+            Some(MessageOrigin::SessionCompletion {
+                session_id: "s_worker".into(),
+                message_id: "m_worker".into(),
+            }),
+            3_000,
+        )
+        .await;
+
+        // Record a visible SendUser outbox entry for t-async.
+        bot_helper
+            .storage
+            .batch(vec![Mutation {
+                key: message_key(&bot_a, 1),
+                expected_revision: None,
+                data: Data::Present(
+                    serde_json::to_value(BotMessage {
+                        discovery: None,
+                        sequence: 1,
+                        message_id: "su-1".into(),
+                        index: 0,
+                        text: "Async report ready".into(),
+                        attachments: Vec::new(),
+                        at: 3_010,
+                        turn_id: Some("t-async".into()),
+                    })
+                    .unwrap(),
+                ),
+            }])
+            .await
+            .expect("commit outbox message");
+
+        // Verify pre-cancelled token aborts Bot::landmark_labels immediately.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(
+            bot_helper
+                .landmark_labels(&bot_a, &cancelled)
+                .await
+                .is_err(),
+            "cancelled landmark_labels scan must abort"
+        );
+
+        let through = maka_agent_state::session_history::SessionHistory::new(
+            root_store.data_writer().expect("history writer"),
+            run_owner.clone(),
+            bot_a.clone(),
+        )
+        .capture()
+        .await
+        .expect("capture history cut")
+        .through_sequence;
+
+        // Active Bot A includes both human turn and async SendUser turn with sanitized preview.
+        let active_landmarks = query(
+            "historyLandmarks",
+            json!({ "sessionId": bot_a, "through": through }),
+        )
+        .await;
+        let active_items = active_landmarks["landmarks"]
+            .as_array()
+            .expect("active landmarks array");
+        let active_turns: Vec<&str> = active_items
+            .iter()
+            .filter_map(|item| item["turnId"].as_str())
+            .collect();
+        assert_eq!(active_turns, vec!["t-human", "t-async"]);
+        assert_eq!(active_items[1]["label"], "Async report ready");
+
+        // 2. Archive Bot A and open replacement Bot B.
+        let read_a = query("sessionRead", json!({ "sessionId": bot_a })).await;
+        let archived_a = mutate(
+            "changeSession",
+            json!({
+                "sessionId": bot_a,
+                "expectedRevision": read_a["session"]["revision"],
+                "action": "archive"
+            }),
+        )
+        .await;
+        assert_eq!(archived_a["kind"], "changed", "{archived_a}");
+        let opened_b = mutate("openBot", json!({ "title": "Bot B" })).await;
+        assert_eq!(opened_b["kind"], "opened", "{opened_b}");
+        assert_ne!(opened_b["sessionId"].as_str(), Some(bot_a.as_str()));
+
+        // Archived former Bot A still renders in Bot view and keeps its async landmark.
+        let archived_landmarks = query(
+            "historyLandmarks",
+            json!({ "sessionId": bot_a, "through": through }),
+        )
+        .await;
+        let archived_turns: Vec<&str> = archived_landmarks["landmarks"]
+            .as_array()
+            .expect("archived landmarks array")
+            .iter()
+            .filter_map(|item| item["turnId"].as_str())
+            .collect();
+        assert_eq!(archived_turns, vec!["t-human", "t-async"]);
+
+        // 3. Restore former Bot A back into an ordinary conversation.
+        let restored_a = mutate(
+            "changeSession",
+            json!({
+                "sessionId": bot_a,
+                "expectedRevision": archived_a["session"]["revision"],
+                "action": "restore"
+            }),
+        )
+        .await;
+        assert_eq!(restored_a["kind"], "changed", "{restored_a}");
+
+        // Restored former Bot A must use human-only landmark sampling (no old async replies).
+        let restored_landmarks = query(
+            "historyLandmarks",
+            json!({ "sessionId": bot_a, "through": through }),
+        )
+        .await;
+        let restored_turns: Vec<&str> = restored_landmarks["landmarks"]
+            .as_array()
+            .expect("restored landmarks array")
+            .iter()
+            .filter_map(|item| item["turnId"].as_str())
+            .collect();
+        assert_eq!(restored_turns, vec!["t-human"]);
+
+        while !host.retire(false, true, false).await.expect("retire host") {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 }

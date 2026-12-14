@@ -475,44 +475,69 @@ test('resolveLoadedNavigationAnchorKey anchors Bot report items directly to bot/
   );
 });
 
-test('landmarks with origin in Bot view filter silent turns and sanitize visible ones', () => {
+test('landmarks with origin in Bot view keep backend sanitized label before bot.turns() catches up and upgrade once loaded', () => {
+  const landmarks = {
+    through: 30,
+    items: [
+      makeLandmark({
+        sequence: 10,
+        turnId: 't-cold-auto',
+        label: '后端清洗摘要（<=96B）',
+        origin: { kind: 'automation', automationId: 'a-1', title: '巡检' },
+      }),
+      makeLandmark({
+        sequence: 20,
+        turnId: 't-cold-blank',
+        label: '',
+        origin: { kind: 'session_completion', sessionId: 'w-1', messageId: 'm-1' },
+      }),
+    ],
+  };
+
+  // Before bot.turns() catches up (empty map), cold-history Bot landmarks stay in the rail
+  // using the backend-sanitized item.label instead of disappearing.
+  const beforeCatchUp = buildTurnNavigationItems({
+    landmarks,
+    userRows: [],
+    rowsByTurn: new Map(),
+    botView: 'bot',
+    botMessagesForTurn: () => [],
+  });
+  assert.deepEqual(
+    beforeCatchUp.map((item) => ({
+      turnKey: item.turnKey,
+      botReply: Boolean(item.botReply),
+      label: item.label,
+    })),
+    [
+      { turnKey: 't-cold-auto', botReply: true, label: '后端清洗摘要（<=96B）' },
+      { turnKey: 't-cold-blank', botReply: true, label: '' },
+    ],
+  );
+  assert.equal(resolveNavigationPreviewSync(beforeCatchUp[0], undefined), '后端清洗摘要（<=96B）');
+  assert.equal(resolveNavigationPreviewSync(beforeCatchUp[1], undefined), '');
+  assert.deepEqual(navigationHistoryPosition(beforeCatchUp[0]), {
+    kind: 'row',
+    position: livePos(10),
+    field: 'body',
+  });
+
+  // Once bot.turns() catches up, the label upgrades seamlessly to the full SendUser summary.
   const botTurns = new Map([
-    ['t-visible', [makeBotMsg({ sequence: 1, turnId: 't-visible', text: '定时汇报正文' })]],
+    [
+      't-cold-auto',
+      [makeBotMsg({ sequence: 1, turnId: 't-cold-auto', text: '定时汇报完整正文摘要' })],
+    ],
   ]);
-  const items = buildTurnNavigationItems({
-    landmarks: {
-      through: 30,
-      items: [
-        makeLandmark({
-          sequence: 10,
-          turnId: 't-silent',
-          label: '[消息来源（Host 提供）：{"kind":"automation"}]',
-          origin: { kind: 'automation', automationId: 'a-1', title: '静默' },
-        }),
-        makeLandmark({
-          sequence: 20,
-          turnId: 't-visible',
-          label: '[消息来源（Host 提供）：{"kind":"automation"}]',
-          origin: { kind: 'automation', automationId: 'a-2', title: '汇报' },
-        }),
-      ],
-    },
+  const afterCatchUp = buildTurnNavigationItems({
+    landmarks,
     userRows: [],
     rowsByTurn: new Map(),
     botView: 'bot',
     botMessagesForTurn: (turnKey) => botTurns.get(turnKey) ?? [],
   });
-
-  assert.equal(items.length, 1);
-  assert.equal(items[0].turnKey, 't-visible');
-  assert.equal(items[0].botReply, true);
-  assert.equal(items[0].label, '定时汇报正文');
-  assert.equal(resolveNavigationPreviewSync(items[0], undefined), '定时汇报正文');
-  assert.deepEqual(navigationHistoryPosition(items[0]), {
-    kind: 'row',
-    position: livePos(20),
-    field: 'body',
-  });
+  assert.equal(afterCatchUp[0].label, '定时汇报完整正文摘要');
+  assert.equal(afterCatchUp[1].label, '');
 });
 
 test('landmarks with origin are unconditionally blocked in unknown and ordinary views', () => {
@@ -551,14 +576,13 @@ test('landmarks with origin are unconditionally blocked in unknown and ordinary 
   }
 });
 
-test('bot turn anchor preserves thinking field and avoids synthetic work field for Position::Row', () => {
+test('bot turn anchor prefers body and preserves thinking field for Position::Row', () => {
   const botTurns = new Map([
     [
       't-thinking-only',
       [makeBotMsg({ sequence: 1, turnId: 't-thinking-only', text: '仅思考截断页汇报' })],
     ],
-    ['t-work-only', [makeBotMsg({ sequence: 2, turnId: 't-work-only', text: '仅折叠工作行汇报' })]],
-    ['t-mixed', [makeBotMsg({ sequence: 3, turnId: 't-mixed', text: '混合行汇报' })]],
+    ['t-mixed', [makeBotMsg({ sequence: 2, turnId: 't-mixed', text: '混合行汇报' })]],
   ]);
 
   const rowsByTurn = new Map([
@@ -575,37 +599,8 @@ test('bot turn anchor preserves thinking field and avoids synthetic work field f
       ],
     ],
     [
-      't-work-only',
-      [
-        {
-          ...makeRow({
-            sequence: 20,
-            turnId: 't-work-only',
-            role: 'assistant',
-            field: 'work',
-            text: '',
-          }),
-          work: {
-            end: { position: livePos(22), field: 'thinking', offset: 0 },
-          },
-        },
-      ],
-    ],
-    [
       't-mixed',
       [
-        {
-          ...makeRow({
-            sequence: 30,
-            turnId: 't-mixed',
-            role: 'assistant',
-            field: 'body',
-            text: '',
-          }),
-          work: {
-            end: { position: livePos(30), field: 'thinking', offset: 0 },
-          },
-        },
         makeRow({
           sequence: 31,
           turnId: 't-mixed',
@@ -641,10 +636,6 @@ test('bot turn anchor preserves thinking field and avoids synthetic work field f
       {
         turnKey: 't-thinking-only',
         position: { kind: 'row', position: livePos(10), field: 'thinking' },
-      },
-      {
-        turnKey: 't-work-only',
-        position: { kind: 'row', position: livePos(22), field: 'thinking' },
       },
       {
         turnKey: 't-mixed',
