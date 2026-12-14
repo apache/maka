@@ -1808,7 +1808,12 @@ export function ChatScreen(
   );
 
   let headSize: { key: string; height: number } | undefined;
-  const AgentTranscriptItem = (props: { turn: DisplayTurn }) => {
+  const AgentTranscriptItem = (props: {
+    turn: DisplayTurn;
+    register: (key: string, node: ViewRef) => () => void;
+  }) => {
+    let unregister: (() => void) | undefined;
+    cleanup(() => unregister?.());
     const measureHead = (height: number) => {
       if (props.turn.key === turns()[0]?.key) headSize = { key: props.turn.key, height };
     };
@@ -1827,6 +1832,10 @@ export function ChatScreen(
         when={props.turn.role === 'user'}
         else={
           <View
+            ref={(node) => {
+              unregister?.();
+              unregister = props.register(props.turn.key, node);
+            }}
             onLayout={({ bounds }) => measureHead(bounds.size.height)}
             style={{ width: '100%', gap: 4 }}
           >
@@ -2284,102 +2293,80 @@ export function ChatScreen(
     const roomHeader = () => ctrl.jumping() || ctrl.roomWindow() || showRoomPins();
     const transcriptTop = () => (roomHeader() ? 8 : contextBottom());
 
-    const readingCells = new Map<
-      string,
-      { node: ViewRef; row: Accessor<DisplayTurn | RoomTranscriptRow> }
-    >();
-    let readingDirty = false;
-    let readingBusy = false;
-    let readingDisposed = false;
+    const readingCells = new Map<string, ViewRef>();
+    let visibleIndices: number[] = [];
     let readingVersion = 0;
+    let measuring = false;
+    let disposed = false;
     const refreshReading = () => {
+      if (disposed || ctrl.isRoom()) return;
       readingVersion++;
-      readingDirty = true;
-      topReplyKey.set(undefined);
-      if (!readingBusy) void measureReading();
+      if (measuring) return;
+      measuring = true;
+      requestAnimationFrame(() => void measureReading());
+    };
+    const registerReply = (key: string, node: ViewRef) => {
+      readingCells.set(key, node);
+      refreshReading();
+      return () => {
+        if (readingCells.get(key) !== node) return;
+        readingCells.delete(key);
+        refreshReading();
+      };
     };
     const measureReading = async () => {
-      if (readingDisposed || !readingDirty) return;
-      readingDirty = false;
-      const list = transcriptRef();
-      if (!list || !props.active()) return;
-      readingBusy = true;
       const version = readingVersion;
-      const baseline = transcriptTop();
-      const cells = [...readingCells.entries()];
       try {
+        if (disposed || !props.active()) return;
+        const list = transcriptRef();
+        if (!list) return;
+        const baseline = transcriptTop();
+        // NSH can reuse a visible index for a new key without changing its range.
+        const items = transcript();
+        const cells = visibleIndices.flatMap((index) => {
+          const row = items[index];
+          if (row?.kind !== 'agent' || row.role !== 'assistant') return [];
+          const node = readingCells.get(row.key);
+          return node ? [{ index, key: row.key, node }] : [];
+        });
+        if (!cells.length) {
+          topReplyKey.set(undefined);
+          return;
+        }
         const [viewport, ...frames] = await Promise.all([
           list.measure(),
-          ...cells.map(([, cell]) => cell.node.measure()),
+          ...cells.map(({ node }) => node.measure()),
         ]);
-        if (
-          !readingDisposed &&
-          version === readingVersion &&
-          viewport &&
-          transcriptRef() === list
-        ) {
-          const rows = cells.flatMap(([key, cell], i) => {
-            const frame = frames[i];
-            const row = cell.row();
-            if (!frame || row.key !== key || readingCells.get(key) !== cell) return [];
-            const top = frame.pagePosition.y;
-            return [
-              {
-                key,
-                assistant: row.kind === 'agent' && row.role === 'assistant',
-                top,
-                bottom: top + frame.bounds.size.height,
-              },
-            ];
-          });
-          topReplyKey.set(
-            readingReply(
-              rows,
-              viewport.pagePosition.y + baseline,
-              viewport.pagePosition.y + viewport.bounds.size.height,
-            ),
-          );
-        }
+        if (disposed || version !== readingVersion || !viewport || transcriptRef() !== list) return;
+        const rows = cells.map(({ index, key }, i) => {
+          const frame = frames[i];
+          if (!frame) return;
+          const top = frame.pagePosition.y;
+          return { index, key, top, bottom: top + frame.bounds.size.height };
+        });
+        topReplyKey.set(
+          readingReply(
+            transcript(),
+            rows,
+            viewport.pagePosition.y + baseline,
+            viewport.pagePosition.y + viewport.bounds.size.height,
+          ),
+        );
       } catch (error) {
-        if (!readingDisposed) console.error('Could not measure transcript rows', error);
+        if (!disposed) console.error('Could not measure transcript rows', error);
       } finally {
-        readingBusy = false;
-        if (readingDirty && !readingDisposed) void measureReading();
+        measuring = false;
+        if (!disposed && version !== readingVersion) refreshReading();
       }
     };
     cleanup(() => {
-      readingDisposed = true;
-      readingVersion++;
+      disposed = true;
     });
     effect(() => {
       transcriptTop();
       props.active();
       refreshReading();
     });
-    function ReadingCell(props: {
-      row: Accessor<DisplayTurn | RoomTranscriptRow>;
-      children: JSX.Element;
-    }) {
-      const key = props.row().key;
-      let cell: { node: ViewRef; row: Accessor<DisplayTurn | RoomTranscriptRow> } | undefined;
-      cleanup(() => {
-        if (readingCells.get(key) === cell) {
-          readingCells.delete(key);
-          refreshReading();
-        }
-      });
-      return (
-        <View
-          ref={(node) => {
-            cell = { node, row: props.row };
-            readingCells.set(key, cell);
-            refreshReading();
-          }}
-        >
-          {props.children}
-        </View>
-      );
-    }
 
     const jumpTo = async (key: string, page = false) => {
       detailsOpen.set(false);
@@ -2537,7 +2524,7 @@ export function ChatScreen(
         // The viewport can still start in the preceding prompt. Measure relative to that row.
         const depth = position.offset + body.pagePosition.y - viewport.pagePosition.y + y;
         pagingDrag = undefined;
-        followLatest.set(false);
+        followLatest.set(true);
         if (sectionOrigin()?.replyKey !== target.key)
           sectionOrigin.set({
             key: turn.key,
@@ -2560,7 +2547,7 @@ export function ChatScreen(
       if (!origin || !list) return;
       const index = turns().findIndex((turn) => turn.key === origin.key);
       if (index < 0) return showToast(tr('Source unavailable'));
-      followLatest.set(false);
+      followLatest.set(true);
       list.scrollToIndex({ index, viewOffset: -origin.offset, animated: !reduceMotion() });
     };
 
@@ -3036,7 +3023,10 @@ export function ChatScreen(
           maintainVisibleContentPosition={followLatest() ? { autoscrollToBottomThreshold: 64 } : {}}
           onLoadMoreAtStart={loadEarlierFromDrag}
           loadMoreAtStartThreshold={0.2}
-          onViewableItemsChange={refreshReading}
+          onViewableItemsChange={({ viewableItems }) => {
+            visibleIndices = viewableItems.map(({ index }) => index);
+            refreshReading();
+          }}
           onLayout={({ bounds }) => {
             readingWidth.set(bounds.size.width - left() - right());
             refreshReading();
@@ -3265,39 +3255,39 @@ export function ChatScreen(
           {(item) => (
             <Each of={[item()]} key={(row) => row.key}>
               {(row) => (
-                <ReadingCell row={row}>
-                  <If
-                    when={row().kind === 'room'}
-                    else={
-                      <If
-                        when={(row() as DisplayTurn).goalObjective !== undefined}
-                        else={<AgentTranscriptItem turn={row() as DisplayTurn} />}
-                      >
-                        <GoalContinuation objective={(row() as DisplayTurn).goalObjective!} />
-                      </If>
-                    }
-                  >
-                    <RoomTranscriptItem
-                      rootId={rootId}
-                      message={(row() as RoomTranscriptRow).message}
-                      members={transcriptMembers()}
-                      pinned={
-                        ctrl.roomState()
-                          ? pinIds().has(row().key)
-                          : !!(row() as RoomTranscriptRow).message.pinned
+                <If
+                  when={row().kind === 'room'}
+                  else={
+                    <If
+                      when={(row() as DisplayTurn).goalObjective !== undefined}
+                      else={
+                        <AgentTranscriptItem turn={row() as DisplayTurn} register={registerReply} />
                       }
-                      disabled={roomDisabled()}
-                      reply={replyFor((row() as RoomTranscriptRow).message.replyTo)}
-                      replyName={replyName}
-                      onJump={(id) => void jumpTo(id)}
-                      onReply={startReply}
-                      change={(action) => void ctrl.changeRoom(action)}
-                      onPreview={openRemotePreview}
-                      expanded={expandedUserMessages().has(row().key)}
-                      onToggle={() => toggleUserMessage(row().key)}
-                    />
-                  </If>
-                </ReadingCell>
+                    >
+                      <GoalContinuation objective={(row() as DisplayTurn).goalObjective!} />
+                    </If>
+                  }
+                >
+                  <RoomTranscriptItem
+                    rootId={rootId}
+                    message={(row() as RoomTranscriptRow).message}
+                    members={transcriptMembers()}
+                    pinned={
+                      ctrl.roomState()
+                        ? pinIds().has(row().key)
+                        : !!(row() as RoomTranscriptRow).message.pinned
+                    }
+                    disabled={roomDisabled()}
+                    reply={replyFor((row() as RoomTranscriptRow).message.replyTo)}
+                    replyName={replyName}
+                    onJump={(id) => void jumpTo(id)}
+                    onReply={startReply}
+                    change={(action) => void ctrl.changeRoom(action)}
+                    onPreview={openRemotePreview}
+                    expanded={expandedUserMessages().has(row().key)}
+                    onToggle={() => toggleUserMessage(row().key)}
+                  />
+                </If>
               )}
             </Each>
           )}

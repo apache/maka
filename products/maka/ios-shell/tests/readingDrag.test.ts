@@ -86,16 +86,17 @@ test('only in-drag travel counts through the release sample in either direction'
 
 test('reply follows the unobscured reading baseline, not the raw viewable range', async () => {
   const { readingReply } = await import('../app/screens/chats/readingReply.ts');
-  const row = (key: string, assistant: boolean, top: number, bottom: number) => ({
-    key,
-    assistant,
-    top,
-    bottom,
-  });
-  const rows = [row('A', true, -200, 30), row('B', false, 30, 100), row('C', true, 100, 600)];
-  assert.equal(readingReply(rows, 140, 700), 'C');
-  assert.equal(readingReply(rows, 80, 700), 'C');
-  assert.equal(readingReply([row('old', true, 100, 600)], 140, 700), 'old');
-  assert.equal(readingReply([row('new', true, 100, 600)], 140, 700), 'new');
-  assert.equal(readingReply(rows, 700, 900), undefined);
+  const items = [{ key: 'A' }, { key: 'prompt' }, { key: 'C' }];
+  const frames = [
+    { index: 0, key: 'A', top: -200, bottom: 30 },
+    { index: 2, key: 'C', top: 100, bottom: 600 },
+  ];
+  assert.equal(readingReply(items, frames, 140, 700), 'C');
+  assert.equal(readingReply(items, frames, 80, 700), 'C');
+  assert.equal(readingReply(items, frames, 0, 700), 'A');
+  assert.equal(readingReply(items, frames, 700, 900), undefined);
+  items[2] = { key: 'new' };
+  assert.equal(readingReply(items, frames, 140, 700), undefined);
+  frames[1].key = 'new';
+  assert.equal(readingReply(items, frames, 140, 700), 'new');
 });

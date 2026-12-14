@@ -18,14 +18,21 @@
  */
 
 export function readingReply(
-  rows: readonly { key: string; assistant: boolean; top: number; bottom: number }[],
+  items: readonly { key: string }[],
+  frames: readonly ({ index: number; top: number; bottom: number; key: string } | undefined)[],
   baseline: number,
   viewportBottom: number,
 ) {
-  let first: (typeof rows)[number] | undefined;
-  for (const row of rows) {
-    if (!row.assistant || row.bottom <= baseline || row.top >= viewportBottom) continue;
-    if (!first || row.top < first.top) first = row;
+  let first: { key: string; top: number } | undefined;
+  for (const frame of frames) {
+    if (
+      !frame ||
+      frame.key !== items[frame.index]?.key ||
+      frame.bottom <= baseline ||
+      frame.top >= viewportBottom
+    )
+      continue;
+    if (!first || frame.top < first.top) first = frame;
   }
   return first?.key;
 }
