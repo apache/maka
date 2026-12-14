@@ -2906,6 +2906,22 @@ impl ConfigurationStore {
                     let deleted = delete_unreferenced_media(tx, &id_str, &submitted_ids)?;
                     return Ok((true, deleted));
                 }
+                let mut delivered_stmt = tx.prepare_cached(
+                    "SELECT EXISTS(
+                         SELECT 1
+                         FROM channel_outbox o
+                         JOIN channel_inbox i
+                           ON i.sequence = o.inbox_sequence
+                          AND i.account_id = o.account_id
+                         WHERE o.account_id = ?1
+                           AND o.conversation_id = ?2
+                           AND o.sender_id = ?3
+                           AND o.bot_outbox_sequence = ?4
+                           AND o.inbox_sequence IS NOT NULL
+                           AND i.session_id = ?5
+                           AND i.agent_message_id IS NOT NULL
+                     )",
+                )?;
                 let mut insert_stmt = tx.prepare_cached(
                     "INSERT OR IGNORE INTO channel_outbox(
                          account_id, generation, inbox_sequence, bot_session_id, bot_outbox_sequence,
@@ -2926,27 +2942,33 @@ impl ConfigurationStore {
                 let mut evicted_media = Vec::new();
                 let mut inserted_chunk0 = 0usize;
                 for (conv, sender, target) in targets {
-                    for (index, chunk) in chunks.iter().enumerate() {
-                        let row_attachments = if index == 0 {
-                            attachments_json.as_str()
-                        } else {
-                            "[]"
-                        };
-                        let changed = insert_stmt.execute(params![
-                            &id_str,
-                            generation as i64,
-                            &bot_session_id,
-                            bot_seq,
-                            index as i64,
-                            &conv,
-                            &sender,
-                            &target,
-                            chunk,
-                            row_attachments,
-                            now,
-                        ])?;
-                        if index == 0 {
-                            inserted_chunk0 += changed;
+                    let already_delivered: bool = delivered_stmt.query_row(
+                        params![&id_str, &conv, &sender, bot_seq, &bot_session_id],
+                        |r| r.get(0),
+                    )?;
+                    if !already_delivered {
+                        for (index, chunk) in chunks.iter().enumerate() {
+                            let row_attachments = if index == 0 {
+                                attachments_json.as_str()
+                            } else {
+                                "[]"
+                            };
+                            let changed = insert_stmt.execute(params![
+                                &id_str,
+                                generation as i64,
+                                &bot_session_id,
+                                bot_seq,
+                                index as i64,
+                                &conv,
+                                &sender,
+                                &target,
+                                chunk,
+                                row_attachments,
+                                now,
+                            ])?;
+                            if index == 0 {
+                                inserted_chunk0 += changed;
+                            }
                         }
                     }
                     advance_stmt.execute(params![
@@ -2956,11 +2978,14 @@ impl ConfigurationStore {
                         &sender,
                         &bot_session_id
                     ])?;
-                    let (count, ids) =
-                        evict_excess_proactive(tx, &id_str, &conv, &sender, now)?;
-                    evicted += count;
-                    evicted_media.extend(ids);
+                    if !already_delivered {
+                        let (count, ids) =
+                            evict_excess_proactive(tx, &id_str, &conv, &sender, now)?;
+                        evicted += count;
+                        evicted_media.extend(ids);
+                    }
                 }
+                drop(delivered_stmt);
                 drop(insert_stmt);
                 drop(advance_stmt);
                 if inserted_chunk0 == 0 && !submitted_ids.is_empty() {
