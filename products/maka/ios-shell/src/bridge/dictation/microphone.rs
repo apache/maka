@@ -211,10 +211,12 @@ pub(super) async fn record(
     tokio::select! {
         biased;
         _ = interrupted.cancelled() => Err(CAPTURE),
-        _ = full.cancelled() => Err("limit"),
         result = async {
+            // Once stop wins, capacity changes while the main queue removes the tap
+            // must not discard the already bounded recording.
             tokio::select! {
                 biased;
+                _ = full.cancelled() => Err("limit"),
                 _ = stop.cancelled() => recording.finish().await,
                 _ = tokio::time::sleep(Duration::from_secs(SECONDS as u64)) => Err("limit"),
             }
