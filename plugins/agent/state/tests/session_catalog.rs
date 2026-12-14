@@ -140,7 +140,7 @@ fn root_filter() -> Filter {
             archived_only: false,
             include_archived: false,
         },
-        needs_you_only: false,
+        activity: maka_agent_state::session_catalog::ActivityFilter::All,
         room: None,
         side: SideQuestions::Hidden,
         exclude_incognito: false,
@@ -887,7 +887,7 @@ async fn page_by_id_matches_prefix_membership_and_enforces_revision() {
             archived_only: false,
             include_archived: true,
         },
-        needs_you_only: false,
+        activity: maka_agent_state::session_catalog::ActivityFilter::All,
         room: None,
         side: SideQuestions::Any,
         exclude_incognito: false,
@@ -1304,7 +1304,7 @@ async fn catalog_key_filtering_preserves_tie_breakers_pinned_rooms_workspaces_si
     assert_eq!(side_rec.status.pending_interaction_since, Some(4_510));
 
     let f_needs = Filter {
-        needs_you_only: true,
+        activity: maka_agent_state::session_catalog::ActivityFilter::NeedsYou,
         ..root_filter()
     };
     let f_sides = Filter {
@@ -1452,7 +1452,7 @@ async fn catalog_historical_cutoff_and_owner_isolation_for_admissions_and_pendin
     let data = root.data_writer().unwrap();
     let catalog = SessionCatalog::new(data.clone(), owner.clone(), "s_".into()).unwrap();
     let f_needs = Filter {
-        needs_you_only: true,
+        activity: maka_agent_state::session_catalog::ActivityFilter::NeedsYou,
         ..root_filter()
     };
 

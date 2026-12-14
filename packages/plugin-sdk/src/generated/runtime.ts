@@ -2483,7 +2483,7 @@ export type SkillPreparation =
     };
 export type SkillInvocationFailure = SkillRequestFailure;
 export type AgentSessionKind = 'agent' | 'room';
-export type AgentSessionFilter = 'all' | 'archived' | 'needs_you';
+export type AgentSessionFilter = 'all' | 'archived' | 'needs_you' | 'active' | 'active_or_unread';
 export type AgentSessionPosition =
   | {
       kind: 'start';
@@ -2494,12 +2494,12 @@ export type AgentSessionPosition =
     }
   | {
       kind: 'after';
-      revision: string;
+      revision?: string | null;
       cursor: string;
     }
   | {
       kind: 'before';
-      revision: string;
+      revision?: string | null;
       cursor: string;
     };
 export type AgentSessionListScope =
@@ -9128,6 +9128,7 @@ export interface QuestionResponse {
 export interface AgentSessionPage {
   revision: string;
   needsYouCount: number;
+  totalCount?: number | null;
   /**
    * @maxItems 32
    */

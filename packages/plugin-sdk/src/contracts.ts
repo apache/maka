@@ -3369,7 +3369,7 @@ export const contracts: {
               },
               AgentSessionFilter: {
                 type: 'string',
-                enum: ['all', 'archived', 'needs_you'],
+                enum: ['all', 'archived', 'needs_you', 'active', 'active_or_unread'],
               },
               AgentSessionPosition: {
                 oneOf: [
@@ -3407,7 +3407,8 @@ export const contracts: {
                         const: 'after',
                       },
                       revision: {
-                        type: 'string',
+                        type: ['string', 'null'],
+                        default: null,
                       },
                       cursor: {
                         type: 'string',
@@ -3415,7 +3416,7 @@ export const contracts: {
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'revision', 'cursor'],
+                    required: ['kind', 'cursor'],
                   },
                   {
                     type: 'object',
@@ -3425,7 +3426,8 @@ export const contracts: {
                         const: 'before',
                       },
                       revision: {
-                        type: 'string',
+                        type: ['string', 'null'],
+                        default: null,
                       },
                       cursor: {
                         type: 'string',
@@ -3433,7 +3435,7 @@ export const contracts: {
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'revision', 'cursor'],
+                    required: ['kind', 'cursor'],
                   },
                 ],
               },
@@ -3541,6 +3543,11 @@ export const contracts: {
               },
               needsYouCount: {
                 type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              totalCount: {
+                type: ['integer', 'null'],
                 format: 'uint64',
                 minimum: 0,
               },
@@ -29002,7 +29009,7 @@ export const contracts: {
               },
               AgentSessionFilter: {
                 type: 'string',
-                enum: ['all', 'archived', 'needs_you'],
+                enum: ['all', 'archived', 'needs_you', 'active', 'active_or_unread'],
               },
               AgentSessionPosition: {
                 oneOf: [
@@ -29040,7 +29047,8 @@ export const contracts: {
                         const: 'after',
                       },
                       revision: {
-                        type: 'string',
+                        type: ['string', 'null'],
+                        default: null,
                       },
                       cursor: {
                         type: 'string',
@@ -29048,7 +29056,7 @@ export const contracts: {
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'revision', 'cursor'],
+                    required: ['kind', 'cursor'],
                   },
                   {
                     type: 'object',
@@ -29058,7 +29066,8 @@ export const contracts: {
                         const: 'before',
                       },
                       revision: {
-                        type: 'string',
+                        type: ['string', 'null'],
+                        default: null,
                       },
                       cursor: {
                         type: 'string',
@@ -29066,7 +29075,7 @@ export const contracts: {
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'revision', 'cursor'],
+                    required: ['kind', 'cursor'],
                   },
                 ],
               },
@@ -29174,6 +29183,11 @@ export const contracts: {
               },
               needsYouCount: {
                 type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              totalCount: {
+                type: ['integer', 'null'],
                 format: 'uint64',
                 minimum: 0,
               },
@@ -62418,6 +62432,75 @@ export const contracts: {
           },
           resources: {},
         },
+        sessionMetadata: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSessionMetadataRead',
+            type: 'object',
+            properties: {
+              sessionIds: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionIds'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSessionMetadataPage',
+            type: 'object',
+            properties: {
+              sessions: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentSessionMetadataItem',
+                },
+              },
+            },
+            required: ['sessions'],
+            $defs: {
+              AgentSessionMetadataItem: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  kind: {
+                    $ref: '#/$defs/AgentSessionKind',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  workspacePath: {
+                    type: ['string', 'null'],
+                  },
+                  parentSessionId: {
+                    type: ['string', 'null'],
+                  },
+                  ancestorIds: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  archived: {
+                    type: 'boolean',
+                  },
+                },
+                required: ['id', 'kind', 'title', 'ancestorIds', 'archived'],
+              },
+              AgentSessionKind: {
+                type: 'string',
+                enum: ['agent', 'room'],
+              },
+            },
+          },
+          resources: {},
+        },
         sessionRead: {
           mode: 'query',
           input: {
@@ -74660,6 +74743,75 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['id', 'name', 'createdAt', 'updatedAt'],
+              },
+            },
+          },
+          resources: {},
+        },
+        watchSessionMetadata: {
+          mode: 'subscription',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSessionMetadataRead',
+            type: 'object',
+            properties: {
+              sessionIds: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionIds'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSessionMetadataPage',
+            type: 'object',
+            properties: {
+              sessions: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentSessionMetadataItem',
+                },
+              },
+            },
+            required: ['sessions'],
+            $defs: {
+              AgentSessionMetadataItem: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  kind: {
+                    $ref: '#/$defs/AgentSessionKind',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  workspacePath: {
+                    type: ['string', 'null'],
+                  },
+                  parentSessionId: {
+                    type: ['string', 'null'],
+                  },
+                  ancestorIds: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  archived: {
+                    type: 'boolean',
+                  },
+                },
+                required: ['id', 'kind', 'title', 'ancestorIds', 'archived'],
+              },
+              AgentSessionKind: {
+                type: 'string',
+                enum: ['agent', 'room'],
               },
             },
           },

@@ -18,7 +18,9 @@
  */
 
 use super::*;
-use maka_agent_state::session_catalog::{Filter, Position, Record, SideQuestions};
+use maka_agent_state::session_catalog::{
+    ActivityFilter, Filter, Position, Record, SessionMetadata, SideQuestions,
+};
 
 pub(super) async fn catalog_scope(owner: &Owner, input: &List) -> Result<CatalogScope, String> {
     let selection = match &input.scope {
@@ -57,7 +59,12 @@ pub(super) fn catalog_filter(input: &List, exclude_incognito: bool) -> Filter {
             include_archived: input.include_archived
                 || matches!(input.filter, SessionFilter::Archived),
         },
-        needs_you_only: matches!(input.filter, SessionFilter::NeedsYou),
+        activity: match input.filter {
+            SessionFilter::All | SessionFilter::Archived => ActivityFilter::All,
+            SessionFilter::NeedsYou => ActivityFilter::NeedsYou,
+            SessionFilter::Active => ActivityFilter::Active,
+            SessionFilter::ActiveOrUnread => ActivityFilter::ActiveOrUnread,
+        },
         room: input.kind.map(|kind| kind == SessionKind::Room),
         side: match &input.scope {
             SessionListScope::SideQuestions { session_id } => SideQuestions::Of(session_id.clone()),
@@ -97,10 +104,10 @@ pub(super) async fn catalog_page_filtered(
         crate::contract::SessionPosition::Start => (None, Position::Start),
         crate::contract::SessionPosition::At { cursor } => (None, Position::At(cursor.clone())),
         crate::contract::SessionPosition::After { revision, cursor } => {
-            (Some(revision.clone()), Position::After(cursor.clone()))
+            (revision.clone(), Position::After(cursor.clone()))
         }
         crate::contract::SessionPosition::Before { revision, cursor } => {
-            (Some(revision.clone()), Position::Before(cursor.clone()))
+            (revision.clone(), Position::Before(cursor.clone()))
         }
     };
     if matches!(&position, Position::At(cursor) | Position::After(cursor) | Position::Before(cursor) if !owner.owns(cursor))
@@ -129,6 +136,7 @@ pub(super) async fn catalog_page_filtered(
         revision: page.revision,
         sessions,
         needs_you_count: page.pending_session_count,
+        total_count: page.total_count,
         before: page.previous_cursor,
         after: page.next_cursor,
     };
@@ -148,6 +156,119 @@ fn catalog_error(error: maka_event_log::StoreError) -> String {
     match error {
         maka_event_log::StoreError::RevisionConflict { .. } => "agent_catalog_changed".into(),
         error => format!("agent_catalog_unavailable: {error}"),
+    }
+}
+
+fn metadata_item(row: SessionMetadata) -> SessionMetadataItem {
+    SessionMetadataItem {
+        id: row.id,
+        kind: if row.is_room {
+            SessionKind::Room
+        } else {
+            SessionKind::Agent
+        },
+        title: row.title,
+        workspace_path: row.workspace_path,
+        parent_session_id: row.parent_session_id,
+        ancestor_ids: row.ancestor_ids,
+        archived: row.archived,
+    }
+}
+
+pub(super) async fn session_metadata(
+    owner: &Owner,
+    input: &SessionMetadataRead,
+) -> Result<SessionMetadataPage, String> {
+    if input.session_ids.len() > 128 {
+        return Err("agent_session_metadata_limit".into());
+    }
+    let mut ids = Vec::with_capacity(input.session_ids.len());
+    let mut seen = std::collections::HashSet::with_capacity(input.session_ids.len());
+    for id in &input.session_ids {
+        if owner.owns(id) && seen.insert(id.as_str()) {
+            ids.push(id.clone());
+        }
+    }
+    if ids.is_empty() {
+        return Ok(SessionMetadataPage {
+            sessions: Vec::new(),
+        });
+    }
+    let rows = owner
+        .canonical_catalog()?
+        .metadata_batch(ids)
+        .await
+        .map_err(catalog_error)?;
+    Ok(SessionMetadataPage {
+        sessions: rows.into_iter().map(metadata_item).collect(),
+    })
+}
+
+pub(super) async fn watch_session_metadata(
+    owner: &Owner,
+    input: &SessionMetadataRead,
+    context: &Context,
+) -> Result<(), String> {
+    if input.session_ids.len() > 128 {
+        return Err("agent_session_metadata_limit".into());
+    }
+    let mut ids = Vec::with_capacity(input.session_ids.len());
+    let mut seen = std::collections::HashSet::with_capacity(input.session_ids.len());
+    for id in &input.session_ids {
+        if owner.owns(id) && seen.insert(id.as_str()) {
+            ids.push(id.clone());
+        }
+    }
+    if ids.is_empty() {
+        context
+            .emit(encode(SessionMetadataPage {
+                sessions: Vec::new(),
+            })?)
+            .await?;
+        context.scope().cancellation.cancelled().await;
+        return Err("agent_observation_cancelled".into());
+    }
+    let mut subscriptions = Vec::with_capacity(ids.len());
+    for id in &ids {
+        subscriptions.push(
+            owner
+                .store
+                .subscribe_session(id)
+                .map_err(|error| error.to_string())?,
+        );
+    }
+    let mut last: Option<SessionMetadataPage> = None;
+    loop {
+        for sub in &mut subscriptions {
+            sub.borrow_and_update();
+        }
+        let rows = owner
+            .canonical_catalog()?
+            .metadata_batch(ids.clone())
+            .await
+            .map_err(catalog_error)?;
+        let page = SessionMetadataPage {
+            sessions: rows.into_iter().map(metadata_item).collect(),
+        };
+        if last.as_ref() != Some(&page) {
+            last = Some(page.clone());
+            context.emit(encode(page)?).await?;
+        }
+        let wait_any = async {
+            let futs = subscriptions.iter_mut().map(|sub| Box::pin(sub.changed()));
+            let (res, _, _): (Result<(), maka_event_log::StoreError>, _, _) =
+                futures_util::future::select_all(futs).await;
+            res
+        };
+        tokio::select! {
+            biased;
+            _ = context.scope().cancellation.cancelled() => {
+                return Err("agent_observation_cancelled".into());
+            }
+            res = wait_any => {
+                res.map_err(|_| "agent_observation_closed".to_owned())?;
+            }
+        }
     }
 }
 

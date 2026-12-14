@@ -1087,6 +1087,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     if (!fleet) return;
     fleet.catalog.setFilter(browser.filter());
     fleet.catalog.setComputerFilter(fleet.computerFilter());
+    if (fleet.localRootId !== null) fleet.catalog.setLocalSessions(browser.sessions());
   });
   const endRequest = signal<AutoLoadRequest<string> | null>(null);
   const useFleetPaging = () =>
@@ -1115,7 +1116,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       viewportRows: Math.ceil(viewportHeight() / rowHeight()),
       hasMore: browser.hasMore() || fleetHasMore,
       loading: browser.loading() || fleetLoading,
-      blocked: choosingWorkspace() || Boolean(browser.error()) || browser.waitingForRevision(),
+      blocked: choosingWorkspace() || Boolean(browser.error()),
     });
     if (step.kind === 'clear') {
       endRequest.set(null);

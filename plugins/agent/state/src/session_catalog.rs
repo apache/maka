@@ -53,14 +53,32 @@ pub use planned::PlannedCatalog;
 pub(crate) use planned::SourceSummary;
 pub(crate) use query::records_in_snapshot;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum ActivityFilter {
+    #[default]
+    All,
+    NeedsYou,
+    Active,
+    ActiveOrUnread,
+}
 #[derive(Clone, Debug, Serialize)]
 pub struct Filter {
     pub base: CatalogFilter,
-    pub needs_you_only: bool,
+    pub activity: ActivityFilter,
     pub room: Option<bool>,
     pub side: SideQuestions,
     pub exclude_incognito: bool,
     pub grouped_only: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionMetadata {
+    pub id: String,
+    pub is_room: bool,
+    pub title: String,
+    pub workspace_path: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub ancestor_ids: Vec<String>,
+    pub archived: bool,
 }
 /// Which sessions a read keeps with respect to side questions.
 #[derive(Clone, Debug, Serialize)]
@@ -135,6 +153,7 @@ pub struct Page {
     pub revision: String,
     pub sessions: Vec<Record>,
     pub pending_session_count: u64,
+    pub total_count: Option<u64>,
     pub next_cursor: Option<String>,
     pub previous_cursor: Option<String>,
 }
@@ -278,6 +297,20 @@ impl SessionCatalog {
         })
         .await
     }
+    pub async fn metadata_batch(
+        &self,
+        session_ids: Vec<String>,
+    ) -> Result<Vec<SessionMetadata>, StoreError> {
+        for session in &session_ids {
+            self.check_session(session)?;
+        }
+        self.data
+            .query(ReadMetadataBatch {
+                catalog: self.clone(),
+                session_ids,
+            })
+            .await
+    }
     /// Preparing neither writes the marker nor replays a handler. Host may
     /// atomically commit this decision with its original provider receipt.
     pub fn control_statement(&self, session: String, command: ControlCommand) -> ControlStatement {
@@ -332,6 +365,16 @@ impl Query for ReadRecord {
     type Output = crate::session_history::snapshot::IndexedRead<Option<Record>>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         query::record(c, self)
+    }
+}
+struct ReadMetadataBatch {
+    catalog: SessionCatalog,
+    session_ids: Vec<String>,
+}
+impl Query for ReadMetadataBatch {
+    type Output = Vec<SessionMetadata>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        query::metadata_batch(c, &self.catalog, &self.session_ids)
     }
 }
 struct ReadRevision {

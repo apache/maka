@@ -3473,6 +3473,7 @@ export type AgentSessionManageOutput_AgentRejection =
   | 'session_unavailable'
   | 'history_unavailable'
   | 'closed';
+export type AgentSessionMetadataOutput_AgentSessionKind = 'agent' | 'room';
 export type AgentSessionReadInput_AgentSessionTranscriptView = 'turns' | 'raw' | 'status_only';
 export type AgentSessionReadInput_AgentSessionWindowPosition = 'tail' | 'start';
 export type AgentSessionReadInput_AgentRoomAnchorMode = 'at' | 'before' | 'after' | 'around';
@@ -4197,6 +4198,7 @@ export type AgentWatchRolesOutput_RoleAvailability =
       kind: 'invalidFile';
       message: string;
     };
+export type AgentWatchSessionMetadataOutput_AgentSessionKind = 'agent' | 'room';
 export type ToolProviderCallToolOutput_ImageDetail = 'auto' | 'low' | 'high' | 'original';
 /**
  * Language preference: "auto" or a canonical BCP 47 locale tag.
@@ -6904,6 +6906,16 @@ export interface ServiceMethods {
         tools: string[];
       };
     };
+    sessionMetadata: {
+      mode: 'query';
+      input: {
+        sessionIds: string[];
+      };
+      output: {
+        sessions: AgentSessionMetadataOutput_AgentSessionMetadataItem[];
+        [k: string]: unknown | undefined;
+      };
+    };
     sessionRead: {
       mode: 'query';
       input: {
@@ -7299,6 +7311,16 @@ export interface ServiceMethods {
       output: {
         revision: string;
         groups: AgentWatchSessionGroupsOutput_AgentSessionGroup[];
+      };
+    };
+    watchSessionMetadata: {
+      mode: 'subscription';
+      input: {
+        sessionIds: string[];
+      };
+      output: {
+        sessions: AgentWatchSessionMetadataOutput_AgentSessionMetadataItem[];
+        [k: string]: unknown | undefined;
       };
     };
     watchWorkerProgress: {
@@ -11122,6 +11144,16 @@ export interface AgentSessionManageOutput_AgentRoomReaction {
   emoji: string;
   actors: AgentSessionManageOutput_AgentRoomActor[];
 }
+export interface AgentSessionMetadataOutput_AgentSessionMetadataItem {
+  id: string;
+  kind: AgentSessionMetadataOutput_AgentSessionKind;
+  title: string;
+  workspacePath?: string | null;
+  parentSessionId?: string | null;
+  ancestorIds: string[];
+  archived: boolean;
+  [k: string]: unknown | undefined;
+}
 export interface AgentSessionReadInput_AgentSessionRowLookup {
   through?: number | null;
   position: AgentSessionReadInput_HistoryRowAddress;
@@ -11587,6 +11619,16 @@ export interface AgentWatchSessionGroupsOutput_AgentSessionGroup {
   name: string;
   createdAt: number;
   updatedAt: number;
+}
+export interface AgentWatchSessionMetadataOutput_AgentSessionMetadataItem {
+  id: string;
+  kind: AgentWatchSessionMetadataOutput_AgentSessionKind;
+  title: string;
+  workspacePath?: string | null;
+  parentSessionId?: string | null;
+  ancestorIds: string[];
+  archived: boolean;
+  [k: string]: unknown | undefined;
 }
 export interface ToolProviderCallToolOutput_AgentToolProviderImage {
   data: string;

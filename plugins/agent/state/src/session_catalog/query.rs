@@ -108,7 +108,7 @@ struct KeysSpec {
     parent: Option<String>,
     archive_mode: u8,
     roots_only: bool,
-    needs_you_only: bool,
+    activity: ActivityFilter,
     room: Option<bool>,
     side: SideQuestions,
     exclude_incognito: bool,
@@ -211,7 +211,7 @@ impl Selection {
                 parent,
                 archive_mode,
                 roots_only: filter.base.roots_only,
-                needs_you_only: filter.needs_you_only,
+                activity: filter.activity,
                 room: filter.room,
                 side: filter.side.clone(),
                 exclude_incognito: filter.exclude_incognito,
@@ -361,9 +361,17 @@ impl Selection {
             from_clause.push_str("FROM session_control s");
             where_clauses.push(format!("s.id=?{scope_p}"));
             state.applied_session = true;
-        } else if s.needs_you_only {
+        } else if matches!(s.activity, ActivityFilter::NeedsYou) {
             from_clause.push_str(&format!(
                 "FROM (SELECT DISTINCT session FROM agent_interaction_pending WHERE session>=?{prefix_lo_p} AND session<?{prefix_hi_p} AND substr(session,1,length(?{prefix_lo_p}))=?{prefix_lo_p}) ps CROSS JOIN session_control s ON s.id=ps.session"
+            ));
+        } else if matches!(s.activity, ActivityFilter::Active) {
+            from_clause.push_str(&format!(
+                "FROM (SELECT DISTINCT session FROM agent_catalog_runs INDEXED BY agent_catalog_runs_live_only WHERE owner=?{owner_p} AND live=1) active CROSS JOIN session_control s ON s.id=active.session"
+            ));
+        } else if matches!(s.activity, ActivityFilter::ActiveOrUnread) {
+            from_clause.push_str(&format!(
+                "FROM (SELECT session FROM agent_catalog_runs INDEXED BY agent_catalog_runs_live_only WHERE owner=?{owner_p} AND live=1                 UNION SELECT a.session FROM agent_catalog_sessions a LEFT JOIN agent_catalog_controls ck ON ck.owner=a.owner AND ck.session=a.session WHERE a.owner=?{owner_p} AND (a.terminal_sequence>COALESCE(ck.read_through,0) OR a.last_sequence>COALESCE(ck.read_through,0))                 UNION SELECT w.session FROM agent_catalog_runs w LEFT JOIN agent_catalog_controls ck ON ck.owner=w.owner AND ck.session=w.session WHERE w.owner=?{owner_p} AND w.late_sequence>COALESCE(ck.read_through,0)                 UNION SELECT r.session FROM agent_history_snapshot_adoptions ha JOIN agent_run_specs r ON r.run=ha.run WHERE r.owner=?{owner_p}) cand CROSS JOIN session_control s ON s.id=cand.session"
             ));
         } else if let Some(parent) = &s.parent {
             let parent_p = p.push(parent.clone());
@@ -409,6 +417,17 @@ impl Selection {
             &mut state,
             true,
         );
+        if matches!(s.activity, ActivityFilter::ActiveOrUnread) {
+            if !state.joined_controls {
+                from_clause.push_str(&format!(
+                    " LEFT JOIN agent_catalog_controls k ON k.owner=?{owner_p} AND k.session=s.id"
+                ));
+                state.joined_controls = true;
+            }
+            from_clause.push_str(&format!(
+                " LEFT JOIN agent_catalog_sessions a ON a.owner=?{owner_p} AND a.session=s.id"
+            ));
+        }
         if !state.joined_room {
             from_clause.push_str(&format!(
                 " LEFT JOIN agent_rooms room ON room.owner=?{owner_p} AND room.session=s.id"
@@ -427,16 +446,43 @@ impl Selection {
         let pending_exists = format!(
             "EXISTS(SELECT 1 FROM agent_interaction_pending p             JOIN agent_interaction_requests q ON q.request=p.request             JOIN agent_run_specs spec ON spec.run=q.run             JOIN agent_catalog_runs pending_run ON pending_run.run=q.run             WHERE p.session=base.id AND spec.owner=?{owner_p} AND pending_run.live=1               AND pending_run.admission_sequence>COALESCE(base.source_seq,0))"
         );
-        let selected_where = if s.needs_you_only {
-            format!("WHERE {pending_exists}")
-        } else if matches!(s.side, SideQuestions::Hidden) {
-            format!("WHERE tucked=0 OR {pending_exists}")
+        let active_exists = format!(
+            "EXISTS(SELECT 1 FROM agent_catalog_runs w WHERE w.owner=?{owner_p} AND w.session=base.id AND w.admission_sequence>COALESCE(base.source_seq,0) AND w.live=1)"
+        );
+        let active_or_unread_expr = if matches!(s.activity, ActivityFilter::ActiveOrUnread) {
+            format!(
+                "(EXISTS(SELECT 1 FROM agent_catalog_runs w WHERE w.owner=?{owner_p} AND w.session=s.id AND w.admission_sequence>COALESCE(source.sequence,0) AND (w.live=1 OR w.late_sequence>COALESCE(k.read_through,0))) OR CASE WHEN room.session IS NOT NULL THEN COALESCE(a.last_sequence,0)>COALESCE(k.read_through,0) WHEN source.run IS NULL THEN COALESCE(a.terminal_sequence,0)>COALESCE(k.read_through,0) ELSE COALESCE(source.sequence,0)>COALESCE(k.read_through,0) OR EXISTS(SELECT 1 FROM agent_catalog_runs unread_run WHERE unread_run.owner=?{owner_p} AND unread_run.session=s.id AND unread_run.admission_sequence>source.sequence AND unread_run.terminal_sequence>max(COALESCE(k.read_through,0),source.sequence)) END)"
+            )
         } else {
-            String::new()
+            "1".to_owned()
+        };
+        let selected_where = match s.activity {
+            ActivityFilter::NeedsYou => format!("WHERE {pending_exists}"),
+            ActivityFilter::Active => {
+                if matches!(s.side, SideQuestions::Hidden) {
+                    format!("WHERE {active_exists} AND (tucked=0 OR {pending_exists})")
+                } else {
+                    format!("WHERE {active_exists}")
+                }
+            }
+            ActivityFilter::ActiveOrUnread => {
+                if matches!(s.side, SideQuestions::Hidden) {
+                    format!("WHERE active_or_unread=1 AND (tucked=0 OR {pending_exists})")
+                } else {
+                    "WHERE active_or_unread=1".to_owned()
+                }
+            }
+            ActivityFilter::All => {
+                if matches!(s.side, SideQuestions::Hidden) {
+                    format!("WHERE tucked=0 OR {pending_exists}")
+                } else {
+                    String::new()
+                }
+            }
         };
 
         let sql = format!(
-            "WITH base AS (             SELECT s.id, s.catalog_unpinned AS unpinned, source.sequence AS source_seq,              {tucked_expr} AS tucked,              -max(s.created_at,               COALESCE((SELECT m.at FROM agent_catalog_runs admitted                JOIN agent_catalog_messages m ON m.owner=admitted.owner AND m.session=admitted.session AND m.sequence=admitted.admission_sequence                WHERE admitted.owner=?{owner_p} AND admitted.session=s.id AND admitted.admission_sequence>COALESCE(source.sequence,0)                ORDER BY admitted.admission_sequence DESC LIMIT 1),0),               COALESCE(CASE WHEN room.session IS NOT NULL THEN (SELECT m.at FROM agent_room_messages m WHERE m.owner=?{owner_p} AND m.session=s.id ORDER BY m.sequence DESC LIMIT 1) END,0),               COALESCE(CAST(json_extract(source_summary.summary_json,'$.summary.updatedAt') AS INTEGER),0)) AS recency             {from_clause}             WHERE {}             ), selected AS (SELECT unpinned,recency,id FROM base {selected_where})",
+            "WITH base AS (             SELECT s.id, s.catalog_unpinned AS unpinned, source.sequence AS source_seq,              {tucked_expr} AS tucked, {active_or_unread_expr} AS active_or_unread,              -max(s.created_at,               COALESCE((SELECT m.at FROM agent_catalog_runs admitted                JOIN agent_catalog_messages m ON m.owner=admitted.owner AND m.session=admitted.session AND m.sequence=admitted.admission_sequence                WHERE admitted.owner=?{owner_p} AND admitted.session=s.id AND admitted.admission_sequence>COALESCE(source.sequence,0)                ORDER BY admitted.admission_sequence DESC LIMIT 1),0),               COALESCE(CASE WHEN room.session IS NOT NULL THEN (SELECT m.at FROM agent_room_messages m WHERE m.owner=?{owner_p} AND m.session=s.id ORDER BY m.sequence DESC LIMIT 1) END,0),               COALESCE(CAST(json_extract(source_summary.summary_json,'$.summary.updatedAt') AS INTEGER),0)) AS recency             {from_clause}             WHERE {}             ), selected AS (SELECT unpinned,recency,id FROM base {selected_where})",
             where_clauses.join(" AND ")
         );
         (sql, p)
@@ -492,7 +538,7 @@ impl Selection {
             &mut state,
             true,
         );
-        if s.needs_you_only {
+        if matches!(s.activity, ActivityFilter::NeedsYou) {
             where_clauses.push(format!(
                 "EXISTS(SELECT 1 FROM agent_interaction_pending p                 JOIN agent_interaction_requests q ON q.request=p.request                 JOIN agent_run_specs pspec ON pspec.run=q.run                 JOIN agent_catalog_runs pending_run ON pending_run.run=q.run                 WHERE p.session=s.id AND pspec.owner=?{owner_p} AND pending_run.live=1                   AND pending_run.admission_sequence>COALESCE(source.sequence,0))"
             ));
@@ -604,6 +650,52 @@ impl Selection {
             .prepare_cached(&sql)?
             .query_row(params_from_iter(p.0), |r| r.get(0))?;
         unsigned_integer(count)
+    }
+    fn children_total_count(&self, c: &Connection) -> Result<Option<u64>, StoreError> {
+        let Some(parent) = &self.spec.parent else {
+            return Ok(None);
+        };
+        let s = &self.spec;
+        let mut p = SqlParams::new();
+        let owner_p = p.push(s.owner_key.clone());
+        let prefix_lo_p = p.push(s.id_prefix.clone());
+        let prefix_hi_p = p.push(s.id_prefix_upper.clone());
+        let parent_p = p.push(parent.clone());
+        let mut from_clause = "FROM session_control s             JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1"
+            .to_owned();
+        let mut where_clauses = vec![format!(
+            "json_extract(s.configuration,'$.parentSessionId')=?{parent_p}"
+        )];
+        let mut state = ScopeJoinState {
+            applied_parent: true,
+            ..ScopeJoinState::default()
+        };
+        self.append_scope_predicates(
+            &mut p,
+            owner_p,
+            prefix_lo_p,
+            prefix_hi_p,
+            &mut from_clause,
+            &mut where_clauses,
+            &mut state,
+            false,
+        );
+        if matches!(s.side, SideQuestions::Hidden) {
+            from_clause.push_str(&format!(
+                " LEFT JOIN agent_namespaces ns ON ns.owner=?{owner_p} AND ns.session=s.id                 LEFT JOIN agent_session_history source ON source.sequence=(SELECT marker.sequence FROM agent_session_history marker INDEXED BY agent_session_history_historical WHERE marker.namespace_id=ns.id AND marker.historical=1 ORDER BY marker.sequence DESC LIMIT 1)"
+            ));
+            where_clauses.push(format!(
+                "(NOT (COALESCE(json_extract(k.lineage,'$.origin.side'),json_extract(k.lineage,'$.branch.side'),0)=1                  AND EXISTS(SELECT 1 FROM session_control p WHERE p.id=COALESCE(json_extract(k.lineage,'$.origin.parent_session_id'),json_extract(k.lineage,'$.branch.parent_session_id'))                    AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=p.id AND d.remove_session=1)))                 OR EXISTS(SELECT 1 FROM agent_interaction_pending p                  JOIN agent_interaction_requests q ON q.request=p.request                  JOIN agent_run_specs spec ON spec.run=q.run                  JOIN agent_catalog_runs pending_run ON pending_run.run=q.run                  WHERE p.session=s.id AND spec.owner=?{owner_p} AND pending_run.live=1                    AND pending_run.admission_sequence>COALESCE(source.sequence,0)))"
+            ));
+        }
+        let sql = format!(
+            "SELECT COUNT(*) {from_clause} WHERE {}",
+            where_clauses.join(" AND ")
+        );
+        let count: i64 = c
+            .prepare_cached(&sql)?
+            .query_row(params_from_iter(p.0), |r| r.get(0))?;
+        Ok(Some(unsigned_integer(count)?))
     }
 }
 
@@ -934,6 +1026,88 @@ pub(super) fn record(
     }
 }
 
+pub(super) fn metadata_batch(
+    c: &Connection,
+    catalog: &SessionCatalog,
+    session_ids: &[String],
+) -> Result<Vec<SessionMetadata>, StoreError> {
+    if session_ids.len() > 128 {
+        return Err(invalid("session metadata batch size must be 0..=128"));
+    }
+    if session_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let owner_key = catalog.owner_key()?;
+    let ids_json = serde_json::to_string(session_ids)?;
+    let mut rows: Vec<SessionMetadata> = c
+        .prepare_cached(
+            "SELECT s.id, room.session IS NOT NULL,
+                    COALESCE(json_extract(s.configuration,'$.title'),''),
+                    COALESCE(json_extract(b.workspace_json,'$.path'), json_extract(s.configuration,'$.workspace.path')),
+                    json_extract(s.configuration,'$.parentSessionId'),
+                    s.archived
+             FROM json_each(?2) ids
+             CROSS JOIN session_control s ON s.id=ids.value
+             JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
+             LEFT JOIN workspace_bindings b ON b.id=json_extract(s.configuration,'$.workspace.id')
+             LEFT JOIN agent_rooms room ON room.owner=?1 AND room.session=s.id
+             WHERE NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)",
+        )?
+        .query_map(rusqlite::params![owner_key, ids_json], |r| {
+            Ok(SessionMetadata {
+                id: r.get(0)?,
+                is_room: r.get(1)?,
+                title: r.get(2)?,
+                workspace_path: r.get(3)?,
+                parent_session_id: r.get(4)?,
+                ancestor_ids: Vec::new(),
+                archived: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if rows.iter().any(|row| row.parent_session_id.is_some()) {
+        let mut stmt = c.prepare_cached(
+            "SELECT json_extract(s.configuration,'$.parentSessionId')
+             FROM session_control s
+             JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
+             WHERE s.id=?1
+               AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)",
+        )?;
+        let mut cache: std::collections::HashMap<String, Option<Option<String>>> =
+            std::collections::HashMap::new();
+        for row in &mut rows {
+            let Some(first_parent) = row.parent_session_id.clone() else {
+                continue;
+            };
+            let mut seen = std::collections::HashSet::new();
+            seen.insert(row.id.clone());
+            let mut cursor = Some(first_parent);
+            let mut ancestors = Vec::new();
+            while let Some(pid) = cursor {
+                if ancestors.len() >= 16 || !seen.insert(pid.clone()) {
+                    break;
+                }
+                let entry = if let Some(cached) = cache.get(&pid) {
+                    cached.clone()
+                } else {
+                    let next: Option<Option<String>> =
+                        stmt.query_row([&pid], |r| r.get(0)).optional()?;
+                    cache.insert(pid.clone(), next.clone());
+                    next
+                };
+                let Some(next_parent) = entry else {
+                    break;
+                };
+                ancestors.push(pid);
+                cursor = next_parent;
+            }
+            row.ancestor_ids = ancestors;
+        }
+    }
+    Ok(rows)
+}
+
 pub(super) fn page(c: &Connection, read: ReadPage) -> Result<IndexedRead<Page>, StoreError> {
     if !(1..=256).contains(&read.limit) {
         return Err(invalid("catalog page size must be 1..=256"));
@@ -946,11 +1120,6 @@ pub(super) fn page(c: &Connection, read: ReadPage) -> Result<IndexedRead<Page>, 
             Some(id)
         }
     };
-    if matches!(read.position, Position::After(_) | Position::Before(_))
-        && read.expected_revision.is_none()
-    {
-        return Err(invalid("catalog continuation requires original revision"));
-    }
     let revision = selection.revision(c, &read.scope, &read.filter)?;
     if let Some(expected) = read.expected_revision
         && expected != revision
@@ -1028,10 +1197,12 @@ pub(super) fn page(c: &Connection, read: ReadPage) -> Result<IndexedRead<Page>, 
         Err(IndexedReadError::Store(error)) => return Err(error),
     };
     let pending_session_count = selection.pending_count(c)?;
+    let total_count = selection.children_total_count(c)?;
     Ok(IndexedRead::Ready(Page {
         revision,
         sessions,
         pending_session_count,
+        total_count,
         next_cursor,
         previous_cursor,
     }))
@@ -1060,7 +1231,7 @@ pub(super) fn page_by_id(
             archived_only: false,
             include_archived: true,
         },
-        needs_you_only: false,
+        activity: ActivityFilter::All,
         room: None,
         side: SideQuestions::Any,
         exclude_incognito: false,

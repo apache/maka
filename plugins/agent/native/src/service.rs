@@ -30,7 +30,8 @@ use std::sync::Arc;
 mod catalog;
 mod worker_progress;
 use catalog::{
-    CATALOG_REFRESH_MIN_INTERVAL, catalog_page, catalog_revision, wait_for_catalog_refresh,
+    CATALOG_REFRESH_MIN_INTERVAL, catalog_page, catalog_revision, session_metadata,
+    wait_for_catalog_refresh, watch_session_metadata,
 };
 pub(crate) use catalog::{summary, summary_for};
 
@@ -608,6 +609,13 @@ impl Handler for Agent {
             }),
             "list" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(catalog_page(&owner, &decode(input)?, &context.scope().cancellation).await?)
+            }),
+            "sessionMetadata" => json_rpc(&mut args, |owner, input, _context| async move {
+                encode(session_metadata(&owner, &decode(input)?).await?)
+            }),
+            "watchSessionMetadata" => json_rpc(&mut args, |owner, input, context| async move {
+                watch_session_metadata(&owner, &decode(input)?, &context).await?;
+                Ok(Value::Null)
             }),
             "catalog" => {
                 json_rpc(&mut args, |owner, input, context| async move {
