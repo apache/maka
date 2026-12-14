@@ -94,6 +94,71 @@ fn stores_and_serves_fresh_entries() {
 }
 
 #[test]
+fn an_open_entry_keeps_its_header_and_body_across_replacement() {
+    let dir = TempDir::new();
+    let cache = DiskCache::open(&dir.0, ByteSize::from_bytes(1 << 20)).unwrap();
+    let access = Access::all();
+    let headers = [("Cache-Control", "max-age=60")];
+    cache
+        .complete_at(URL, &access, ok(&headers, b"old"), T0)
+        .unwrap();
+
+    let path = cache.path(URL);
+    let entry = EntryReader::open(&path, URL).unwrap();
+    cache
+        .complete_at(URL, &access, ok(&headers, b""), T0 + 1)
+        .unwrap();
+
+    let (meta, body) = entry.read(&path).unwrap();
+    assert_eq!(meta.fresh_until, T0 + 60);
+    assert_eq!(body, b"old");
+    assert_eq!(
+        fresh(cache.lookup_at(URL, &access, T0 + 60)),
+        Some(Vec::new())
+    );
+}
+
+#[test]
+fn fresh_hits_only_touch_entries_past_the_touch_interval() {
+    let dir = TempDir::new();
+    let cache = DiskCache::open(&dir.0, ByteSize::from_bytes(1 << 20)).unwrap();
+    let access = Access::all();
+    cache
+        .complete_at(
+            URL,
+            &access,
+            ok(&[("Cache-Control", "max-age=600")], b"png"),
+            T0,
+        )
+        .unwrap();
+    let path = cache.path(URL);
+    let set_mtime = |age: Duration| {
+        let target = SystemTime::now() - age;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(target)
+            .unwrap();
+        fs::metadata(&path).unwrap().modified().unwrap()
+    };
+
+    let recent = set_mtime(Duration::from_secs(60));
+    assert_eq!(
+        fresh(cache.lookup_at(URL, &access, T0 + 1)).as_deref(),
+        Some(&b"png"[..])
+    );
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), recent);
+
+    let aged = set_mtime(TOUCH_AFTER + Duration::from_secs(60));
+    assert_eq!(
+        fresh(cache.lookup_at(URL, &access, T0 + 2)).as_deref(),
+        Some(&b"png"[..])
+    );
+    assert!(fs::metadata(&path).unwrap().modified().unwrap() > aged);
+}
+
+#[test]
 fn no_disk_cache_without_bytes() {
     assert!(DiskCache::open("/nowhere", ByteSize::from_bytes(0)).is_none());
 }

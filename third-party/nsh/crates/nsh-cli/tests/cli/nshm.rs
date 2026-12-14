@@ -1,6 +1,7 @@
 //! A TSX app whose nshm are TSX-only never compiles NSH: `nsh build` and
 //! `nsh check` start no Cargo, even when the nshm reached the app as a crate
 //! (crates.io is where TSX nshm are published).
+//! A shared build can coexist with a local target's workspace.
 
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
@@ -127,5 +128,77 @@ fn a_tsx_nshm_published_as_a_crate_starts_no_cargo() {
         cargo,
         "a Rust nshm built without cargo: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_shared_web_build_preserves_the_native_workspace() {
+    let dir =
+        Directory(std::env::temp_dir().join(format!("nsh-cli-shared-web-{}", std::process::id())));
+    let root = &dir.0;
+    let _ = fs::remove_dir_all(root);
+    let app = root.join("app");
+    let home = root.join("home");
+    let local = app.join(".nsh/rust");
+    fs::create_dir_all(&local).unwrap();
+    fs::write(local.join("Cargo.lock"), "version = 4\n").unwrap();
+    for (dir, name) in [
+        (app.join("native"), "app-native"),
+        (home.join("nshms/shared-ui/0.1.0"), "shared-ui"),
+    ] {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                 [dependencies]\nnsh-core = \"*\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            format!(
+                "use nsh_core::prelude::*;\n#[native_module(\"{name}/native\")]\n\
+                 fn native(_: &mut Registry) {{}}\n"
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(app.join("App.tsx"), "").unwrap();
+    fs::write(
+        app.join("nsh.json"),
+        r#"{ "dependencies": {
+            "app-native": { "path": "native", "targets": ["macos"] }, "shared-ui": "0.1.0"
+        } }"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("nsh.lock"),
+        r#"{ "version": 2, "packages": [{ "name": "shared-ui", "version": "0.1.0",
+            "source": "crates.io", "dir": "shared-ui/0.1.0", "module": "shared-ui/native" }] }"#,
+    )
+    .unwrap();
+
+    // Only an installed CLI shares builds. An empty, offline Cargo home lets
+    // it prepare the workspace without compiling a web runtime.
+    let cli = root.join("nsh");
+    fs::copy(env!("CARGO_BIN_EXE_nsh"), &cli).unwrap();
+    let output = Command::new(cli)
+        .current_dir(&app)
+        .args(["test", "--target", "web"])
+        .env("NSH_HOME", fs::canonicalize(&home).unwrap())
+        .env("CARGO_HOME", root.join("cargo"))
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut builds = fs::read_dir(home.join("builds")).unwrap_or_else(|e| panic!("{e}: {stderr}"));
+    assert!(
+        builds.any(|entry| entry.unwrap().path().join("describe/Cargo.toml").is_file()),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read(local.join("Cargo.lock")).expect("the native workspace's lockfile"),
+        b"version = 4\n"
     );
 }

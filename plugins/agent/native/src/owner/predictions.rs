@@ -608,7 +608,7 @@ impl Owner {
             }
         };
         if let Err(auxiliary::Error::Cleanup(cleanup)) = &generation {
-            let cleanup = cleanup.clone();
+            let cleanup = (**cleanup).clone();
             let message = cleanup.to_string();
             let material = Arc::new(std::sync::Mutex::new(Some(PredictionSource::Prepared {
                 io: source_io,
@@ -1231,7 +1231,7 @@ impl From<auxiliary::Error> for PredictionError {
             auxiliary::Error::Metadata(error) => return Self::Metadata(error),
             auxiliary::Error::Cleanup(cleanup) => {
                 return Self::AuxiliaryCleanup {
-                    cleanup: Box::new(cleanup),
+                    cleanup,
                     source: None,
                     material: None,
                 };

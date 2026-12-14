@@ -8,6 +8,7 @@
 //! a heading, a fence being opened or closed) is held back until its line
 //! ends; a finished document is parsed as written.
 
+#[cfg(test)]
 use std::borrow::Cow;
 
 use super::{

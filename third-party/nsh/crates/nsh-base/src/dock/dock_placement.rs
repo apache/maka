@@ -18,6 +18,8 @@ pub struct DockSizing {
     placement: DockPlacement,
     area: Bounds<Points>,
     opposite_dock_size: Points,
+    min_size: Points,
+    max_size: Option<Points>,
 }
 
 impl DockSizing {
@@ -27,6 +29,8 @@ impl DockSizing {
             placement,
             area: Bounds::default(),
             opposite_dock_size: px(0.),
+            min_size: PANEL_MIN_SIZE,
+            max_size: None,
         }
     }
 
@@ -61,6 +65,25 @@ impl DockSizing {
         self
     }
 
+    /// Constrain this dock to `[min, max]` in addition to the available area
+    /// (`min` shrinks to `max` when `min > max`; non-positive or non-finite
+    /// values fall back to [`PANEL_MIN_SIZE`] / unconstrained).
+    pub(crate) fn with_size_bounds(mut self, min: Points, max: Option<Points>) -> Self {
+        let max = max.filter(|m| m.is_finite() && *m > Points::ZERO);
+        let min = if min.is_finite() && min > Points::ZERO {
+            min
+        } else {
+            PANEL_MIN_SIZE
+        };
+        let min = match max {
+            Some(cap) => min.min(cap),
+            None => min,
+        };
+        self.min_size = min;
+        self.max_size = max;
+        self
+    }
+
     /// The dock size the pointer implies, before clamping.
     ///
     /// `DockPlacement::Center` names the canvas, which has no edge to measure
@@ -87,15 +110,19 @@ impl DockSizing {
     /// unchanged. See [`Self::size_from_pointer`] for why that variant is
     /// answered rather than rejected.
     pub fn clamp(&self, size: Points) -> Points {
-        let max_size = match self.placement {
+        let min = self.min_size;
+        let available_max = match self.placement {
             DockPlacement::Left | DockPlacement::Right => {
-                (self.area.size.width - PANEL_MIN_SIZE - self.opposite_dock_size)
-                    .max(PANEL_MIN_SIZE)
+                (self.area.size.width - PANEL_MIN_SIZE - self.opposite_dock_size).max(min)
             }
-            DockPlacement::Bottom => (self.area.size.height - PANEL_MIN_SIZE).max(PANEL_MIN_SIZE),
+            DockPlacement::Bottom => (self.area.size.height - PANEL_MIN_SIZE).max(min),
             DockPlacement::Center => return size,
         };
-        size.clamp(PANEL_MIN_SIZE, max_size)
+        let max_size = match self.max_size {
+            Some(cap) => available_max.min(cap.max(min)),
+            None => available_max,
+        };
+        size.clamp(min, max_size)
     }
 }
 
@@ -172,6 +199,12 @@ impl Dock {
     /// and persist collapsed.
     pub fn set_size(&mut self, size: Points) {
         self.size = size.max(PANEL_MIN_SIZE);
+    }
+
+    /// Set the dock's size, never below `min` (used when a host component
+    /// configures a column narrower than [`PANEL_MIN_SIZE`]).
+    pub(crate) fn set_size_with_min(&mut self, size: Points, min: Points) {
+        self.size = size.max(min);
     }
 
     /// Whether a resize drag is in progress.
@@ -266,5 +299,28 @@ mod dock_tests {
         assert!(dock.is_collapsible());
         assert_eq!(dock.size(), px(240.));
         assert!(!dock.is_resizing());
+    }
+
+    #[test]
+    fn dock_sizing_with_size_bounds_clamps_to_custom_min_max_and_area() {
+        let sizing = DockSizing::new(DockPlacement::Left)
+            .with_area_width(px(1000.))
+            .with_size_bounds(px(64.), Some(px(300.)));
+        assert_eq!(sizing.clamp(px(40.)), px(64.));
+        assert_eq!(sizing.clamp(px(220.)), px(220.));
+        assert_eq!(sizing.clamp(px(500.)), px(300.));
+
+        // Custom max above available space still leaves room for the center minimum.
+        let tight = DockSizing::new(DockPlacement::Left)
+            .with_area_width(px(400.))
+            .with_size_bounds(px(80.), Some(px(500.)));
+        assert_eq!(tight.clamp(px(400.)), px(400.) - PANEL_MIN_SIZE);
+
+        // Inverted custom min > max shrinks min to max.
+        let inverted = DockSizing::new(DockPlacement::Left)
+            .with_area_width(px(1000.))
+            .with_size_bounds(px(320.), Some(px(200.)));
+        assert_eq!(inverted.clamp(px(100.)), px(200.));
+        assert_eq!(inverted.clamp(px(400.)), px(200.));
     }
 }

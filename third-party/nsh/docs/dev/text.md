@@ -7,7 +7,9 @@
   its first strong character's, as CoreText resolves a natural direction), so the beginning of the text stays in view;
   such a right-to-left line's box starts left of the content box, and `onTextLayout` reports its negative `x`),
   `fontFamily` (system or imported fonts:
-  `import Inter from "./Inter.ttf"` evaluates to the family name and registers the font before the first frame; a host can register the same files itself, `NshView.registerFont` / `NshAppView.registerFont`, and the app names the family), `fontWeight`,
+  `import Inter from "./Inter.ttf"` evaluates to the family name and registers the font before the first frame; a host can register the same files itself,
+  `NshView.registerFont` / `NshAppView.registerFont`, and the app names the family), `fontWeight` (on Apple,
+  the native UI faces selected for the nine standard weights keep their calibrated CJK fallback metrics; only intermediate weights and explicitly named variable faces receive an OpenType `wght` override),
   `fontStyle` (italic runs leave color emoji upright, in runs of their own: `AttributedText::push`, as WebKit does;
   Chrome and Android would slant them; a family without an italic face leans by CSS's oblique angle, 14°, as browsers
   and Android synthesize it: on macOS and iOS a shear in the font's matrix, which `nsh_platform_apple::core_text`'s
@@ -30,11 +32,17 @@
   On both, the box a text measures holds its cut last line as drawn: the end of the text that `ellipsis-start` and
   `ellipsis-middle` keep (and an ellipsis, which takes the font of the text's end) grows that line when it is set in a
   larger font or holds a taller attachment, below the line above, as on a line not cut; a fixed `lineHeight` holds a
-  larger font there as on any line. A box too short for the text keeps such a line below the line above too.
+  larger font there as on any line (if either the set or shown line's font ascent exceeds `MaximumLineHeight`,
+  yielding negative clamped descent in CoreText, zero growth is reported symmetrically rather than clamping
+  one side alone or depending on a `+1 pt` frame-height margin). Even a uniform CJK run can be shorter than the ellipsis in its Latin UI
+  font. Measuring skips truncating only when both the rest of the text and the token's ascent, descent and
+  leading fit the line set in its place. The token is typeset only if needed (or if its metrics require a fallback
+  font or attachment delegate), and its construction is shared with final layout. A box too short for the text
+  keeps such a line below the line above too.
   `onTextLayout` reports the final lines (`TextEngine::lines`: range, box, ascender, descender, cap / x height); Rust
   components can subscribe with `Text::on_text_layout` (`TextGeometry`) to query `lines`, `hit_test`, `caret_rect` and
   `range_rects` directly on the engine's final layout in source UTF-16 offsets (skipping synthetic span-padding
-  spacers).
+  spacers and their glue).
   An end ellipsis never follows whitespace on any engine: the cut line shows its text up to the last word or character
   that fits. CoreText (macOS, iOS), DirectWrite (Windows) and the web engine's own cut already end there, and tests hold
   them to it. Pango (Linux) and `StaticLayout` (Android) end a line wherever their measurement lands, after a space too,
@@ -58,6 +66,16 @@
   Span updates of metadata only (a test id, a link's `href`) remount the text metadata with its cached final layout
   (`LaidText`), retaining fitted font sizes. They preserve prepared state and measurement caches and raise no
   `onTextLayout`.
+- **Shared and batched preparation**: a block's typesetting state (`TextEngine::Prepared`) is an `Rc` that blocks with the
+  same text share for the rest of the commit (`SharedPrepared` in `MeasureCache`, keyed by the block's layout hash and
+  checked against the text: equal, or equal but for colors when the engine draws them from the text). The states go when
+  the commit is laid out, as each block's own went before, so no typesetting outlives a commit but during a live resize.
+  A layout (a root, or the dirty relayout boundaries) gathers the texts it has never laid out and, when the engine says
+  it prepares in batches (`TextEngine::prepares_in_batches`) and there are 8 or more, prepares them with one
+  `TextEngine::prepare_batch` call: each distinct text once, a text whose state the commit already has takes that
+  state without a request, and the results are shared like the others. CoreText says so and prepares a batch of 32 texts
+  or more on up to four threads, at least 8 texts each (its font and paragraph-style caches are behind locks). The other
+  engines prepare one text at a time, as layout first needs it.
 - **Paragraph indents**: `textIndent` is resolved with the text's other paragraph options (`TextOptions::indent`,
   `em` at the node whose font size it is set with) and reaches the engines through `TextEngine::prepare_with`, with a
   default that calls `prepare_aligned`: `AttributedText` stays what it was, so engines outside this repository compile
@@ -93,6 +111,13 @@
   or for flush-left text any width from its widest line to the one measured, and tall enough) takes those lines
   instead of typesetting them again (`Measured::fits`), so a measure and the layout after it, `first_baseline`'s
   too, break the lines once. A text cut by `numberOfLines` is measured by CoreText alone and typeset again.
+- Words stay whole where a text's box takes its width from its content (an absolutely positioned label, an item
+  not stretched across a column): the core measures it as CSS's fit-content, no narrower than its longest word
+  (`fit_content_width`, `min_content_width`), so every engine gets the same width and none breaks a word between
+  characters. A box given its width (a size, a maximum width, a stretched or flexed item) keeps it, and a word wider
+  than that breaks between characters, as each platform's engine breaks it. A terminal gives each text the Cells it
+  has room for (`terminal_layout`). A text that grows at its end (a streamed reply) looks only at its new words for
+  its longest one (`MinContentWalk`), so each chunk costs what it brings.
 - A text engine whose lines take all that fits and whose `measure` reports the widest line's width says so
   (`TextEngine::breaks_lines_greedily`: macOS, Linux). The core then reuses a measurement for every maximum width from
   that width to the one measured (`measure_text`, `SameLines`), and measures a growing width a little ahead to cover
@@ -232,6 +257,45 @@
   inline box), rounded on every line (`box-decoration-break: clone`), drawn behind the selection and the glyphs. CoreText
   splits runs where the background's `NshBackground` attribute changes; the web emits the boxes as elements behind
   the runs.
+- **Span padding**: horizontal padding on a nested `<Text>` takes room in the line as a zero-height attachment at each
+  end of the span (`span_padding`; `TextContext::spacers` marks them, so they place no view), in the span's style so
+  its background covers them. Each is glued to the span's characters by a U+2060 WORD JOINER on its inner side
+  (`text::PADDING_GLUE`): `[U+FFFC][U+2060]text[U+2060][U+FFFC]`. UAX #14 keeps the characters on both sides of a
+  word joiner together, and every engine breaks lines by UAX #14 (CoreText, ICU in `StaticLayout`, Pango,
+  DirectWrite, the web's `wrap::glue`), so a line breaks before the leading padding and after the trailing one as
+  around the span's characters, never between them and their padding: no orphan padding box at a line's start or end
+  (Some engines use U+034F COMBINING GRAPHEME JOINER for this; a combining mark would join the grapheme cluster
+  before it, the space before a padded span, so an engine that breaks only between clusters could not break after
+  that space). The joiner is default ignorable: no engine draws it or gives it an advance. Both are synthetic:
+  `TextGeometry` skips them in its offsets (the core adds the glue's offsets to the spacers), and copies, screen
+  readers and `text_without_attachments` leave the glue out with the padding (`AttributedText::is_padding_glue`:
+  a word joiner beside an empty attachment, which macOS's link elements also skip when they map VoiceOver's label
+  offsets back into the text). The web isolates exactly these joiners as zero-width atoms and leaves them out of its
+  DOM runs (browser copy, search and selection therefore leave them out too) while hit offsets stay those of the
+  laid-out text; its wide-word splitting counts the glued padding, and its last-resort cuts cross no attachment or
+  U+2060.
+- **Baseline shift**: `verticalAlign` on a nested `<Text>` moves its characters off its parent's baseline, as CSS
+  shifts an inline box: `sub` and `super` (a fifth or a third of the parent's font size and a point, rounded down
+  to whole points, Blink's and WebKit's offsets), a length in points (`4`, `"0.25rem"`, negative lowers) or a
+  percentage of the span's own line height (`VerticalAlign::Percent`; 1.2 × its font size when it has none,
+  `approx_line_height`). `collect_text` resolves it (`VerticalAlign::baseline_shift`) into
+  `ResolvedTextStyle::baseline_shift`, added up through nested spans; `text-top`, `text-bottom` and `middle` shift no
+  span. The shift is layout (`layout_eq`, `layout_hash`), and a change rebuilds the block (`verticalAlign` lives in
+  `Rare`, so the per-node record keeps its size). An attachment with `sub`, `super` or a length, or one inside a
+  shifted span, is stored as on the baseline with `AttachmentAlignments::shift`, which `AttachmentAlignments::ascent`
+  adds, so every engine that places attachments by it (all but Android's `Attachment`, which reads the shift from
+  its encoded attachment) raises it and grows its line; its placeholder's run carries no shift of its own.
+  Engines: CoreText (macOS, iOS) sets `kCTBaselineOffsetAttributeName` on the run, which moves its glyph positions and
+  grows its line; with a fixed `lineHeight`, `tallest_attachment_line` counts a shifted run as it counts an
+  attachment, so the line grows only where the run reaches past the line height. Backgrounds and the decorations NSH
+  draws itself follow the run's glyph position. The web engine draws the run that far up, joins its box into its line
+  box (the line then as tall as its shifted boxes reach, as CSS's line box), and moves its background with it. Android
+  gives the run a `TextLayouts.Shift` span: `TextPaint.baselineShift` moves the glyphs, and as the last
+  `LineHeightSpan` of the paragraph it grows each line it is on to hold the run's font where it moved it; `TextBox`
+  moves its background and decorations. Pango (Linux), DirectWrite (Windows), GPUI and the terminal draw shifted runs
+  on the baseline so far (their attachments shift). `TextView` sets `super` on `<sup>` and footnote references and
+  `sub` on `<sub>` (keeping their smaller size); `RichEditor` marks take `align-super` / `align-sub` from the app's
+  part classes.
 - **Hidden spans**: `visibility: "hidden"` on a nested `<Text>` (`.invisible()`) marks its runs, and those of the
   spans inside it, `ResolvedTextStyle::hidden`. The core resolves them in `collect_text`: their characters stay in the
   text and lay out as visible ones (`hidden` is not part of `layout_eq`, so toggling it draws again without measuring,
@@ -245,10 +309,18 @@
   `SelectionTexts::copied`. Android marks the runs with a span of their own in the laid out text, which its drawing,
   copies and TalkBack read; the web gives the runs `visibility: hidden`.
 - **Inline attachments**: any other element inside a `<Text>` (also inside its spans) is an attachment: laid out as its own
-  layout root at its content size (`update_attachments`), it becomes an object replacement character (U+FFFC,
-  `AttributedText::attachments`) that the engine sizes to it (CTRunDelegate; Android a `ReplacementSpan`), so
+  layout root in the text's content width (`update_attachments`, `attachment_space`), as CSS lays out an `inline-block`
+  in its containing block: its percentages are of that width, it shrinks to fit it (its own max-content width when
+  narrower, its min-content width at least) and takes its content's height. The width is that of the text's last final
+  layout (`TextContext::attachment_width`), max-content before it has one: `flush_text` lays the attachments out again
+  when the text's content box has another width (`fit_attachments`), and when one of them changes size it skips that
+  final layout, builds the text again and lays it out in another round of the commit (`attachments_resized`), so the
+  text is sent once, with its attachments' sizes. A text sized by its content whose attachment is sized by its width
+  (a cyclic percentage) fits them once per commit (`attachments_fitted`) and keeps the width it then takes as theirs,
+  so later layouts at that width do not fit them again and widen it again. Then it becomes an object replacement
+  character (U+FFFC, `AttributedText::attachments`) that the engine sizes to it (CTRunDelegate; Android a `ReplacementSpan`), so
   it wraps with the text. Its style key `verticalAlign` (`VerticalAlign`, CSS `vertical-align` of a replaced inline
-  box, `align-*` classes; a node field like `zIndex`, a change rebuilds the block) places it in its line:
+  box, `align-*` classes; kept in the node's `Rare`, a change rebuilds the block) places it in its line:
   `AttachmentAlignments` keeps alignment separately from the legacy `TextAttachment` and
   `AttributedText` structs; `TextEngine::prepare_aligned` accepts it, with a default that calls `prepare` for existing
   engines. On the baseline, a view that holds text stands on the line by the baseline of the first line of

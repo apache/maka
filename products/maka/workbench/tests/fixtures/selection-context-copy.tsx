@@ -32,6 +32,7 @@ import {
 import { Input } from 'nsh/base';
 import type { AgentRoomMessage } from '../../../../../packages/plugin-sdk/src/index.js';
 import { HostProvider, type Host } from '../../app/host';
+import { currentLocale } from '../../app/locale';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { MessageRow } from '../../app/MessageRow';
 import { FinalActions } from '../../app/FinalActions';
@@ -218,10 +219,12 @@ mount(() => {
     attachments: [],
   });
 
+  const roomNow = Date.now();
+
   const roomHumanMsg = (): AgentRoomMessage => ({
     id: 'r1',
     sequence: 1,
-    at: 1000,
+    at: roomNow - 3000,
     author: { kind: 'human' },
     content: { text: ROOM_PLAIN_TEXT, attachments: [] },
     mentions: [],
@@ -233,7 +236,7 @@ mount(() => {
   const roomAgentMsg = (): AgentRoomMessage => ({
     id: 'r2',
     sequence: 2,
-    at: 2000,
+    at: roomNow - 2000,
     author: {
       kind: 'session',
       execution: { sessionId: 'agent1', turnId: 't1', runId: 'run1' },
@@ -248,8 +251,8 @@ mount(() => {
   const roomDeletedMsg = (): AgentRoomMessage => ({
     id: 'r3',
     sequence: 3,
-    at: 3000,
-    deletedAt: 3100,
+    at: roomNow - 1000,
+    deletedAt: roomNow - 900,
     author: { kind: 'human' },
     content: { text: 'Deleted room message', attachments: [] },
     mentions: [],
@@ -315,6 +318,7 @@ mount(() => {
   const readingMode = signal<'chat' | 'trajectory'>('chat');
   const quickQaEnabled = signal(true);
   const rejectQuickQaOpen = signal(false);
+  const slowNextSample = signal(false);
   const launcherOpened = signal(false);
   const launcherActiveEntry = signal<string | null>(null);
   const launcherCloseCount = signal(0);
@@ -322,8 +326,11 @@ mount(() => {
   const quickQaPanel = signal<{ id: number; viewId: string; params?: unknown } | null>(null);
   const quickQaHandle = signal<QuickToolHandle | null>(null);
   const lastSamplePrompt = signal('none');
+  const lastSampleSystemKind = signal('none');
+  const lastSampleLang = signal('none');
   const staleCancelled = signal(false);
   const completedSamples = signal(0);
+  const hotReloads = signal(0);
   let releaseSlowStream: (() => void) | null = null;
 
   const agentService: UiService = {
@@ -352,10 +359,29 @@ mount(() => {
     },
     beginMutation: async (method: string, input: unknown) => {
       if (method !== 'sample') throw new Error('unexpected beginMutation: ' + method);
-      const payload = input as { messages?: Array<{ role: string; content: string }> };
+      const payload = input as {
+        system?: string;
+        messages?: Array<{ role: string; content: string }>;
+      };
       const last = payload.messages?.at(-1)?.content ?? '';
       lastSamplePrompt.set(last.replace(/\n/g, '|'));
-      const isSlow = last.includes('Slow question');
+      const system = payload.system ?? '';
+      lastSampleSystemKind.set(
+        system.includes('selected this text for a quick lookup')
+          ? 'selection'
+          : system.includes("Answer the user's question")
+            ? 'default'
+            : 'other',
+      );
+      lastSampleLang.set(
+        system.includes('Respond in Simplified Chinese (zh-CN).')
+          ? 'zh-CN'
+          : system.includes('Respond in English')
+            ? 'en'
+            : 'default',
+      );
+      const isSlow = slowNextSample() || last.includes('Slow question');
+      if (slowNextSample()) slowNextSample.set(false);
       let step = 0;
       return {
         cancel() {
@@ -431,25 +457,28 @@ mount(() => {
     },
   };
 
-  const quickQaModule = activateQuickQa({
-    services: { agent: [agentService] },
-    application: {
-      query: host.query,
-      mutation: async () => ({ reply: {} }),
-      beginMutation: async () => {
-        throw new Error('unused');
-      },
-      subscribe: async () => {
-        throw new Error('unused');
-      },
-    } as never,
-  } as never);
-  const quickQaToolExport = quickQaModule.exports.tool as {
-    render(props: { input: QuickToolInput }): JSX.Element;
+  const activateQuickQaExports = () => {
+    const mod = activateQuickQa({
+      services: { agent: [agentService] },
+      application: {
+        query: host.query,
+        mutation: async () => ({ reply: {} }),
+        beginMutation: async () => {
+          throw new Error('unused');
+        },
+        subscribe: async () => {
+          throw new Error('unused');
+        },
+      } as never,
+    } as never);
+    return {
+      tool: mod.exports.tool as { render(props: { input: QuickToolInput }): JSX.Element },
+      panel: mod.exports.question as { render(props: { input: QuickPanelInput }): JSX.Element },
+    };
   };
-  const quickQaPanelExport = quickQaModule.exports.question as {
-    render(props: { input: QuickPanelInput }): JSX.Element;
-  };
+  const initialExports = activateQuickQaExports();
+  const quickQaToolExport = initialExports.tool;
+  let quickQaPanelExport = initialExports.panel;
   const closeLauncher = () => {
     quickQaPanel.set(null);
     launcherOpened.set(false);
@@ -534,7 +563,6 @@ mount(() => {
     isContinuation: () => false,
     showDateDivider: () => false,
     dayLabel: () => ({ short: '10:32', long: 'Dec 9 Wednesday 10:32' }),
-    timeLabel: '12:00',
     isLive: () => false,
     isHighlighted: () => false,
     highlightTick: () => 0,
@@ -647,9 +675,9 @@ mount(() => {
         </View>
         <View style={{ flexDirection: 'row', gap: 8 }}>
           <Text>{`sibling-escape:${siblingEscapes()}`}</Text>
-          <Text>{`quick-qa:enabled=${quickQaEnabled()}|open=${quickQaPanel() !== null}|closes=${launcherCloseCount()}|staleCancelled=${staleCancelled()}|samples=${completedSamples()}|history=${historySummary()}|prompt=${lastSamplePrompt()}`}</Text>
+          <Text>{`quick-qa:enabled=${quickQaEnabled()}|open=${quickQaPanel() !== null}|closes=${launcherCloseCount()}|staleCancelled=${staleCancelled()}|samples=${completedSamples()}|reloads=${hotReloads()}|system=${lastSampleSystemKind()}|lang=${lastSampleLang()}|history=${historySummary()}|prompt=${lastSamplePrompt()}`}</Text>
         </View>
-        <View style={{ flexDirection: 'row', gap: 8 }}>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
           <Button
             accessibilityLabel="Switch session"
             onPress={() => activeSession.set(activeSession() === 's1' ? 's2' : 's1')}
@@ -681,6 +709,18 @@ mount(() => {
           >
             <Text>Toggle reject open</Text>
           </Button>
+          <Button accessibilityLabel="Arm slow stream" onPress={() => slowNextSample.set(true)}>
+            <Text>Arm slow stream</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Switch locale zh-CN"
+            onPress={() => currentLocale.set('zh-CN')}
+          >
+            <Text>zh-CN</Text>
+          </Button>
+          <Button accessibilityLabel="Switch locale en" onPress={() => currentLocale.set('en')}>
+            <Text>en</Text>
+          </Button>
           <Button
             accessibilityLabel="Show QA history"
             onPress={() => {
@@ -700,6 +740,18 @@ mount(() => {
             }}
           >
             <Text>Release stale stream</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Hot reload Quick Q&A"
+            onPress={() => {
+              const current = quickQaPanel();
+              if (!current) return;
+              quickQaPanelExport = activateQuickQaExports().panel;
+              quickQaPanel.set({ ...current, id: ++nextQuickQaPanelId });
+              hotReloads.set(hotReloads() + 1);
+            }}
+          >
+            <Text>Hot reload</Text>
           </Button>
           <View
             onFocusIn={() => siblingFocused.set(true)}

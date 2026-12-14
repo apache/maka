@@ -99,9 +99,14 @@ async fn synchronize_loaded(
     selection.validate()?;
     if let Some(pending) = &record.pending {
         let preparation: Preparation = serde_json::from_slice(pending)?;
-        let packages = launch::decode_packages(preparation.packages.clone())?;
-        validate_target(&preparation.input, &packages)?;
-        let previous = check_pending(current, base.as_ref(), &preparation, &packages)?;
+        let packages = launch::decode_packages(preparation.packages)?;
+        let target = PreparedApplication::new(preparation.input, vec![], packages)?;
+        let previous = check_pending(
+            current,
+            base.as_ref(),
+            preparation.expected_revision,
+            &target,
+        )?;
         let initializing = preparation.expected_revision == 0;
         let mut outcome = Outcome {
             scope: if initializing {
@@ -114,20 +119,12 @@ async fn synchronize_loaded(
             changes: if initializing {
                 Vec::new()
             } else {
-                changes(previous.as_ref(), &preparation.input)
+                changes(previous.as_ref(), target.input())
             },
         };
-        let target = if initializing && let Some(current) = current {
-            PreparedApplication::new(
-                current.source().input.clone(),
-                current.source().remote_exports.clone(),
-                current.packages().to_vec(),
-            )?
-        } else {
-            PreparedApplication::new(preparation.input, vec![], packages)?
-        };
         let changes = if initializing {
-            super::launch_changes(target.plan(), &record.configuration)?
+            let plan = current.map_or(target.plan(), |loaded| loaded.plan());
+            super::launch_changes(plan, &record.configuration)?
         } else {
             super::launch_update(
                 base.as_ref().ok_or("prepared Host update source missing")?,
@@ -510,29 +507,39 @@ async fn synchronize_loaded_packages(
     }
     let packages: Vec<_> = inventory.into_values().collect();
     let target = PreparedApplication::new(next, vec![], packages)?;
-    outcome
-        .changes
-        .extend(super::launch_update(loaded, &target, &record.configuration)?.1);
+    let (selection, changes) = super::launch_update(loaded, &target, &record.configuration)?;
+    outcome.changes.extend(changes);
     if let Some(store) = apply {
-        let preparation = Preparation {
-            expected_revision: loaded.source().reference.revision,
-            input: target.input().clone(),
-            packages: target
-                .packages()
-                .iter()
-                .map(|package| {
-                    package
-                        .files()
-                        .iter()
-                        .map(|(path, bytes)| (path.clone(), STANDARD.encode(bytes)))
-                        .collect()
-                })
-                .collect(),
-        };
+        let previous = &loaded.source().reference;
+        let publication = serde_json::from_value(record.configuration)?;
+        // Freeze the target for crash recovery, but commit the already checked bytes.
+        let revision = previous.revision;
+        let (target, pending) = tokio::task::spawn_blocking(move || {
+            let preparation = Preparation {
+                expected_revision: revision,
+                input: target.input().clone(),
+                packages: target
+                    .packages()
+                    .iter()
+                    .map(|package| {
+                        package
+                            .files()
+                            .iter()
+                            .map(|(path, bytes)| (path.clone(), STANDARD.encode(bytes)))
+                            .collect()
+                    })
+                    .collect(),
+            };
+            serde_json::to_vec(&preparation).map(|pending| (target, pending))
+        })
+        .await??;
         store
-            .begin_application_restore(record.deployment, serde_json::to_vec(&preparation)?)
+            .begin_application_restore(record.deployment, pending)
             .await?;
-        super::prepare_saved(store).await?;
+        launch::commit_replacement(store, previous, &publication, target).await?;
+        store
+            .complete_application_launch(record.deployment, serde_json::to_value(selection)?)
+            .await?;
         for item in &isolated {
             eprintln!(
                 "maka: auto-disabled incompatible third-party plugin {} ({}): {}",
@@ -544,11 +551,6 @@ async fn synchronize_loaded_packages(
         outcome.applied = true;
     }
     Ok(outcome)
-}
-
-pub(super) fn validate_target(input: &Input, packages: &[Package]) -> Result<(), HostError> {
-    maka_event_log::applications::validate_application(input, &[], packages)?;
-    Ok(())
 }
 
 fn bundled_replacements(
@@ -823,13 +825,13 @@ fn changes(previous: Option<&Input>, next: &Input) -> Vec<String> {
 fn check_pending(
     current: Option<&maka_event_log::applications::LoadedDeployment>,
     base: Option<&maka_event_log::applications::LoadedDeployment>,
-    preparation: &Preparation,
-    packages: &[Package],
+    expected_revision: u64,
+    target: &PreparedApplication,
 ) -> Result<Option<Input>, HostError> {
-    if preparation.expected_revision == 0 {
+    if expected_revision == 0 {
         if current.is_some() {
             let original = base.ok_or("original public Host source missing")?;
-            if !matches_target(original, &preparation.input, packages) {
+            if !matches_target(original, target.input(), target.packages()) {
                 return Err(
                     "original product initialization source conflicts with stored revision 1"
                         .into(),
@@ -840,13 +842,12 @@ fn check_pending(
     }
     let current = current.ok_or("public Host source missing")?;
     let revision = current.source().reference.revision;
-    if revision != preparation.expected_revision
+    if revision != expected_revision
         && !(revision
-            == preparation
-                .expected_revision
+            == expected_revision
                 .checked_add(1)
                 .ok_or("public Host revision exhausted")?
-            && matches_target(current, &preparation.input, packages))
+            && matches_target(current, target.input(), target.packages()))
     {
         return Err("prepared Host update conflicts with a later source revision".into());
     }

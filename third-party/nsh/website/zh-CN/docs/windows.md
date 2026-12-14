@@ -66,6 +66,8 @@ nsh package App.tsx --target windows [--run]   # TSX 应用
 
 会写出一个目录、同样内容的压缩包，以及安装程序：
 
+文件和目录名使用应用名去掉 Windows 文件名禁止字符后的形式，末尾的点和空格也会去掉，`NUL` 这类设备名会加上 `_` 前缀；显示元数据仍使用原始名称。
+
 ```text
 .nsh\out\<Name>\
   <Name>.exe             可执行文件，带应用图标：Rust 应用是用它的 crate 构建的自有 runner；TSX 应用是 nsh 的发布版运行器

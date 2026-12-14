@@ -51,6 +51,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 maka-host-js.workspace = true
 maka-packages.workspace = true
 rusqlite.workspace = true

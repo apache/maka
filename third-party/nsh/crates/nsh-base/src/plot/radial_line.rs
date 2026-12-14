@@ -545,6 +545,7 @@ pub fn RadialLine(props: RadialLineProps, _cx: Scope<NoEvent>) -> impl IntoEleme
         extent: span,
         value_axis: computed(|| super::Axis::Y),
         points: computed(|| -> Shared<[Point<Points>]> { Shared::from([]) }),
+        points_index: None,
         dot_x: animated_value(0.0),
         dot_y: animated_value(0.0),
         dot: None,

@@ -1185,6 +1185,9 @@ right edges, every label stays on its tick, so it reads as its grid line's, and 
 the plot's top or bottom edge, the plot's linear y scales start that far in from it (half the label's height for a tick
 at the end), so every label stays within the plot, on its grid line.
 
+The axis keeps its physical edge and inside or outside placement in either layout direction. Label text
+inherits the surrounding direction unless the app sets `writingDirection`.
+
 ```tsx
 import { Area, Grid, Line, Plot, PlotAxis } from "nsh/base/plot";
 

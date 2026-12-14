@@ -175,12 +175,14 @@ export function MirrorBrowser(props: {
         }
         hostName={(id) => props.name?.(id) ?? props.root?.name ?? id}
         labels={() => ({
-          title: props.search ? tr('Search across computers') : tr('Maka Server'),
+          title: (searching: boolean) =>
+            props.search || searching ? tr('Search across computers') : tr('Maka Server'),
           offline: tr('Offline mirror · Read only'),
           synced: (timestamp: number) =>
             tr('Synced {time}', { time: formatCompactTime(timestamp) }),
           readOnly: (computer: string) => tr('{computer} is offline', { computer }),
           pendingApprovals: tr('Pending approvals'),
+          user: tr('You'),
           assistant: tr('Assistant'),
           projects: tr('Projects'),
           sessions: tr('Conversations'),

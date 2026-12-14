@@ -262,12 +262,13 @@ impl Owner {
                 .agent()
                 .ok_or("Cross-Root SessionSend attachments require an Agent caller session")?;
             let ids = std::mem::take(&mut input.attachments);
-            manifests = self
-                .prepare_caller_attachment_manifests(&caller.session_id, &ids)
+            let sourced = self
+                .prepare_caller_attachment_manifests(&caller.session_id, &ids, scope)
                 .await?;
             stream_attachments = self
-                .load_cross_root_attachments(&caller.session_id, &manifests, true)
+                .load_sourced_cross_root_attachments(&sourced, true)
                 .await?;
+            manifests = sourced.into_iter().map(|(_, manifest)| manifest).collect();
         }
         let watches_completion = scope.identity.agent().is_some()
             && !matches!(input.on_complete, Some(SessionNotifyMode::None));
@@ -323,30 +324,50 @@ impl Owner {
         &self,
         caller_session_id: &str,
         ids: &[String],
-    ) -> Result<Vec<CrossRootAttachment>, String> {
+        scope: &Scope,
+    ) -> Result<Vec<(String, CrossRootAttachment)>, String> {
         let mut seen = BTreeSet::new();
         let mut total_bytes = 0u64;
         let mut manifests = Vec::with_capacity(ids.len());
-        for (index, id) in ids.iter().enumerate() {
-            if entity_id(id).is_err() || !seen.insert(id.clone()) {
+        let artifacts = self.durable.artifacts();
+        for (index, raw) in ids.iter().enumerate() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
                 return Err("agent_attachments_invalid".into());
             }
-            let published = self
-                .durable
-                .artifacts()
-                .get(
-                    SessionScope {
-                        owner: self.run_owner(),
-                        session: caller_session_id.to_owned(),
-                    },
-                    id.clone(),
-                )
+            let (source_session, id_or_prefix) =
+                match super::attachments::parse_explicit_attachment_input(
+                    trimmed,
+                    caller_session_id,
+                )? {
+                    Some((src, id)) => (src, id),
+                    None => {
+                        if entity_id(trimmed).is_err() {
+                            return Err("agent_attachments_invalid".into());
+                        }
+                        (caller_session_id.to_owned(), trimmed.to_owned())
+                    }
+                };
+            let source_meta = self.scoped_session(scope, &source_session).await?;
+            if source_meta.configuration.incognito {
+                return Err("Private Session attachments cannot be forwarded across Roots".into());
+            }
+            let src_scope = SessionScope {
+                owner: self.run_owner(),
+                session: source_session.clone(),
+            };
+            let resolved = artifacts
+                .resolve(src_scope.clone(), id_or_prefix)
                 .await
                 .map_err(|e| e.to_string())?
-                .filter(|record| {
-                    record.artifact.source == ArtifactSource::UserUpload
-                        && record.artifact.session_id == caller_session_id
-                })
+                .ok_or("agent_attachment_unavailable")?;
+            if !seen.insert((source_session.clone(), resolved.id.clone())) {
+                return Err("agent_attachments_invalid".into());
+            }
+            let published = artifacts
+                .reference_descriptor(src_scope, resolved.id)
+                .await
+                .map_err(|e| e.to_string())?
                 .ok_or("agent_attachment_unavailable")?;
             let mime_type = published
                 .artifact
@@ -364,14 +385,17 @@ impl Owner {
             if total_bytes > CROSS_ROOT_ATTACHMENT_BUDGET {
                 return Err("Cross-Root attachments exceed the 64 MiB transfer window".into());
             }
-            manifests.push(CrossRootAttachment {
-                key,
-                source_artifact_id: published.artifact.id,
-                name: published.artifact.name,
-                mime_type,
-                bytes: published.artifact.size_bytes,
-                digest: published.payload.digest,
-            });
+            manifests.push((
+                source_session,
+                CrossRootAttachment {
+                    key,
+                    source_artifact_id: published.artifact.id,
+                    name: published.artifact.name,
+                    mime_type,
+                    bytes: published.artifact.size_bytes,
+                    digest: published.payload.digest,
+                },
+            ));
         }
         Ok(manifests)
     }
@@ -382,9 +406,23 @@ impl Owner {
         manifests: &[CrossRootAttachment],
         strict: bool,
     ) -> Result<Attachments, String> {
+        let sourced: Vec<(String, CrossRootAttachment)> = manifests
+            .iter()
+            .cloned()
+            .map(|manifest| (source_session_id.to_owned(), manifest))
+            .collect();
+        self.load_sourced_cross_root_attachments(&sourced, strict)
+            .await
+    }
+
+    async fn load_sourced_cross_root_attachments(
+        &self,
+        manifests: &[(String, CrossRootAttachment)],
+        strict: bool,
+    ) -> Result<Attachments, String> {
         let mut bundle = Vec::new();
         let mut remaining = CROSS_ROOT_ATTACHMENT_BUDGET;
-        for manifest in manifests {
+        for (source_session_id, manifest) in manifests {
             let entry_overhead = 4u64
                 .saturating_add(manifest.key.len() as u64)
                 .saturating_add(8);
@@ -407,16 +445,13 @@ impl Owner {
             let loaded = self
                 .durable
                 .artifacts()
-                .with_content(
+                .with_reference_content(
                     SessionScope {
                         owner: self.run_owner(),
-                        session: source_session_id.to_owned(),
+                        session: source_session_id.clone(),
                     },
                     manifest.source_artifact_id.clone(),
-                    move |record, reader| -> Result<Vec<u8>, String> {
-                        if strict && record.source != ArtifactSource::UserUpload {
-                            return Err("agent_attachment_unavailable".into());
-                        }
+                    move |_record, reader| -> Result<Vec<u8>, String> {
                         let mut buf = Vec::with_capacity(expected_bytes);
                         reader
                             .take(expected_bytes as u64 + 1)
@@ -725,6 +760,10 @@ impl Owner {
                 mime_type,
                 data: STANDARD.encode(bytes),
             },
+            Output::Audio { mime_type, bytes } => ReadOutput::Audio {
+                mime_type,
+                data: STANDARD.encode(bytes),
+            },
             Output::MediaRef { .. } => {
                 return Err(
                     "cross-Root resource read cannot return a local session media ref".into(),
@@ -904,10 +943,10 @@ impl Owner {
                 if input.root_id.is_some() {
                     return Err("A delivered SessionSend must name a Session on this Root".into());
                 }
+                if !input.attachments.is_empty() {
+                    return Err("agent_attachments_invalid".into());
+                }
                 let prepared_attachments = if !attachments.is_empty() {
-                    if !input.attachments.is_empty() {
-                        return Err("agent_attachments_invalid".into());
-                    }
                     let target_session = self.scoped_session(scope, &input.session_id).await?;
                     if target_session.archived {
                         return Err("agent_session_archived".into());
@@ -1100,14 +1139,36 @@ impl Owner {
         }
         let key = self.send_key(request, &input.session_id);
         let mut message: MessageInput = input.message.clone().into();
-        message.attachments = if !prepared_attachments.refs.is_empty() {
-            Some(prepared_attachments.refs)
-        } else {
-            self.attachment_refs(&input.session_id, input.attachments.clone(), scope)
-                .await?
-        };
-        let uploads = prepared_attachments.uploads;
         let writer = self.root_writer()?;
+        let (attachments, prepared_copies) = if !prepared_attachments.refs.is_empty() {
+            (Some(prepared_attachments.refs), None)
+        } else {
+            let copy_prefix = format!("{}_cr_send_att", self.operation_id(request));
+            let artifacts = self.durable.artifacts();
+            let (refs, _, copies) = self
+                .prepare_message_attachments(
+                    &input.session_id,
+                    input.attachments.clone(),
+                    scope,
+                    &copy_prefix,
+                    now(),
+                    &artifacts,
+                    true,
+                )
+                .await?;
+            let prepared_copies = if copies.is_empty() {
+                None
+            } else {
+                Some(Box::new(super::send::PreparedSendCopies {
+                    copies,
+                    artifacts,
+                    writer: writer.clone(),
+                }))
+            };
+            (refs, prepared_copies)
+        };
+        message.attachments = attachments;
+        let uploads = prepared_attachments.uploads;
         let is_room_steer = room_wake && matches!(input.delivery, Some(SendDelivery::Steer));
         let retry_send = is_room_steer.then(|| Send {
             session_id: input.session_id.clone(),
@@ -1144,6 +1205,9 @@ impl Owner {
             prepared = self
                 .prepare_agent_send(queued, message, origin, &key, request, scope)
                 .await?;
+        }
+        if let PreparedSend::Ready { statement, .. } = &mut prepared {
+            statement.copies = prepared_copies;
         }
         match prepared {
             PreparedSend::Returned(value) => {

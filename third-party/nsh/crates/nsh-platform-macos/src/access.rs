@@ -903,6 +903,65 @@ pub(crate) struct EditorField {
     pub(crate) disabled: bool,
     /// The input's content is invalid.
     pub(crate) invalid: bool,
+    /// The text the input stands for, when it is another view's keyboard
+    /// sink (an editor's): its own text is the keyboard's context.
+    pub(crate) text: Option<SinkText>,
+}
+
+/// The text of an editor whose input is only its keyboard sink, as the
+/// editor gives it ([`nsh_core::AccessibilityValue::text_selection`],
+/// nsh#5292): the element is the text box the input's parent is, with the
+/// editor's text, selection and selection's rects.
+pub(crate) struct SinkText {
+    /// The editor's text.
+    pub(crate) value: Arc<str>,
+    /// The selection in it, UTF-16 offsets.
+    pub(crate) selection: (u32, u32),
+    /// The selection's rects, relative to the input.
+    pub(crate) rects: Arc<[nsh_core::geometry::Bounds<Points>]>,
+    /// The input.
+    pub(crate) input: Retained<NSView>,
+    /// The input's parent: the text box.
+    pub(crate) parent: Retained<NSView>,
+}
+
+impl SinkText {
+    /// The text box's frame on screen.
+    pub(crate) fn frame(&self) -> Option<NSRect> {
+        frame(&self.parent)
+    }
+
+    /// The UTF-16 length of the text.
+    pub(crate) fn len(&self) -> usize {
+        self.value.encode_utf16().count()
+    }
+
+    /// The text of the UTF-16 `range`, clamped to the text.
+    pub(crate) fn string_for(&self, start: usize, len: usize) -> String {
+        let units: Vec<u16> = self.value.encode_utf16().skip(start).take(len).collect();
+        String::from_utf16_lossy(&units)
+    }
+
+    /// Where the UTF-16 range `start..start + len` is drawn, on screen: the
+    /// selection's rects for the selection or a caret at either of its
+    /// ends (what an accessibility client asks to draw by the caret), else
+    /// none, as the editor gives no rects for other text.
+    pub(crate) fn frame_for(&self, start: usize, len: usize) -> Option<NSRect> {
+        let (from, to) = (self.selection.0 as usize, self.selection.1 as usize);
+        let at_selection =
+            (start == from && start + len == to) || (len == 0 && (start == from || start == to));
+        if !at_selection {
+            return None;
+        }
+        let mut rects = self.rects.iter();
+        let first = *rects.next()?;
+        let b = rects.fold(first, |a, b| a.union(b));
+        let rect = NSRect::new(
+            objc2_foundation::NSPoint::new(b.origin.x.0 as f64, b.origin.y.0 as f64),
+            objc2_foundation::NSSize::new(b.size.width.0 as f64, b.size.height.0 as f64),
+        );
+        frame_of(&self.input, rect)
+    }
 }
 
 /// An input with no role, or a text box or combo box role: its editor
@@ -920,6 +979,15 @@ pub(crate) fn editor_field(view: &NshView) -> Option<EditorField> {
         help: a.help_text(None),
         disabled: a.state.disabled,
         invalid: a.state.invalid,
+        text: a.value.as_ref().and_then(|v| {
+            Some(SinkText {
+                value: v.text.clone()?,
+                selection: v.text_selection?,
+                rects: v.text_selection_rects.clone(),
+                input: view.ns().retain(),
+                parent: superview(view.ns())?,
+            })
+        }),
     })
 }
 
@@ -1113,7 +1181,7 @@ pub(crate) fn announce(element: &NSView, text: &str, priority: NSAccessibilityPr
 /// Brings what AppKit knows of the view up to date; true if its label
 /// changed.
 fn update(view: &NshView) -> bool {
-    let (spec, old, live) = {
+    let (spec, old, live, previous) = {
         let mut s = view.state_mut();
         let s = &mut *s;
         let a = &s.props().accessibility;
@@ -1136,14 +1204,14 @@ fn update(view: &NshView) -> bool {
         }
         let live_region = a.live_region;
         let old = s.access.as_deref_mut().and_then(|acc| acc.spec.take());
-        (spec, old, live_region)
+        let previous = s.access().map(|acc| acc.ax.clone());
+        (spec, old, live_region, previous)
     };
-    let written = {
-        let s = view.state();
-        let default_ax = AxState::default();
-        let previous = s.access().map_or(&default_ax, |acc| &acc.ax);
-        apply(view.ns(), &spec, previous)
-    };
+    // Release `view`'s state borrow before mutating AppKit accessibility
+    // properties: active accessibility clients can query `ViewObj` methods
+    // synchronously from inside AppKit's setters and notifications.
+    let default_ax = AxState::default();
+    let written = apply(view.ns(), &spec, previous.as_ref().unwrap_or(&default_ax));
     view.state_mut().access_mut().ax = written;
     let appeared = appears(old.as_deref(), &spec);
     if spec.role == Ax::Alert {
@@ -1964,6 +2032,7 @@ mod tests {
             max: Some(10.0),
             now: Some(3.0),
             text: Some("3 of 10".into()),
+            ..Default::default()
         };
         let slider = Accessibility {
             role: Role::Adjustable,
@@ -2179,5 +2248,39 @@ mod tests {
         );
         assert_eq!(hidden.role, shown.role, "and its role does not change");
         assert_ne!(hidden, shown, "so hidden itself must differ");
+    }
+
+    /// AppKit can query `-[NshView accessibilityColumns]` synchronously while
+    /// a caller holds `view.state()` (for example during an accessibility or
+    /// style update). `table::columns` must yield `None` instead of panicking
+    /// across the Objective-C FFI boundary with `RefCell already borrowed`,
+    /// and build the columns normally once the borrow ends.
+    #[test]
+    fn table_columns_do_not_panic_when_state_is_borrowed() {
+        let on_main = objc2::MainThreadMarker::new().is_some();
+        // SAFETY: the marker is used only for a detached view hierarchy: this
+        // test opens no window, starts no application or event monitor, and
+        // keeps every view on this thread.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let table = NshView::mounted(mtm, 10, ViewKind::View);
+        let row = NshView::mounted(mtm, 11, ViewKind::View);
+        row.insert_before(&table, None);
+        table.state_mut().props_mut().accessibility.role = Role::Table;
+        row.state_mut().props_mut().accessibility.role = Role::Row;
+        if on_main {
+            let cell = NshView::mounted(mtm, 12, ViewKind::View);
+            cell.insert_before(&row, None);
+            cell.state_mut().props_mut().accessibility.role = Role::Cell;
+            update(&cell);
+        }
+        update(&row);
+        update(&table);
+
+        {
+            let _held = table.state();
+            assert!(super::table::columns(&table, false).is_none());
+        }
+        let cols = super::table::columns(&table, false).expect("table columns once unborrowed");
+        assert_eq!(cols.len(), usize::from(on_main));
     }
 }

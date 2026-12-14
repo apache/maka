@@ -21,13 +21,14 @@ import type { JSX } from 'nsh';
 import type {
   ComposerViewInput,
   UiActivation,
-  UiActivationContext,
+  UiContext,
   UiEmbeddedViewProps,
+  UiHost,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { Composer } from './Composer';
 import { initializeComposerToolbar } from '../../../../products/maka/workbench/app/composerToolbar';
 
-export function activate(context?: UiActivationContext<JSX.Element>): UiActivation<JSX.Element> {
+export function activate(context?: UiContext<UiHost, JSX.Element>): UiActivation<JSX.Element> {
   const application = context?.application as { rootId?: unknown } | undefined;
   const rootId = typeof application?.rootId === 'string' ? application.rootId : undefined;
   initializeComposerToolbar();

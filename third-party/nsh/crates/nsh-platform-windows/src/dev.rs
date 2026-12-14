@@ -458,6 +458,7 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             app_id,
             url_schemes,
             limits,
+            extensions,
             window,
             application,
         } => {
@@ -489,7 +490,8 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             // taken the first time a session loads.
             bundle = bundle
                 .with_main_window(window.as_deref())
-                .with_application(application.as_deref());
+                .with_application(application.as_deref())
+                .with_extensions(dev_extensions(extensions));
             bundle = match bundle
                 .with_url_schemes(url_schemes)
                 .with_app_id(app_id.as_deref())
@@ -812,6 +814,7 @@ fn show_error(ui: &Rc<RefCell<DevUi>>, title: &str, message: &str, prose: bool) 
     }
     let mut state = ui.borrow_mut();
     state.error = Some(Rc::new(ErrorOverlay {
+        surface: state.surface.clone(),
         key: state.key,
         title: title.to_owned(),
         message: clean_message(message).into_owned(),
@@ -1253,9 +1256,10 @@ fn copy_rect(size: (f32, f32)) -> (f32, f32, f32, f32) {
 /// A panel over the whole app with an error's title and message; a click
 /// dismisses it, one on its Copy button copies the error.
 struct ErrorOverlay {
-    /// The session it belongs to (read by `pointer`, which goes unused
-    /// until the input module routes pointers to hosted items).
-    #[allow(dead_code)]
+    /// The surface it is drawn on: its window owns what Copy puts on the
+    /// clipboard.
+    surface: Weak<crate::surface::Surface>,
+    /// The dev session it belongs to.
     key: u64,
     title: String,
     message: String,
@@ -1405,7 +1409,11 @@ impl Hosted for ErrorOverlay {
                 let (x, y, w, h) = copy_rect(size);
                 if (x..=x + w).contains(&event.x) && (y..=y + h).contains(&event.y) {
                     let error = format!("{}\n\n{}", self.title, self.message);
-                    if !crate::system::set_clipboard_text(&error) {
+                    let owner = self
+                        .surface
+                        .upgrade()
+                        .map_or_else(Default::default, |surface| surface.hwnd());
+                    if !crate::system::set_clipboard_text(owner, &error) {
                         log::debug!("windows: cannot set the clipboard");
                     }
                     self.copied.set(true);
@@ -1528,6 +1536,31 @@ fn truncate_at(text: &str, keep: usize) -> String {
     }
 }
 
+/// The extensions the dev server sends with the app (`nsh run --extension`),
+/// as the engine runs them: from source, on no trial.
+fn dev_extensions(
+    extensions: Vec<nsh_dev::protocol::DevExtension>,
+) -> Vec<nsh_engine::LaunchedExtension> {
+    extensions
+        .into_iter()
+        .filter_map(|e| {
+            let id = e.id.clone();
+            let extension = nsh_engine::LaunchedExtension::development(
+                e.id,
+                e.version,
+                e.build,
+                &e.api,
+                e.source,
+                e.source_map,
+            );
+            if extension.is_none() {
+                log::warn!("extension {id}: API {:?} is not MAJOR.MINOR", e.api);
+            }
+            extension
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1610,6 +1643,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let overlay = ErrorOverlay {
+            surface: Weak::new(),
             key: 0,
             title: "Build failed".to_owned(),
             message,

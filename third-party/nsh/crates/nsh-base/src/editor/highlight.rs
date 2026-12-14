@@ -210,6 +210,7 @@ pub(crate) struct Highlighter {
     /// The language's highlighter guesses: false once a guess said it
     /// does not.
     guesses: bool,
+    version: u64,
     /// How many lines jobs highlighted, for the tests of what an edit
     /// costs.
     #[cfg(test)]
@@ -241,6 +242,7 @@ pub(crate) struct Done {
 /// highlighting from the text's start ([`Highlighter::guess`]).
 pub(crate) struct Guess {
     id: u64,
+    version: u64,
     parser: Box<dyn EditorHighlighter>,
     text: EditorText,
     first: usize,
@@ -251,6 +253,7 @@ pub(crate) struct Guess {
 /// What a [`Guess`] found: the tokens of its lines.
 pub(crate) struct Guessed {
     id: u64,
+    version: u64,
     tokens: EditorTokens,
     /// The highlighter guesses (false: it found nothing, and the
     /// language's highlighters are not asked again).
@@ -282,6 +285,7 @@ impl Highlighter {
             text: Rope::new(),
             text_lines: 1,
             guesses: true,
+            version: 0,
             #[cfg(test)]
             parses: 0,
         })
@@ -353,6 +357,36 @@ impl Highlighter {
         self.edited_keeping(edit, keep);
     }
 
+    /// Applies a line replacement in a diff, keeping the colors of text
+    /// shared by corresponding lines until the parser revisits them.
+    pub(crate) fn edited_replacing_lines(
+        &mut self,
+        edit: EditorTextEdit,
+        lines: impl Iterator<Item = Option<LineEdit>>,
+    ) {
+        let first = edit.first_line;
+        let kept: Vec<_> = lines
+            .take(self.tokens.len().saturating_sub(first))
+            .enumerate()
+            .filter_map(|(index, line)| {
+                let line = line?;
+                let index = first + index;
+                let tokens = &self.tokens.get(index)?.as_ref()?.tokens;
+                Some((index, keep(tokens, tokens, line, true).0))
+            })
+            .collect();
+        self.edited_keeping(edit, None);
+        for (index, tokens) in kept {
+            if let Some(slot) = self.tokens.get_mut(index) {
+                *slot = Some(Known {
+                    tokens,
+                    guessed: true,
+                    kept: true,
+                });
+            }
+        }
+    }
+
     /// Everything changed (a new text, a new highlighter): highlights the
     /// text of `buffer` again, from the start.
     pub(crate) fn reset(&mut self, buffer: &Buffer) {
@@ -420,9 +454,12 @@ impl Highlighter {
             Some(keep(&old_first, &old_last, line_edit, new_count == 1))
         });
         splice(&mut self.tokens, first, old_count, new_count, || None);
-        if let Some(slot) = self.tokens.get_mut(first) {
+        if new_count > 0
+            && let Some(slot) = self.tokens.get_mut(first)
+        {
             *slot = None;
         }
+        self.version += 1;
         self.frontier = self.frontier.min(first);
         self.current_to = None;
         match &mut self.parser {
@@ -582,6 +619,7 @@ impl Highlighter {
         }
         Some(Guess {
             id: self.id,
+            version: self.version,
             parser: self.syntax.make()?,
             text: EditorText::new(rope.clone()),
             first,
@@ -591,10 +629,10 @@ impl Highlighter {
     }
 
     /// Shows a guess's tokens on the lines the highlighting from the start
-    /// has not reached (a guess made before an edit is dropped by the
-    /// caller). Returns the lines whose tokens changed.
+    /// has not reached. A guess for an earlier text is dropped. Returns
+    /// the lines whose tokens changed.
     pub(crate) fn guessed(&mut self, guessed: Guessed) -> Range<usize> {
-        if guessed.id != self.id {
+        if guessed.id != self.id || guessed.version != self.version {
             return 0..0;
         }
         if !guessed.guessed {
@@ -663,6 +701,7 @@ impl Guess {
                 .guess(&self.text, self.first, self.offset, self.last, &mut tokens);
         Guessed {
             id: self.id,
+            version: self.version,
             tokens,
             guessed,
         }

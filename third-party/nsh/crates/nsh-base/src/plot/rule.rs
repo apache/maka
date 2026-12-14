@@ -155,6 +155,7 @@ pub fn Rule(props: RuleProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         }),
         value_axis,
         points: computed(|| Arc::from([])),
+        points_index: None,
         dot_x: animated_value(0.0),
         dot_y: animated_value(0.0),
         dot: None,

@@ -426,12 +426,10 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
     };
 
     let (groups, group_class, group_style) = (props.groups, props.group_class, props.group_style);
-    let per_group = computed(move || {
+    let group_of = move |ix: usize| {
         let length = parts.length.get() as usize;
-        length
-            .div_ceil(group_count(length, groups.get() as usize))
-            .max(1)
-    });
+        group_index(ix, length, group_count(length, groups.get() as usize))
+    };
     // A terminal shows its own cursor at the input (`caret(false)`, no
     // width): on the cell that takes the next digit, where it goes.
     let group_frames = signal(Vec::new());
@@ -440,8 +438,7 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
         let cell = parts
             .frames
             .with(|f: &Vec<Bounds<Points>>| f.get(ix).copied())?;
-        let group =
-            group_frames.with(|f: &Vec<Bounds<Points>>| f.get(ix / per_group.get()).copied())?;
+        let group = group_frames.with(|f: &Vec<Bounds<Points>>| f.get(group_of(ix)).copied())?;
         let metrics = text_metrics("", "0");
         let (width, height) = (metrics.width, metrics.height);
         let middle = |size: Points, step: Points| {
@@ -454,10 +451,9 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
     });
     let cells = dynamic(move || {
         let length = parts.length.get() as usize;
-        let per_group = per_group.get();
         let mut rows: Vec<Vec<AnyElement>> = Vec::new();
         for ix in 0..length {
-            if ix % per_group == 0 {
+            if rows.len() <= group_of(ix) {
                 rows.push(Vec::new());
             }
             rows.last_mut().expect("a group").push(parts.cell(ix));
@@ -682,6 +678,19 @@ fn group_count(length: usize, requested: usize) -> usize {
     requested.max(1).min(length.max(1))
 }
 
+/// The group cell `ix` of `length` falls in when they are split into `count`
+/// groups as evenly as they go: the first `length % count` groups take one
+/// cell more, so 4 cells in 3 groups are 2 + 1 + 1, never 2 + 2 + 0.
+fn group_index(ix: usize, length: usize, count: usize) -> usize {
+    let count = count.max(1);
+    let (base, extra) = (length / count, length % count);
+    let wide = extra * (base + 1);
+    match ix < wide {
+        true => ix / (base + 1),
+        false => extra + (ix - wide) / base.max(1),
+    }
+}
+
 /// `c` as an ASCII digit: itself, or a full-width digit's (`０`–`９`, an
 /// East Asian input method's) as `gpui-base`'s `to_digit_char` maps them.
 pub(crate) fn digit(c: char) -> Option<char> {
@@ -759,7 +768,9 @@ pub(crate) fn utf16_len(text: &str) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{OtpInputValidationType, alphanumeric, diff, digit, echoed, group_count};
+    use super::{
+        OtpInputValidationType, alphanumeric, diff, digit, echoed, group_count, group_index,
+    };
 
     fn edit(shown: &str, deleted: usize, inserted: &str, length: usize) -> String {
         super::edit(
@@ -851,6 +862,23 @@ mod tests {
         assert_eq!(diff("1２", "13"), (1, "3"));
         // A secure field typed in again starts over.
         assert_eq!(diff("1234", "5"), (4, "5"));
+    }
+
+    #[test]
+    fn cells_split_evenly_over_the_groups() {
+        let split = |length: usize, groups: usize| {
+            let count = group_count(length, groups);
+            let mut sizes = vec![0; count];
+            for ix in 0..length {
+                sizes[group_index(ix, length, count)] += 1;
+            }
+            sizes
+        };
+        assert_eq!(split(4, 3), vec![2, 1, 1]);
+        assert_eq!(split(5, 4), vec![2, 1, 1, 1]);
+        assert_eq!(split(6, 2), vec![3, 3]);
+        assert_eq!(split(7, 3), vec![3, 2, 2]);
+        assert_eq!(split(6, 6), vec![1; 6]);
     }
 
     #[test]

@@ -36,6 +36,11 @@ pub struct Tokens {
     /// custom properties cascade.
     sources: FxHashMap<Box<str>, ColorSource>,
     numbers: FxHashMap<Box<str>, f32>,
+    /// The numbers written without a length unit (`1.4286`, not `20px` or
+    /// `1.25rem`): a factor where a length or a factor may go, as a
+    /// `text-<step>--line-height` (a multiple of the size, as in CSS).
+    /// A number set by [`Tokens::set_number`] alone is a length.
+    unitless: FxHashSet<Box<str>>,
     fonts: FxHashMap<Box<str>, Arc<str>>,
 }
 
@@ -239,7 +244,27 @@ impl Tokens {
 
     /// Sets the number named `name`.
     pub fn set_number(&mut self, name: &str, value: f32) {
+        self.unitless.remove(name);
         self.numbers.insert(name.into(), value);
+    }
+
+    /// Marks the number named `name`, after [`Tokens::set_number`] set it,
+    /// as written without a length unit (`1.4286`, `calc(1.25 / 0.875)`):
+    /// where a length or a factor may go, it is a factor. For the UI sets
+    /// that read theme files.
+    #[doc(hidden)]
+    pub fn mark_unitless(&mut self, name: &str) {
+        if self.numbers.contains_key(name) {
+            self.unitless.insert(name.into());
+        }
+    }
+
+    /// Whether the number named `name` was written without a length unit
+    /// ([`Tokens::mark_unitless`]); `false` for a length and for a name
+    /// that is no number. For the UI sets that read theme files.
+    #[doc(hidden)]
+    pub fn is_unitless(&self, name: &str) -> bool {
+        self.unitless.contains(name)
     }
 
     /// The font family named `name` ([`FONT_SANS`], [`FONT_MONO`], ...).
@@ -317,6 +342,13 @@ impl Tokens {
         }
         out.numbers
             .extend(self.numbers.iter().map(|(k, n)| (k.clone(), *n)));
+        for name in self.numbers.keys() {
+            if self.unitless.contains(name) {
+                out.unitless.insert(name.clone());
+            } else {
+                out.unitless.remove(name);
+            }
+        }
         out.fonts
             .extend(self.fonts.iter().map(|(k, f)| (k.clone(), f.clone())));
         out.resolve_sources();
@@ -509,6 +541,34 @@ mod tests {
         assert_eq!(tokens.font(FONT_SANS).map(|f| &**f), Some("Inter"));
         assert_eq!(tokens.font(FONT_MONO).map(|f| &**f), Some("Iosevka"));
         assert!(Tokens::default().is_empty());
+    }
+
+    /// A number keeps whether it was written without a unit over and
+    /// under others; `set_number` makes it a length.
+    #[test]
+    fn unitless_numbers_keep_their_kind_over_others() {
+        let mut base = Tokens::default();
+        base.set_number("ratio", 1.5);
+        base.mark_unitless("ratio");
+        base.set_number("length", 20.0);
+        base.set_number("flips", 2.0);
+        base.mark_unitless("flips");
+        base.mark_unitless("missing");
+        assert!(base.is_unitless("ratio"));
+        assert!(!base.is_unitless("length"));
+        assert!(!base.is_unitless("missing"));
+        let mut top = Tokens::default();
+        top.set_number("flips", 24.0);
+        top.set_number("length", 1.25);
+        top.mark_unitless("length");
+        let tokens = top.over(&base);
+        assert!(tokens.is_unitless("ratio"));
+        assert!(tokens.is_unitless("length"));
+        assert!(!tokens.is_unitless("flips"));
+        let mut set = tokens.clone();
+        set.set_number("ratio", 1.5);
+        assert!(!set.is_unitless("ratio"));
+        assert_ne!(set, tokens);
     }
 
     /// A color with a source: `light` / `dark` as written, `color` what it

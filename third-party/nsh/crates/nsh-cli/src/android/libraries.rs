@@ -18,7 +18,7 @@ use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    Apk, MIN_SDK, Sdk, class_file,
+    Apk, Sdk, class_file,
     library_manifest::{self, Additions, Element, Placeholders},
     library_resources::{self, Symbols},
 };
@@ -281,7 +281,13 @@ pub(super) fn prepare(apk: &Apk<'_>, work: &Path) -> anyhow::Result<Contents> {
                 apk.target_sdk
             );
         }
-        let parts = library_manifest::resolve(&aar.manifest, &from, &placeholders, &mut warnings)?;
+        let parts = library_manifest::resolve(
+            &aar.manifest,
+            &from,
+            apk.min_sdk,
+            &placeholders,
+            &mut warnings,
+        )?;
         manifests.push((parts, from.clone()));
         // Its classes go the jars' way, from the work directory.
         let dir = work.join("aar").join(i.to_string());
@@ -363,8 +369,17 @@ pub(super) fn dex(
     let android_jar = sdk.android_jar(apk.target_sdk)?;
     // Each intermediate dex, with the library it is made of.
     let mut intermediate: Vec<(PathBuf, &Checked)> = Vec::new();
+    let mut supports_globals = None;
+    let mut globals = Vec::new();
     for jar in &jars {
-        let dir = intermediate_dex(sdk, jar, &android_jar, apk)?;
+        let dir = intermediate_dex(sdk, jar, &android_jar, apk, &mut supports_globals)?;
+        // Indexed d8 writes at most one global synthetics file per jar, even
+        // when the jar spans several dex files. A merge without it can still
+        // succeed but leave out classes such as java.lang.Record.
+        let file = dir.join("classes.globals");
+        if file.try_exists()? {
+            globals.push(file);
+        }
         for dex in dex_files(&dir)? {
             intermediate.push((dex, jar));
         }
@@ -375,7 +390,7 @@ pub(super) fn dex(
     }
     fs::create_dir_all(&merged)?;
     let inputs: Vec<PathBuf> = intermediate.iter().map(|(dex, _)| dex.clone()).collect();
-    let output = merge_command(sdk, &inputs, apk.dev, &merged)
+    let output = merge_command(sdk, &inputs, &globals, apk.min_sdk, apk.dev, &merged)
         .output()
         .context("run the SDK's d8 (is a JDK installed?)")?;
     if !output.status.success() {
@@ -693,27 +708,42 @@ fn cached(
     Ok(dir)
 }
 
-/// The directory of `jar`'s intermediate dex in the cache, made when
-/// missing.
+/// The directory of `jar`'s intermediate dex and optional global synthetics
+/// in the cache, made when missing.
 fn intermediate_dex(
     sdk: &Sdk,
     jar: &Checked,
     android_jar: &Path,
     apk: &Apk<'_>,
+    supports_globals: &mut Option<bool>,
 ) -> anyhow::Result<PathBuf> {
-    // `dex-v1`: what this makes; a change to the `d8` command takes a new
+    // `dex-v2`: what this makes; a change to the `d8` command takes a new
     // version, which leaves the entries of the old one unused.
     let key = format!(
-        "dex-v1\0{}\0{}\0{MIN_SDK}\0{}\0{}",
+        "dex-v2\0{}\0{}\0{}\0{}\0{}",
         jar.sha256,
         build_tools_version(sdk),
+        apk.min_sdk,
         mode(apk.dev),
         apk.target_sdk
     );
     cached(apk, &key, &format!("the dex of {}", jar.shown), |out| {
-        let output = intermediate_command(sdk, &jar.path, android_jar, apk.dev, out)
-            .output()
-            .context("run the SDK's d8 (is a JDK installed?)")?;
+        // Probe the SDK once on the first miss, never on a fully cached build.
+        let globals = match *supports_globals {
+            Some(value) => value,
+            None => *supports_globals.insert(d8_supports_globals(sdk)?),
+        };
+        let output = intermediate_command(
+            sdk,
+            &jar.path,
+            android_jar,
+            apk.min_sdk,
+            apk.dev,
+            out,
+            globals,
+        )
+        .output()
+        .context("run the SDK's d8 (is a JDK installed?)")?;
         if !output.status.success() {
             bail!(
                 "{}: d8 could not read {}:\n{}",
@@ -1000,36 +1030,72 @@ fn mode(dev: bool) -> &'static str {
     if dev { "--debug" } else { "--release" }
 }
 
-/// `d8` on one jar: dex that a later run merges, desugared for the
-/// runtime's minimum API level against the platform's `android.jar`.
+/// Older d8 versions reject the globals flags even for ordinary jars.
+fn d8_supports_globals(sdk: &Sdk) -> anyhow::Result<bool> {
+    let output = Command::new(sdk.tool("d8"))
+        .arg("--help")
+        .output()
+        .context("run the SDK's d8 --help (is a JDK installed?)")?;
+    if !output.status.success() {
+        bail!(
+            "d8 --help failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let help = String::from_utf8_lossy(&output.stdout);
+    Ok(["--globals", "--globals-output"]
+        .iter()
+        .all(|flag| help.split_ascii_whitespace().any(|word| word == *flag)))
+}
+
+/// `d8` on one jar: dex that a later run merges, desugared for the app's
+/// minimum API level (`min_api`, [`Apk::min_sdk`]) against the platform's
+/// `android.jar`.
 fn intermediate_command(
     sdk: &Sdk,
     jar: &Path,
     android_jar: &Path,
+    min_api: u32,
     dev: bool,
     out: &Path,
+    globals: bool,
 ) -> Command {
     let mut cmd = Command::new(sdk.tool("d8"));
     cmd.arg("--intermediate")
         .arg(mode(dev))
-        .args(["--min-api", &MIN_SDK.to_string()])
+        .args(["--min-api", &min_api.to_string()])
         .arg("--lib")
         .arg(android_jar)
         .arg("--output")
-        .arg(out)
-        .arg(jar);
+        .arg(out);
+    if globals {
+        cmd.arg("--globals-output").arg(out);
+    }
+    cmd.arg(jar);
     cmd
 }
 
 /// `d8` merging the intermediate dex of every jar into `out`
-/// (`classes.dex`, and more files when the methods do not fit one).
-fn merge_command(sdk: &Sdk, inputs: &[PathBuf], dev: bool, out: &Path) -> Command {
+/// (`classes.dex`, and more files when the methods do not fit one), for
+/// the same minimum API level as the intermediate dex.
+fn merge_command(
+    sdk: &Sdk,
+    inputs: &[PathBuf],
+    globals: &[PathBuf],
+    min_api: u32,
+    dev: bool,
+    out: &Path,
+) -> Command {
     let mut cmd = Command::new(sdk.tool("d8"));
     cmd.arg(mode(dev))
-        .args(["--min-api", &MIN_SDK.to_string()])
+        .args(["--min-api", &min_api.to_string()])
         .arg("--output")
-        .arg(out)
-        .args(inputs);
+        .arg(out);
+    for file in globals {
+        cmd.arg("--globals").arg(file);
+    }
+    cmd.args(inputs);
     cmd
 }
 
@@ -1353,8 +1419,10 @@ mod tests {
             &sdk,
             Path::new("/app/libs/sdk.jar"),
             Path::new("/sdk/platforms/android-35/android.jar"),
+            26,
             false,
             Path::new("/cache/key"),
+            false,
         );
         let d8 = if cfg!(windows) { "d8.bat" } else { "d8" };
         assert_eq!(one.get_program(), sdk.build_tools.join(d8));
@@ -1378,6 +1446,8 @@ mod tests {
                 PathBuf::from("/cache/a/classes.dex"),
                 PathBuf::from("/cache/b/classes.dex"),
             ],
+            &[],
+            26,
             true,
             Path::new("/work/libraries-dex"),
         );
@@ -1393,6 +1463,112 @@ mod tests {
                 "/cache/b/classes.dex",
             ]
         );
+        // An app that raises its minimum (`android.minSdk`) has its
+        // libraries desugared for that level.
+        let has = |cmd: &Command, flag: &str, value: &str| {
+            args(cmd).windows(2).any(|pair| pair == [flag, value])
+        };
+        let record = intermediate_command(
+            &sdk,
+            Path::new("/app/libs/sdk.jar"),
+            Path::new("/sdk/platforms/android-35/android.jar"),
+            28,
+            false,
+            Path::new("/cache/key"),
+            true,
+        );
+        assert!(has(&record, "--min-api", "28"));
+        assert!(has(&record, "--globals-output", "/cache/key"));
+        let merge = merge_command(
+            &sdk,
+            &[PathBuf::from("/cache/a/classes.dex")],
+            &[PathBuf::from("/cache/a/classes.globals")],
+            28,
+            false,
+            Path::new("/work/libraries-dex"),
+        );
+        assert!(has(&merge, "--min-api", "28"));
+        assert!(has(&merge, "--globals", "/cache/a/classes.globals"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn d8_merges_globals_once_per_jar_even_from_cache() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = dir("globals");
+        let sdk = Sdk {
+            root: dir.clone(),
+            build_tools: dir.clone(),
+        };
+        let libraries = ["a", "plain", "b"].map(|name| {
+            let path = dir.join(format!("{name}.jar"));
+            jar(&path, &[(&format!("{name}.class"), b"")]);
+            library(&path, NSH_JSON)
+        });
+        let apk = Apk {
+            libraries: &libraries,
+            library_cache: &dir.join("cache"),
+            ..super::super::tests::apk(false, false)
+        };
+        let platform = dir.join(format!("platforms/android-{}", apk.target_sdk));
+        fs::create_dir_all(&platform).unwrap();
+        fs::write(platform.join("android.jar"), []).unwrap();
+        // Stand in for d8: two record jars, one with two dex files, and a plain jar.
+        let d8 = sdk.tool("d8");
+        fs::write(
+            &d8,
+            r#"#!/bin/sh
+set -eu
+echo "$*" >> "$0.log"
+if [ "$1" = --help ]; then cat "$0.help"; exit; fi
+for arg do
+    case "${prev:-}" in
+        --output) out=$arg ;;
+        --globals-output) globals=$arg ;;
+    esac
+    prev=$arg
+done
+touch "$out/classes.dex"
+case "$arg" in
+    */a.jar) touch "$out/classes2.dex" "$globals/classes.globals" ;;
+    */b.jar) touch "$globals/classes.globals" ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(d8, fs::Permissions::from_mode(0o755)).unwrap();
+        let help = dir.join("d8.help");
+        fs::write(&help, "--globals <file>\n--globals-output <file>").unwrap();
+        for _ in 0..2 {
+            let mut contents = prepare(&apk, &dir).unwrap();
+            dex(&sdk, &apk, &dir, &mut contents, None).unwrap();
+        }
+        let log = fs::read_to_string(dir.join("d8.log")).unwrap();
+        let calls: Vec<_> = log.lines().collect();
+        assert_eq!(calls.len(), 6, "{log}");
+        assert_eq!(calls[0], "--help");
+        assert_eq!(calls[4], calls[5]);
+        let merge = calls[4];
+        assert_eq!(merge.matches("--globals ").count(), 2);
+        assert_eq!(merge.matches("classes.dex").count(), 3);
+        assert_eq!(merge.matches("classes2.dex").count(), 1);
+        for entry in fs::read_dir(apk.library_cache).unwrap() {
+            let path = entry.unwrap().path().join("classes.globals");
+            if path.exists() {
+                assert!(merge.contains(&format!("--globals {}", path.display())));
+            }
+        }
+        // Neither flag alone is enough, even though one name prefixes the other.
+        for flags in [
+            "--intermediate",
+            "--globals-output <file>",
+            "--globals <file>",
+        ] {
+            fs::write(&help, flags).unwrap();
+            assert!(!d8_supports_globals(&sdk).unwrap());
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
