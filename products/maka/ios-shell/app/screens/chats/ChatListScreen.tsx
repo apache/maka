@@ -19,6 +19,7 @@
 
 import {
   cleanup,
+  fontScale,
   computed,
   effect,
   platform,
@@ -571,7 +572,8 @@ export function ChatListScreen(props: {
           {
             key: 'chat-projects',
             symbol: projects.selectionKey() ? 'folder.fill' : 'folder',
-            title: tr('Projects'),
+            label: tr('Projects'),
+            title: windowSize().width < 320 * fontScale() ? undefined : tr('Projects'),
             onPress: () => projects.open.set(true),
           },
         ],
