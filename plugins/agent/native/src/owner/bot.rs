@@ -2858,6 +2858,7 @@ mod prompt_tests {
                             index: 0,
                             text: "Async report ready".into(),
                             attachments: Vec::new(),
+                            choices: None,
                             at: 3_010,
                             turn_id: Some("t-async".into()),
                         })
@@ -2871,6 +2872,7 @@ mod prompt_tests {
                         serde_json::to_value(Head {
                             through: 1,
                             discovery_link: None,
+                            choice_resolution: None,
                         })
                         .unwrap(),
                     ),
@@ -3025,6 +3027,7 @@ mod prompt_tests {
                             index: 0,
                             text: "First report".into(),
                             attachments: Vec::new(),
+                            choices: None,
                             at: 1_000,
                             turn_id: Some("t-1".into()),
                         })
@@ -3038,6 +3041,7 @@ mod prompt_tests {
                         serde_json::to_value(Head {
                             through: 1,
                             discovery_link: None,
+                            choice_resolution: None,
                         })
                         .unwrap(),
                     ),
@@ -3071,6 +3075,7 @@ mod prompt_tests {
                             index: 0,
                             text: "Second report".into(),
                             attachments: Vec::new(),
+                            choices: None,
                             at: 2_000,
                             turn_id: Some("t-2".into()),
                         })
@@ -3084,6 +3089,7 @@ mod prompt_tests {
                         serde_json::to_value(Head {
                             through: 2,
                             discovery_link: None,
+                            choice_resolution: None,
                         })
                         .unwrap(),
                     ),
@@ -3128,6 +3134,7 @@ mod prompt_tests {
                             index: 0,
                             text: "Bot B report".into(),
                             attachments: Vec::new(),
+                            choices: None,
                             at: 3_000,
                             turn_id: Some("tb-1".into()),
                         })
@@ -3141,6 +3148,7 @@ mod prompt_tests {
                         serde_json::to_value(Head {
                             through: 1,
                             discovery_link: None,
+                            choice_resolution: None,
                         })
                         .unwrap(),
                     ),
