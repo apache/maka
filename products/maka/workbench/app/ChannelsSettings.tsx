@@ -17,23 +17,9 @@
  * under the License.
  */
 
-import {
-  cleanup,
-  computed,
-  effect,
-  keymap,
-  platform,
-  signal,
-  Text,
-  untracked,
-  View,
-  type JSX,
-  type Signal,
-  type ViewRef,
-} from 'nsh';
+import { cleanup, computed, effect, signal, untracked, View, type JSX, type Signal } from 'nsh';
 import type {
   SettingsSearchItem,
-  UiContributionRef,
   UiRuntime,
 } from '../../../../packages/plugin-sdk/src/workbench.js';
 import type {
@@ -44,10 +30,8 @@ import {
   buildChannelSearchItems,
   channelSettingsPages,
   decodeChannelSearchTarget,
-  nextChannelKey,
   resolveSelectedChannel,
 } from './channelSettingsCore';
-import { Icon, isIconName } from './Icon';
 import { SettingsSkeleton } from './Loading';
 import { tr } from './locale';
 import { hasOpenModalSurface } from './ModalDialog';
@@ -58,22 +42,8 @@ import {
   SettingsButton,
   SettingsRow,
   SettingsSection,
-  settingsColumnStyle,
-  settingsInset,
+  SettingsTabs,
 } from './SettingsPage';
-import {
-  Button,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  controlStyle,
-  fontWeights,
-  ink,
-  interactiveTransition,
-  quietFocusStyle,
-  radius,
-  raisedControlStyle,
-} from './ui';
 
 type InnerRegistration = { key: string; value: SettingsPageNavigation<JSX.Element> };
 
@@ -94,7 +64,6 @@ export function ChannelsSettings(props: {
   openPlugins?: (() => void) | undefined;
   busy?: (() => boolean) | undefined;
 }): JSX.Element {
-  const terminal = platform.idiom === 'terminal';
   const highlightAnchor = useSettingsAnchorHighlight();
   const channels = computed(() => channelSettingsPages(props.runtime.settings()));
   const selectedKey = props.selectedKey ?? signal<string | null>(null);
@@ -102,8 +71,6 @@ export function ChannelsSettings(props: {
   const innerNav = signal<InnerRegistration | null>(null);
   const mountedChannelKey = signal<string | null>(null);
   const pendingInnerReveal = signal<{ key: string; anchorId: string } | null>(null);
-  const tabBarFocused = signal(false);
-  const tabNodes = new Map<string, ViewRef>();
   let alive = true;
   cleanup(() => {
     alive = false;
@@ -186,40 +153,8 @@ export function ChannelsSettings(props: {
       pendingInnerReveal.set(null);
       highlightAnchor(null);
       selectedKey.set(target.key);
-      tabNodes.get(target.key)?.focus();
     });
   };
-
-  effect(() => {
-    if (
-      !tabBarFocused() ||
-      (inner()?.nested() ?? false) ||
-      busy() ||
-      hasOpenModalSurface() ||
-      channels().length <= 1
-    )
-      return;
-    const opts = { when: 'notEditing' } as const;
-    for (const [stroke, key] of [
-      ['left', 'ArrowLeft'],
-      ['right', 'ArrowRight'],
-      ['up', 'ArrowUp'],
-      ['down', 'ArrowDown'],
-      ['home', 'Home'],
-      ['end', 'End'],
-    ] as const) {
-      cleanup(
-        keymap.bind(
-          stroke,
-          () => {
-            const next = nextChannelKey(channels(), selected()?.key ?? null, key);
-            if (next !== null) selectChannel(next);
-          },
-          opts,
-        ),
-      );
-    }
-  });
 
   const parent = props.input?.settings;
   if (parent) {
@@ -279,10 +214,16 @@ export function ChannelsSettings(props: {
   const canOpenPlugins = () =>
     Boolean(props.openPlugins) && props.runtime.settings().some((item) => item.id === 'plugins');
 
-  const channelIcon = (item: UiContributionRef): Parameters<typeof Icon>[0]['name'] => {
-    const raw = item.instance.presentation?.icon;
-    return raw && isIconName(raw) ? raw : 'conversation';
-  };
+  const channelTabs = computed(() =>
+    channels().map((item) => {
+      const title = contributionTitle(item);
+      return {
+        key: item.key,
+        label: title,
+        accessibilityLabel: tr('Channel {channel}', { channel: title }),
+      };
+    }),
+  );
 
   return (
     <If
@@ -322,101 +263,13 @@ export function ChannelsSettings(props: {
       >
         <View style={{ flex: 1, minHeight: 0 }}>
           <If when={channels().length > 1 && !(inner()?.nested() ?? false)}>
-            <View
-              style={{
-                ...settingsColumnStyle(),
-                paddingBottom: terminal ? 16 : 4,
-              }}
-            >
-              <View style={{ paddingHorizontal: settingsInset, alignItems: 'flex-start' }}>
-                <View
-                  role="tablist"
-                  ref={() => {
-                    // NSH does not dispatch onFocusOut when a focused subtree unmounts.
-                    cleanup(() => tabBarFocused.set(false));
-                  }}
-                  onFocusIn={() => tabBarFocused.set(true)}
-                  onFocusOut={() => tabBarFocused.set(false)}
-                  style={{
-                    flexDirection: 'row',
-                    flexWrap: 'wrap',
-                    gap: terminal ? 4 : 2,
-                    maxWidth: '100%',
-                    ...(terminal
-                      ? {}
-                      : { padding: 2, borderRadius: radius(10), backgroundColor: ink(0.055) }),
-                  }}
-                >
-                  <Each of={channels()} key={(item) => item.key}>
-                    {(item) => {
-                      const active = () => selected()?.key === item().key;
-                      return (
-                        <Button
-                          role="tab"
-                          ref={(node) => {
-                            const key = item().key;
-                            tabNodes.set(key, node);
-                            cleanup(() => {
-                              if (tabNodes.get(key) === node) tabNodes.delete(key);
-                            });
-                          }}
-                          surface={active() && !terminal ? 'bare' : 'quiet'}
-                          accessibilityLabel={tr('Channel {channel}', {
-                            channel: contributionTitle(item()),
-                          })}
-                          disabled={busy()}
-                          selected={active()}
-                          onPress={() => selectChannel(item().key)}
-                          style={{
-                            ...controlStyle(),
-                            ...interactiveTransition(),
-                            minHeight: terminal ? controlStyle().minHeight : 28,
-                            paddingVertical: terminal ? controlStyle().paddingVertical : 4,
-                            paddingHorizontal: active() ? 12 : 8,
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            gap: 6,
-                            maxWidth: '100%',
-                            minWidth: 0,
-                            flexShrink: 1,
-                            backgroundColor: active() ? C.cardRaised : undefined,
-                            ...(active() && !terminal ? raisedControlStyle() : {}),
-                          }}
-                          focusVisibleStyle={
-                            terminal && active()
-                              ? { backgroundColor: C.pressed }
-                              : quietFocusStyle()
-                          }
-                          disabledStyle={controlDisabledStyle}
-                        >
-                          <Icon
-                            name={channelIcon(item())}
-                            size={14}
-                            color={active() ? C.text : C.secondary}
-                          />
-                          <Text
-                            style={[
-                              {
-                                ...captionTextStyle,
-                                lineHeight: terminal ? 16 : 20,
-                                fontWeight: active() ? fontWeights.medium : undefined,
-                                color: active() ? C.text : C.secondary,
-                                minWidth: 0,
-                                flexShrink: 1,
-                              },
-                              { numberOfLines: 1, textOverflow: 'ellipsis' },
-                            ]}
-                          >
-                            {contributionTitle(item())}
-                          </Text>
-                        </Button>
-                      );
-                    }}
-                  </Each>
-                </View>
-              </View>
-            </View>
+            <SettingsTabs
+              items={channelTabs()}
+              value={selected()?.key ?? null}
+              disabled={busy()}
+              accessibilityLabel={tr('Channels')}
+              onChange={selectChannel}
+            />
           </If>
           <View style={{ flex: 1, minHeight: 0 }}>
             <Each of={selected() ? [selected()!] : []} key={(item) => item.key}>

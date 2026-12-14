@@ -4,7 +4,9 @@
 //! core sends with `Command::TextLocale` (its selected language, the app's
 //! `setLocale` or the embedding app's included; English until it says
 //! otherwise, as the core's own starts). Keep in step with
-//! `nsh-platform-android`'s `A11yChanges.java`.
+//! `nsh-platform-android`'s `A11yChanges.java`. A header button's dot badge
+//! takes its value from here too (`new_items`, iOS only): NSH draws that dot
+//! as a glyph, which VoiceOver would otherwise read.
 
 /// The spoken state words of one language.
 pub(crate) struct StateWords {
@@ -16,6 +18,9 @@ pub(crate) struct StateWords {
     pub invalid: &'static str,
     /// `current` by kind: true, page, step, location, date, time.
     pub current: [&'static str; 6],
+    /// A header button's badge with no text, a dot: the words UIKit speaks
+    /// for its own dot badge.
+    pub new_items: &'static str,
 }
 
 const EN: StateWords = StateWords {
@@ -33,6 +38,7 @@ const EN: StateWords = StateWords {
         "current date",
         "current time",
     ],
+    new_items: "New items",
 };
 
 const ZH_HANS: StateWords = StateWords {
@@ -50,6 +56,7 @@ const ZH_HANS: StateWords = StateWords {
         "当前日期",
         "当前时间",
     ],
+    new_items: "新项目",
 };
 
 const ZH_HANT: StateWords = StateWords {
@@ -67,6 +74,7 @@ const ZH_HANT: StateWords = StateWords {
         "目前日期",
         "目前時間",
     ],
+    new_items: "有新項目",
 };
 
 const JA: StateWords = StateWords {
@@ -84,6 +92,7 @@ const JA: StateWords = StateWords {
         "現在の日付",
         "現在の時刻",
     ],
+    new_items: "新規項目",
 };
 
 const KO: StateWords = StateWords {
@@ -101,6 +110,7 @@ const KO: StateWords = StateWords {
         "현재 날짜",
         "현재 시간",
     ],
+    new_items: "새로운 항목",
 };
 
 /// The words for the BCP 47 `tag`: Simplified or Traditional Chinese (by
@@ -146,5 +156,15 @@ mod tests {
         assert_eq!(for_language("ko").not_checked, "선택 안 됨");
         assert_eq!(for_language("de-CH").expanded, "expanded");
         assert_eq!(for_language("").expanded, "expanded");
+    }
+
+    #[test]
+    fn names_a_dot_badge_as_uikit_does() {
+        assert_eq!(for_language("en-GB").new_items, "New items");
+        assert_eq!(for_language("zh-Hans").new_items, "新项目");
+        assert_eq!(for_language("zh-HK").new_items, "有新項目");
+        assert_eq!(for_language("ja").new_items, "新規項目");
+        assert_eq!(for_language("ko-KR").new_items, "새로운 항목");
+        assert_eq!(for_language("fr").new_items, "New items");
     }
 }

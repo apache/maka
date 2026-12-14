@@ -291,7 +291,11 @@ native!(
     fn blob_text(cx, this, args) {
         js::promise_of(cx, || {
             let b = blob(cx, this)?.clone();
-            js::string(cx, &String::from_utf8_lossy(b.bytes()))
+            // File API §4.3.2 runs WHATWG UTF-8 decode, which strips at most one
+            // leading UTF-8 BOM (0xEF 0xBB 0xBF).
+            let bytes = b.bytes();
+            let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+            js::string(cx, &String::from_utf8_lossy(bytes))
         })
     }
 );

@@ -18,17 +18,17 @@
  */
 
 use super::probe::{Capabilities, MouseCoordinates, PixelOrigin};
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use nsh_terminal::PlatformInput;
 use nsh_terminal::{point, px};
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::time::{Duration, Instant};
 use termina::Event;
 
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use termina::event::{KeyCode, KeyEventKind, Modifiers, MouseButton, MouseEventKind};
 
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 #[derive(Default)]
 pub(super) struct Mapping {
     last_click: Option<(
@@ -40,7 +40,7 @@ pub(super) struct Mapping {
     clicks: usize,
 }
 
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 impl Mapping {
     pub fn input(&mut self, event: &Event, caps: Capabilities) -> Option<PlatformInput> {
         match event {
@@ -250,7 +250,7 @@ fn cell_centre(
     ))
 }
 
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn mouse_button(button: MouseButton) -> nsh_terminal::MouseButton {
     match button {
         MouseButton::Left => nsh_terminal::MouseButton::Left,
@@ -259,7 +259,7 @@ fn mouse_button(button: MouseButton) -> nsh_terminal::MouseButton {
     }
 }
 
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn modifiers(modifiers: Modifiers) -> nsh_terminal::Modifiers {
     let mut value = nsh_terminal::Modifiers::default();
     value.control = modifiers.contains(Modifiers::CONTROL);

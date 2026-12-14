@@ -363,8 +363,8 @@ async fn pure_and_scoped_plugins_enforce_off_heap_budget_and_allow_scoped_wasm()
             heap_bytes: 16 * 1024 * 1024,
             ..Limits::default()
         };
-        let factories: [(bool, fn(Limits) -> Result<Vm, Error>); 2] =
-            [(false, Vm::pure), (true, Vm::scoped)];
+        type VmFactory = fn(Limits) -> Result<Vm, Error>;
+        let factories: [(bool, VmFactory); 2] = [(false, Vm::pure), (true, Vm::scoped)];
         for (scoped, make_vm) in factories {
             let vm = make_vm(limits.clone()).unwrap();
             let module = vm

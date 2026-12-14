@@ -58,6 +58,7 @@ export type PredictionOptions = {
     onCancel: (cancel: () => void) => void,
   ): Promise<Result | null>;
   changed(value: Suggestion | null): void;
+  statusChanged?(pending: boolean): void;
   report(reason: unknown): void;
 };
 type Request = {
@@ -116,6 +117,7 @@ export function createPredictionController(
   let composer: ComposerState = 'restoring';
   let source: Source | null = null;
   let shown: Suggestion | null = null;
+  let pending = false;
   let request: Request | null = null;
   let reading: { source: Source; stale: boolean } | null = null;
 
@@ -123,6 +125,21 @@ export function createPredictionController(
     if (!alive || shown === value) return;
     shown = value;
     options.changed(value);
+  };
+  const publishPending = (next: boolean) => {
+    if (!alive || pending === next) return;
+    pending = next;
+    options.statusChanged?.(next);
+  };
+  const isPending = () => {
+    if (!alive || !eligible || !source) return false;
+    if (source.state.kind === 'dismissed' || source.state.kind === 'skipped') return false;
+    if (reading !== null || request !== null) return true;
+    if (composer !== 'empty') return false;
+    const config = preferencesOwner.value();
+    if (!source.settingsReady || !config) return false;
+    if (!config.predictions.enabled) return false;
+    return source.state.kind !== 'settled' || source.state.revision !== config.revision;
   };
   const cancel = () => {
     if (request && !request.cancelled) {
@@ -214,6 +231,7 @@ export function createPredictionController(
         if (reading === ticket) {
           reading = null;
           if (alive && (source !== ticket.source || ticket.stale)) refresh();
+          else publishPending(isPending());
         }
       });
   };
@@ -238,6 +256,7 @@ export function createPredictionController(
     ) {
       publish(null);
       cancel();
+      publishPending(isPending());
       return;
     }
     const config = preferencesOwner.value();
@@ -245,29 +264,37 @@ export function createPredictionController(
       publish(null);
       cancel();
       readPreferences();
+      publishPending(isPending());
       return;
     }
     if (!config.predictions.enabled) {
       publish(null);
       cancel();
+      publishPending(isPending());
       return;
     }
     if (source.state.kind === 'settled' && source.state.revision === config.revision) {
       publish(source.state.value);
+      publishPending(isPending());
       return;
     }
     publish(null);
     if (request) {
       if (request.source !== source || request.revision !== config.revision) cancel();
+      publishPending(isPending());
       return;
     }
-    if (composer !== 'empty') return;
+    if (composer !== 'empty') {
+      publishPending(isPending());
+      return;
+    }
     const ticket: Request = {
       source,
       revision: config.revision,
       cancelled: false,
     };
     request = ticket;
+    publishPending(isPending());
     void generate(ticket);
   }
 
@@ -316,6 +343,7 @@ export function createPredictionController(
       if (!alive) return;
       cancel();
       unsubscribe();
+      publishPending(false);
       alive = false;
       shown = null;
     },

@@ -176,45 +176,79 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
     if (phase && phase !== 'idle') dictationError.set('');
   });
   const listening = () => !!dictation() && dictation()!.listening();
-  const predictionEditor = signal<{ owner: ComposerSession; node: ComposerEditor } | null>(null);
+  const predictionEditor = signal<{
+    owner: ComposerSession | null;
+    targetId: string;
+    node: ComposerEditor;
+  } | null>(null);
   const editorSelection = signal<PromptHistorySelection>({ start: 0, end: 0 });
   const historyCursor = signal<PromptHistoryCursor | null>(null);
   const suggestedMessage = () => {
-    const owner = props.session();
     if (
-      !owner ||
       !props.active() ||
       props.blocked?.() ||
-      !owner.connected() ||
-      !owner.editable() ||
-      owner.loading() ||
-      owner.recovering() ||
-      owner.continuing() ||
-      owner.run() !== null ||
-      owner.draft() !== '' ||
-      owner.attachments.restoring() ||
-      owner.attachments.files().length > 0 ||
-      !!owner.quotes().length ||
-      owner.attachments.rows().length > 0 ||
       completion.composing() ||
       completion.opened() !== null
     )
       return null;
-    return owner.prediction.current();
+    const owner = props.session();
+    if (owner) {
+      if (
+        !owner.connected() ||
+        !owner.editable() ||
+        owner.loading() ||
+        owner.recovering() ||
+        owner.continuing() ||
+        owner.run() !== null ||
+        owner.draft() !== '' ||
+        owner.attachments.restoring() ||
+        owner.attachments.files().length > 0 ||
+        !!owner.quotes().length ||
+        owner.attachments.rows().length > 0
+      )
+        return null;
+      return owner.prediction.current();
+    }
+    const local = props.pending?.() ?? null;
+    if (
+      !local?.prediction ||
+      (platform.idiom !== 'terminal' && (props.needsConnection?.() ?? false)) ||
+      !local.ready() ||
+      local.sending() ||
+      local.picking() ||
+      local.workspace() === '' ||
+      local.draft() !== '' ||
+      local.files().length > 0
+    )
+      return null;
+    return local.prediction.current();
+  };
+  const dismissSuggestedMessage = (targetId: string, sourceTurnId: string) => {
+    const owner = props.session();
+    if (owner && owner.sessionId === targetId) {
+      owner.prediction.dismiss(sourceTurnId);
+      return;
+    }
+    const local = props.pending?.() ?? null;
+    if (local && local.id === targetId) {
+      local.prediction?.dismiss(sourceTurnId);
+    }
   };
   const acceptSuggestedMessage = (offered: {
-    sessionId: string;
+    targetId: string;
     sourceTurnId: string;
     text: string;
   }) => {
     const owner = props.session();
+    const local = owner ? null : (props.pending?.() ?? null);
+    const activeTargetId = owner?.sessionId ?? local?.id ?? null;
     const suggestion = suggestedMessage();
     const editor = predictionEditor();
     if (
       completion.composing() ||
-      !owner ||
-      owner.sessionId !== offered.sessionId ||
-      editor?.owner !== owner ||
+      activeTargetId === null ||
+      activeTargetId !== offered.targetId ||
+      editor?.targetId !== offered.targetId ||
       suggestion?.sourceTurnId !== offered.sourceTurnId ||
       suggestion.text !== offered.text
     )
@@ -227,15 +261,17 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       expectedText: '',
       expectedSelection: { start: 0, end: 0 },
     });
-    owner.prediction.dismiss(offered.sourceTurnId);
+    dismissSuggestedMessage(offered.targetId, offered.sourceTurnId);
   };
   effect(() => {
     const owner = props.session();
+    const local = owner ? null : (props.pending?.() ?? null);
+    const targetId = owner?.sessionId ?? local?.id ?? null;
     const suggestion = suggestedMessage();
     const editor = predictionEditor();
-    if (!owner || !suggestion || editor?.owner !== owner || completion.composing()) return;
+    if (!targetId || !suggestion || editor?.targetId !== targetId || completion.composing()) return;
     const offered = {
-      sessionId: owner.sessionId,
+      targetId,
       sourceTurnId: suggestion.sourceTurnId,
       text: suggestion.text,
     };
@@ -463,7 +499,8 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
     }
     if (completion.composing()) return;
     const suggestion = suggestedMessage();
-    if (suggestion) props.session()!.prediction.dismiss(suggestion.sourceTurnId);
+    const targetId = props.session()?.sessionId ?? props.pending?.()?.id ?? null;
+    if (suggestion && targetId !== null) dismissSuggestedMessage(targetId, suggestion.sourceTurnId);
     else props.stopAction()();
   };
   effect(() => {
@@ -1097,7 +1134,8 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                           completion.attach(owner?.sessionId ?? null, node);
                           editorSelection.set({ start: 0, end: 0 });
                           historyCursor.set(null);
-                          predictionEditor.set(owner ? { owner, node } : null);
+                          const targetId = owner?.sessionId ?? local?.id ?? null;
+                          predictionEditor.set(targetId ? { owner, targetId, node } : null);
                         }}
                         onEscape={escapeComposer}
                         testID="message"
@@ -1173,7 +1211,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                                 const suggestion = suggestedMessage();
                                 if (suggestion && event.text === '')
                                   acceptSuggestedMessage({
-                                    sessionId: owner.sessionId,
+                                    targetId: owner.sessionId,
                                     sourceTurnId: suggestion.sourceTurnId,
                                     text: suggestion.text,
                                   });
@@ -1181,7 +1219,15 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                               }
                             : local
                               ? (event) => {
-                                  if (!listening()) completion.submitPending(local, event.text);
+                                  if (listening()) return;
+                                  const suggestion = suggestedMessage();
+                                  if (suggestion && event.text === '')
+                                    acceptSuggestedMessage({
+                                      targetId: local.id,
+                                      sourceTurnId: suggestion.sourceTurnId,
+                                      text: suggestion.text,
+                                    });
+                                  else completion.submitPending(local, event.text);
                                 }
                               : undefined
                         }
@@ -1201,7 +1247,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                             flexShrink: 1,
                             color: C.text,
                             ...bodyTextStyle,
-                            ...(owner !== null && suggestedMessage() !== null
+                            ...((owner !== null || local !== null) && suggestedMessage() !== null
                               ? {
                                   position: 'absolute',
                                   top: 0,
@@ -1214,7 +1260,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                           { pointerEvents: owner || local ? 'auto' : 'none' },
                         ]}
                       />
-                      <If when={owner !== null && suggestedMessage() !== null}>
+                      <If when={(owner !== null || local !== null) && suggestedMessage() !== null}>
                         <Text
                           accessibilityLabel={tr('Suggested message: {message}', {
                             message: suggestedMessage()!.text,
@@ -1226,7 +1272,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                           <Text
                             accessibilityLabel={tr('Use suggested message')}
                             onPress={inputAction(acceptSuggestedMessage, {
-                              sessionId: owner!.sessionId,
+                              targetId: owner?.sessionId ?? local!.id,
                               sourceTurnId: suggestedMessage()!.sourceTurnId,
                               text: suggestedMessage()!.text,
                             })}

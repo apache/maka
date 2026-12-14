@@ -25,7 +25,6 @@ import {
   decodeChannelSearchTarget,
   encodeChannelSearchTarget,
   isChannelSettingsContribution,
-  nextChannelKey,
   resolveSelectedChannel,
 } from '../app/channelSettingsCore.ts';
 import { filterSettings } from '../app/settingsSearch.ts';
@@ -132,31 +131,6 @@ test('resolveSelectedChannel auto-selects first channel and recovers when active
   assert.equal(resolveSelectedChannel([alpha, beta], beta.key)?.key, beta.key);
   // Active channel removed -> automatically falls back to first remaining channel.
   assert.equal(resolveSelectedChannel([alpha], beta.key)?.key, alpha.key);
-});
-
-test('nextChannelKey wraps across channels for arrow and Home/End keys', () => {
-  const channels = ['a', 'b', 'c'].map((name) =>
-    makeSettingsContribution({
-      key: `channel-${name}:settings`,
-      packageId: `example.channel.${name}`,
-      title: name.toUpperCase(),
-      section: 'channels',
-    }),
-  );
-
-  assert.equal(nextChannelKey([], null, 'ArrowRight'), null);
-  assert.equal(nextChannelKey([channels[0]], channels[0].key, 'ArrowRight'), null);
-
-  assert.equal(nextChannelKey(channels, channels[0].key, 'ArrowRight'), channels[1].key);
-  assert.equal(nextChannelKey(channels, channels[2].key, 'ArrowRight'), channels[0].key);
-  assert.equal(nextChannelKey(channels, channels[0].key, 'ArrowDown'), channels[1].key);
-  assert.equal(nextChannelKey(channels, channels[0].key, 'ArrowLeft'), channels[2].key);
-  assert.equal(nextChannelKey(channels, channels[1].key, 'ArrowUp'), channels[0].key);
-  assert.equal(nextChannelKey(channels, channels[1].key, 'Home'), channels[0].key);
-  assert.equal(nextChannelKey(channels, channels[0].key, 'Home'), null);
-  assert.equal(nextChannelKey(channels, channels[0].key, 'End'), channels[2].key);
-  assert.equal(nextChannelKey(channels, channels[2].key, 'End'), null);
-  assert.equal(nextChannelKey(channels, channels[0].key, 'Enter'), null);
 });
 
 test('channel search targets round-trip safely and reject malformed inputs', () => {

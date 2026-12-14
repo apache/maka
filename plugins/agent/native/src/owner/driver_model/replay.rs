@@ -274,7 +274,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                 ),
                                 &source.message.content,
                                 view.spec.language,
-                                modalities,
+                                driver.media_projection(modalities),
                                 true,
                                 source.message.origin.as_ref(),
                                 &driver.resources,

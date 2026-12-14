@@ -469,3 +469,81 @@ mount(() => <View>
         .unwrap_or_default();
     assert_eq!(sstatus, "alive=false");
 }
+
+#[test]
+fn placeholder_replacement_does_not_arm_idle_gc_forever() {
+    use nsh_core::{
+        element::Registry,
+        geometry::{Point, Points, px},
+        prelude::*,
+    };
+
+    #[component]
+    fn LazyStrip() -> impl IntoElement {
+        let items = signal((0..33u32).collect::<Vec<_>>());
+        scroll()
+            .horizontal()
+            .scrollbar(false)
+            .w(px(100.0))
+            .h(px(20.0))
+            .child(view().flex_row().child(each(
+                items,
+                |n| *n,
+                |_, _| view().w(px(20.0)).h(px(20.0)),
+            )))
+    }
+
+    let mut reg = Registry::ui_set("lazy-strip");
+    reg.register::<LazyStrip>();
+
+    let source = nsh_bundler::compile_module(
+        "lazy-strip.tsx",
+        r#"import { mount, View } from "nsh";
+import { LazyStrip } from "lazy-strip";
+mount(() => <View><LazyStrip /></View>);"#,
+        &[(&reg).into()],
+    )
+    .unwrap();
+
+    let mut cfg = EngineConfig::new(Bundle::source(source));
+    cfg.limits = nsh_engine::Limits::standalone();
+    cfg.ui_sets = vec![reg];
+
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut engine =
+        nsh_engine::LocalEngine::start(cfg, ApproxTextEngine, ChannelSink(tx)).unwrap();
+
+    let mut scroller = None;
+    for batch in rx.try_iter() {
+        for item in batch.items {
+            if let MountItem::Create { id, kind } = item
+                && kind == nsh_core::ViewKind::Scroll
+            {
+                scroller = Some(id);
+            }
+        }
+    }
+    let scroller = scroller.expect("scroll node");
+    // Initial steady state has no unparented nodes and no pending idle GC deadline.
+    assert!(
+        engine.pump().is_none(),
+        "settled tree before scroll must not keep idle GC armed"
+    );
+
+    // Scroll to the end so row 32 replaces its placeholder in place.
+    engine
+        .control()
+        .scroll(scroller, Point::new(Points(560.0), Points::ZERO), 0);
+    let mut deadline = engine.pump();
+    // Drain any layout follow-up turn if due immediately, then verify no idle GC remains armed.
+    for _ in 0..3 {
+        if deadline.is_none() {
+            break;
+        }
+        deadline = engine.pump();
+    }
+    assert!(
+        deadline.is_none(),
+        "in-place placeholder replacement must not leak unparented_nodes or keep idle GC armed: {deadline:?}"
+    );
+}

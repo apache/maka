@@ -227,3 +227,72 @@ fn a_hover_carries_the_diagnostics_link_tags_and_related_places() {
     )
     .unwrap();
 }
+
+#[test]
+fn updating_non_layout_decorations_keeps_hover_active() {
+    #[component]
+    fn HoverWithDecorations() -> impl IntoElement {
+        let mode = signal(0u8);
+        let status = signal(String::from("Hover none"));
+        let decorations = move || match mode.get() {
+            1 => {
+                let mut line = EditorDecoration::default();
+                line.range = range(0, 0, 1);
+                line.line_class = Some("bg-muted".into());
+                vec![line]
+            }
+            2 => {
+                let mut big = EditorDecoration::default();
+                big.range = range(0, 0, 3);
+                big.font_size = Some(px(24.0));
+                vec![big]
+            }
+            _ => Vec::new(),
+        };
+        view()
+            .child(
+                view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+                    editor()
+                        .default_value("let alpha = 1;")
+                        .decorations(decorations)
+                        .on_hover(move |_: &EditorHoverEvent| status.set("Hover active".into()))
+                        .on_hover_end(move || status.set("Hover ended".into()))
+                        .size_full(),
+                ),
+            )
+            .child(text(move || status.get()))
+            .child(
+                view()
+                    .test_id("style-only")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || mode.set(1)),
+            )
+            .child(
+                view()
+                    .test_id("font-change")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || mode.set(2)),
+            )
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<HoverWithDecorations>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Hover none").unwrap();
+    app.hover("id:editor >> text:let alpha = 1;").unwrap();
+    app.wait(Duration::from_millis(400)).unwrap();
+    app.wait_for("text:Hover active").unwrap();
+    // Updating line/style decorations does not change text layout or end hover.
+    app.press("id:style-only").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Hover active"));
+    // Updating a decoration font size changes layout and ends the hover.
+    app.press("id:font-change").unwrap();
+    app.wait_for("text:Hover ended").unwrap();
+}

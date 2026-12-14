@@ -5,7 +5,10 @@
 //!   protocol whose `shell\open\command` runs the executable with the URL as
 //!   its argument. Written at startup by the release runner ([`start`]) when
 //!   the command differs from what is there: the app may have moved. The
-//!   development host registers nothing.
+//!   development host registers nothing. Run from an MSIX package, these
+//!   writes stay in the package's own registry; the package's manifest
+//!   declares the schemes and file types instead (`nsh-cli`'s `msix.rs`),
+//!   and Windows starts the app with the URL or file as its argument.
 //! - Launch: an argument that is a URL of one of the app's schemes goes to
 //!   the root surface before its app loads ([`launch`]), whose engine applies
 //!   it before the app's code first runs; the core keeps it until JS listens.

@@ -231,7 +231,7 @@ export function createStorageSettings(
     const seq = ++lifecyclePreviewSeq;
     lifecyclePreviewing.set(true);
     try {
-      const res = (await host.mutate('settings', 'storageCleanup', {
+      const res = (await operations.mutate('settings', 'storageCleanup', {
         action: {
           kind: 'apply_storage_lifecycle',
           dryRun: true,
@@ -591,6 +591,7 @@ export function createStorageSettings(
   const reclaimAllSafe = () => {
     const targets: StorageSafeTarget[] = [
       'updates_cache',
+      'host_logs',
       'orphan_checkpoints',
       'clean_worktrees',
       'orphan_plugin_data',
@@ -605,6 +606,10 @@ export function createStorageSettings(
 
   const clearUpdatesCache = () => {
     void runCleanupAction({ kind: 'reclaim_safe', targets: ['updates_cache'] });
+  };
+
+  const clearHostLogs = () => {
+    void runCleanupAction({ kind: 'reclaim_safe', targets: ['host_logs'] });
   };
 
   const cleanOrphanCheckpoints = () => {
@@ -959,6 +964,7 @@ export function createStorageSettings(
     reclaimAllSafe,
     compactDatabase,
     clearUpdatesCache,
+    clearHostLogs,
     cleanOrphanCheckpoints,
     cleanIdleWorktrees,
     updateLifecyclePolicy,

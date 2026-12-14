@@ -889,7 +889,7 @@ async fn channel_wechat_real_host_js_qr_inbound_pairing_and_outbox_boundary() {
                     inbox.sequence,
                     1,
                     "deliver-ok reply".into(),
-                )
+                 Vec::new(),)
                 .await
                 .unwrap()
         );
@@ -902,7 +902,7 @@ async fn channel_wechat_real_host_js_qr_inbound_pairing_and_outbox_boundary() {
                     inbox.sequence,
                     2,
                     "force-terminal reply".into(),
-                )
+                 Vec::new(),)
                 .await
                 .unwrap()
         );

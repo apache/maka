@@ -300,7 +300,7 @@ Platform support differs:
 | `backdropFilter` | A system blur material, approximating the radius | From Android 12 (API 31) |
 | `mixBlendMode` | Yes | From Android 10 (API 29) |
 
-The web, Windows and Linux apply every filter to views; macOS applies `blur()` in addition to the filters iOS supports on views (and matches iOS on images); GPUI draws the color filters and `drop-shadow()`. On macOS, `brightness()` below 1 on an opaque background is a black veil, as on iOS; above 1, or below 1 on a transparent background, it multiplies the colors as CSS does, which the screenshot fallback, shader input pictures and page transitions do not show. The backdrop filter is a blur on iOS, macOS and Android, every filter on the web and Windows; Linux and GPUI draw none, and GPUI draws views in the normal blend mode. Of a `filter` with several `drop-shadow()`s, iOS, macOS and Android draw the last. `mixBlendMode` blends the view with everything drawn behind it.
+The web, Windows and Linux apply every filter to views; macOS applies `blur()` in addition to the filters iOS supports on views (and matches iOS on images); GPUI draws the color filters and `drop-shadow()`. On macOS, `brightness()` below 1 on an opaque background is a black veil, as on iOS; above 1, or below 1 on a transparent background, it multiplies the colors as CSS does, which the screenshot fallback, shader input pictures and page transitions do not show. The backdrop filter is a blur on iOS, macOS and Android, every filter on the web and Windows (on Windows, a popover or menu shown beyond its window reads nothing behind it there: use `windows={{ backdrop }}` for the system's blur); Linux and GPUI draw none, and GPUI draws views in the normal blend mode. Of a `filter` with several `drop-shadow()`s, iOS, macOS and Android draw the last. `mixBlendMode` blends the view with everything drawn behind it.
 
 On iOS, `ios={{ backdropMaterial: "regular" }}` selects the system material used by a
 `backdropFilter` blur. Values are `"ultraThin"` (the default), `"thin"`, `"regular"`, `"thick"`,
@@ -330,7 +330,7 @@ the window's content behind it. The classes `glass`, `glass-clear` and `glass-no
 the glass and hides it.
 
 Add `interactive` after the material (`"regular interactive"`, `"clear interactive"`) to let the glass react to
-presses on macOS 27 and later: it swells and its highlight follows the pointer. Interactive glass clips its content
+presses on iOS 26 and macOS 27 and later: it swells and its highlight follows the finger or pointer. Interactive glass clips its content
 to the glass shape even with `overflow: "visible"`. Elsewhere it is the plain material. In Rust, pass
 `GlassEffect::Regular.interactive()`.
 

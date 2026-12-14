@@ -50,6 +50,13 @@ layer's `onMouseLeave`, gets `hover_at(None)`. The hovered row's views in every 
 press and hover a view that takes no pointer (the body's) where it is, through the hit layer, as a pointer would
 (`Screen::routed_press`, `Screen::hit_pointer`).
 
+The platforms count a press as the next of a row of presses by the place it lands on, a few points from the last press,
+and the headless driver by the view: one for the whole body, the hit layer's box. So the table counts its presses itself
+(`Dt::clicks_on`): a press is the next of a row only where the press before it landed, on the same cell, row number or
+title, and never more than the platform counts it (#5858). `data-table-interactions.test.tsx` presses rows, cells and
+titles one after another on a manual clock, through the hit layer as a pointer's presses go, and reads the `clicks` the
+table reports.
+
 The fixed-column separator sits above each row background and below its cells, so app-supplied cell borders
 remain visible at the fixed boundary.
 

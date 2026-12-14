@@ -523,7 +523,7 @@ export function Menus() {
             disabled={menuOff}
             items={[
               { id: "", label: "Sort by", inline: true, singleSelection: true, items: (["Name", "Date", "Size"] as const).map((by) => ({ id: `sort:${by}`, label: by, checked: sort() === by })) },
-              { id: "share", label: "Share", icon: "square.and.arrow.up" },
+              { id: "share", label: "Share", subtitle: "AirDrop, Messages, Mail", icon: "square.and.arrow.up" },
               { id: "duplicate", label: "Duplicate", icon: "plus.square.on.square" },
               { id: "", label: "", inline: true, items: [{ id: "delete", label: "Delete", icon: "trash", destructive: true }] },
             ]}

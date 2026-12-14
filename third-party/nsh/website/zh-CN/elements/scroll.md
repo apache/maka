@@ -158,7 +158,7 @@ scroll()
 
 | 方法 | Rust | 说明 |
 |---|---|---|
-| `scrollTo({ x?, y?, animated? })` | `scroll_to(point(x, y), animated)` | 滚动到某个偏移量。 |
+| `scrollTo({ x?, y?, animated? })` | `scroll_to(point(x, y), animated)` | 滚动到某个偏移量。带动画的命令会让启用了吸附的滚动视图先经过中间位置，再恢复吸附。 |
 | `zoomTo({ scale, x?, y?, animated? })` | `zoom_to(scale, Some(point(x, y)), animated)` | 缩放到 `scale`（限制在上下限内），使内容中的点（`x`、`y`，未缩放时的点坐标）位于视口中央，未给出时围绕中央缩放。例如双击放大被点击的位置。 |
 
 ```tsx tabs

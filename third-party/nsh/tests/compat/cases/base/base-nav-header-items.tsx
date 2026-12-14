@@ -1,8 +1,9 @@
 // A case of the API's test suite (docs/dev/compatibility.md): iOS bar
 // buttons at both ends (`ios.headerLeftItems`, `ios.headerRightItems`),
 // one showing a symbol with a title in a capsule of its own
-// (`sharesBackground: false`), with `nsh/desktop`'s `MenuItem` menus
-// (`destructive`, `inline`, `symbol`) and per-item `onPress` / `onSelect`.
+// (`sharesBackground: false`), red badges (`badge`: a text, `""` a dot),
+// with `nsh/desktop`'s `MenuItem` menus (`destructive`, `inline`, `symbol`)
+// and per-item `onPress` / `onSelect`.
 // Other platforms ignore the iOS items and keep `headerLeft` / `headerRight`.
 import { Text, View, signal } from "nsh";
 import { NavPage, NavStack, createNavStack } from "nsh/base";
@@ -24,6 +25,7 @@ function Home() {
             key: "menu",
             symbol: "line.3.horizontal",
             label: "Menu",
+            badge: "",
             onPress: () => log.set("press menu"),
           },
           {
@@ -76,6 +78,13 @@ function Home() {
             ],
           },
           { key: "add", systemItem: "add", onPress: () => log.set("press add") },
+          {
+            key: "inbox",
+            symbol: "bell",
+            label: "Inbox",
+            badge: "3",
+            onPress: () => log.set("press inbox"),
+          },
         ],
       }}
     >

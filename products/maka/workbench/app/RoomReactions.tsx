@@ -540,6 +540,8 @@ export function RoomQuickReactBar(props: {
   onReact(emoji: string): void;
   onReply(): void;
   align?: 'left' | 'right';
+  timestampLabel?: () => string | null;
+  timestampTooltip?: () => string | undefined;
 }) {
   if (platform.idiom === 'terminal' || isTouchIdiom()) return null;
   const choices = () => quickReactionChoices();
@@ -566,6 +568,20 @@ export function RoomQuickReactBar(props: {
         borderColor: C.lineSoft,
       }}
     >
+      <If when={Boolean(props.timestampLabel?.())}>
+        <Text
+          tooltip={textTooltip(() => props.timestampTooltip?.())}
+          style={{
+            fontSize: fontSizes.caption,
+            color: C.muted,
+            paddingLeft: 5,
+            paddingRight: 4,
+          }}
+        >
+          {props.timestampLabel?.()}
+        </Text>
+        <View style={{ width: 1, height: 14, backgroundColor: C.lineSoft, marginHorizontal: 3 }} />
+      </If>
       <Each of={choices()} key={(emoji) => emoji}>
         {(emoji) => (
           <ContextMenu

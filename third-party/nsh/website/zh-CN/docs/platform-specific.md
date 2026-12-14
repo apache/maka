@@ -97,7 +97,7 @@ TSX 的这些对象和其他属性一样是响应式的；从对象中移除的�
 | `.header_right_symbol(..)` | `ios={{ headerRightSymbol }}` | `NavPage` | 标题栏末尾显示 UIKit 自带的 SF Symbol 按钮，按下即按下 `headerRight`。 |
 | `.ios_zoom_transition(..)` | `ios={{ zoomTransition }}` | `NavPage` | iOS 18+：从下层页面里带该共享元素键的视图做 UIKit 的 zoom 转场。 |
 | `.header_left_symbol(..)` | `ios={{ headerLeftSymbol }}` | `NavPage` | 标题栏开头显示 UIKit 自带的 SF Symbol 按钮，按下即按下 `headerLeft`。 |
-| `.header_right_items(..)` | `ios={{ headerRightItems }}` | `NavPage` | 标题栏末尾的多个 UIKit 按钮；每个可有 `onPress` / `nsh/desktop` 的 `MenuItem` 菜单；见[导航](./navigation.md)。 |
+| `.header_right_items(..)` | `ios={{ headerRightItems }}` | `NavPage` | 标题栏末尾的多个 UIKit 按钮；每个可有 `onPress` / `nsh/desktop` 的 `MenuItem` 菜单和可选的 `badge` 角标（一段文字，例如 `"3"`，或者 `""` 表示没有文字的角标，即一个小圆点）；见[导航](./navigation.md)。 |
 | `.header_left_items(..)` | `ios={{ headerLeftItems }}` | `NavPage` | 同上，在标题栏开头。 |
 | `.back_forward_gestures(..)` | `desktop={{ allowsBackForwardNavigationGestures }}` | `WebView` | macOS：双指在触控板上轻扫，在页面历史中前进后退；Windows：在触摸屏上轻扫；Linux：在触控板上轻扫。 |
 | `.window_drag(..)` | `desktop={{ windowDrag }}` | 所有元素 | 按住它拖动窗口，像系统标题栏一样（见 [nsh/desktop](../modules/nsh-desktop.md#自定义标题栏)）。 |
@@ -159,7 +159,7 @@ fn player() -> impl IntoElement {
 
 返回键先由最上层的对话框处理，然后是返回键监听器（最近添加的最先），再然后是最上层的导航栈，都没有处理时应用退出。见[导航](./navigation.md#android-返回键)。
 
-#### Haptics（iOS、Android）
+#### Haptics（iOS、Android、macOS）
 
 | Rust | TSX | 说明 |
 |---|---|---|

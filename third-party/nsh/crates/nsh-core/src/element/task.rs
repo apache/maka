@@ -260,6 +260,9 @@ pub(crate) enum Action {
     /// Shows the app in a language whatever the user's (`None`: the
     /// user's again).
     Locale(Option<crate::platform::Locale>),
+    /// Shows the app's text at a size of its own whatever the user's
+    /// (`None`: the user's again).
+    FontScale(Option<f32>),
     /// Draws the scroll views' bars with the built-in bar the source makes
     /// of the theme, or (no theme) with the platform's indicator.
     BuiltInScrollbars(super::ScrollbarSource, Option<super::AnyValue>),
@@ -1122,14 +1125,17 @@ pub(crate) fn act_after(
 ) -> Task<()> {
     let weak = Rc::downgrade(executor);
     let acting = weak.clone();
-    // From now, not from when the task is first polled.
-    let at = crate::time::now() + delay;
+    // From now, not from when the task is first polled. A duration no
+    // instant of this platform can hold never comes due.
+    let at = crate::time::now().checked_add(delay);
     let id = executor.spawn(
         host,
         Box::pin(async move {
-            super::timer_until(at).await;
-            if let Some(executor) = acting.upgrade() {
-                executor.act(action);
+            if let Some(at) = at {
+                super::timer_until(at).await;
+                if let Some(executor) = acting.upgrade() {
+                    executor.act(action);
+                }
             }
         }),
     );
@@ -1238,5 +1244,22 @@ mod tests {
         // Subsequent lookups reuse the cached handle.
         assert!(executor.runtime().is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn act_after_an_unrepresentable_deadline_does_not_panic_or_fire() {
+        let executor = Rc::new(Executor::default());
+        for delay in [
+            Duration::MAX,
+            Duration::try_from_secs_f64(1e22 / 1000.0).unwrap(),
+        ] {
+            let task = act_after(&executor, 0, delay, Action::SharedSettled(1));
+            assert!(executor.poll_ready(), "delay={delay:?}");
+            assert!(executor.take_actions().is_empty(), "delay={delay:?}");
+            if delay == Duration::MAX {
+                assert_eq!(executor.next_timer(), None);
+            }
+            drop(task);
+        }
     }
 }

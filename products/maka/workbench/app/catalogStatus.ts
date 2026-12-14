@@ -110,6 +110,8 @@ export function mergeMountedCatalogHead<T extends CatalogRowFields>(
       lastHeadRow &&
       ((Boolean(prev.pinned) && !Boolean(lastHeadRow.pinned)) ||
         (Boolean(prev.pinned) === Boolean(lastHeadRow.pinned) &&
+          prev.updatedAt !== undefined &&
+          lastHeadRow.updatedAt !== undefined &&
           prev.updatedAt > lastHeadRow.updatedAt))
     ) {
       continue;

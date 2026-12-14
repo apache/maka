@@ -286,7 +286,11 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
         }
         let was_pure = live.pure_translation(&s.style).is_some();
         // Finishing clears `ticking`: being done drops the frame client.
-        let step = live.step(now, &mut s.frame, &mut s.style);
+        let step = if surface.display_frame() {
+            live.step_frame(now, &mut s.frame, &mut s.style)
+        } else {
+            live.step(now, &mut s.frame, &mut s.style)
+        };
         let still_pure = live.idle() || live.pure_translation(&s.style).is_some();
         let deadline = live.deadline(now);
         if !live.idle() {

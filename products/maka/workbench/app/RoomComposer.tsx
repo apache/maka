@@ -751,6 +751,8 @@ export function RoomComposer(props: {
     const needle = pickerQuery();
     const generation = ++searchGeneration;
     choice.set(0);
+    // Sessions are filtered by the Host, unlike local members and roles.
+    choices.set([]);
     if (!opened) {
       searching.set(false);
       pickerScrollY = 0;
@@ -788,7 +790,7 @@ export function RoomComposer(props: {
         .map((item) => item.trim().toLowerCase())
         .filter(Boolean),
     });
-  const hasPickerChoices = computed(() => visibleChoices().length > 0);
+  const capturePickerEnter = computed(() => searching() || visibleChoices().length > 0);
 
   effect(() => {
     const len = visibleChoices().length;
@@ -918,7 +920,7 @@ export function RoomComposer(props: {
         const item = visibleChoices()[choice()];
         if (item) void selectChoice(item);
       }),
-      ...(hasPickerChoices()
+      ...(capturePickerEnter()
         ? [
             node.bindKey('enter', () => {
               const item = visibleChoices()[choice()];
@@ -1506,7 +1508,7 @@ export function RoomComposer(props: {
             onSubmit={() => {
               const candidate = pickerOpen() ? visibleChoices()[choice()] : undefined;
               if (candidate) void selectChoice(candidate);
-              else void send();
+              else if (!pickerOpen() || !searching()) void send();
             }}
             onEscape={() => dismissPicker()}
             onPaste={(event) => paste.paste(pasteOwner, event)}

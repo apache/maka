@@ -5,9 +5,13 @@
 //! `codesign` must accept it. Its id and executable name may differ from the
 //! installed app's (an app renamed, or moved to a new id): the manifest's
 //! signature, checked before, is what binds the update to this app. Then, on
-//! Linux and macOS, the whole directory or `.app` is swapped by two renames,
-//! under the path the user knows (on macOS, a renamed `.app` takes its new
-//! name beside the old one's place when that name is free). Windows refuses to rename a directory holding the running
+//! Linux, the whole directory is swapped by two renames, under the path the
+//! user knows. On macOS the `.app` directory itself stays and its `Contents`
+//! is swapped, so the bundle remains the same file for the Dock and Launch
+//! Services (a new directory at the same path left a pinned Dock tile on the
+//! old one, and the restarted app showed as a second icon); a renamed `.app`
+//! takes its new name beside the old one's place, by two renames, when that
+//! name is free. Windows refuses to rename a directory holding the running
 //! executable but renames the executable itself, so there each entry of the
 //! directory is swapped (inside the directories holding the executable, their
 //! entries), undone if one fails, and what is still in use is removed by the
@@ -339,10 +343,11 @@ impl Staged {
     }
 
     /// Swaps the staged app in for the installed one, as
-    /// [`Installation::install`] does: on Linux and macOS two renames, on
-    /// Windows the entries of the directory. Fails, leaving the installed
-    /// app as it was, when either moved meanwhile (another update, the user
-    /// moving the app). Returns the new app's executable, the one to
+    /// [`Installation::install`] does: on Linux two renames, on macOS the
+    /// `.app`'s `Contents` (two renames of the bundle when it takes a new
+    /// name), on Windows the entries of the directory. Fails, leaving the
+    /// installed app as it was, when either moved meanwhile (another
+    /// update, the user moving the app). Returns the new app's executable, the one to
     /// restart. The running app is left as it is.
     pub fn finish(self) -> Result<PathBuf, Error> {
         let Installation { root, executable } = &self.installation;
@@ -352,6 +357,13 @@ impl Staged {
         }
         if cfg!(windows) {
             swap_entries(root, &self.new, executable)?;
+        } else if cfg!(target_os = "macos") && self.target == *root && is_app_bundle(root) {
+            // The `.app` directory itself stays and only what it holds
+            // (`Contents`) is swapped: the bundle keeps its file identity,
+            // which the Dock's pinned tile and Launch Services follow. A new
+            // directory at the same path left the Dock with the old app's
+            // tile beside the restarted one's.
+            swap_entries(root, &self.new, Path::new(""))?;
         } else {
             swap_directory(root, &self.new, &self.target)?;
         }
@@ -830,6 +842,44 @@ mod tests {
             .filter(|n| n.contains(".nsh-updater"))
             .collect();
         assert_eq!(left, Vec::<String>::new());
+    }
+
+    /// On macOS the `.app` directory stays the same file and only its
+    /// `Contents` is swapped: the Dock's pinned tile follows that file, and
+    /// a new directory at the same path showed the restarted app as a
+    /// second Dock icon. Nothing else is left inside the bundle, which
+    /// `codesign` would refuse.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_bundle_keeps_its_directory() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = TempDir::new();
+        let (root, exe) = package(dir.path(), name(), "com.example.app", "1.0.0");
+        let inode = fs::metadata(&root).unwrap().ino();
+        let build = dir.path().join("build");
+        let (new, _) = package(&build, name(), "com.example.app", "2.0.0");
+        sign(&new);
+        let archive = tar_gz(&build, &new, "new.tar.gz");
+
+        let installation = Installation::of(&exe, "com.example.app", CONFIG).unwrap();
+        let installed = installation.install(&archive).unwrap();
+
+        assert_eq!(installed, exe);
+        assert_eq!(version(&root), "2.0.0");
+        assert_eq!(fs::metadata(&root).unwrap().ino(), inode);
+        let inside: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(inside, ["Contents"]);
+        assert_eq!(left_beside(dir.path()), Vec::<String>::new());
+        let status = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(&root)
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     /// `tar -czf` on a Mac, as the guide has a developer archive an app they

@@ -198,7 +198,7 @@ impl Selection {
         self.root.is_some()
     }
 
-    /// Whether the active selection area currently holds a non-empty range.
+    /// Whether the active page selection covers a non-empty text range.
     pub(crate) fn has_selection(&self) -> bool {
         self.root.is_some() && !self.model.is_empty()
     }

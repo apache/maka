@@ -27,3 +27,22 @@ test("the Diff demo navigates, reverts and keeps changes, and shows a patch", as
   await app.waitFor("export const value9 = 9090; // a long unwrapped filler line number 9");
   await app.waitFor("Text size 1.00× · raise the system text size: every line stays on its own row");
 });
+
+test("hunk actions and Reset keep the syntax colors of unchanged code", async () => {
+  const app = await open("../App.tsx");
+  await app.press("role:button[DiffView]");
+  await app.press("Unified");
+  const color = () => app.spanStyle("text:export default Counter;").color;
+  const plain = app.spanStyle("text:Counter;").color;
+  await app.waitUntil(() => color() !== plain);
+  const highlighted = color();
+  const restoredString = () => app.spanStyle('text:/"Count: "/').color;
+  await app.waitUntil(() => restoredString() !== plain);
+  const stringColor = restoredString();
+
+  for (const label of ["Revert change 1", "Keep change 1", "Reset"]) {
+    await app.press(`label:${label}`);
+    expect(color()).toBe(highlighted);
+  }
+  await app.waitUntil(() => restoredString() === stringColor);
+});

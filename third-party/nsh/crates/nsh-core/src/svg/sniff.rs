@@ -9,13 +9,7 @@ pub(super) fn sniff_text(bytes: &[u8]) -> bool {
         } else if rest.starts_with(b"<!--") {
             after(rest, b"-->")
         } else if rest.starts_with(b"<!") {
-            // A doctype, maybe with an internal subset (`[ ... ]`).
-            match (find(rest, b"["), find(rest, b">")) {
-                (Some(open), Some(close)) if open < close => {
-                    after(&rest[open..], b"]").and_then(|r| after(r, b">"))
-                }
-                _ => after(rest, b">"),
-            }
+            after_doctype(rest)
         } else {
             break;
         };
@@ -29,6 +23,31 @@ pub(super) fn sniff_text(bytes: &[u8]) -> bool {
             rest.get(4),
             Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
         )
+}
+
+/// What follows the doctype `rest` starts with: past its `>`, which an
+/// internal subset (`[ ... ]`) may hold declarations and comments with
+/// `>` and `]` in their quoted values and text before.
+fn after_doctype(rest: &[u8]) -> Option<&[u8]> {
+    let mut rest = &rest[b"<!".len()..];
+    let mut subset = false;
+    loop {
+        let at = rest
+            .iter()
+            .position(|b| matches!(b, b'"' | b'\'' | b'[' | b']' | b'>' | b'<'))?;
+        let byte = rest[at];
+        rest = &rest[at + 1..];
+        match byte {
+            // A quoted literal: its text is no markup.
+            b'"' | b'\'' => rest = &rest[rest.iter().position(|&b| b == byte)? + 1..],
+            b'[' => subset = true,
+            b']' => subset = false,
+            b'>' if !subset => return Some(rest),
+            b'<' if subset && rest.starts_with(b"!--") => rest = after(rest, b"-->")?,
+            b'<' if subset && rest.starts_with(b"?") => rest = after(rest, b"?>")?,
+            _ => {}
+        }
+    }
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {

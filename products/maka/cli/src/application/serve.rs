@@ -123,12 +123,13 @@ pub(super) async fn run(args: Serve) -> Result<(), HostError> {
             return Err(error);
         }
     };
-    serve(host, routing, router).await
+    serve(host, routing, router, logs).await
 }
 async fn serve(
     mut product: super::ProductHost,
     routing: crate::serve::BackgroundRouting,
     router: Arc<crate::serve::root_routes::DirectoryRouter>,
+    logs: maka_host_runtime::logs::Source,
 ) -> Result<(), HostError> {
     let result = async {
     let host = &product.host;
@@ -140,7 +141,7 @@ async fn serve(
         "{}",
         json!({"kind":"ready","rootId":host.root_id(),"hostEpoch":host.epoch(),"socketPath":endpoint.path})
     );
-    let result = crate::serve::listen(endpoint, None, &product, cancellation, routing, router).await;
+    let result = crate::serve::listen(endpoint, None, &product, cancellation, routing, router, Some(logs)).await;
     result.and(registration.remove().map_err(Into::into))
     }.await;
     let cleanup = product.shutdown().await;
