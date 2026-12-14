@@ -397,116 +397,28 @@ async fn setup_connection(
     context_window: u64,
     code_mode: bool,
 ) -> String {
-    let root = Arc::new(
-        RootOwner::create(
-            &dir.join("root"),
-            &RootNamespaces {
-                ownership: dir.join("ownership"),
-                control: dir.join("control"),
-            },
-        )
-        .expect("create root"),
-    );
-    let config = Arc::new(ConfigurationStore::for_root(root).await.expect("open cfg"));
-    let provider = json!({
-        "packageId": "maka.providers",
-        "entryId": "maka.providers",
-        "scope": "profile",
-        "name": "openai-compatible"
-    });
-    let CatalogMutationResult::Committed {
-        connection: Some(connection),
-        ..
-    } = config
-        .create_connection(
-            serde_json::from_value(json!({
-                "expectedCatalogRevision": 0,
-                "connection": {
-                    "slug": "driver-model-test",
-                    "name": "Driver Model Test",
-                    "provider": provider,
-                    "configuration": {"baseUrl": base_url},
-                    "enabled": true,
-                    "enabledModelIds": ["fixture-default"],
-                    "modelOverrides": {
-                        "fixture-default": {
-                            "contextWindow": context_window,
-                            "codeMode": code_mode,
-                            "codeModeLanguage": "javascript",
-                            "apiProtocol": "openai-chat-completions"
-                        }
-                    }
-                }
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("expected committed connection");
-    };
-    let LoginPreparation::Ready(login) = config
-        .prepare_oauth_login(
-            serde_json::from_value(json!({
-                "expectedCredential": null,
-                "attemptId": Uuid::new_v4(),
-                "target": {
-                    "kind": "existing",
-                    "expected": {
-                        "connectionId": connection.connection_id,
-                        "revision": connection.revision,
-                        "provider": provider,
-                        "slug": "driver-model-test",
-                        "configuration": {"baseUrl": base_url}
-                    },
-                    "configuration": {"baseUrl": base_url}
-                },
-                "authentication": {
-                    "method": "api-key",
-                    "input": {"apiKey": "test-key"}
-                }
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("expected ready login");
-    };
-    assert!(login.claim().await.unwrap());
-    assert!(matches!(
-        login
-            .complete(
-                Credential {
-                    secret: "test-key".into(),
-                    refresh_at: None,
-                },
-                1,
-            )
-            .await
-            .unwrap(),
-        LoginCompletion::Committed(_)
-    ));
-    let rev = config.catalog().await.unwrap().revision;
-    assert!(matches!(
-        config
-            .set_default_target(
-                serde_json::from_value(json!({
-                    "expectedCatalogRevision": rev,
-                    "target": {
-                        "connectionId": connection.connection_id,
-                        "modelId": "fixture-default"
-                    }
-                }))
-                .unwrap(),
-            )
-            .await
-            .unwrap(),
-        CatalogMutationResult::Committed { .. }
-    ));
-    let id = connection.connection_id;
-    config.shutdown().await.unwrap();
-    id
+    setup_protocol_connections(
+        dir,
+        base_url,
+        &[ProtocolConnectionSpec {
+            slug: "driver-model-test",
+            provider: "openai-compatible",
+            default_model: "fixture-default",
+            models: vec![(
+                "fixture-default",
+                json!({
+                    "contextWindow": context_window,
+                    "codeMode": code_mode,
+                    "codeModeLanguage": "javascript",
+                    "apiProtocol": "openai-chat-completions",
+                }),
+            )],
+        }],
+    )
+    .await
+    .into_iter()
+    .next()
+    .expect("connection id")
 }
 
 #[test]
@@ -2134,10 +2046,14 @@ async fn cross_run_wire_prefix_reuses_and_matches_cold_reopen_for_all_protocols(
         }
 
         assert_eq!(
-            warm_stats[0].inherited_wire_hits, 0,
-            "{label}: turn 1 should not hit inherited wire"
+            (
+                warm_stats[0].inherited_wire_hits,
+                warm_stats[0].inherited_wire_reused_messages,
+            ),
+            (0, 0),
+            "{label}: turn 1 must encode cold from message 0"
         );
-        for idx in [1usize, 2] {
+        for (idx, expected_reused) in [(1usize, 2usize), (2usize, 4usize)] {
             assert_eq!(
                 warm_stats[idx].inherited_hits,
                 1,
@@ -2146,15 +2062,21 @@ async fn cross_run_wire_prefix_reuses_and_matches_cold_reopen_for_all_protocols(
                 warm_stats[idx]
             );
             assert_eq!(
-                warm_stats[idx].inherited_wire_hits,
-                1,
-                "{label}: turn {} must hit inherited ChatWirePrefix, got {:?}",
+                (
+                    warm_stats[idx].inherited_wire_hits,
+                    warm_stats[idx].inherited_wire_reused_messages,
+                ),
+                (1, expected_reused),
+                "{label}: turn {} must reuse {expected_reused} already-encoded messages in ChatWirePrefix::prepare, got {:?}",
                 idx + 1,
                 warm_stats[idx]
             );
             assert_eq!(
-                cold_stats[idx].inherited_wire_hits,
-                0,
+                (
+                    cold_stats[idx].inherited_wire_hits,
+                    cold_stats[idx].inherited_wire_reused_messages,
+                ),
+                (0, 0),
                 "{label}: cold turn {} must encode from prior = None, got {:?}",
                 idx + 1,
                 cold_stats[idx]
@@ -2573,71 +2495,69 @@ async fn cross_run_wire_prefix_invalidates_and_matches_cold_on_model_system_comp
         )
     };
 
-    // 1. Rolled-back shorter history: [System, u1] (2 messages < 3 cached) -> must reject.
     drop(snap_base);
-    let (p_short, snap_short) = make_snapshot(vec![maka_model::prompt::Message::user("u1")]).await;
-    assert!(
-        mk_handoff(base_wire)
-            .extend(&owner, "sess-1", encoding.codec(), &snap_short)
-            .await
-            .unwrap()
-            .is_none(),
-        "rolled-back shorter history must reject wire handoff"
-    );
-    drop(snap_short);
-    p_short.close().await.unwrap();
-    drop(p_short);
+    drop(base_wire);
     p_base.close().await.unwrap();
     drop(p_base);
 
-    // 2. Diverged prefix (u1 edited -> u1-edited) -> prefix_identity mismatch -> must reject.
-    let (mut p_base2, snap_base2) = make_snapshot(vec![
-        maka_model::prompt::Message::user("u1"),
-        assistant_msg("a1"),
-    ])
-    .await;
-    let base_wire2 = snap_base2
-        .prepare_chat_wire(&mut p_base2, &settings, &[], None, &cancel)
-        .await
-        .unwrap()
-        .expect("base wire 2");
-    drop(snap_base2);
-    let (p_div, snap_div) = make_snapshot(vec![
-        maka_model::prompt::Message::user("u1-edited"),
-        assistant_msg("a1"),
-        maka_model::prompt::Message::user("u2"),
-    ])
-    .await;
-    assert!(
-        mk_handoff(base_wire2)
-            .extend(&owner, "sess-1", encoding.codec(), &snap_div)
-            .await
-            .unwrap()
-            .is_none(),
-        "diverged history prefix must reject wire handoff"
-    );
-    drop(snap_div);
-    p_div.close().await.unwrap();
-    drop(p_div);
-    p_base2.close().await.unwrap();
-    drop(p_base2);
-
-    // 3. Mismatched owner, session, or codec must reject even when the logical prefix matches.
-    let (p_ext, snap_ext) = make_snapshot(vec![
-        maka_model::prompt::Message::user("u1"),
-        assistant_msg("a1"),
-        maka_model::prompt::Message::user("u2"),
-    ])
-    .await;
     let other_owner = maka_agent_facts::durable::RunOwner {
         deployment: Uuid::new_v4(),
         namespace: owner.namespace.clone(),
     };
-    for (check_label, check_owner, check_session, check_codec) in [
-        ("owner mismatch", &other_owner, "sess-1", encoding.codec()),
-        ("session mismatch", &owner, "sess-other", encoding.codec()),
-        ("codec mismatch", &owner, "sess-1", "different-codec"),
-    ] {
+    let cases = [
+        (
+            "rolled-back shorter history",
+            &owner,
+            "sess-1",
+            encoding.codec(),
+            vec![maka_model::prompt::Message::user("u1")],
+        ),
+        (
+            "diverged history prefix",
+            &owner,
+            "sess-1",
+            encoding.codec(),
+            vec![
+                maka_model::prompt::Message::user("u1-edited"),
+                assistant_msg("a1"),
+                maka_model::prompt::Message::user("u2"),
+            ],
+        ),
+        (
+            "owner mismatch",
+            &other_owner,
+            "sess-1",
+            encoding.codec(),
+            vec![
+                maka_model::prompt::Message::user("u1"),
+                assistant_msg("a1"),
+                maka_model::prompt::Message::user("u2"),
+            ],
+        ),
+        (
+            "session mismatch",
+            &owner,
+            "sess-other",
+            encoding.codec(),
+            vec![
+                maka_model::prompt::Message::user("u1"),
+                assistant_msg("a1"),
+                maka_model::prompt::Message::user("u2"),
+            ],
+        ),
+        (
+            "codec mismatch",
+            &owner,
+            "sess-1",
+            "different-codec",
+            vec![
+                maka_model::prompt::Message::user("u1"),
+                assistant_msg("a1"),
+                maka_model::prompt::Message::user("u2"),
+            ],
+        ),
+    ];
+    for (case_label, check_owner, check_session, check_codec, target_msgs) in cases {
         let (mut p_tmp, snap_tmp) = make_snapshot(vec![
             maka_model::prompt::Message::user("u1"),
             assistant_msg("a1"),
@@ -2649,20 +2569,21 @@ async fn cross_run_wire_prefix_invalidates_and_matches_cold_on_model_system_comp
             .unwrap()
             .expect("tmp wire");
         drop(snap_tmp);
+        let (p_target, snap_target) = make_snapshot(target_msgs).await;
         assert!(
             mk_handoff(tmp_wire)
-                .extend(check_owner, check_session, check_codec, &snap_ext)
+                .extend(check_owner, check_session, check_codec, &snap_target)
                 .await
                 .unwrap()
                 .is_none(),
-            "{check_label} must reject wire handoff"
+            "{case_label} must reject wire handoff"
         );
+        drop(snap_target);
+        p_target.close().await.unwrap();
+        drop(p_target);
         p_tmp.close().await.unwrap();
         drop(p_tmp);
     }
-    drop(snap_ext);
-    p_ext.close().await.unwrap();
-    drop(p_ext);
     drop(io);
     prep_lease.finish();
     Arc::try_unwrap(prep_root)
@@ -2752,9 +2673,11 @@ async fn prompt_handoffs_retains_over_64_sessions_and_sweeps_evicted_handles() {
     let settings_ref = &settings;
     let make_wire_handoff =
         |session: String,
+         payload: &str,
          res: &ModelPreparationResources,
          io: &maka_agent_engine::preparation::PreparationIo| {
             let owner = owner.clone();
+            let payload = payload.to_owned();
             let res = res.clone();
             let io = io.clone();
             let cancel = cancel.clone();
@@ -2763,7 +2686,7 @@ async fn prompt_handoffs_retains_over_64_sessions_and_sweeps_evicted_handles() {
                     .await
                     .unwrap();
                 builder
-                    .append(maka_model::prompt::Message::user("hello"))
+                    .append(maka_model::prompt::Message::user(payload))
                     .await
                     .unwrap();
                 let (mut prompt, snapshot) = preparation::prepare_dispatch_prompt(
@@ -2797,7 +2720,7 @@ async fn prompt_handoffs_retains_over_64_sessions_and_sweeps_evicted_handles() {
     // 1. Over 64 concurrent sessions (96) must all survive without a 64-entry cap.
     let handoffs = replay_cache::PromptHandoffs::default();
     for i in 0..96usize {
-        let cached = make_wire_handoff(format!("sess-{i}"), &resources, &io).await;
+        let cached = make_wire_handoff(format!("sess-{i}"), "hello", &resources, &io).await;
         handoffs.put(None, Some(cached));
     }
     assert_eq!(
@@ -2816,72 +2739,81 @@ async fn prompt_handoffs_retains_over_64_sessions_and_sweeps_evicted_handles() {
     }
     assert_eq!(handoffs.len(), 0);
 
-    // 2. Partial FIFO eviction via Resident::admit must invalidate evicted handles
-    //    lock-free while keeping newer handles retained, and subsequent puts must sweep dead ones.
+    // 2. Multi-round sweep after >= 64 live entries survive sweep #1:
+    //    real Resident::admit() partial FIFO eviction + continuous unique-session puts
+    //    must keep sweeping dead entries and converge map capacity instead of stalling.
     let tight_res =
         ModelPreparationResources::new(maka_capabilities::model_preparation::PreparationPolicy {
             staging_bytes: 2 * 1024 * 1024,
-            resident_bytes: 1024 * 1024,
+            resident_bytes: 2 * 1024 * 1024,
             progress_bytes: 512 * 1024,
             work_bytes: 256 * 1024,
         })
         .unwrap();
-    let oldest = tight_res
-        .retain_idle(vec![1u8; 256 * 1024], 256 * 1024)
-        .unwrap();
-    let middle = tight_res
-        .retain_idle(vec![2u8; 256 * 1024], 256 * 1024)
-        .unwrap();
-    let newest = tight_res
-        .retain_idle(vec![3u8; 256 * 1024], 256 * 1024)
-        .unwrap();
-    assert!(oldest.is_retained() && middle.is_retained() && newest.is_retained());
-    // Promote an active request needing 512 KiB; pool has ~256 KiB free so oldest (and middle) evict, newest stays.
-    let staged = tight_res.reserve_staging(64 * 1024).await.unwrap();
-    let active = staged.promote(512 * 1024).await.unwrap();
-    assert!(
-        !oldest.is_retained(),
-        "oldest idle entry must be evicted under pressure"
-    );
-    assert!(
-        oldest.take().is_none(),
-        "evicted handle must return None on take"
-    );
-    assert!(
-        newest.is_retained(),
-        "newest idle entry must stay retained after partial eviction"
-    );
-    assert!(
-        newest.take().is_some(),
-        "retained handle must still take its payload"
-    );
-    drop(middle);
-    drop(active);
-
-    // 3. Evicted handles in PromptHandoffs must be swept on subsequent puts without leaking.
-    let small_res =
-        ModelPreparationResources::new(maka_capabilities::model_preparation::PreparationPolicy {
-            staging_bytes: 4 * 1024 * 1024,
-            resident_bytes: 16 * 1024 * 1024,
-            progress_bytes: 1024 * 1024,
-            work_bytes: 256 * 1024,
-        })
-        .unwrap();
+    let payload_8k = "x".repeat(8 * 1024);
     let sweep_handoffs = replay_cache::PromptHandoffs::default();
-    for i in 0..10usize {
-        let cached = make_wire_handoff(format!("evict-{i}"), &small_res, &io).await;
+
+    // Seed 80 distinct live sessions so sweep #1 (at put 64) leaves >= 64 live entries.
+    let mut next_id = 0usize;
+    for _ in 0..80 {
+        let cached =
+            make_wire_handoff(format!("sweep-{next_id}"), &payload_8k, &tight_res, &io).await;
         sweep_handoffs.put(None, Some(cached));
-    }
-    assert_eq!(sweep_handoffs.len(), 10);
-    small_res.close();
-    for i in 0..64usize {
-        let cached = make_wire_handoff(format!("live-{i}"), &resources, &io).await;
-        sweep_handoffs.put(None, Some(cached));
+        next_id += 1;
     }
     assert_eq!(
         sweep_handoffs.len(),
-        64,
-        "evicted handles must be swept out of PromptHandoffs without leaking"
+        80,
+        "all 80 seeded sessions must survive sweep #1"
+    );
+
+    // Trigger real Resident::admit() partial FIFO eviction and keep inserting unique sessions
+    // across 4 subsequent sweep rounds (400 unique sessions total).
+    for _round in 0..4 {
+        let staged = tight_res.reserve_staging(64 * 1024).await.unwrap();
+        let active = staged.promote(1_600 * 1024).await.unwrap();
+        drop(active);
+        for _ in 0..80 {
+            let cached =
+                make_wire_handoff(format!("sweep-{next_id}"), &payload_8k, &tight_res, &io).await;
+            sweep_handoffs.put(None, Some(cached));
+            next_id += 1;
+        }
+    }
+    assert!(
+        sweep_handoffs.len() < 200,
+        "dead entries from 400 unique sessions must be reclaimed across subsequent sweeps, got len={}",
+        sweep_handoffs.len()
+    );
+    let latest_id = next_id - 1;
+    let latest = sweep_handoffs
+        .take(&owner, &format!("sweep-{latest_id}"))
+        .expect("most recent session must remain indexed");
+    assert!(
+        latest.wire.and_then(|w| w.take()).is_some(),
+        "most recent session wire must still be retained"
+    );
+
+    // Evict nearly everything and push one more sweep to verify HashMap capacity converges.
+    let staged = tight_res.reserve_staging(64 * 1024).await.unwrap();
+    let active = staged.promote(2 * 1024 * 1024 - 64 * 1024).await.unwrap();
+    drop(active);
+    let live_budget = sweep_handoffs.len().max(64);
+    for _ in 0..=live_budget {
+        let cached =
+            make_wire_handoff(format!("post-evict-{next_id}"), "hello", &resources, &io).await;
+        sweep_handoffs.put(None, Some(cached));
+        next_id += 1;
+    }
+    assert!(
+        sweep_handoffs.len() <= live_budget + 8,
+        "post-eviction sweep must clear evicted entries, got len={}",
+        sweep_handoffs.len()
+    );
+    assert!(
+        sweep_handoffs.capacity() <= 512,
+        "HashMap capacity must stay bounded after sweep shrink, got capacity={}",
+        sweep_handoffs.capacity()
     );
     drop(sweep_handoffs);
     drop(handoffs);

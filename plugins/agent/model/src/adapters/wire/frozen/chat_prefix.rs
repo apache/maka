@@ -35,6 +35,7 @@ const SLICE_BYTES: usize = 32 * 1024;
 pub struct ChatWirePrefix {
     store: Arc<Store>,
     messages: usize,
+    reused_messages: usize,
     items: usize,
     hash: Sha256,
 }
@@ -148,6 +149,12 @@ impl ChatWirePrefix {
         self.store.codec.as_ref()
     }
 
+    /// Number of already-encoded leading messages reused without reopening or
+    /// re-encoding on the most recent `prepare()` call (`0` when built cold).
+    pub fn reused_messages(&self) -> usize {
+        self.reused_messages
+    }
+
     /// The caller proves that the new text recipes begin with the identical
     /// logical prefix. Only the suffix opens recipes or visits the wire codec.
     pub async fn prepare(
@@ -180,6 +187,7 @@ impl ChatWirePrefix {
                     _permit: permit,
                 }),
                 messages: 0,
+                reused_messages: 0,
                 items: 0,
                 hash: initial_hash(encoding),
             }
@@ -188,7 +196,8 @@ impl ChatWirePrefix {
             return Ok(None);
         };
         let budget = work.budget();
-        let mut cursor = recipes.open(prefix.messages);
+        let start_message = prefix.messages;
+        let mut cursor = recipes.open(start_message);
         let mut chat_compiler = match encoding.options.as_ref() {
             WireOptions::Chat(options) => {
                 Some(chat_source::Compiler::new(options, encoding.language))
@@ -416,6 +425,7 @@ impl ChatWirePrefix {
             }
             prefix.items = log.items.values.len();
             prefix.messages = log.messages.values.len();
+            prefix.reused_messages = start_message;
             if is_anthropic {
                 let mut values = ResidentVec::default();
                 if !values.reserve(&resources, log.source_ids.values.len()) {

@@ -1293,13 +1293,10 @@ impl DriverModel {
                     },
                     _ => None,
                 };
-                let had_prior = prior.is_some();
-                let prepared = if had_prior
-                    || matches!(
-                        mode,
-                        Preparation::Initial | Preparation::ToolContinuation { .. }
-                    )
-                {
+                let prepared = if matches!(
+                    mode,
+                    Preparation::Initial | Preparation::ToolContinuation { .. }
+                ) {
                     if let Some(wire) = snapshot
                         .prepare_chat_wire(
                             &mut prompt,
@@ -1321,7 +1318,9 @@ impl DriverModel {
                 #[cfg(test)]
                 match mode {
                     Preparation::ToolContinuation { .. } => {
-                        let hit = had_prior && prepared.is_some();
+                        let hit = prepared
+                            .as_ref()
+                            .is_some_and(|(_, wire, _)| wire.reused_messages() > 0);
                         let mut stats = self.replay_cache.prefix_stats.lock().unwrap();
                         if hit {
                             stats.wire_hits += 1;
@@ -1339,18 +1338,22 @@ impl DriverModel {
                             },
                         );
                     }
-                    Preparation::Initial if had_prior && prepared.is_some() => {
-                        self.replay_cache
-                            .prefix_stats
-                            .lock()
-                            .unwrap()
-                            .inherited_wire_hits += 1;
-                        replay_cache::record_session_prefix_stat(
-                            &self.execution.session_id,
-                            |s| {
-                                s.inherited_wire_hits += 1;
-                            },
-                        );
+                    Preparation::Initial => {
+                        let reused = prepared
+                            .as_ref()
+                            .map_or(0, |(_, wire, _)| wire.reused_messages());
+                        if reused > 0 {
+                            let mut stats = self.replay_cache.prefix_stats.lock().unwrap();
+                            stats.inherited_wire_hits += 1;
+                            stats.inherited_wire_reused_messages = reused;
+                            replay_cache::record_session_prefix_stat(
+                                &self.execution.session_id,
+                                |s| {
+                                    s.inherited_wire_hits += 1;
+                                    s.inherited_wire_reused_messages = reused;
+                                },
+                            );
+                        }
                     }
                     _ => {}
                 }

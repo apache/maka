@@ -178,10 +178,18 @@ pub(super) struct RunHandoff {
 
 const HANDOFF_SWEEP_MIN_PUTS: usize = 64;
 
-#[derive(Default)]
 struct PromptHandoffMap {
     entries: std::collections::HashMap<HandoffKey, RunHandoff>,
-    puts_since_sweep: usize,
+    puts_until_sweep: usize,
+}
+
+impl Default for PromptHandoffMap {
+    fn default() -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            puts_until_sweep: HANDOFF_SWEEP_MIN_PUTS,
+        }
+    }
 }
 
 /// The last prompt and wire prefixes of each finished Run, kept so the next Run
@@ -224,9 +232,8 @@ impl PromptHandoffs {
         {
             let mut state = self.0.lock().unwrap();
             replaced = state.entries.insert(key, RunHandoff { prompt, wire });
-            state.puts_since_sweep += 1;
-            if state.puts_since_sweep >= state.entries.len().max(HANDOFF_SWEEP_MIN_PUTS) {
-                state.puts_since_sweep = 0;
+            state.puts_until_sweep = state.puts_until_sweep.saturating_sub(1);
+            if state.puts_until_sweep == 0 {
                 state.entries.retain(|_, entry| {
                     if entry.prompt.as_ref().is_some_and(|p| !p.is_retained()) {
                         stale_prompts.extend(entry.prompt.take());
@@ -242,6 +249,7 @@ impl PromptHandoffs {
                     let target = state.entries.len() * 2;
                     state.entries.shrink_to(target);
                 }
+                state.puts_until_sweep = state.entries.len().max(HANDOFF_SWEEP_MIN_PUTS);
             }
         }
         drop(replaced);
@@ -261,6 +269,11 @@ impl PromptHandoffs {
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.0.lock().unwrap().entries.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        self.0.lock().unwrap().entries.capacity()
     }
 }
 
@@ -321,6 +334,7 @@ pub(in crate::owner) struct PrefixReuseStats {
     pub fast_launch_hits: usize,
     pub inherited_hits: usize,
     pub inherited_wire_hits: usize,
+    pub inherited_wire_reused_messages: usize,
 }
 
 #[cfg(test)]
