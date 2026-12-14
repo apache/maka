@@ -23,7 +23,7 @@ import type {
   QuoteRef,
   AgentWorkerProgress,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { isObservationCancelled } from './text-value';
+import { isObservationCancelled } from './text-value.ts';
 
 type Query = (
   endpoint: 'agent',

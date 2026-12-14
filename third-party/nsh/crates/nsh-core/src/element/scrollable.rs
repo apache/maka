@@ -165,8 +165,8 @@ pub trait Scrollable: Element {
         self
     }
 
-    /// At most one `on_scroll` per `ms` milliseconds (default: every frame;
-    /// TS: `scrollEventThrottle`).
+    /// Throttles `on_scroll` within a scroll phase (milliseconds, TS:
+    /// `scrollEventThrottle`). Subscribed phase boundaries flush pending motion.
     fn event_throttle(mut self, ms: impl IntoReactive<f32>) -> Self {
         host::bind_prop(self.node(), ms, |ms| {
             Prop::Scroll(ScrollProp::EventThrottle(ms))
@@ -223,7 +223,7 @@ pub trait Scrollable: Element {
         self.listen_scroll(EventKind::Refresh, listener.into_listener(), events::unit)
     }
 
-    /// It moved (at most once per frame, [`Self::event_throttle`]).
+    /// It moved (coalesced within a scroll phase, [`Self::event_throttle`]).
     fn on_scroll<M>(self, listener: impl IntoListener<ScrollEvent, M>) -> Self {
         self.listen_scroll(EventKind::Scroll, listener.into_listener(), events::scroll)
     }
