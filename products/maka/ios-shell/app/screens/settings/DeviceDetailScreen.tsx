@@ -58,7 +58,7 @@ import {
 export function DeviceDetailScreen(props: {
   rootId: string;
   onBack: () => void;
-  onOpenNotes: (rootId: string, generation: number) => void;
+  onOpenNotes: (rootId: string) => void;
   settings?: JSX.Element;
 }) {
   const insets = safeAreaInsets();
@@ -396,7 +396,7 @@ export function DeviceDetailScreen(props: {
                   chevron
                   onPress={() => {
                     const current = conn();
-                    if (current) props.onOpenNotes(current.rootId, current.generation);
+                    if (current) props.onOpenNotes(current.rootId);
                   }}
                 />
               </InsetGroup>

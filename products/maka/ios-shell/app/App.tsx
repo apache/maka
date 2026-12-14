@@ -279,8 +279,7 @@ function MainTabShell() {
   const modelSettingsRevision = signal(0);
   const modelSettingsChanged = () => modelSettingsRevision.update((value) => value + 1);
   const settingsNav = createNavStack<SettingsRoute>([{ name: 'root' }]);
-  const openNotes = (rootId: string, generation: number) =>
-    settingsNav.push({ name: 'notes', rootId, generation });
+  const openNotes = (rootId: string) => settingsNav.push({ name: 'notes', rootId });
 
   const tabItems = (): TabBarItem[] => {
     const pending = totalPendingCount();

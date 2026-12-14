@@ -35,9 +35,16 @@ import { Dialog, NavPage, TextView } from 'nsh/base';
 import { formatCompactTime } from '../../../../../plugins/shared/makaServer';
 import { tr } from '../locale';
 import { activeHostInfo, hostById } from '../state/hostPool';
-import { noteDocument, noteImage, noteTitle, queryNotes, type NotesTarget } from '../state/notes';
+import {
+  noteDocument,
+  noteImage,
+  noteTitle,
+  queryNotes,
+  type NotesConnection,
+  type NotesTarget,
+} from '../state/notes';
 import { spacing, type } from '../theme/tokens';
-import { ActionButton, EmptyState, GroupRow, ScreenHeader, SearchField } from '../ui';
+import { ActionButton, Button, EmptyState, GroupRow, Icon, ScreenHeader, SearchField } from '../ui';
 import { ListSkeleton } from '../ui/Skeleton';
 
 export function NotesScreen(props: {
@@ -48,7 +55,17 @@ export function NotesScreen(props: {
   const target = props.target;
   const connected = () => {
     const host = activeHostInfo(target.rootId);
-    return host?.generation === target.generation && host.endpoints.includes('notes');
+    return host?.endpoints.includes('notes') ? [host.generation] : [];
+  };
+  const search = signal('');
+  const request = signal({ query: '', offset: 0 });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(timer));
+  const change = (value: string) => {
+    search.set(value);
+    clearTimeout(timer);
+    const query = value.trim();
+    timer = setTimeout(() => request.set({ query, offset: 0 }), query ? 300 : 0);
   };
   const back = () => (target.noteId ? tr('Notes') : hostById(target.rootId)?.hostName);
   return (
@@ -60,16 +77,27 @@ export function NotesScreen(props: {
       style={{ flex: 1 }}
     >
       <View style={{ flex: 1, paddingTop: 12, backgroundColor: token('background') }}>
-        <If
-          when={connected()}
-          else={<EmptyState icon="file" title={tr('Connection is unavailable')} />}
-        >
-          {target.noteId ? (
-            <NoteReader target={target} id={target.noteId} />
-          ) : (
-            <NotesList target={target} onOpen={props.onOpen} />
-          )}
+        <If when={!connected().length}>
+          <EmptyState icon="file" title={tr('Connection is unavailable')} />
         </If>
+        <Each of={connected()} key={(generation) => generation}>
+          {(generation) =>
+            target.noteId ? (
+              <NoteReader
+                target={{ rootId: target.rootId, generation: generation() }}
+                id={target.noteId}
+              />
+            ) : (
+              <NotesList
+                target={{ rootId: target.rootId, generation: generation() }}
+                search={search}
+                request={request}
+                onChange={change}
+                onOpen={props.onOpen}
+              />
+            )
+          }
+        </Each>
       </View>
     </NavPage>
   );
@@ -77,18 +105,15 @@ export function NotesScreen(props: {
 
 const pageSize = 40;
 
-function NotesList(props: { target: NotesTarget; onOpen: (id: string) => void }) {
+function NotesList(props: {
+  target: NotesConnection;
+  search: ReturnType<typeof signal<string>>;
+  request: ReturnType<typeof signal<{ query: string; offset: number }>>;
+  onOpen: (id: string) => void;
+  onChange: (value: string) => void;
+}) {
   const insets = safeAreaInsets();
-  const search = signal('');
-  const request = signal({ query: '', offset: 0 });
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  cleanup(() => clearTimeout(timer));
-  const change = (value: string) => {
-    search.set(value);
-    clearTimeout(timer);
-    const query = value.trim();
-    timer = setTimeout(() => request.set({ query, offset: 0 }), query ? 300 : 0);
-  };
+  const { search, request } = props;
   const page = resource(request, async (input) => {
     const result = await queryNotes(props.target, 'search', { ...input, limit: pageSize });
     return {
@@ -106,7 +131,7 @@ function NotesList(props: { target: NotesTarget; onOpen: (id: string) => void })
 
   return (
     <View style={{ flex: 1, paddingBottom: insets().bottom }}>
-      <SearchField value={search()} placeholder={tr('Search notes')} onChange={change} />
+      <SearchField value={search()} placeholder={tr('Search notes')} onChange={props.onChange} />
       <If when={status() === 'pending' || status() === 'refreshing'}>
         <ListSkeleton />
       </If>
@@ -153,10 +178,12 @@ function NotesList(props: { target: NotesTarget; onOpen: (id: string) => void })
               <View
                 style={{
                   flexDirection: 'row',
+                  flexWrap: 'wrap',
+                  gap: 8,
                   paddingHorizontal: spacing.pageX,
                 }}
               >
-                <View style={{ flex: 1 }}>
+                <View style={{ flexGrow: 1, minWidth: 0 }}>
                   <ActionButton
                     variant="quiet"
                     title={tr('Previous page')}
@@ -164,7 +191,7 @@ function NotesList(props: { target: NotesTarget; onOpen: (id: string) => void })
                     onPress={() => move(-pageSize)}
                   />
                 </View>
-                <View style={{ flex: 1 }}>
+                <View style={{ flexGrow: 1, minWidth: 0 }}>
                   <ActionButton
                     variant="quiet"
                     title={tr('Next page')}
@@ -183,7 +210,7 @@ function NotesList(props: { target: NotesTarget; onOpen: (id: string) => void })
 
 type Picture = { id: string; name: string };
 
-function NoteReader(props: { target: NotesTarget; id: string }) {
+function NoteReader(props: { target: NotesConnection; id: string }) {
   const insets = safeAreaInsets();
   const picture = signal<Picture | null>(null);
   const note = resource(async ({ signal }) => {
@@ -245,10 +272,10 @@ function NoteReader(props: { target: NotesTarget; id: string }) {
                   root: { color: token('foreground') },
                   paragraph: { ...type.body, lineHeight: 24 },
                 }}
-                renderImage={(image) => {
-                  const id = /^note-asset:\/\/([a-f0-9]{64}\.(?:png|jpe?g|gif|webp|avif))$/i.exec(
-                    image.src,
-                  )?.[1];
+                renderImage={(image, context) => {
+                  const id = /^note-asset:\/\/([a-f0-9]{64}\.(?:png|jpe?g|gif|webp|avif))$/i
+                    .exec(image.src)?.[1]
+                    .toLowerCase();
                   if (!id)
                     return (
                       <Text style={{ ...type.body, color: token('muted-foreground') }}>
@@ -256,6 +283,21 @@ function NoteReader(props: { target: NotesTarget; id: string }) {
                       </Text>
                     );
                   const name = image.alt || tr('Attachment preview');
+                  if (context.flow === 'inline')
+                    return (
+                      <Button
+                        accessibilityLabel={tr('Preview {name}', { name })}
+                        onPress={() => picture.set({ id, name })}
+                        style={{
+                          width: 44,
+                          height: 24,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <Icon name="photo" size={18} color={token('primary')} />
+                      </Button>
+                    );
                   return (
                     <ActionButton
                       variant="secondary"
@@ -278,12 +320,13 @@ function NoteReader(props: { target: NotesTarget; id: string }) {
   );
 }
 
-function NotePicture(props: { target: NotesTarget; item: Picture; close: () => void }) {
+function NotePicture(props: { target: NotesConnection; item: Picture; close: () => void }) {
   const image = resource(({ signal }) => noteImage(props.target, props.item.id, signal));
   const url = signal<string | null>(null);
   effect(() => {
-    if (image.state() !== 'ready') return;
-    const src = URL.createObjectURL(image()!);
+    const result = image();
+    if (image.state() !== 'ready' || !result || result.kind !== 'image') return;
+    const src = URL.createObjectURL(result.blob);
     url.set(src);
     cleanup(() => URL.revokeObjectURL(src));
   });
@@ -303,6 +346,8 @@ function NotePicture(props: { target: NotesTarget; item: Picture; close: () => v
           flex: 1,
           paddingTop: 'env(safe-area-inset-top)',
           paddingBottom: 'env(safe-area-inset-bottom)',
+          paddingLeft: 'env(safe-area-inset-left)',
+          paddingRight: 'env(safe-area-inset-right)',
         }}
       >
         <View style={{ alignItems: 'flex-end', paddingHorizontal: spacing.pageX }}>
@@ -315,9 +360,13 @@ function NotePicture(props: { target: NotesTarget; item: Picture; close: () => v
           <If when={!image.loading() && !url()}>
             <EmptyState
               icon="file"
-              title={tr('Could not load attachment')}
-              actionTitle={tr('Retry')}
-              onAction={image.refetch}
+              title={
+                image()?.kind === 'tooLarge'
+                  ? tr('This image is too large to display on iPhone.')
+                  : tr('Could not load attachment')
+              }
+              actionTitle={image()?.kind === 'tooLarge' ? undefined : tr('Retry')}
+              onAction={image()?.kind === 'tooLarge' ? undefined : image.refetch}
             />
           </If>
           <If when={size().width && size().height ? url() : null}>

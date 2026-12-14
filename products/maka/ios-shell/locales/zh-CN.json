@@ -781,6 +781,7 @@
   "Image not loaded": "图片未加载",
   "View this block on your computer.": "请在电脑上查看此内容块。",
   "Untitled note": "无标题笔记",
+  "This image is too large to display on iPhone.": "图片过大，无法在 iPhone 上显示。",
   "This note is too large to display on iPhone.": "笔记过大，无法在 iPhone 上显示。",
   "Search skills": "搜索技能",
   "{count} selected": "已选 {count} 项",

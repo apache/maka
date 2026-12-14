@@ -57,10 +57,10 @@ fn reads_notes_on_the_selected_connection_and_only_fetches_images_on_request() {
             "read" => json!({"note":{"id":"trip", "title":"Packing list", "content":format!(
                 "---\ntags: private field\n---\n# Weekend\n\n> ```maka-spec\n> private field\n> ```\n\n![map](note-asset://{asset})\n\n![tracker](https://example.invalid/pixel)"
             )}}),
-            "readAsset" if request["input"]["id"] == asset => json!({"asset":{
-                "id": asset, "uri":format!("note-asset://{asset}"), "mimeType": "image/png",
-                "byteLength":68, "dataBase64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-            }}),
+            "readAssetChunk" if request["input"]["id"] == asset => json!({
+                "id": asset, "mimeType": "image/png", "offset": 0, "totalBytes": 68, "eof": true,
+                "dataBase64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            }),
             other => panic!("unexpected query {other}"),
         };
         tx.send(request).unwrap();
@@ -87,13 +87,27 @@ fn reads_notes_on_the_selected_connection_and_only_fetches_images_on_request() {
     for request in calls.try_iter() {
         assert_eq!(request["rootId"], "studio");
         assert_eq!(request["generation"], 1);
-        assert_ne!(request["method"], "readAsset");
+        assert_ne!(request["method"], "readAssetChunk");
     }
     app.press("Preview map").unwrap();
     app.wait_for("id:note-image-preview").unwrap();
-    assert_eq!(calls.try_recv().unwrap()["method"], "readAsset");
+    assert_eq!(calls.try_recv().unwrap()["method"], "readAssetChunk");
     assert!(!app.shows("Share or save"));
-    app.send_host_event("ios.hostState", snapshot(2)).unwrap();
+    let mut offline = snapshot(2);
+    offline["connections"]["studio"] = json!({"status":"disconnected"});
+    app.send_host_event("ios.hostState", offline).unwrap();
     app.wait_for("Connection is unavailable").unwrap();
     assert!(!app.shows("Weekend"));
+    let mut no_notes = snapshot(2);
+    no_notes["revision"] = json!(3);
+    no_notes["connections"]["studio"]["connection"]["endpoints"] = json!([]);
+    app.send_host_event("ios.hostState", no_notes).unwrap();
+    app.wait_for("Connection is unavailable").unwrap();
+    let mut reconnected = snapshot(2);
+    reconnected["revision"] = json!(4);
+    app.send_host_event("ios.hostState", reconnected).unwrap();
+    app.wait_for("Weekend").unwrap();
+    let request = calls.try_recv().unwrap();
+    assert_eq!(request["method"], "read");
+    assert_eq!(request["generation"], 2);
 }

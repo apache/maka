@@ -22,12 +22,13 @@ import { hostQuery, type ServiceMethods } from '../bridge';
 import { tr } from '../locale';
 import { isPreviewableImage } from './attachments';
 
-export type NotesTarget = { rootId: string; generation: number; noteId?: string };
+export type NotesTarget = { rootId: string; noteId?: string };
+export type NotesConnection = { rootId: string; generation: number };
 
 type Notes = ServiceMethods['notes'];
 
-export function queryNotes<M extends 'search' | 'read' | 'readAsset'>(
-  target: NotesTarget,
+export function queryNotes<M extends 'search' | 'read' | 'readAssetChunk'>(
+  target: NotesConnection,
   method: M,
   input: Notes[M]['input'],
 ) {
@@ -74,23 +75,40 @@ export function noteDocument(markdown: string) {
   return document;
 }
 
-export async function noteImage(target: NotesTarget, id: string, signal: AbortSignal) {
-  const { asset } = await queryNotes(target, 'readAsset', { id });
-  const mime = asset?.mimeType === 'image/jpg' ? 'image/jpeg' : asset?.mimeType;
-  if (
-    signal.aborted ||
-    !asset ||
-    asset.id !== id ||
-    !mime ||
-    !isPreviewableImage(mime) ||
-    asset.byteLength <= 0 ||
-    asset.byteLength > 10 * 1024 * 1024
-  )
-    throw new Error('Unavailable note image');
-  const bytes = Buffer.from(asset.dataBase64, 'base64');
+export async function noteImage(target: NotesConnection, id: string, signal: AbortSignal) {
+  const limit = 10 * 1024 * 1024;
+  const chunkSize = 256 * 1024;
+  const parts: Uint8Array[] = [];
   const hash = crypto.createHash('sha256');
-  hash.update(bytes);
-  if (bytes.length !== asset.byteLength || hash.digest('hex') !== id.slice(0, 64))
-    throw new Error('Invalid note image');
-  return new Blob([bytes], { type: mime });
+  let offset = 0;
+  let total = 0;
+  let mime = '';
+  while (true) {
+    if (signal.aborted) throw new Error('Cancelled note image');
+    const chunk = await queryNotes(target, 'readAssetChunk', { id, offset, length: chunkSize });
+    if (signal.aborted) throw new Error('Cancelled note image');
+    if (chunk.id !== id || chunk.offset !== offset || chunk.totalBytes <= 0)
+      throw new Error('Invalid note image');
+    if (chunk.totalBytes > limit) return { kind: 'tooLarge' } as const;
+    if (offset === 0) {
+      total = chunk.totalBytes;
+      mime = chunk.mimeType === 'image/jpg' ? 'image/jpeg' : chunk.mimeType;
+      if (!isPreviewableImage(mime)) throw new Error('Unavailable note image');
+    } else if (
+      chunk.totalBytes !== total ||
+      (chunk.mimeType === 'image/jpg' ? 'image/jpeg' : chunk.mimeType) !== mime
+    ) {
+      throw new Error('Invalid note image');
+    }
+    const bytes = Buffer.from(chunk.dataBase64, 'base64');
+    if (!bytes.length || bytes.length > chunkSize || offset + bytes.length > total)
+      throw new Error('Invalid note image');
+    hash.update(bytes);
+    parts.push(bytes);
+    offset += bytes.length;
+    if (chunk.eof !== (offset === total)) throw new Error('Invalid note image');
+    if (chunk.eof) break;
+  }
+  if (hash.digest('hex') !== id.slice(0, 64).toLowerCase()) throw new Error('Invalid note image');
+  return { kind: 'image', blob: new Blob(parts, { type: mime }) } as const;
 }

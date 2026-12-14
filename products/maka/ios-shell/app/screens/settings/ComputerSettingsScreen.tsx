@@ -24,7 +24,7 @@ import type { HostSettingDomain } from './hostSettingDomains';
 export function ComputerSettingsScreen(props: {
   rootId: string;
   onBack: () => void;
-  onOpenNotes: (rootId: string, generation: number) => void;
+  onOpenNotes: (rootId: string) => void;
   onOpen: (domain: HostSettingDomain, rootId: string) => void;
 }) {
   return (
