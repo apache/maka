@@ -1359,20 +1359,32 @@ impl Owner {
                     )
                     .await?;
                 Ok::<_, maka_event_log::StoreError>(match fresh {
-                    Some(fresh) => Some((fresh, self.durable.frontier(run).await?)),
+                    Some(fresh) => {
+                        let guard = super::cleanup_driver::DriverActivity(fresh.clone());
+                        let current = self.durable.frontier(run).await?;
+                        #[cfg(test)]
+                        if let Err(error) = e2e_tests::BusyRead::RetryFrontier.check(&session) {
+                            cancellation.cancelled().await;
+                            return Err(error);
+                        }
+                        Some((fresh, guard, current))
+                    }
                     None => None,
                 })
             }
             .await;
             match retried {
-                Ok(Some((fresh, current))) => {
-                    activity = Some(super::cleanup_driver::DriverActivity(fresh.clone()));
+                Ok(Some((fresh, guard, current))) => {
+                    activity = Some(guard);
                     claim = fresh;
                     revision = current.revision;
                     view = Some(current);
                 }
                 Ok(None) => {
                     taken_over = true;
+                    break (Ok(maka_agent_engine::DriverExit::Retired { run }), cleanup);
+                }
+                Err(_) if cancellation.is_cancelled() => {
                     break (Ok(maka_agent_engine::DriverExit::Retired { run }), cleanup);
                 }
                 Err(error) => break (Err(error.into()), cleanup),
