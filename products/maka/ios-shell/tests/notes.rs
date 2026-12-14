@@ -51,7 +51,7 @@ fn reads_notes_on_the_selected_connection_and_only_fetches_images_on_request() {
         let asset = "431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460.png";
         let value = match request["method"].as_str().unwrap() {
             "search" => {
-                let title = if request["input"]["query"] == "travel" { "Packing list" } else { "Recent note" };
+                let title = if request["input"]["query"] == "travel" { "Packing list" } else { "Data: 2026-06" };
                 json!({"notes":[{"id":"trip", "title":title, "updatedAt":1, "matches":[{"line":1,"snippet":"private field"}]}], "totalMatches":1, "truncated":false})
             }
             "read" => json!({"note":{"id":"trip", "title":"Packing list", "content":format!(
@@ -75,7 +75,7 @@ fn reads_notes_on_the_selected_connection_and_only_fetches_images_on_request() {
     app.press("role:button[Computer: Studio]").unwrap();
     app.wait_for("role:button[Notes]").unwrap();
     app.press("role:button[Notes]").unwrap();
-    app.wait_for("Recent note").unwrap();
+    app.wait_for("Data: 2026-06").unwrap();
     app.type_text("text:Search notes", "travel").unwrap();
     app.wait_for("Packing list").unwrap();
     assert!(!app.screen().texts().join(" ").contains("private field"));

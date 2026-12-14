@@ -36,7 +36,9 @@ export function queryNotes<M extends 'search' | 'read' | 'readAsset'>(
 
 export function noteTitle(title: string) {
   // The Host may use the first Markdown line (including an image destination) as the title.
-  return /\b(?:note-asset|file|data|https?):|<[a-z!]|\]\(|^---$|^Untitled$/i.test(title)
+  return /^(?:Untitled|---|!\[[^\]]*\]\(.*\)|(?:note-asset|file|data|https?):\/\/\S+)$/i.test(
+    title.trim(),
+  )
     ? tr('Untitled note')
     : title;
 }
