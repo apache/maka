@@ -2234,17 +2234,17 @@ export function ChatScreen(
         props.active() &&
         transcriptRef() === list;
       const unavailable = () => showToast(tr('Source unavailable'));
-      const latest = !showLatest();
+      const keepOrigin = !!sectionOrigin() || showLatest();
       pagingDrag = undefined;
       composerSheet.set(null);
       sectionRequest++;
       quoteJump.set(pending);
       try {
         const rows = turns();
-        const position = latest ? null : await list.measureScrollPosition();
+        const position = keepOrigin ? await list.measureScrollPosition() : null;
         if (!current()) return;
         const origin = position && rows[position.index];
-        if (!latest && (!position || !origin || origin.key !== turns()[position.index]?.key))
+        if (keepOrigin && (!position || !origin || origin.key !== turns()[position.index]?.key))
           return unavailable();
 
         // Older pages can extend the first turn above its existing text.
