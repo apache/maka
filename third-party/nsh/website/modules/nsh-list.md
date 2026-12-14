@@ -149,7 +149,7 @@ interface ViewabilityConfig {
 | `contentOffset` | `{ x?, y? }` | | Where it starts. |
 | `keyboardShouldPersistTaps` | `"never" \| "always" \| "handled" \| boolean` | `"never"` | Whether a tap dismisses the keyboard (`"never"`: the tap only dismisses it). |
 | `keyboardDismissMode` | `"none" \| "on-drag" \| "interactive"` | `"none"` | Whether dragging dismisses the keyboard. |
-| `scrollEventThrottle` | `number` | | Minimum milliseconds between `onScroll` events (at most one per frame anyway). |
+| `scrollEventThrottle` | `number` | | Minimum milliseconds between `onScroll` events within a phase. Before a subscribed drag, momentum or scroll-end event, the view reports any pending movement. |
 | `scrollValue` | `AnimatedValue` | | A [animated value](./nsh.md#animation) fed with the scroll offset (main axis) on the UI thread, for scroll-linked effects. |
 
 ### Scroll events

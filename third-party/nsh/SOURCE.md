@@ -106,13 +106,19 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   `ROOT_ID` and already mounts plain JS roots inline (#3528). Configured host loading, lazy plugin chunks,
   `import.meta.assetBase` resource namespaces, main-thread lifecycle hooks and
   terminal inspection are required by Maka's shells and plugin composition.
+- **Scroll ordering:** Before a subscribed drag, momentum or scroll-end
+  event, the engine flushes only that view's pending scroll, even inside
+  its throttle interval. Other views keep their normal coalescing.
 - **Source-aware reading:** TextView preserves canonical source identity,
   byte offsets and reading anchors through Markdown rendering and repair.
   Custom Markdown image renderers expose their own accessible
   controls instead of a labelled wrapper that hides them from screen readers.
   List geometry replays pending instant scrolls without projecting animated
   targets; end-follow tolerates platform rounding without quantizing reading
-  anchors or native overscroll.
+  anchors or native overscroll. End-follow applies a shrinking content clamp
+  explicitly before batched remeasurement can replace the smaller extent.
+  Bottom-aligned lists carry that clamp into the end anchor while waiting
+  for a replacement last row to be measured.
   Markdown without source mapping uses the upstream incremental parser,
   including chunked reads for long documents with eligible plugins.
   RichEditor exposes leased geometry for the composer and terminal surfaces.
@@ -178,6 +184,10 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   transitions off the frame clock, and platform layout hooks clear displayed
   surfaces and child masks immediately (including UIKit and desktop root
   resizes for screen shaders).
+- **iOS header transitions:** Header items can opt into UIKit 26 transition matching with `transitionId`, independent of the page-local key, menu and handler.
+- **iOS header menus:** UIKit actions and queued selections keep their original
+  JS menu binding alive across header updates and prop removal. The last native
+  reference wakes the VM to release callbacks; disposing the page cancels them.
 - **iOS navigation:** the persistent system tab bar reconciles directly with
   the visible stack at `didShow`, even when UIKit still exposes the finished
   transition coordinator. A coordinator that refuses an animation does not

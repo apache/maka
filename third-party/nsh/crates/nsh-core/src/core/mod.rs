@@ -15993,7 +15993,9 @@ impl<M: TextEngine> Core<M> {
         let horizontal = list.horizontal;
         let scroll = node.scroll.as_ref().expect("list scroll");
         let zoom = scroll.zoom;
-        let old_height = scroll.content.map(|size| size.height.0);
+        let mut old_len = scroll
+            .content
+            .map_or(0.0, |c| if horizontal { c.width.0 } else { c.height.0 });
         let inset = scroll.behavior.content_inset;
         let (leading, trailing) = if horizontal {
             (inset.left.0, inset.right.0)
@@ -16077,7 +16079,6 @@ impl<M: TextEngine> Core<M> {
             }
             _ => (0.0, 0.0),
         };
-        let keyboard_motion = !horizontal && self.list_motion.follows_keyboard();
         let asked_instant = outer
             .is_none()
             .then(|| {
@@ -16100,7 +16101,6 @@ impl<M: TextEngine> Core<M> {
         // about where the user is.
         let spliced = list.take_splice_anchor();
         anchor += spliced;
-        let kept = anchor;
         // Reconcile any queued instant outer scroll against this round's
         // refreshed bounds before computing the window (e.g. a nested list
         // truncated in the same commit that asked the outer list to jump).
@@ -16112,9 +16112,9 @@ impl<M: TextEngine> Core<M> {
             let maximum = (extent * zoom - main + trailing).max(-leading);
             let before = list.offset;
             list.predict_clamp(maximum);
-            if keyboard_motion && old_height.is_some_and(|height| extent < height) {
-                // Make the predicted clamp explicit before the content shrinks.
-                // List motion then offsets the retained rows before the scroll.
+            if extent < old_len {
+                // The engine may coalesce a transient shrink with the next growth.
+                // Apply the predicted clamp before later relative scrolls rely on it.
                 anchor += list.offset - before;
             }
         }
@@ -16132,7 +16132,7 @@ impl<M: TextEngine> Core<M> {
         list.revealing = revealing;
         // Inverted lists keep their distance from the end instead;
         // `maintainVisibleContentPosition` follows the end near it.
-        anchor += list.anchor_end(kept);
+        anchor += list.anchor_end(anchor);
         let parent_cell_relaid = outer.is_some()
             && !self.source_texts.is_empty()
             && extras
@@ -16630,11 +16630,6 @@ impl<M: TextEngine> Core<M> {
         }
         // Platforms clamp the offset to the content: grow the content
         // before scrolling, scroll before shrinking it.
-        let mut old_len = self.nodes[key as usize]
-            .scroll
-            .as_ref()
-            .and_then(|s| s.content)
-            .map_or(0.0, |c| if horizontal { c.width.0 } else { c.height.0 });
         let mut grew = grew;
         if anchor != 0.0 {
             let previous = self.retract_list_scroll(key);

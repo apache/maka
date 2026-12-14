@@ -872,7 +872,12 @@ impl Owner {
                 }
             }
         }
-        let text = combine_text_and_notes(&chunk.text, &degraded_notes);
+        let body = super::bot::combine_bot_message_text_and_choices(
+            chunk.sequence,
+            &chunk.text,
+            chunk.choices.as_ref(),
+        );
+        let text = combine_text_and_notes(&body, &degraded_notes);
         Ok(Some((text, staged)))
     }
 
@@ -1063,6 +1068,62 @@ impl Owner {
             }
             pending.submitted = Some((session.clone(), message_id));
         }
+        let head_outcome = self.dispatch_submitted_inbox(account, &mut pending).await?;
+        if head_outcome != DispatchOutcome::Waiting {
+            return Ok(head_outcome);
+        }
+        // When the head inbox is waiting (e.g. a queued IM message behind an active desktop Run),
+        // also advance any later already-dispatched inboxes (such as a steered choice reply) so
+        // their live Run replies are forwarded without head-of-line blocking; channel_outbox_enqueue
+        // guarantees per-(recipient, session, bot_outbox_sequence) delivery-fact idempotency.
+        let later_dispatched = self
+            .configuration
+            .channel_dispatched_inboxes(
+                deployment,
+                account.id,
+                account.generation,
+                pending.sequence,
+                32,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        for mut item in later_dispatched {
+            let authorized = self
+                .configuration
+                .channel_authorized(
+                    deployment,
+                    account.id,
+                    account.generation,
+                    item.conversation_id.clone(),
+                    item.sender_id.clone(),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            if !authorized {
+                return self
+                    .fail_channel_inbox(
+                        account,
+                        &item,
+                        InboxFinalStatus::Rejected,
+                        "sender_unauthorized",
+                    )
+                    .await;
+            }
+            match self.dispatch_submitted_inbox(account, &mut item).await? {
+                DispatchOutcome::Progressed => return Ok(DispatchOutcome::Progressed),
+                DispatchOutcome::Idle => return Ok(DispatchOutcome::Idle),
+                DispatchOutcome::Waiting => {}
+            }
+        }
+        Ok(DispatchOutcome::Waiting)
+    }
+
+    async fn dispatch_submitted_inbox(
+        &self,
+        account: &WorkerAccount,
+        pending: &mut PendingInbox,
+    ) -> Result<DispatchOutcome, String> {
+        let deployment = self.data_source.deployment;
         let (session, message_id) = pending
             .submitted
             .as_ref()
@@ -1074,7 +1135,7 @@ impl Owner {
                 return self
                     .fail_channel_inbox(
                         account,
-                        &pending,
+                        pending,
                         InboxFinalStatus::Failed,
                         "bot_turn_aborted",
                     )
@@ -1105,7 +1166,7 @@ impl Owner {
                     return self
                         .fail_channel_inbox(
                             account,
-                            &pending,
+                            pending,
                             InboxFinalStatus::Rejected,
                             "sender_unauthorized",
                         )
@@ -1264,20 +1325,22 @@ impl Owner {
         let mut last_call: Option<(&str, bool)> = None;
         let mut skipped_through = None;
         for chunk in &outbox.messages {
-            let proactive = if chunk.text.is_empty() && chunk.attachments.is_empty() {
-                false
-            } else if let Some((prev_id, prev_proactive)) = last_call
-                && prev_id == chunk.message_id
-            {
-                prev_proactive
-            } else {
-                let flag = self
-                    .bot
-                    .is_proactive_call(&bot_session, &chunk.message_id)
-                    .await?;
-                last_call = Some((chunk.message_id.as_str(), flag));
-                flag
-            };
+            let proactive =
+                if chunk.text.is_empty() && chunk.attachments.is_empty() && chunk.choices.is_none()
+                {
+                    false
+                } else if let Some((prev_id, prev_proactive)) = last_call
+                    && prev_id == chunk.message_id
+                {
+                    prev_proactive
+                } else {
+                    let flag = self
+                        .bot
+                        .is_proactive_call(&bot_session, &chunk.message_id)
+                        .await?;
+                    last_call = Some((chunk.message_id.as_str(), flag));
+                    flag
+                };
             if !proactive {
                 skipped_through = Some(chunk.sequence);
                 continue;
@@ -1687,6 +1750,37 @@ impl Owner {
         }
     }
 
+    async fn channel_respond_bot_choice(
+        &self,
+        session_id: &str,
+        sequence: u64,
+        choice_id: &str,
+        selected_option_ids: &[String],
+        note: Option<&str>,
+        inbox_operation_id: Uuid,
+        stop: &CancellationToken,
+    ) -> Result<crate::contract::BotChoiceRespondResult, BackendError> {
+        let mut payload = json!({
+            "sessionId": session_id,
+            "sequence": sequence,
+            "choiceId": choice_id,
+            "selectedOptionIds": selected_option_ids,
+        });
+        if let Some(note) = note {
+            payload["note"] = json!(note);
+        }
+        // Reuse `pending.operation_id` directly so `channel_inbox_contains_operation`
+        // returns true and the enqueued user decision message retains `from_channel = true`.
+        let raw = self
+            .channel_mutation("respondBotChoice", payload, inbox_operation_id, stop)
+            .await?;
+        serde_json::from_value(raw).map_err(|error| {
+            BackendError::Terminal(format!(
+                "channel_respond_bot_choice_response_invalid: {error}"
+            ))
+        })
+    }
+
     async fn complete_interactive_inbox(
         &self,
         account: &WorkerAccount,
@@ -1845,6 +1939,216 @@ impl Owner {
                         is_active_turn: collected.active_turn_keys.contains(&item.prompt.dedup_key),
                         bare_reply_eligible,
                     });
+                }
+                // Route explicit `D<sequence> ...` inline choice card replies through the
+                // shared Host `respondBotChoice` path ONLY when:
+                // 1. It does not collide with an active interactive short ID;
+                // 2. `D<sequence>` matches an actual existing choice card in Bot outbox;
+                // 3. The body carries an explicit option token or `other <note>` subcommand
+                //    (ordinary chat like "D3 怎么画柱状图" passes straight through to normal IM chat).
+                if let Some(cmd) = super::bot::parse_bot_choice_im_command(&pending.text) {
+                    let collides_active_interactive = addressable
+                        .iter()
+                        .any(|item| item.assigned.short_id == cmd.raw_prefix);
+                    if !collides_active_interactive {
+                        self.bot.load().await.map_err(|error| error.to_string())?;
+                        let matched_card = match self.bot.session() {
+                            Some(bot_session) => self
+                                .bot
+                                .outbox_message(&bot_session, cmd.sequence)
+                                .await?
+                                .and_then(|msg| msg.choices)
+                                .map(|prompt| (bot_session, prompt)),
+                            None => None,
+                        };
+                        if let Some((bot_session, prompt)) = matched_card {
+                            let parsed =
+                                super::bot::parse_bot_choice_im_selection(&prompt, &cmd.body);
+                            if !matches!(parsed, super::bot::BotChoiceImSelection::NotAChoiceReply)
+                            {
+                                let authorized = self
+                                    .configuration
+                                    .channel_authorized(
+                                        deployment,
+                                        account.id,
+                                        account.generation,
+                                        pending.conversation_id.clone(),
+                                        pending.sender_id.clone(),
+                                    )
+                                    .await
+                                    .map_err(|error| error.to_string())?;
+                                if !authorized {
+                                    return self
+                                        .fail_channel_inbox(
+                                            account,
+                                            &pending,
+                                            InboxFinalStatus::Rejected,
+                                            "sender_unauthorized",
+                                        )
+                                        .await
+                                        .map(|outcome| (outcome, after_sequence));
+                                }
+                                match parsed {
+                                    super::bot::BotChoiceImSelection::InvalidSyntax => {
+                                        let reply_text = if let Some(existing) = &prompt.resolution
+                                        {
+                                            super::bot::format_bot_choice_im_already_resolved(
+                                                cmd.sequence,
+                                                existing,
+                                            )
+                                        } else {
+                                            super::bot::format_bot_choice_im_invalid(
+                                                cmd.sequence,
+                                                &prompt,
+                                            )
+                                        };
+                                        return self
+                                            .complete_interactive_inbox(
+                                                account, &pending, reply_text,
+                                            )
+                                            .await
+                                            .map(|outcome| (outcome, after_sequence));
+                                    }
+                                    super::bot::BotChoiceImSelection::NotAChoiceReply => {}
+                                    super::bot::BotChoiceImSelection::Valid {
+                                        selected_option_ids,
+                                        note,
+                                    } => {
+                                        if pending.feedback_stage == FeedbackStage::Accepted
+                                            && self
+                                                .configuration
+                                                .channel_inbox_feedback(
+                                                    deployment,
+                                                    account.id,
+                                                    account.generation,
+                                                    pending.sequence,
+                                                    FeedbackStage::Typing,
+                                                )
+                                                .await
+                                                .map_err(|error| error.to_string())?
+                                        {
+                                            log_feedback(
+                                                account,
+                                                pending.sequence,
+                                                FeedbackStage::Typing,
+                                                None,
+                                            );
+                                        }
+                                        let outbox_cursor = if pending.session_id.is_some() {
+                                            pending.outbox_cursor
+                                        } else {
+                                            let head = self
+                                                .bot_outbox(&BotOutboxRead {
+                                                    session_id: Some(bot_session.clone()),
+                                                    after: 0,
+                                                    limit: 0,
+                                                })
+                                                .await?;
+                                            if !self
+                                                .configuration
+                                                .channel_inbox_prepare(
+                                                    deployment,
+                                                    account.id,
+                                                    account.generation,
+                                                    pending.sequence,
+                                                    bot_session.clone(),
+                                                    head.through,
+                                                )
+                                                .await
+                                                .map_err(|error| error.to_string())?
+                                            {
+                                                return Ok((DispatchOutcome::Idle, after_sequence));
+                                            }
+                                            head.through
+                                        };
+                                        match self
+                                            .channel_respond_bot_choice(
+                                                &bot_session,
+                                                cmd.sequence,
+                                                &prompt.id,
+                                                &selected_option_ids,
+                                                note.as_deref(),
+                                                pending.operation_id,
+                                                stop,
+                                            )
+                                            .await
+                                        {
+                                            Ok(
+                                                crate::contract::BotChoiceRespondResult::Resolved {
+                                                    message_id,
+                                                    ..
+                                                },
+                                            ) => {
+                                                // Always hand `message_id` to the standard inbox tracking
+                                                // path; `channel_outbox_enqueue` deduplicates by actual
+                                                // delivery fact (recipient, session, bot_outbox_sequence)
+                                                // regardless of inbox ordering or Steer-now promotion.
+                                                let marked = self
+                                                    .configuration
+                                                    .channel_inbox_submitted(
+                                                        deployment,
+                                                        account.id,
+                                                        account.generation,
+                                                        pending.sequence,
+                                                        bot_session,
+                                                        message_id,
+                                                        outbox_cursor,
+                                                    )
+                                                    .await
+                                                    .map_err(|error| error.to_string())?;
+                                                return Ok((
+                                                    if marked {
+                                                        DispatchOutcome::Progressed
+                                                    } else {
+                                                        DispatchOutcome::Idle
+                                                    },
+                                                    after_sequence,
+                                                ));
+                                            }
+                                            Ok(
+                                                crate::contract::BotChoiceRespondResult::AlreadyResolved {
+                                                    resolution,
+                                                    ..
+                                                },
+                                            ) => {
+                                                let reply_text =
+                                                    super::bot::format_bot_choice_im_already_resolved(
+                                                        cmd.sequence,
+                                                        &resolution,
+                                                    );
+                                                return self
+                                                    .complete_interactive_inbox(
+                                                        account, &pending, reply_text,
+                                                    )
+                                                    .await
+                                                    .map(|outcome| (outcome, after_sequence));
+                                            }
+                                            Ok(
+                                                crate::contract::BotChoiceRespondResult::Rejected {
+                                                    ..
+                                                },
+                                            )
+                                            | Err(BackendError::Terminal(_)) => {
+                                                let reply_text = format!(
+                                                    "Could not submit decision D{} right now. Try again.",
+                                                    cmd.sequence
+                                                );
+                                                return self
+                                                    .complete_interactive_inbox(
+                                                        account, &pending, reply_text,
+                                                    )
+                                                    .await
+                                                    .map(|outcome| (outcome, after_sequence));
+                                            }
+                                            Err(BackendError::Transient(reason)) => {
+                                                return Err(reason);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 let recent = tracker.recent_for(&pending.conversation_id, &pending.sender_id);
                 let decision =
@@ -2435,6 +2739,12 @@ mod tests {
             if id.starts_with("confirm-chain-b-") {
                 return send_user(n, "confirm-chain-done", &["chained approvals done"]);
             }
+            if id.starts_with("steer-now-x-") {
+                // Hold Run A alive after emitting SendUser X so the test can confirm X was
+                // forwarded to IM and then promote queued message B via real Steer-now (editQueue).
+                script.hold().await;
+                return tool_call(format!("steer-now-step3-{n}"), "SessionList", json!({}));
+            }
             if id.starts_with("ask-q1-") {
                 return tool_call(
                     format!("ask-q2-{n}"),
@@ -2570,7 +2880,7 @@ mod tests {
         if latest.contains("need approval") {
             return tool_call(format!("confirm-single-{n}"), "SessionList", json!({}));
         }
-        for title in ["alpha", "beta", "steered", "clean"] {
+        for title in ["alpha", "beta", "steered", "clean", "choice_proactive"] {
             if latest.contains(&format!("compute worker {title}")) {
                 return TurnPlan::text(format!("worker {title} computed"))
                     .with_usage(Usage::new(24, 8))
@@ -2583,6 +2893,89 @@ mod tests {
                     json!({ "title": format!("worker {title}") }),
                 );
             }
+        }
+        if latest.contains("send inline choice single") {
+            return tool_call(
+                format!("send-choice-single-{n}"),
+                "SendUser",
+                json!({
+                    "messageId": format!("choice-single-{n}"),
+                    "messages": [{
+                        "text": "Deployment checklist is ready.",
+                        "choices": {
+                            "prompt": "How should we roll out v2?",
+                            "mode": "single",
+                            "allowOther": true,
+                            "options": [
+                                { "id": "canary", "label": "Canary 10%", "description": "Bake for 30 minutes first" },
+                                { "id": "full", "label": "Full rollout" }
+                            ]
+                        }
+                    }]
+                }),
+            );
+        }
+        if latest.contains("send inline choice only multi") {
+            return tool_call(
+                format!("send-choice-multi-{n}"),
+                "SendUser",
+                json!({
+                    "messageId": format!("choice-multi-{n}"),
+                    "messages": [{
+                        "choices": {
+                            "id": "qa_targets",
+                            "prompt": "Which test suites should run?",
+                            "mode": "multi",
+                            "allowOther": false,
+                            "options": [
+                                { "id": "unit", "label": "Unit tests" },
+                                { "id": "e2e", "label": "End-to-end tests" },
+                                { "id": "lint", "label": "Lint & format" }
+                            ]
+                        }
+                    }]
+                }),
+            );
+        }
+        if latest.contains("[Decision D")
+            && request.messages.iter().any(|message| {
+                message.role == NormalizedRole::User
+                    && message.text.contains("hold active run for steer now test")
+            })
+        {
+            return tool_call(
+                format!("steer-now-x-{n}"),
+                "SendUser",
+                json!({
+                    "messageId": format!("steer-now-x-msg-{n}"),
+                    "messages": [{ "text": "steer-now reply X" }]
+                }),
+            );
+        }
+        if latest.contains("[Decision D") {
+            let summary = latest.lines().collect::<Vec<_>>().join(" | ");
+            return send_user(n, "choice-ack", &[&format!("recorded: {summary}")]);
+        }
+        if latest.contains("D3 怎么画柱状图") {
+            return send_user(n, "d3-chart", &["d3 bar chart tutorial reply"]);
+        }
+        if latest.contains("hold active run for steer now test") {
+            script.hold().await;
+            return tool_call(format!("steer-now-step1-{n}"), "SessionList", json!({}));
+        }
+        if latest.contains("steer-now queued B") {
+            return send_user(n, "steer-now-y", &["steer-now reply Y"]);
+        }
+        if latest.contains("hold active run for steer choice") {
+            script.hold().await;
+            return tool_call(format!("list-steer-choice-{n}"), "SessionList", json!({}));
+        }
+        if latest.contains("queued message B") {
+            return send_user(n, "queued-b", &["reply to queued B"]);
+        }
+        if latest.contains("hold active run for choice") {
+            script.hold().await;
+            return send_user(n, "held-choice", &["held run finished"]);
         }
         if latest.contains("inflight") {
             script.hold().await;
@@ -2599,6 +2992,27 @@ mod tests {
             if steered && script.steered_wakes.fetch_add(1, Ordering::SeqCst) == 0 {
                 script.hold().await;
                 return tool_call(format!("list-step1-{n}"), "SessionList", json!({}));
+            }
+            if latest.contains("worker choice_proactive computed") {
+                return tool_call(
+                    format!("send-proactive-choice-{n}"),
+                    "SendUser",
+                    json!({
+                        "messageId": format!("proactive-choice-{n}"),
+                        "messages": [{
+                            "choices": {
+                                "id": "proactive_deploy",
+                                "prompt": "Worker finished. Promote build to staging?",
+                                "mode": "single",
+                                "allowOther": false,
+                                "options": [
+                                    { "id": "promote", "label": "Promote now" },
+                                    { "id": "hold", "label": "Hold release" }
+                                ]
+                            }
+                        }]
+                    }),
+                );
             }
             if let Some(pos) = latest.find("worker question answers:") {
                 let summary = latest[pos..]
@@ -2902,6 +3316,7 @@ mod tests {
                                 "send",
                                 "work",
                                 "botOutbox",
+                                "respondBotChoice",
                                 "pendingInteractions",
                                 "interaction",
                                 "respond"
@@ -4769,6 +5184,1481 @@ mod tests {
                 && dc_items[0].text.contains("[Attachment: photo.png ("),
             "expected degraded attachment notice on discord, got: {}",
             dc_items[0].text
+        );
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    async fn gateway_mutate_result(
+        services: &NativeServices,
+        method: &str,
+        payload: Value,
+    ) -> Result<Value, String> {
+        let req = services
+            .request(
+                Identity::Remote {
+                    request_id: Uuid::new_v4(),
+                },
+                CancellationToken::new(),
+            )
+            .expect("gateway request");
+        let reply = req
+            .mutate(
+                "agent",
+                0,
+                method.into(),
+                payload,
+                Uuid::new_v4(),
+                json!({}),
+                Attachments::new(),
+            )
+            .expect("gateway mutate")
+            .await
+            .map_err(|error| error.to_string())?;
+        match reply.receipt {
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Success { value },
+                    },
+                ..
+            } => Ok(value),
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Failure { diagnostic, .. },
+                    },
+                ..
+            } => Err(diagnostic),
+            other => Err(format!("unexpected receipt: {other:?}")),
+        }
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_formats_inline_choices_as_plain_text() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script).await;
+        let h = Harness::new(&mock).await;
+        let (host, _services) = h.open_host().await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "im", PairingDecision::Approved, None).await;
+
+        // 1. text + single choice (with description & allowOther=true)
+        let seq1 = h
+            .accepted(ch, generation, "im", "send inline choice single", "tok-c1")
+            .await;
+        let items1 = h.wait_completed(ch, generation, &[seq1]).await;
+        assert_eq!(items1.len(), 1);
+        let t1 = &items1[0].text;
+        assert!(t1.contains("Deployment checklist is ready."), "{t1}");
+        assert!(
+            t1.contains("[Decision D1] How should we roll out v2? (Single choice)"),
+            "{t1}"
+        );
+        assert!(
+            t1.contains("1. Canary 10% — Bake for 30 minutes first"),
+            "{t1}"
+        );
+        assert!(t1.contains("2. Full rollout"), "{t1}");
+        assert!(
+            t1.contains(
+                r#"Reply "D1 <number>" (e.g. "D1 1"), "D1 <number> <note>", or "D1 other <note>"."#
+            ),
+            "{t1}"
+        );
+        h.ack(ch, generation, items1[0].id, None).await;
+        h.ack_feedback(ch, generation, seq1).await;
+
+        // 2. choice-only multi choice (no text, custom id, no descriptions, allowOther=false)
+        let seq2 = h
+            .accepted(
+                ch,
+                generation,
+                "im",
+                "send inline choice only multi",
+                "tok-c2",
+            )
+            .await;
+        let items2 = h.wait_completed(ch, generation, &[seq2]).await;
+        assert_eq!(items2.len(), 1);
+        let t2 = &items2[0].text;
+        assert!(
+            t2.starts_with(
+                "[Decision D2 / qa_targets] Which test suites should run? (Multiple choice)"
+            ),
+            "{t2}"
+        );
+        assert!(t2.contains("1. Unit tests"), "{t2}");
+        assert!(t2.contains("2. End-to-end tests"), "{t2}");
+        assert!(t2.contains("3. Lint & format"), "{t2}");
+        assert!(!t2.contains("—"), "{t2}");
+        assert!(
+            t2.contains(r#"Reply "D2 <numbers>" (e.g. "D2 1,2")."#),
+            "{t2}"
+        );
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_bot_choice_respond_prevents_reselect_rejects_invalid_and_handles_concurrency()
+     {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+
+        // Produce choice #1 (single, allowOther=true) and choice #2 (multi, allowOther=false)
+        let sent1 = gateway_mutate(
+            &services,
+            "send",
+            json!({
+                "sessionId": bot,
+                "message": "send inline choice single",
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        wait_bot_outbox_past(&services, &bot, 0).await;
+        wait_bot_run_completed(&services, &bot, sent1["messageId"].as_str().unwrap()).await;
+
+        let sent2 = gateway_mutate(
+            &services,
+            "send",
+            json!({
+                "sessionId": bot,
+                "message": "send inline choice only multi",
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        wait_bot_outbox_past(&services, &bot, 1).await;
+        wait_bot_run_completed(&services, &bot, sent2["messageId"].as_str().unwrap()).await;
+
+        let outbox_before = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+        )
+        .await;
+        assert_eq!(outbox_before["through"], 2);
+        assert_eq!(outbox_before["readThrough"], 0);
+        assert_eq!(outbox_before["messages"][0]["choices"]["id"], "D1");
+        assert_eq!(outbox_before["messages"][1]["choices"]["id"], "qa_targets");
+        assert_eq!(outbox_before["preview"], "Which test suites should run?");
+
+        // Invalid option, mismatched id, single-mode multi-select, and disallowed note all fail
+        // without resolving the card.
+        for bad_payload in [
+            json!({ "sessionId": bot, "sequence": 1, "choiceId": "wrong", "selectedOptionIds": ["canary"] }),
+            json!({ "sessionId": bot, "sequence": 1, "choiceId": "D1", "selectedOptionIds": ["nonexistent"] }),
+            json!({ "sessionId": bot, "sequence": 1, "choiceId": "D1", "selectedOptionIds": ["canary", "full"] }),
+            json!({ "sessionId": bot, "sequence": 2, "choiceId": "qa_targets", "selectedOptionIds": [] }),
+            json!({ "sessionId": bot, "sequence": 2, "choiceId": "qa_targets", "selectedOptionIds": ["unit"], "note": "not allowed" }),
+        ] {
+            assert!(
+                gateway_mutate_result(&services, "respondBotChoice", bad_payload)
+                    .await
+                    .is_err()
+            );
+        }
+
+        // First valid submission on choice #1 succeeds atomically.
+        let calls_before = script.calls.load(Ordering::SeqCst);
+        let res1 = gateway_mutate(
+            &services,
+            "respondBotChoice",
+            json!({
+                "sessionId": bot,
+                "sequence": 1,
+                "choiceId": "D1",
+                "selectedOptionIds": ["canary"],
+                "note": "watch latency"
+            }),
+        )
+        .await;
+        assert_eq!(res1["kind"], "resolved", "{res1}");
+        assert_eq!(res1["resolution"]["selectedOptionIds"], json!(["canary"]));
+        assert_eq!(res1["resolution"]["selectedLabels"], json!(["Canary 10%"]));
+        assert_eq!(res1["resolution"]["note"], "watch latency");
+        assert!(res1["resolution"]["turnId"].as_str().is_some(), "{res1}");
+
+        // Outbox head exposes choiceResolution update without advancing readThrough,
+        // and the Bot wakes up to handle the decision message.
+        let head_after = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 0 }),
+        )
+        .await;
+        assert_eq!(head_after["readThrough"], 0);
+        assert_eq!(head_after["choiceResolution"]["revision"], 1);
+        assert_eq!(head_after["choiceResolution"]["sequence"], 1);
+        assert_eq!(head_after["choiceResolution"]["choiceId"], "D1");
+
+        wait_bot_outbox_past(&services, &bot, 2).await;
+        wait_bot_run_completed(&services, &bot, res1["messageId"].as_str().unwrap()).await;
+
+        let calls_after_first = script.calls.load(Ordering::SeqCst);
+        assert!(calls_after_first > calls_before);
+
+        // Repeat submission returns already_resolved with original resolution and does NOT wake Bot again.
+        let repeat = gateway_mutate(
+            &services,
+            "respondBotChoice",
+            json!({
+                "sessionId": bot,
+                "sequence": 1,
+                "choiceId": "D1",
+                "selectedOptionIds": ["full"]
+            }),
+        )
+        .await;
+        assert_eq!(repeat["kind"], "already_resolved", "{repeat}");
+        assert_eq!(repeat["resolution"], res1["resolution"]);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            script.calls.load(Ordering::SeqCst),
+            calls_after_first,
+            "duplicate choice submission must not dispatch another user turn"
+        );
+
+        // Concurrent race on choice #2: 4 simultaneous callers -> exactly 1 resolved + 3 already_resolved.
+        let p2 = |ids: Value| {
+            gateway_mutate(
+                &services,
+                "respondBotChoice",
+                json!({
+                    "sessionId": bot,
+                    "sequence": 2,
+                    "choiceId": "qa_targets",
+                    "selectedOptionIds": ids
+                }),
+            )
+        };
+        let (r_a, r_b, r_c, r_d) = tokio::join!(
+            p2(json!(["unit", "e2e"])),
+            p2(json!(["lint"])),
+            p2(json!(["unit", "lint"])),
+            p2(json!(["e2e"])),
+        );
+        let all = [r_a, r_b, r_c, r_d];
+        let resolved: Vec<_> = all.iter().filter(|r| r["kind"] == "resolved").collect();
+        let already: Vec<_> = all
+            .iter()
+            .filter(|r| r["kind"] == "already_resolved")
+            .collect();
+        assert_eq!(resolved.len(), 1, "expected exactly one winner: {all:?}");
+        assert_eq!(already.len(), 3, "expected three already_resolved: {all:?}");
+        for dup in already {
+            assert_eq!(dup["resolution"], resolved[0]["resolution"]);
+        }
+        wait_bot_run_completed(&services, &bot, resolved[0]["messageId"].as_str().unwrap()).await;
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_bot_choice_send_failure_keeps_card_unresolved_for_retry() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script).await;
+        let h = Harness::new(&mock).await;
+        let (host, services) = h.open_host().await;
+
+        let ws_dir = h._dir.path().join("bot-choice-ws");
+        let ws_moved = h._dir.path().join("bot-choice-ws-moved");
+        std::fs::create_dir_all(&ws_dir).expect("create workspace");
+        let bot = parse_bot_opened(
+            gateway_mutate(
+                &services,
+                "openBot",
+                json!({ "workspace": { "kind": "directory", "path": ws_dir.to_string_lossy() } }),
+            )
+            .await,
+        )
+        .expect("openBot");
+
+        let sent = gateway_mutate(
+            &services,
+            "send",
+            json!({
+                "sessionId": bot,
+                "message": "send inline choice single",
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        wait_bot_outbox_past(&services, &bot, 0).await;
+        wait_bot_run_completed(&services, &bot, sent["messageId"].as_str().unwrap()).await;
+
+        // Temporarily make workspace unavailable so send fails with SendRejection::WorkspaceUnavailable.
+        std::fs::rename(&ws_dir, &ws_moved).expect("move workspace away");
+        let rejected = gateway_mutate(
+            &services,
+            "respondBotChoice",
+            json!({
+                "sessionId": bot,
+                "sequence": 1,
+                "choiceId": "D1",
+                "selectedOptionIds": ["canary"]
+            }),
+        )
+        .await;
+        assert_eq!(rejected["kind"], "rejected", "{rejected}");
+        assert_eq!(rejected["reason"], "workspace_unavailable", "{rejected}");
+
+        // Crucial: card must remain unresolved after a failed send so user can retry.
+        let outbox_still_open = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+        )
+        .await;
+        assert!(
+            outbox_still_open["messages"][0]["choices"]["resolution"].is_null(),
+            "card must stay unresolved when dispatch is rejected: {outbox_still_open}"
+        );
+        assert!(
+            outbox_still_open["choiceResolution"].is_null(),
+            "choiceResolution head must not advance on rejection: {outbox_still_open}"
+        );
+
+        // Restore workspace and retry: succeeds cleanly.
+        std::fs::rename(&ws_moved, &ws_dir).expect("restore workspace");
+        let retried = gateway_mutate(
+            &services,
+            "respondBotChoice",
+            json!({
+                "sessionId": bot,
+                "sequence": 1,
+                "choiceId": "D1",
+                "selectedOptionIds": ["full"]
+            }),
+        )
+        .await;
+        assert_eq!(retried["kind"], "resolved", "{retried}");
+        assert_eq!(retried["resolution"]["selectedOptionIds"], json!(["full"]));
+        wait_bot_run_completed(&services, &bot, retried["messageId"].as_str().unwrap()).await;
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_pushes_proactive_choice_only_message() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let _ = script.backend.set(h.backend.clone());
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "pro", PairingDecision::Approved, Some(true))
+            .await;
+
+        let init = h
+            .accepted(ch, generation, "pro", "inbound hello", "tok-p0")
+            .await;
+        let init_items = h.wait_completed(ch, generation, &[init]).await;
+        for item in &init_items {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, init).await;
+
+        h.send(&services, &bot, "spawn worker choice_proactive")
+            .await;
+        let pushed = h
+            .wait_pull(ch, generation, |items, _| !items.is_empty())
+            .await;
+        assert_eq!(
+            pushed.len(),
+            1,
+            "expected proactive choice-only push: {pushed:?}"
+        );
+        assert_eq!(pushed[0].inbox_sequence, None);
+        assert!(
+            pushed[0]
+                .text
+                .contains("Worker finished. Promote build to staging? (Single choice)"),
+            "unexpected proactive choice text: {}",
+            pushed[0].text
+        );
+        assert!(
+            pushed[0].text.contains("/ proactive_deploy]"),
+            "{}",
+            pushed[0].text
+        );
+        assert!(pushed[0].text.contains("1. Promote now"));
+        assert!(pushed[0].text.contains("2. Hold release"));
+        assert!(
+            pushed[0].text.contains(r#"<number>" (e.g. "D"#),
+            "expected explicit D<seq> reply hint: {}",
+            pushed[0].text
+        );
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_isolates_explicit_choice_reply_from_pending_interactive_prompt()
+     {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new_interactive(&mock).await;
+        let _ = script.backend.set(h.backend.clone());
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "coexist", PairingDecision::Approved, Some(true))
+            .await;
+
+        // 1. Send an inline choice card over IM -> recorded at sequence 1 (D1).
+        let seq_choice = h
+            .accepted(
+                ch,
+                generation,
+                "coexist",
+                "send inline choice single",
+                "tok-co1",
+            )
+            .await;
+        let choice_items = h.wait_completed(ch, generation, &[seq_choice]).await;
+        assert_eq!(choice_items.len(), 1);
+        assert!(
+            choice_items[0].text.contains("[Decision D1]"),
+            "{choice_items:?}"
+        );
+        h.ack(ch, generation, choice_items[0].id, None).await;
+        h.ack_feedback(ch, generation, seq_choice).await;
+
+        // 2. Also send a second inline choice card at sequence 2 (D2) so one remains open for the
+        //    bare-number isolation check later.
+        let seq_choice2 = h
+            .accepted(
+                ch,
+                generation,
+                "coexist",
+                "send inline choice only multi",
+                "tok-co2",
+            )
+            .await;
+        let choice2_items = h.wait_completed(ch, generation, &[seq_choice2]).await;
+        assert_eq!(choice2_items.len(), 1);
+        assert!(
+            choice2_items[0].text.contains("[Decision D2 / qa_targets]"),
+            "{choice2_items:?}"
+        );
+        h.ack(ch, generation, choice2_items[0].id, None).await;
+        h.ack_feedback(ch, generation, seq_choice2).await;
+
+        // 3. Trigger a pending interactive question (active turn AskUserQuestion) so an interactive
+        //    prompt and open Bot choice cards coexist simultaneously.
+        let seq_q = h
+            .accepted(ch, generation, "coexist", "ask held question", "tok-co3")
+            .await;
+        script.wait_held(1).await;
+        script.release.notify_one();
+        let q_prompts = h
+            .wait_pull(ch, generation, |items, _| {
+                items
+                    .iter()
+                    .any(|item| item.text.contains("Pick target environment"))
+            })
+            .await;
+        let q_prompt = q_prompts
+            .iter()
+            .find(|item| item.text.contains("Pick target environment"))
+            .expect("interactive question prompt");
+        h.ack(ch, generation, q_prompt.id, None).await;
+
+        // 4. Reply with explicit "D1 1 watch p99": must settle choice card D1 via respondBotChoice,
+        //    attach to standard inbox tracking (steering into the live Run Q), and leave the
+        //    pending interactive question untouched!
+        let seq_d1 = h
+            .accepted(ch, generation, "coexist", "D1 1 watch p99", "tok-co4")
+            .await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let dispatched = h
+                    .config
+                    .channel_dispatched_inboxes(h.deployment, ch, generation, seq_q, 16)
+                    .await
+                    .expect("dispatched inboxes");
+                if dispatched.iter().any(|item| item.sequence == seq_d1) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("D1 reply should be dispatched via respondBotChoice");
+
+        // Verify D1 is durably resolved in outbox (desktop convergence), D2 is still open,
+        // and the pending interactive question is STILL pending.
+        let outbox_mid = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+        )
+        .await;
+        assert_eq!(
+            outbox_mid["messages"][0]["choices"]["resolution"]["selectedOptionIds"],
+            json!(["canary"])
+        );
+        assert_eq!(
+            outbox_mid["messages"][0]["choices"]["resolution"]["note"],
+            "watch p99"
+        );
+        assert!(outbox_mid["messages"][1]["choices"]["resolution"].is_null());
+        let pending_q = gateway_query(
+            &services,
+            "pendingInteractions",
+            json!({ "sessionId": bot }),
+        )
+        .await;
+        assert_eq!(
+            pending_q["entries"].as_array().expect("entries").len(),
+            1,
+            "D1 choice reply must not touch pending interactive prompt: {pending_q}"
+        );
+
+        // 5. Reply with bare "1": must route to the pending interactive question (original behavior),
+        //    unblock Run Q so seq_q and steered seq_d1 complete cleanly, and MUST NOT resolve D2!
+        let seq_bare = h.accepted(ch, generation, "coexist", "1", "tok-co5").await;
+        let bare_items = h
+            .wait_completed(ch, generation, &[seq_bare, seq_q, seq_d1])
+            .await;
+        for item in &bare_items {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, seq_bare).await;
+        h.ack_feedback(ch, generation, seq_q).await;
+        h.ack_feedback(ch, generation, seq_d1).await;
+
+        let outbox_after = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+        )
+        .await;
+        assert!(
+            outbox_after["messages"][1]["choices"]["resolution"].is_null(),
+            "bare '1' must never settle open choice card D2: {outbox_after}"
+        );
+        let pending_q_after = gateway_query(
+            &services,
+            "pendingInteractions",
+            json!({ "sessionId": bot }),
+        )
+        .await;
+        assert!(
+            pending_q_after["entries"]
+                .as_array()
+                .expect("entries")
+                .is_empty(),
+            "bare '1' should have settled the pending interactive prompt: {pending_q_after}"
+        );
+
+        // 6. Invalid / already-resolved / unknown D<seq> commands return clear feedback without
+        //    falling through to agent.send.
+        let seq_dup = h
+            .accepted(ch, generation, "coexist", "D1 2", "tok-co6")
+            .await;
+        let dup_items = h.wait_completed(ch, generation, &[seq_dup]).await;
+        assert!(
+            dup_items.iter().any(|item| {
+                item.inbox_sequence == Some(seq_dup)
+                    && item.text.contains("Decision D1 is already resolved")
+            }),
+            "{dup_items:?}"
+        );
+        for item in &dup_items {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, seq_dup).await;
+
+        let seq_bad = h
+            .accepted(ch, generation, "coexist", "D2 99", "tok-co7")
+            .await;
+        let bad_items = h.wait_completed(ch, generation, &[seq_bad]).await;
+        assert!(
+            bad_items.iter().any(|item| {
+                item.inbox_sequence == Some(seq_bad) && item.text.contains("Invalid choice for D2")
+            }),
+            "{bad_items:?}"
+        );
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_bot_choice_two_different_cards_concurrent_submit_no_revision_conflict() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script).await;
+        let h = Harness::new(&mock).await;
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+
+        let s1 = gateway_mutate(
+            &services,
+            "send",
+            json!({ "sessionId": bot, "message": "send inline choice single", "backend": h.backend }),
+        )
+        .await;
+        wait_bot_outbox_past(&services, &bot, 0).await;
+        wait_bot_run_completed(&services, &bot, s1["messageId"].as_str().unwrap()).await;
+
+        let s2 = gateway_mutate(
+            &services,
+            "send",
+            json!({ "sessionId": bot, "message": "send inline choice only multi", "backend": h.backend }),
+        )
+        .await;
+        wait_bot_outbox_past(&services, &bot, 1).await;
+        wait_bot_run_completed(&services, &bot, s2["messageId"].as_str().unwrap()).await;
+
+        // Concurrently submit TWO DIFFERENT choice cards in the same Bot session.
+        let (r1, r2) = tokio::join!(
+            gateway_mutate_result(
+                &services,
+                "respondBotChoice",
+                json!({
+                    "sessionId": bot,
+                    "sequence": 1,
+                    "choiceId": "D1",
+                    "selectedOptionIds": ["canary"],
+                }),
+            ),
+            gateway_mutate_result(
+                &services,
+                "respondBotChoice",
+                json!({
+                    "sessionId": bot,
+                    "sequence": 2,
+                    "choiceId": "qa_targets",
+                    "selectedOptionIds": ["unit", "e2e"],
+                }),
+            ),
+        );
+        let r1 = r1.expect("card 1 must succeed without RevisionConflict");
+        let r2 = r2.expect("card 2 must succeed without RevisionConflict");
+        assert_eq!(r1["kind"], "resolved", "{r1}");
+        assert_eq!(r2["kind"], "resolved", "{r2}");
+        assert!(r1["resolution"]["messageId"].as_str().is_some(), "{r1}");
+        assert!(r2["resolution"]["messageId"].as_str().is_some(), "{r2}");
+
+        let rev1 = r1["choiceResolutionRevision"].as_u64().expect("rev1");
+        let rev2 = r2["choiceResolutionRevision"].as_u64().expect("rev2");
+        assert_ne!(rev1, rev2);
+        assert_eq!(rev1.min(rev2), 1);
+        assert_eq!(rev1.max(rev2), 2);
+
+        // Head ring buffer retains both resolutions in ascending revision order.
+        let head = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 0 }),
+        )
+        .await;
+        let ring = head["choiceResolutions"]
+            .as_array()
+            .expect("choiceResolutions");
+        assert_eq!(ring.len(), 2, "{head}");
+        assert_eq!(ring[0]["revision"], 1);
+        assert_eq!(ring[1]["revision"], 2);
+        let seqs: std::collections::HashSet<u64> = ring
+            .iter()
+            .filter_map(|entry| entry["sequence"].as_u64())
+            .collect();
+        assert_eq!(seqs, std::collections::HashSet::from([1, 2]));
+
+        wait_bot_run_completed(&services, &bot, r1["messageId"].as_str().unwrap()).await;
+        wait_bot_run_completed(&services, &bot, r2["messageId"].as_str().unwrap()).await;
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_bot_choice_steering_and_followup_refresh_head_and_set_turn_id_accurately() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+
+        // Create two open choice cards (D1 at seq 1, D2 at seq 2).
+        let s1 = gateway_mutate(
+            &services,
+            "send",
+            json!({ "sessionId": bot, "message": "send inline choice single", "backend": h.backend }),
+        )
+        .await;
+        wait_bot_outbox_past(&services, &bot, 0).await;
+        wait_bot_run_completed(&services, &bot, s1["messageId"].as_str().unwrap()).await;
+
+        let s2 = gateway_mutate(
+            &services,
+            "send",
+            json!({ "sessionId": bot, "message": "send inline choice only multi", "backend": h.backend }),
+        )
+        .await;
+        wait_bot_outbox_past(&services, &bot, 1).await;
+        wait_bot_run_completed(&services, &bot, s2["messageId"].as_str().unwrap()).await;
+
+        // 1. Idle session -> Followup delivery: both `messageId` and `turnId` are recorded.
+        let followup_res = gateway_mutate(
+            &services,
+            "respondBotChoice",
+            json!({
+                "sessionId": bot,
+                "sequence": 1,
+                "choiceId": "D1",
+                "selectedOptionIds": ["full"],
+            }),
+        )
+        .await;
+        assert_eq!(followup_res["kind"], "resolved", "{followup_res}");
+        assert!(
+            followup_res["resolution"]["messageId"].as_str().is_some(),
+            "followup resolution must persist messageId: {followup_res}"
+        );
+        assert!(
+            followup_res["resolution"]["turnId"].as_str().is_some(),
+            "followup resolution must persist turnId: {followup_res}"
+        );
+        wait_bot_run_completed(&services, &bot, followup_res["messageId"].as_str().unwrap()).await;
+
+        // 2. Active Run held in flight -> Steering delivery: succeeds without EventConflict,
+        //    persists stable `messageId`, and omits `turnId` (never writes a nonexistent turnId).
+        let held = gateway_mutate(
+            &services,
+            "send",
+            json!({ "sessionId": bot, "message": "hold active run for choice", "backend": h.backend }),
+        )
+        .await;
+        script.wait_held(1).await;
+
+        let steered_res = gateway_mutate_result(
+            &services,
+            "respondBotChoice",
+            json!({
+                "sessionId": bot,
+                "sequence": 2,
+                "choiceId": "qa_targets",
+                "selectedOptionIds": ["unit"],
+            }),
+        )
+        .await
+        .expect("steering choice submit during active Run must succeed");
+        assert_eq!(steered_res["kind"], "resolved", "{steered_res}");
+        assert!(
+            steered_res["resolution"]["messageId"].as_str().is_some(),
+            "steered resolution must persist stable messageId: {steered_res}"
+        );
+        assert!(
+            steered_res["resolution"]["turnId"].is_null(),
+            "steered resolution must NOT persist a nonexistent turnId: {steered_res}"
+        );
+
+        // Release the held Run and verify everything settles cleanly.
+        script.release.notify_one();
+        wait_bot_run_completed(&services, &bot, held["messageId"].as_str().unwrap()).await;
+        wait_bot_run_completed(&services, &bot, steered_res["messageId"].as_str().unwrap()).await;
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_preserves_from_channel_and_forwards_bot_followup_after_choice_reply()
+     {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script).await;
+        let h = Harness::new(&mock).await;
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "followup", PairingDecision::Approved, None)
+            .await;
+
+        // 1. IM user triggers a choice card at sequence 1 (D1).
+        let seq_card = h
+            .accepted(
+                ch,
+                generation,
+                "followup",
+                "send inline choice single",
+                "tok-f1",
+            )
+            .await;
+        let card_items = h.wait_completed(ch, generation, &[seq_card]).await;
+        assert_eq!(card_items.len(), 1);
+        assert!(
+            card_items[0].text.contains("[Decision D1]"),
+            "{card_items:?}"
+        );
+        h.ack(ch, generation, card_items[0].id, None).await;
+        h.ack_feedback(ch, generation, seq_card).await;
+
+        // 2. IM user settles D1 via "D1 1 watch p99":
+        //    - MUST settle via respondBotChoice using pending.operation_id (preserving from_channel);
+        //    - MUST hand off message_id to channel_inbox_submitted so dispatch_pending_once forwards
+        //      the Bot's real SendUser follow-up reply back to IM!
+        let seq_reply = h
+            .accepted(ch, generation, "followup", "D1 1 watch p99", "tok-f2")
+            .await;
+        let followup_items = h.wait_completed(ch, generation, &[seq_reply]).await;
+        assert!(
+            followup_items.iter().any(|item| {
+                item.inbox_sequence == Some(seq_reply)
+                    && item.text.contains("recorded: [Decision D1]")
+                    && item.text.contains("Selected: Canary 10% (canary)")
+                    && item.text.contains("Note: watch p99")
+            }),
+            "expected Bot's real SendUser follow-up to be forwarded back to IM: {followup_items:?}"
+        );
+        for item in &followup_items {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, seq_reply).await;
+
+        // 3. Verify outbox resolution persisted messageId and that the persisted RootSourceMessage
+        //    for that decision message carries `fromChannel: true`.
+        let outbox = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+        )
+        .await;
+        let decision_msg_id = outbox["messages"][0]["choices"]["resolution"]["messageId"]
+            .as_str()
+            .expect("persisted decision messageId")
+            .to_owned();
+        struct FindSourceMessage(String);
+        impl maka_event_log::connection::Query for FindSourceMessage {
+            type Output = Vec<String>;
+            fn execute(
+                self,
+                conn: &rusqlite::Connection,
+            ) -> Result<Self::Output, maka_event_log::StoreError> {
+                let digest: String = conn.query_row(
+                    "SELECT json_extract(entry_json, '$.request.source.digest')
+                     FROM agent_queue_items
+                     WHERE message = ?1",
+                    [self.0],
+                    |row| row.get(0),
+                )?;
+                let bytes = maka_event_log::content::read(conn, &digest)?.ok_or_else(|| {
+                    maka_event_log::StoreError::InvalidTransition("missing source blob".into())
+                })?;
+                Ok(vec![
+                    String::from_utf8(bytes).expect("utf8 RootSourceMessage"),
+                ])
+            }
+        }
+        let payloads = h
+            .store
+            .data_writer()
+            .expect("data writer")
+            .query(FindSourceMessage(decision_msg_id.clone()))
+            .await
+            .expect("query persisted RootSourceMessage");
+        assert_eq!(
+            payloads.len(),
+            1,
+            "expected one queued source for {decision_msg_id}"
+        );
+        let source: maka_agent_facts::message::RootSourceMessage =
+            serde_json::from_str(&payloads[0]).expect("decode RootSourceMessage");
+        assert!(
+            source.from_channel,
+            "IM choice settlement must preserve from_channel=true: {source:?}"
+        );
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_passes_ordinary_d_prefix_chat_and_accepts_explicit_other_subcommand()
+     {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script).await;
+        let h = Harness::new(&mock).await;
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "chat", PairingDecision::Approved, None).await;
+
+        // 1. When D3 does NOT exist yet, "D3 怎么画柱状图" must pass through to normal IM chat
+        //    (never intercepted with "Decision D3 was not found.").
+        let seq_missing = h
+            .accepted(ch, generation, "chat", "D3 怎么画柱状图", "tok-d1")
+            .await;
+        let items_missing = h.wait_completed(ch, generation, &[seq_missing]).await;
+        assert!(
+            items_missing.iter().any(|item| {
+                item.inbox_sequence == Some(seq_missing)
+                    && item.text == "d3 bar chart tutorial reply"
+            }),
+            "expected ordinary chat reply when D3 does not exist: {items_missing:?}"
+        );
+        for item in &items_missing {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, seq_missing).await;
+
+        // 2. Create two more outbox messages so sequence 3 IS an open allowOther=true choice card (D3).
+        let seq_pad = h
+            .accepted(ch, generation, "chat", "inbound hello", "tok-d2")
+            .await;
+        let pad_items = h.wait_completed(ch, generation, &[seq_pad]).await;
+        for item in &pad_items {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, seq_pad).await;
+
+        let seq_card = h
+            .accepted(
+                ch,
+                generation,
+                "chat",
+                "send inline choice single",
+                "tok-d3",
+            )
+            .await;
+        let card_items = h.wait_completed(ch, generation, &[seq_card]).await;
+        assert!(
+            card_items[0].text.contains("[Decision D3]"),
+            "{card_items:?}"
+        );
+        for item in &card_items {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, seq_card).await;
+
+        // 3. Even while D3 is an open allowOther=true choice card, "D3 怎么画柱状图" must STILL
+        //    pass through to normal IM chat and MUST NOT hijack/settle D3!
+        let seq_open = h
+            .accepted(ch, generation, "chat", "D3 怎么画柱状图", "tok-d4")
+            .await;
+        let items_open = h.wait_completed(ch, generation, &[seq_open]).await;
+        assert!(
+            items_open.iter().any(|item| {
+                item.inbox_sequence == Some(seq_open) && item.text == "d3 bar chart tutorial reply"
+            }),
+            "ordinary chat must not be swallowed by open allowOther=true card D3: {items_open:?}"
+        );
+        for item in &items_open {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, seq_open).await;
+
+        let outbox_still_open = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+        )
+        .await;
+        let card_d3 = outbox_still_open["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|m| m["sequence"] == 3)
+            .expect("card D3");
+        assert!(
+            card_d3["choices"]["resolution"].is_null(),
+            "ordinary chat must leave D3 unresolved: {card_d3}"
+        );
+
+        // 4. Explicit "D3 other 自定义方案" settles D3 as note-only and forwards Bot's follow-up back to IM.
+        let seq_other = h
+            .accepted(ch, generation, "chat", "D3 other 自定义方案", "tok-d5")
+            .await;
+        let items_other = h.wait_completed(ch, generation, &[seq_other]).await;
+        assert!(
+            items_other.iter().any(|item| {
+                item.inbox_sequence == Some(seq_other)
+                    && item.text.contains("recorded: [Decision D3]")
+                    && item.text.contains("Note: 自定义方案")
+            }),
+            "explicit 'D3 other ...' must settle D3 and forward Bot reply to IM: {items_other:?}"
+        );
+        let outbox_settled = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+        )
+        .await;
+        let card_d3_settled = outbox_settled["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|m| m["sequence"] == 3)
+            .expect("settled card D3");
+        assert_eq!(
+            card_d3_settled["choices"]["resolution"]["selectedOptionIds"],
+            json!([])
+        );
+        assert_eq!(
+            card_d3_settled["choices"]["resolution"]["note"],
+            "自定义方案"
+        );
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_forwards_steered_choice_reply_behind_queued_im_message() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "steerq", PairingDecision::Approved, None).await;
+
+        // 1. Desktop creates open choice card D1 at sequence 1.
+        let card_send = gateway_mutate(
+            &services,
+            "send",
+            json!({
+                "sessionId": bot,
+                "message": "send inline choice single",
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        wait_bot_outbox_past(&services, &bot, 0).await;
+        wait_bot_run_completed(&services, &bot, card_send["messageId"].as_str().unwrap()).await;
+
+        // 2. Desktop starts Run A ("hold active run for steer choice") and pauses in flight.
+        let run_a = gateway_mutate(
+            &services,
+            "send",
+            json!({
+                "sessionId": bot,
+                "message": "hold active run for steer choice",
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        script.wait_held(1).await;
+
+        // 3. IM sends ordinary message B ("queued message B"). Channel bridge submits it with
+        //    delivery="queue", so it is `dispatched` in channel_inbox with TurnState::Pending.
+        let seq_b = h
+            .accepted(ch, generation, "steerq", "queued message B", "tok-sq1")
+            .await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(head) = h
+                    .config
+                    .channel_pending_inbox(h.deployment, ch, generation)
+                    .await
+                    .expect("pending inbox")
+                    && head.sequence == seq_b
+                    && head.submitted.is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("queued message B should be submitted behind Run A");
+
+        // 4. IM sends "D1 1" while Run A is still active and seq_b is pending behind Run A.
+        //    respondBotChoice steers into Run A; channel bridge MUST attach it to standard
+        //    inbox tracking (NOT early-complete based on seq_b being submitted).
+        let seq_choice = h
+            .accepted(ch, generation, "steerq", "D1 1", "tok-sq2")
+            .await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let dispatched = h
+                    .config
+                    .channel_dispatched_inboxes(h.deployment, ch, generation, seq_b, 16)
+                    .await
+                    .expect("dispatched inboxes");
+                if dispatched.iter().any(|item| item.sequence == seq_choice) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("steered choice reply should be marked dispatched");
+
+        // 5. Release Run A: Run A receives steered D1 choice and sends its real SendUser reply;
+        //    then queued message B runs as its own Turn B and sends "reply to queued B".
+        script.release.notify_one();
+        let delivered = h.wait_completed(ch, generation, &[seq_b, seq_choice]).await;
+        wait_bot_run_completed(&services, &bot, run_a["messageId"].as_str().unwrap()).await;
+
+        assert!(
+            delivered.iter().any(|item| {
+                item.inbox_sequence == Some(seq_choice)
+                    && item.text.contains("recorded:")
+                    && item.text.contains("[Decision D1]")
+                    && item.text.contains("Selected: Canary 10% (canary)")
+            }),
+            "Run A's real reply to steered D1 choice must be delivered to IM: {delivered:?}"
+        );
+        assert!(
+            delivered.iter().any(|item| {
+                item.inbox_sequence == Some(seq_b) && item.text == "reply to queued B"
+            }),
+            "queued IM message B's standalone turn reply must also be delivered to IM: {delivered:?}"
+        );
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_deduplicates_steered_choice_reply_for_same_turn_and_recipient()
+     {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "dedup", PairingDecision::Approved, None).await;
+
+        // 1. Desktop creates open choice card D1 at sequence 1.
+        let card_send = gateway_mutate(
+            &services,
+            "send",
+            json!({
+                "sessionId": bot,
+                "message": "send inline choice single",
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        wait_bot_outbox_past(&services, &bot, 0).await;
+        wait_bot_run_completed(&services, &bot, card_send["messageId"].as_str().unwrap()).await;
+
+        // 2. IM user starts Run A ("hold active run for steer choice") and pauses in flight.
+        let seq_a = h
+            .accepted(
+                ch,
+                generation,
+                "dedup",
+                "hold active run for steer choice",
+                "tok-dd1",
+            )
+            .await;
+        script.wait_held(1).await;
+
+        // 3. Same IM user replies "D1 1", which steers into the SAME Run A (same turn_id + recipient).
+        let seq_choice = h.accepted(ch, generation, "dedup", "D1 1", "tok-dd2").await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let dispatched = h
+                    .config
+                    .channel_dispatched_inboxes(h.deployment, ch, generation, seq_a, 16)
+                    .await
+                    .expect("dispatched inboxes");
+                if dispatched.iter().any(|item| item.sequence == seq_choice) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("steered choice reply should be marked dispatched");
+
+        // 4. Release Run A: both seq_a and seq_choice resolve to the exact same turn_id for the
+        //    same IM recipient, so Run A's reply must be delivered EXACTLY ONCE while both complete.
+        script.release.notify_one();
+        let delivered = h.wait_completed(ch, generation, &[seq_a, seq_choice]).await;
+        let matching: Vec<_> = delivered
+            .iter()
+            .filter(|item| {
+                item.text.contains("recorded:")
+                    && item.text.contains("[Decision D1]")
+                    && item.text.contains("Selected: Canary 10% (canary)")
+            })
+            .collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "same (turn_id, recipient) must deliver Run A's reply exactly once without duplicates: {delivered:?}"
+        );
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_recovers_choice_reply_after_crash_before_inbox_submitted() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script).await;
+        let h = Harness::new(&mock).await;
+
+        // 1. Host 1: create card D1 at sequence 1 and let the real agent channel worker execute
+        //    respondBotChoice under seq_crash's real operation_id so RootStore holds the genuine
+        //    agent-consumer caller intent + settled Resolved { message_id } receipt and Bot
+        //    outbox seq 2 holds the real follow-up reply.
+        let (host1, services1) = h.open_host().await;
+        let bot = open_bot(&services1).await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "crash", PairingDecision::Approved, None).await;
+
+        let card_send = gateway_mutate(
+            &services1,
+            "send",
+            json!({
+                "sessionId": bot,
+                "message": "send inline choice single",
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        wait_bot_outbox_past(&services1, &bot, 0).await;
+        wait_bot_run_completed(&services1, &bot, card_send["messageId"].as_str().unwrap()).await;
+
+        let seq_crash = h
+            .accepted(ch, generation, "crash", "D1 1 crash-recovery", "tok-cr1")
+            .await;
+        let first_pass = h.wait_completed(ch, generation, &[seq_crash]).await;
+        assert!(
+            first_pass.iter().any(|item| {
+                item.inbox_sequence == Some(seq_crash)
+                    && item.text.contains("recorded: [Decision D1]")
+                    && item.text.contains("Note: crash-recovery")
+            }),
+            "expected initial settlement to succeed: {first_pass:?}"
+        );
+        retire(&host1).await;
+
+        // 2. While Host is down, rewind ONLY channel_inbox/channel_outbox for seq_crash to the
+        //    exact post-crash state between respondBotChoice commit and channel_inbox_submitted:
+        //    status='queued', session_id=bot, outbox_cursor=1, agent_message_id=NULL — while D1
+        //    already has prompt.resolution=Some(...) and RootStore has the settled caller intent.
+        let config_db = rusqlite::Connection::open(
+            h._dir.path().join("root").join("configuration-rust.sqlite"),
+        )
+        .expect("open configuration-rust.sqlite");
+        config_db
+            .execute(
+                "DELETE FROM channel_outbox WHERE inbox_sequence = ?1",
+                rusqlite::params![seq_crash],
+            )
+            .expect("delete outbox for crash rewind");
+        let rewound = config_db
+            .execute(
+                "UPDATE channel_inbox
+                 SET status = 'queued',
+                     text = 'D1 1 crash-recovery',
+                     agent_message_id = NULL,
+                     outbox_cursor = 1,
+                     feedback_stage = 'typing',
+                     feedback_acked = 0
+                 WHERE sequence = ?1",
+                rusqlite::params![seq_crash],
+            )
+            .expect("rewind channel_inbox to pre-submitted crash state");
+        assert_eq!(rewound, 1);
+        drop(config_db);
+
+        // 3. Boot Host 2: channel worker MUST NOT pre-short-circuit on prompt.resolution;
+        //    it must hit lookup_intent/recover for seq_crash's operation_id, replay
+        //    Resolved { message_id }, attach channel_inbox_submitted, and deliver Bot's real
+        //    follow-up reply (outbox seq 2) to IM!
+        let (host2, _services2) = h.open_host().await;
+        let recovered = h.wait_completed(ch, generation, &[seq_crash]).await;
+        assert!(
+            recovered.iter().any(|item| {
+                item.inbox_sequence == Some(seq_crash)
+                    && item.text.contains("recorded: [Decision D1]")
+                    && item.text.contains("Selected: Canary 10% (canary)")
+                    && item.text.contains("Note: crash-recovery")
+            }),
+            "crash recovery must replay Resolved and forward real Bot reply, not already-resolved: {recovered:?}"
+        );
+        for item in &recovered {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, seq_crash).await;
+
+        // 4. A genuinely new IM duplicate reply (fresh operation_id) must still get AlreadyResolved.
+        let seq_dup = h.accepted(ch, generation, "crash", "D1 2", "tok-cr2").await;
+        let dup_items = h.wait_completed(ch, generation, &[seq_dup]).await;
+        assert!(
+            dup_items.iter().any(|item| {
+                item.inbox_sequence == Some(seq_dup)
+                    && item.text.contains("Decision D1 is already resolved")
+            }),
+            "new operation_id duplicate must return AlreadyResolved notice: {dup_items:?}"
+        );
+
+        retire(&host2).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_steer_now_promotes_queued_im_message_without_duplicating_or_losing_replies()
+     {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "steernow", PairingDecision::Approved, None)
+            .await;
+
+        // 1. Desktop creates open choice card D1 at bot_outbox_sequence = 1.
+        let card_send = gateway_mutate(
+            &services,
+            "send",
+            json!({
+                "sessionId": bot,
+                "message": "send inline choice single",
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        wait_bot_outbox_past(&services, &bot, 0).await;
+        wait_bot_run_completed(&services, &bot, card_send["messageId"].as_str().unwrap()).await;
+
+        // 2. Desktop starts Run A and holds at Hold #1.
+        let run_a = gateway_mutate(
+            &services,
+            "send",
+            json!({
+                "sessionId": bot,
+                "message": "hold active run for steer now test",
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        script.wait_held(1).await;
+
+        // 3. IM sends ordinary queued message B (inbox seq 1, delivery="queue" -> TurnState::Pending).
+        let seq_b = h
+            .accepted(ch, generation, "steernow", "steer-now queued B", "tok-sn1")
+            .await;
+        let msg_b_id = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(head) = h
+                    .config
+                    .channel_pending_inbox(h.deployment, ch, generation)
+                    .await
+                    .expect("pending inbox")
+                    && head.sequence == seq_b
+                    && let Some((_, msg_id)) = head.submitted
+                {
+                    break msg_id;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("queued message B should be submitted behind Run A");
+
+        // 4. Same IM recipient sends "D1 1" (inbox seq 2), steered into Run A ahead of queued B.
+        let seq_choice = h
+            .accepted(ch, generation, "steernow", "D1 1", "tok-sn2")
+            .await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let dispatched = h
+                    .config
+                    .channel_dispatched_inboxes(h.deployment, ch, generation, seq_b, 16)
+                    .await
+                    .expect("dispatched inboxes");
+                if dispatched.iter().any(|item| item.sequence == seq_choice) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("D1 1 should be dispatched into Run A");
+
+        // 5. Release Hold #1: Run A consumes steered D1 1, emits SendUser X (bot_outbox_sequence=2),
+        //    and holds at Hold #2 while seq_choice forwards X to IM ahead of queued B!
+        script.release.notify_one();
+        script.wait_held(2).await;
+        let after_x = h
+            .wait_pull(ch, generation, |items, _| {
+                items.iter().any(|item| item.text == "steer-now reply X")
+            })
+            .await;
+        assert_eq!(
+            after_x
+                .iter()
+                .filter(|item| item.text == "steer-now reply X")
+                .count(),
+            1,
+            "expected X forwarded once via steered choice inbox: {after_x:?}"
+        );
+        assert_eq!(
+            after_x
+                .iter()
+                .find(|item| item.text == "steer-now reply X")
+                .expect("X item")
+                .inbox_sequence,
+            Some(seq_choice)
+        );
+
+        // 6. Promote queued message B into the still-running Run A via real Steer-now (editQueue Promote).
+        let queue = gateway_query(&services, "queue", json!({ "sessionId": bot })).await;
+        let promoted = gateway_mutate(
+            &services,
+            "editQueue",
+            json!({
+                "sessionId": bot,
+                "expectedRevision": queue["revision"],
+                "edit": {
+                    "kind": "promote",
+                    "messageId": msg_b_id,
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            promoted["kind"], "committed",
+            "Steer-now promote of queued B must commit: {promoted}"
+        );
+
+        // 7. Release Hold #2: Run A drains promoted B, emits SendUser Y (bot_outbox_sequence=3),
+        //    and terminates. Both seq_b and seq_choice must complete, with X delivered EXACTLY ONCE
+        //    and Y delivered EXACTLY ONCE!
+        script.release.notify_one();
+        let delivered = h.wait_completed(ch, generation, &[seq_b, seq_choice]).await;
+        wait_bot_run_completed(&services, &bot, run_a["messageId"].as_str().unwrap()).await;
+
+        let x_items: Vec<_> = delivered
+            .iter()
+            .filter(|item| item.text == "steer-now reply X")
+            .collect();
+        let y_items: Vec<_> = delivered
+            .iter()
+            .filter(|item| item.text == "steer-now reply Y")
+            .collect();
+        assert_eq!(
+            x_items.len(),
+            1,
+            "X (bot_outbox_sequence=2) must be delivered strictly ONCE after Steer-now promotion: {delivered:?}"
+        );
+        assert_eq!(
+            y_items.len(),
+            1,
+            "Y (bot_outbox_sequence=3) must be delivered strictly ONCE after Steer-now promotion: {delivered:?}"
         );
 
         retire(&host).await;

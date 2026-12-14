@@ -1011,6 +1011,7 @@ export function createConversationUi(
     editQueue: 'Edit queued message',
     fork: 'Fork conversation',
     markBotRead: 'Mark conversation as read',
+    respondBotChoice: 'Submit decision',
     markRead: 'Mark conversation as read',
     metadata: 'Update conversation',
     openBot: 'Open Maka Bot',

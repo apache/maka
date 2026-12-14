@@ -497,6 +497,63 @@ impl PreparedEnqueue {
         }
         self.execute_with_command(c, command)
     }
+
+    /// Execute a Bot inline choice response inside its atomic settlement transaction,
+    /// refreshing queue revision and active Run head (falling back to Followup if the
+    /// target Run stopped or completed). Returns `(prepared, steered)`.
+    pub fn execute_for_bot_choice(
+        &self,
+        c: &Connection,
+    ) -> Result<(Prepared<QueueCommit>, bool), StoreError> {
+        let mut command = self.command.clone();
+        let steered = if matches!(command.edit, QueueEdit::Enqueue { .. }) {
+            sql::refresh_bot_choice_enqueue(c, &self.session, &mut command)?
+        } else {
+            false
+        };
+        let effective_followup = match self.followup.as_ref() {
+            Some(Followup::Queued(run)) if sql::run_is_stopped(c, *run)? => None,
+            other => other,
+        };
+        let at = command.at;
+        let (value, changed) = sql::write(
+            c,
+            &self.session,
+            command,
+            self.contents.clone(),
+            effective_followup,
+        )?;
+        let mut notification = Notification::NONE;
+        if changed {
+            notification = Notification::METADATA
+                .with_sessions([self.session.clone()])
+                .with_topic(CommitTopic::Queue);
+        }
+        if changed && let Some(&Followup::Interrupt { run, stop }) = effective_followup {
+            let stopped = crate::store::StopRun {
+                run,
+                change: Change {
+                    id: stop,
+                    at,
+                    fact: Fact::StopRequested {
+                        diagnostic: "steering_interrupt".into(),
+                        requester: StopRequester::Internal,
+                    },
+                },
+                retract_pending: false,
+            }
+            .execute(c)?;
+            notification = notification.combine(stopped.notification);
+        }
+        Ok((
+            Prepared {
+                value,
+                changed,
+                notification,
+            },
+            steered,
+        ))
+    }
 }
 
 impl Statement for PreparedEnqueue {

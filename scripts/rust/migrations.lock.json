@@ -66,6 +66,10 @@
         "version": 97,
         "sha384": "22c76451ed7fafc8297eb836146ada49483432bf7dbee6bba0618fca25acc6159d8793ca180923752ea0b1ca9a869c2c"
       },
+      "platform/event-log/migrations/0099_content_packs_gc.sql": {
+        "version": 99,
+        "sha384": "d0804cb7b9185adeac44f006bee5d806fa79b5679171806131a44640b7e17891c3af8c878430b360cd016bdf7657c839"
+      },
       "plugins/agent/state/migrations/0002_agent.sql": {
         "version": 2,
         "sha384": "cc1d058e9b871d3ecdb844b7cd525dfa695cadbf0a70c2133def97d2f527089a198d3d433b0daa78bf214cf682a7f0c2"
@@ -461,6 +465,10 @@
       "plugins/settings/store/migrations/0013_channel_attachments.sql": {
         "version": 13,
         "sha384": "248debbde69ae6e54e29644368e3ea5629c6a487dabcfa96273c7c5e17eaebeb0e48dae2c57931271b323b8485685964"
+      },
+      "plugins/settings/store/migrations/0014_channel_outbox_recipient_seq.sql": {
+        "version": 14,
+        "sha384": "7f85161333c123b51fb6be9d9a218909e7b911520456c772b313043dd17b031307feb4751da6831e431edf7927832020"
       }
     },
     "deployment": {
