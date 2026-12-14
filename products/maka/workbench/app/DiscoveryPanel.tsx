@@ -86,7 +86,7 @@ import {
   selectedRowStyle,
   stateLayer,
   textTooltip,
-  toolbarControlStyle,
+  headerControlStyle,
   fontWeights,
   fontSizes,
 } from './ui';
@@ -209,7 +209,7 @@ export function DiscoveryPanel(props: Props) {
       <Button
         accessibilityLabel={tr('Proactive discovery')}
         tooltip={textTooltip(() => tr('Proactive discovery'))}
-        style={{ ...toolbarControlStyle(), flexDirection: 'row', gap: 6, alignItems: 'center' }}
+        style={{ ...headerControlStyle(), flexDirection: 'row', gap: 6, alignItems: 'center' }}
         onPress={inputAction(() => open.set(true), null)}
         focusStyle={quietFocusStyle()}
       >
