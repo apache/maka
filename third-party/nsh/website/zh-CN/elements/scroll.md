@@ -62,7 +62,7 @@ scroll().flex_1().child(
 | `keyboardDismissMode` | `.keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)` | `"none" \| "on-drag" \| "interactive"` | `"none"` | 拖动时是否收起键盘。 |
 | `keyboardShouldPersistTaps` | `.keyboard_taps(KeyboardTaps::Handled)` | `"never" \| "always" \| "handled" \| boolean` | `"never"` | 点击是否收起键盘：`never`（点击只收起键盘）、`always`（键盘保持）、`handled`（点击被某个元素处理时键盘保持）。 |
 | `scrollValue` | `.scroll_value(&value)` | `AnimatedValue` | | 接收滚动偏移量（主轴方向）的动画值，用于随滚动变化的动画。 |
-| `scrollEventThrottle` | `.event_throttle(ms)` | `number` | | 两次 `onScroll` 事件之间的最小毫秒数（无论如何每帧最多一次）。 |
+| `scrollEventThrottle` | `.event_throttle(ms)` | `number` | | 同一滚动阶段内两次 `onScroll` 之间的最小毫秒数。派发已监听的拖动、惯性或滚动结束事件前，先派发该视图积累的位移。 |
 
 ### 下拉刷新
 
@@ -143,7 +143,7 @@ scroll()
 
 | 事件 | Rust | 载荷 | 触发时机 |
 |---|---|---|---|
-| `onScroll` | `.on_scroll` | `ScrollEvent` | 偏移量变化（每帧最多一次，且不比 `scrollEventThrottle` 更频繁）。 |
+| `onScroll` | `.on_scroll` | `ScrollEvent` | 偏移量变化（同一滚动阶段内按 `scrollEventThrottle` 合并）。 |
 | `onScrollDragStart` / `onScrollDragEnd` | `.on_scroll_drag_start` / `.on_scroll_drag_end` | `{ offset }`（`Point<Points>`） | 用户开始 / 停止拖动。 |
 | `onMomentumStart` / `onMomentumEnd` | `.on_momentum_start` / `.on_momentum_end` | `{ offset }` | 拖动后的惯性滑动开始 / 停止。被新一次拖动打断的滑动同样以 `onMomentumEnd` 结束。 |
 | `onScrollEnd` | `.on_scroll_end` | `{ offset }` | 滚动停了下来。 |
