@@ -23,7 +23,7 @@ import type {
   QuoteRef,
   AgentWorkerProgress,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { isObservationCancelled } from './text-value';
+import { isObservationCancelled } from './text-value.ts';
 
 type Query = (
   endpoint: 'agent',
@@ -36,6 +36,7 @@ type Query = (
   isBot: boolean;
   through: number;
   discoveryLink?: ServiceMethods['agent']['botOutbox']['output']['discoveryLink'];
+  choiceResolution?: ServiceMethods['agent']['botOutbox']['output']['choiceResolution'];
   nextAfter?: number | null;
   messages: BotTranscriptMessage[];
 }>;
@@ -45,6 +46,11 @@ type Subscribe = (
   input: { limit: number },
 ) => Promise<{ next(): Promise<any | null>; close(): Promise<void> }>;
 export type BotHost = { query: Query; subscribe: Subscribe };
+export type BotTranscriptChoiceResolution = NonNullable<
+  NonNullable<
+    ServiceMethods['agent']['botOutbox']['output']['messages'][number]['choices']
+  >['resolution']
+>;
 export type BotTranscriptMessage = {
   discovery?: ServiceMethods['agent']['botOutbox']['output']['messages'][number]['discovery'];
   sequence: number;
@@ -52,6 +58,7 @@ export type BotTranscriptMessage = {
   index: number;
   text: string;
   attachments?: ServiceMethods['agent']['botOutbox']['output']['messages'][number]['attachments'];
+  choices?: ServiceMethods['agent']['botOutbox']['output']['messages'][number]['choices'];
   at: number;
   turnId?: string;
 };
@@ -71,6 +78,7 @@ export function botTurnReply(messages: readonly BotTranscriptMessage[]): string 
   const latest = messages.at(-1);
   if (!latest) return undefined;
   if (latest.text.trim()) return latest.text;
+  if (latest.choices?.prompt?.trim()) return latest.choices.prompt;
   const atts = latest.attachments;
   if (!atts || atts.length === 0) return latest.text;
   return atts.length === 1 ? `[${atts[0]!.name}]` : `[${atts[0]!.name} +${atts.length - 1}]`;
@@ -120,7 +128,46 @@ export function createBotTranscriptCore(
   let stream: { close(): Promise<void> } | null = null;
   let cursor = 0;
   let linkRevision = 0;
+  let choiceResolutionRevision = 0;
   let latest: BotTranscriptMessage | null = null;
+
+  const patchChoiceResolution = (
+    sequence: number,
+    choiceId: string,
+    resolution: BotTranscriptChoiceResolution,
+    turnId?: string | null,
+  ): boolean => {
+    const updateMessage = (m: BotTranscriptMessage): BotTranscriptMessage => {
+      if (m.sequence !== sequence || !m.choices || m.choices.id !== choiceId) return m;
+      return { ...m, choices: { ...m.choices, resolution } };
+    };
+    let updated = false;
+    const targetTurnIds = turnId && byTurn.has(turnId) ? [turnId] : [...byTurn.keys()];
+    for (const id of targetTurnIds) {
+      const list = byTurn.get(id);
+      if (!list) continue;
+      let turnChanged = false;
+      const mapped = list.map((m) => {
+        const next = updateMessage(m);
+        if (next !== m) turnChanged = true;
+        return next;
+      });
+      if (turnChanged) {
+        byTurn = new Map(byTurn).set(id, mapped);
+        updated = true;
+        break;
+      }
+    }
+    if (latest) {
+      const nextLatest = updateMessage(latest);
+      if (nextLatest !== latest) {
+        latest = nextLatest;
+        updated = true;
+      }
+    }
+    if (updated) changed();
+    return updated;
+  };
 
   const catchUp = async (through: number, rebuild = false) => {
     let after = rebuild ? 0 : cursor;
@@ -152,12 +199,25 @@ export function createBotTranscriptCore(
     const head = await host.query('agent', 'botOutbox', { limit: 0, sessionId });
     if (!alive || !head.isBot) return;
     const link = head.discoveryLink;
-    if (link && link.revision !== linkRevision) {
-      if (cursor && link.revision !== linkRevision + 1) {
-        // After missed link edits, keep the old transcript visible until all replacement pages arrive.
-        if (await catchUp(head.through, true)) linkRevision = link.revision;
-        return;
+    const choiceUpdate = head.choiceResolution;
+    const missedLink = Boolean(
+      link && link.revision !== linkRevision && cursor && link.revision !== linkRevision + 1,
+    );
+    const missedChoice = Boolean(
+      choiceUpdate &&
+        choiceUpdate.revision !== choiceResolutionRevision &&
+        cursor &&
+        choiceUpdate.revision !== choiceResolutionRevision + 1,
+    );
+    if (missedLink || missedChoice) {
+      // After missed in-place edits, keep the old transcript visible until all replacement pages arrive.
+      if (await catchUp(head.through, true)) {
+        if (link) linkRevision = link.revision;
+        if (choiceUpdate) choiceResolutionRevision = choiceUpdate.revision;
       }
+      return;
+    }
+    if (link && link.revision !== linkRevision) {
       const turn = link.turnId && byTurn.get(link.turnId);
       if (link.turnId && turn) {
         const update = (m: BotTranscriptMessage) =>
@@ -167,6 +227,15 @@ export function createBotTranscriptCore(
         changed();
       }
       linkRevision = link.revision;
+    }
+    if (choiceUpdate && choiceUpdate.revision !== choiceResolutionRevision) {
+      patchChoiceResolution(
+        choiceUpdate.sequence,
+        choiceUpdate.choiceId,
+        choiceUpdate.resolution,
+        choiceUpdate.turnId,
+      );
+      choiceResolutionRevision = choiceUpdate.revision;
     }
     await catchUp(head.through);
   };
@@ -293,6 +362,12 @@ export function createBotTranscriptCore(
     forTurn: (turnId: string): BotTranscriptMessage[] => byTurn.get(turnId) ?? [],
     turns: () => byTurn,
     latest: () => latest,
+    applyChoiceResolution: (
+      sequence: number,
+      choiceId: string,
+      resolution: BotTranscriptChoiceResolution,
+      turnId?: string | null,
+    ) => patchChoiceResolution(sequence, choiceId, resolution, turnId),
     close() {
       alive = false;
       resolveIdentified();

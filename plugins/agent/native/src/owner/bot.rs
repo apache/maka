@@ -109,6 +109,8 @@ struct Head {
     through: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     discovery_link: Option<BotDiscoveryLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    choice_resolution: Option<BotChoiceResolutionUpdate>,
 }
 /// One `SendUser` call. Calls are never evicted, so a reused `messageId` is always
 /// recognized.
@@ -266,6 +268,7 @@ impl maka_event_log::writeback::Statement for AppendBotOutbox {
                     index: index as u32,
                     text: item.text.clone(),
                     attachments: item.attachments.clone(),
+                    choices: item.choices.clone().map(|c| c.into_prompt(sequence)),
                     at: self.at,
                     turn_id: Some(self.turn.clone()),
                 })?),
@@ -341,8 +344,11 @@ fn message_key(session: &str, sequence: u64) -> String {
     format!("{}{sequence:020}", messages_prefix(session))
 }
 
+mod choices;
 mod publication;
 mod wake;
+
+pub(in crate::owner) use choices::combine_bot_message_text_and_choices;
 
 pub(super) struct Bot {
     storage: Arc<maka_host_runtime::storage::Storage>,
@@ -350,6 +356,7 @@ pub(super) struct Bot {
     current: RwLock<Registration>,
     creation: Arc<Mutex<()>>,
     changed: tokio::sync::watch::Sender<()>,
+    choice_locks: choices::BotChoiceLocks,
 }
 impl Bot {
     pub fn new(store: Arc<RootStore>, prefix: String) -> Self {
@@ -364,6 +371,7 @@ impl Bot {
             current: RwLock::new(Registration::default()),
             creation: Arc::new(Mutex::new(())),
             changed: tokio::sync::watch::channel(()).0,
+            choice_locks: choices::BotChoiceLocks::default(),
         }
     }
     /// Read the registered Bot before any queued work is scheduled.
@@ -493,7 +501,7 @@ impl Bot {
                 definition: ToolDefinition {
                     provider: None,
                     name: SEND_USER.into(),
-                    description: "Send messages to your user. This is the only way the user sees anything from you; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), or both. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
+                    description: "Send messages to your user. This is the only way the user sees anything from you; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 2..8 single/multi options, multiple cards may coexist across messages), or any combination. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
                     input_schema: serde_json::to_value(schemars::schema_for!(SendUserInput))
                         .expect("SendUser schema"),
                     output_schema: None,
@@ -717,18 +725,23 @@ struct SendUserInput {
 pub(super) struct RecordedBotMessage {
     pub text: String,
     pub attachments: Vec<crate::contract::BotAttachment>,
+    pub choices: Option<choices::NormalizedChoiceInput>,
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SendUserMessage {
-    /// Markdown text shown to the user. May be omitted when `attachments` is non-empty.
+    /// Markdown text shown to the user. May be omitted when `attachments` or `choices` is set.
     #[serde(default)]
     text: String,
     /// Optional attachments delivered directly to the user: `attachment:<id>` or
     /// `maka://session/<id>/attachments/<id>`.
     #[serde(default)]
     attachments: Vec<String>,
+    /// Optional non-blocking inline choice card for structured user decisions (multiple cards
+    /// may coexist across messages; user replies arrive asynchronously as ordinary messages).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    choices: Option<choices::SendUserChoiceInput>,
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
@@ -818,19 +831,39 @@ impl ToolPreparer for Bot {
             if input.messages.is_empty() {
                 return Err(invalid("messages must not be empty"));
             }
-            if input
-                .messages
-                .iter()
-                .any(|message| message.text.trim().is_empty() && message.attachments.is_empty())
-            {
+            if input.messages.iter().any(|message| {
+                message.text.trim().is_empty()
+                    && message.attachments.is_empty()
+                    && message.choices.is_none()
+            }) {
                 return Err(invalid(
-                    "every message needs non-empty text or at least one attachment",
+                    "every message needs non-empty text, at least one attachment, or choices",
                 ));
             }
+            let normalized_choices: Vec<Option<choices::NormalizedChoiceInput>> = input
+                .messages
+                .iter()
+                .map(|message| {
+                    message
+                        .choices
+                        .as_ref()
+                        .map(choices::validate_and_normalize_choice)
+                        .transpose()
+                })
+                .collect::<Result<_, _>>()
+                .map_err(invalid)?;
             let has_attachments = input.messages.iter().any(|m| !m.attachments.is_empty());
+            let has_choices = normalized_choices.iter().any(Option::is_some);
             let discovery = input.discovery;
-            let fingerprint = hex::encode(Sha256::digest(if has_attachments {
-                serde_json::to_vec(&(&input.messages, &discovery)).map_err(invalid)?
+            let fingerprint = hex::encode(Sha256::digest(if has_attachments || has_choices {
+                let canonical: Vec<(&str, &[String], Option<&choices::NormalizedChoiceInput>)> =
+                    input
+                        .messages
+                        .iter()
+                        .zip(normalized_choices.iter())
+                        .map(|(m, c)| (m.text.as_str(), m.attachments.as_slice(), c.as_ref()))
+                        .collect();
+                serde_json::to_vec(&(&canonical, &discovery)).map_err(invalid)?
             } else {
                 let texts: Vec<&str> = input.messages.iter().map(|m| m.text.as_str()).collect();
                 if discovery.is_some() {
@@ -883,7 +916,11 @@ impl ToolPreparer for Bot {
                                 call_key(&context.execution.session_id, &message_id);
                             let mut recorded = Vec::with_capacity(raw_messages.len());
                             let mut pending_copies = Vec::new();
-                            for (msg_index, msg) in raw_messages.iter().enumerate() {
+                            for (msg_index, (msg, choice)) in raw_messages
+                                .iter()
+                                .zip(normalized_choices.iter())
+                                .enumerate()
+                            {
                                 let (attachments, copies) = captured
                                     .prepare_bot_outbox_attachments(
                                         &context.execution.session_id,
@@ -898,6 +935,7 @@ impl ToolPreparer for Bot {
                                 recorded.push(RecordedBotMessage {
                                     text: msg.text.clone(),
                                     attachments,
+                                    choices: choice.clone(),
                                 });
                             }
                             let writer = captured
@@ -1422,6 +1460,7 @@ impl Owner {
             preview,
             through,
             discovery_link: head.discovery_link,
+            choice_resolution: head.choice_resolution,
             messages,
             next_after,
         })
@@ -1432,6 +1471,12 @@ pub(super) fn preview_message(message: &BotMessage) -> String {
     let text = preview(&message.text);
     if !text.is_empty() {
         return text;
+    }
+    if let Some(choices) = &message.choices {
+        let prompt = preview(&choices.prompt);
+        if !prompt.is_empty() {
+            return prompt;
+        }
     }
     match message.attachments.as_slice() {
         [] => String::new(),
@@ -1751,6 +1796,7 @@ pub(super) fn bot_prompt(
             language,
         ));
     }
+    text.push_str(" When asking the user to make a structured decision, you may attach a non-blocking `choices` card (2-8 single/multi options, optional free-text note) inside SendUser; multiple choice cards may remain open at once without blocking other work.");
     text.push_str(&bot_modality_guidance(held, modalities));
     text.push_str(maka_agent_facts::i18n::bot::prompt_ending(language));
     text

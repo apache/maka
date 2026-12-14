@@ -4673,5 +4673,16 @@
   "Start task from note": "このノートからタスクを開始",
   "Change note status": "ノートのステータスを変更",
   "Clear status": "ステータスをクリア",
-  "Current conversation cannot accept input right now": "現在の会話は現在入力を受け付けられません"
+  "Current conversation cannot accept input right now": "現在の会話は現在入力を受け付けられません",
+  "Single choice": "単一選択",
+  "Multiple choice": "複数選択",
+  "Decided": "決定済み",
+  "Add a note (optional)": "メモを追加（任意）",
+  "Submit decision": "決定を送信",
+  "Selected": "選択済み",
+  "Workspace is unavailable right now. Try again.": "ワークスペースが現在利用できません。もう一度お試しください。",
+  "Model is unavailable right now. Try again.": "モデルが現在利用できません。もう一度お試しください。",
+  "That option is no longer valid.": "その選択肢は無効になりました。",
+  "Your note is too long. Shorten it and try again.": "メモが長すぎます。短くしてもう一度お試しください。",
+  "Could not submit your decision. Try again.": "決定を送信できませんでした。もう一度お試しください。"
 }

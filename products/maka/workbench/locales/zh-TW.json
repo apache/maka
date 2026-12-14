@@ -4673,5 +4673,16 @@
   "Start task from note": "根據此筆記開始任務",
   "Change note status": "變更筆記狀態",
   "Clear status": "清除狀態",
-  "Current conversation cannot accept input right now": "目前對話暫時無法接收輸入"
+  "Current conversation cannot accept input right now": "目前對話暫時無法接收輸入",
+  "Single choice": "單選",
+  "Multiple choice": "多選",
+  "Decided": "已決策",
+  "Add a note (optional)": "新增補充說明（選填）",
+  "Submit decision": "提交決策",
+  "Selected": "已選",
+  "Workspace is unavailable right now. Try again.": "工作區目前無法使用，請重試。",
+  "Model is unavailable right now. Try again.": "模型目前無法使用，請重試。",
+  "That option is no longer valid.": "該選項已失效。",
+  "Your note is too long. Shorten it and try again.": "補充說明過長，請精簡後重試。",
+  "Could not submit your decision. Try again.": "無法提交你的決策，請重試。"
 }

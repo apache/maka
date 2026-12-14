@@ -4673,5 +4673,16 @@
   "Start task from note": "Iniciar tarefa a partir da nota",
   "Change note status": "Alterar status da nota",
   "Clear status": "Limpar status",
-  "Current conversation cannot accept input right now": "A conversa atual não pode aceitar entradas no momento"
+  "Current conversation cannot accept input right now": "A conversa atual não pode aceitar entradas no momento",
+  "Single choice": "Escolha única",
+  "Multiple choice": "Múltipla escolha",
+  "Decided": "Decidido",
+  "Add a note (optional)": "Adicionar uma nota (opcional)",
+  "Submit decision": "Enviar decisão",
+  "Selected": "Selecionado",
+  "Workspace is unavailable right now. Try again.": "O espaço de trabalho não está disponível no momento. Tente novamente.",
+  "Model is unavailable right now. Try again.": "O modelo não está disponível no momento. Tente novamente.",
+  "That option is no longer valid.": "Esta opção não é mais válida.",
+  "Your note is too long. Shorten it and try again.": "Sua nota é muito longa. Encurte-a e tente novamente.",
+  "Could not submit your decision. Try again.": "Não foi possível enviar sua decisão. Tente novamente."
 }

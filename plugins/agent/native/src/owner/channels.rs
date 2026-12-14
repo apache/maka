@@ -872,7 +872,9 @@ impl Owner {
                 }
             }
         }
-        let text = combine_text_and_notes(&chunk.text, &degraded_notes);
+        let body =
+            super::bot::combine_bot_message_text_and_choices(&chunk.text, chunk.choices.as_ref());
+        let text = combine_text_and_notes(&body, &degraded_notes);
         Ok(Some((text, staged)))
     }
 
@@ -2584,6 +2586,53 @@ mod tests {
                 );
             }
         }
+        if latest.contains("send inline choice single") {
+            return tool_call(
+                format!("send-choice-single-{n}"),
+                "SendUser",
+                json!({
+                    "messageId": format!("choice-single-{n}"),
+                    "messages": [{
+                        "text": "Deployment checklist is ready.",
+                        "choices": {
+                            "prompt": "How should we roll out v2?",
+                            "mode": "single",
+                            "allowOther": true,
+                            "options": [
+                                { "id": "canary", "label": "Canary 10%", "description": "Bake for 30 minutes first" },
+                                { "id": "full", "label": "Full rollout" }
+                            ]
+                        }
+                    }]
+                }),
+            );
+        }
+        if latest.contains("send inline choice only multi") {
+            return tool_call(
+                format!("send-choice-multi-{n}"),
+                "SendUser",
+                json!({
+                    "messageId": format!("choice-multi-{n}"),
+                    "messages": [{
+                        "choices": {
+                            "id": "qa_targets",
+                            "prompt": "Which test suites should run?",
+                            "mode": "multi",
+                            "allowOther": false,
+                            "options": [
+                                { "id": "unit", "label": "Unit tests" },
+                                { "id": "e2e", "label": "End-to-end tests" },
+                                { "id": "lint", "label": "Lint & format" }
+                            ]
+                        }
+                    }]
+                }),
+            );
+        }
+        if latest.contains("[Decision #") {
+            let summary = latest.lines().collect::<Vec<_>>().join(" | ");
+            return send_user(n, "choice-ack", &[&format!("recorded: {summary}")]);
+        }
         if latest.contains("inflight") {
             script.hold().await;
             return send_user(n, "inflight", &["private in-flight reply"]);
@@ -2902,6 +2951,7 @@ mod tests {
                                 "send",
                                 "work",
                                 "botOutbox",
+                                "respondBotChoice",
                                 "pendingInteractions",
                                 "interaction",
                                 "respond"
@@ -4770,6 +4820,362 @@ mod tests {
             "expected degraded attachment notice on discord, got: {}",
             dc_items[0].text
         );
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    async fn gateway_mutate_result(
+        services: &NativeServices,
+        method: &str,
+        payload: Value,
+    ) -> Result<Value, String> {
+        let req = services
+            .request(
+                Identity::Remote {
+                    request_id: Uuid::new_v4(),
+                },
+                CancellationToken::new(),
+            )
+            .expect("gateway request");
+        let reply = req
+            .mutate(
+                "agent",
+                0,
+                method.into(),
+                payload,
+                Uuid::new_v4(),
+                json!({}),
+                Attachments::new(),
+            )
+            .expect("gateway mutate")
+            .await
+            .map_err(|error| error.to_string())?;
+        match reply.receipt {
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Success { value },
+                    },
+                ..
+            } => Ok(value),
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Failure { diagnostic, .. },
+                    },
+                ..
+            } => Err(diagnostic),
+            other => Err(format!("unexpected receipt: {other:?}")),
+        }
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_formats_inline_choices_as_plain_text() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script).await;
+        let h = Harness::new(&mock).await;
+        let (host, _services) = h.open_host().await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "im", PairingDecision::Approved, None).await;
+
+        // 1. text + single choice (with description & allowOther=true)
+        let seq1 = h
+            .accepted(ch, generation, "im", "send inline choice single", "tok-c1")
+            .await;
+        let items1 = h.wait_completed(ch, generation, &[seq1]).await;
+        assert_eq!(items1.len(), 1);
+        let t1 = &items1[0].text;
+        assert!(t1.contains("Deployment checklist is ready."), "{t1}");
+        assert!(
+            t1.contains("[Decision #D1] How should we roll out v2? (Single choice)"),
+            "{t1}"
+        );
+        assert!(
+            t1.contains("1. Canary 10% — Bake for 30 minutes first"),
+            "{t1}"
+        );
+        assert!(t1.contains("2. Full rollout"), "{t1}");
+        assert!(
+            t1.contains("Reply with the option number, label, or your own note."),
+            "{t1}"
+        );
+        h.ack(ch, generation, items1[0].id, None).await;
+        h.ack_feedback(ch, generation, seq1).await;
+
+        // 2. choice-only multi choice (no text, custom id, no descriptions, allowOther=false)
+        let seq2 = h
+            .accepted(
+                ch,
+                generation,
+                "im",
+                "send inline choice only multi",
+                "tok-c2",
+            )
+            .await;
+        let items2 = h.wait_completed(ch, generation, &[seq2]).await;
+        assert_eq!(items2.len(), 1);
+        let t2 = &items2[0].text;
+        assert!(
+            t2.starts_with(
+                "[Decision #qa_targets] Which test suites should run? (Multiple choice)"
+            ),
+            "{t2}"
+        );
+        assert!(t2.contains("1. Unit tests"), "{t2}");
+        assert!(t2.contains("2. End-to-end tests"), "{t2}");
+        assert!(t2.contains("3. Lint & format"), "{t2}");
+        assert!(!t2.contains("—"), "{t2}");
+        assert!(
+            t2.contains("Reply with one or more option numbers or labels."),
+            "{t2}"
+        );
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_bot_choice_respond_prevents_reselect_rejects_invalid_and_handles_concurrency()
+     {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+
+        // Produce choice #1 (single, allowOther=true) and choice #2 (multi, allowOther=false)
+        let sent1 = gateway_mutate(
+            &services,
+            "send",
+            json!({
+                "sessionId": bot,
+                "message": "send inline choice single",
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        wait_bot_outbox_past(&services, &bot, 0).await;
+        wait_bot_run_completed(&services, &bot, sent1["messageId"].as_str().unwrap()).await;
+
+        let sent2 = gateway_mutate(
+            &services,
+            "send",
+            json!({
+                "sessionId": bot,
+                "message": "send inline choice only multi",
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        wait_bot_outbox_past(&services, &bot, 1).await;
+        wait_bot_run_completed(&services, &bot, sent2["messageId"].as_str().unwrap()).await;
+
+        let outbox_before = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+        )
+        .await;
+        assert_eq!(outbox_before["through"], 2);
+        assert_eq!(outbox_before["readThrough"], 0);
+        assert_eq!(outbox_before["messages"][0]["choices"]["id"], "D1");
+        assert_eq!(outbox_before["messages"][1]["choices"]["id"], "qa_targets");
+        assert_eq!(outbox_before["preview"], "Which test suites should run?");
+
+        // Invalid option, mismatched id, single-mode multi-select, and disallowed note all fail
+        // without resolving the card.
+        for bad_payload in [
+            json!({ "sessionId": bot, "sequence": 1, "choiceId": "wrong", "selectedOptionIds": ["canary"] }),
+            json!({ "sessionId": bot, "sequence": 1, "choiceId": "D1", "selectedOptionIds": ["nonexistent"] }),
+            json!({ "sessionId": bot, "sequence": 1, "choiceId": "D1", "selectedOptionIds": ["canary", "full"] }),
+            json!({ "sessionId": bot, "sequence": 2, "choiceId": "qa_targets", "selectedOptionIds": [] }),
+            json!({ "sessionId": bot, "sequence": 2, "choiceId": "qa_targets", "selectedOptionIds": ["unit"], "note": "not allowed" }),
+        ] {
+            assert!(
+                gateway_mutate_result(&services, "respondBotChoice", bad_payload)
+                    .await
+                    .is_err()
+            );
+        }
+
+        // First valid submission on choice #1 succeeds atomically.
+        let calls_before = script.calls.load(Ordering::SeqCst);
+        let res1 = gateway_mutate(
+            &services,
+            "respondBotChoice",
+            json!({
+                "sessionId": bot,
+                "sequence": 1,
+                "choiceId": "D1",
+                "selectedOptionIds": ["canary"],
+                "note": "watch latency"
+            }),
+        )
+        .await;
+        assert_eq!(res1["kind"], "resolved", "{res1}");
+        assert_eq!(res1["resolution"]["selectedOptionIds"], json!(["canary"]));
+        assert_eq!(res1["resolution"]["selectedLabels"], json!(["Canary 10%"]));
+        assert_eq!(res1["resolution"]["note"], "watch latency");
+        assert!(res1["resolution"]["turnId"].as_str().is_some(), "{res1}");
+
+        // Outbox head exposes choiceResolution update without advancing readThrough,
+        // and the Bot wakes up to handle the decision message.
+        let head_after = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 0 }),
+        )
+        .await;
+        assert_eq!(head_after["readThrough"], 0);
+        assert_eq!(head_after["choiceResolution"]["revision"], 1);
+        assert_eq!(head_after["choiceResolution"]["sequence"], 1);
+        assert_eq!(head_after["choiceResolution"]["choiceId"], "D1");
+
+        wait_bot_outbox_past(&services, &bot, 2).await;
+        wait_bot_run_completed(&services, &bot, res1["messageId"].as_str().unwrap()).await;
+
+        let calls_after_first = script.calls.load(Ordering::SeqCst);
+        assert!(calls_after_first > calls_before);
+
+        // Repeat submission returns already_resolved with original resolution and does NOT wake Bot again.
+        let repeat = gateway_mutate(
+            &services,
+            "respondBotChoice",
+            json!({
+                "sessionId": bot,
+                "sequence": 1,
+                "choiceId": "D1",
+                "selectedOptionIds": ["full"]
+            }),
+        )
+        .await;
+        assert_eq!(repeat["kind"], "already_resolved", "{repeat}");
+        assert_eq!(repeat["resolution"], res1["resolution"]);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            script.calls.load(Ordering::SeqCst),
+            calls_after_first,
+            "duplicate choice submission must not dispatch another user turn"
+        );
+
+        // Concurrent race on choice #2: 4 simultaneous callers -> exactly 1 resolved + 3 already_resolved.
+        let p2 = |ids: Value| {
+            gateway_mutate(
+                &services,
+                "respondBotChoice",
+                json!({
+                    "sessionId": bot,
+                    "sequence": 2,
+                    "choiceId": "qa_targets",
+                    "selectedOptionIds": ids
+                }),
+            )
+        };
+        let (r_a, r_b, r_c, r_d) = tokio::join!(
+            p2(json!(["unit", "e2e"])),
+            p2(json!(["lint"])),
+            p2(json!(["unit", "lint"])),
+            p2(json!(["e2e"])),
+        );
+        let all = [r_a, r_b, r_c, r_d];
+        let resolved: Vec<_> = all.iter().filter(|r| r["kind"] == "resolved").collect();
+        let already: Vec<_> = all
+            .iter()
+            .filter(|r| r["kind"] == "already_resolved")
+            .collect();
+        assert_eq!(resolved.len(), 1, "expected exactly one winner: {all:?}");
+        assert_eq!(already.len(), 3, "expected three already_resolved: {all:?}");
+        for dup in already {
+            assert_eq!(dup["resolution"], resolved[0]["resolution"]);
+        }
+        wait_bot_run_completed(&services, &bot, resolved[0]["messageId"].as_str().unwrap()).await;
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_bot_choice_send_failure_keeps_card_unresolved_for_retry() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script).await;
+        let h = Harness::new(&mock).await;
+        let (host, services) = h.open_host().await;
+
+        let ws_dir = h._dir.path().join("bot-choice-ws");
+        let ws_moved = h._dir.path().join("bot-choice-ws-moved");
+        std::fs::create_dir_all(&ws_dir).expect("create workspace");
+        let bot = parse_bot_opened(
+            gateway_mutate(
+                &services,
+                "openBot",
+                json!({ "workspace": { "kind": "directory", "path": ws_dir.to_string_lossy() } }),
+            )
+            .await,
+        )
+        .expect("openBot");
+
+        let sent = gateway_mutate(
+            &services,
+            "send",
+            json!({
+                "sessionId": bot,
+                "message": "send inline choice single",
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        wait_bot_outbox_past(&services, &bot, 0).await;
+        wait_bot_run_completed(&services, &bot, sent["messageId"].as_str().unwrap()).await;
+
+        // Temporarily make workspace unavailable so send fails with SendRejection::WorkspaceUnavailable.
+        std::fs::rename(&ws_dir, &ws_moved).expect("move workspace away");
+        let rejected = gateway_mutate(
+            &services,
+            "respondBotChoice",
+            json!({
+                "sessionId": bot,
+                "sequence": 1,
+                "choiceId": "D1",
+                "selectedOptionIds": ["canary"]
+            }),
+        )
+        .await;
+        assert_eq!(rejected["kind"], "rejected", "{rejected}");
+        assert_eq!(rejected["reason"], "workspace_unavailable", "{rejected}");
+
+        // Crucial: card must remain unresolved after a failed send so user can retry.
+        let outbox_still_open = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+        )
+        .await;
+        assert!(
+            outbox_still_open["messages"][0]["choices"]["resolution"].is_null(),
+            "card must stay unresolved when dispatch is rejected: {outbox_still_open}"
+        );
+        assert!(
+            outbox_still_open["choiceResolution"].is_null(),
+            "choiceResolution head must not advance on rejection: {outbox_still_open}"
+        );
+
+        // Restore workspace and retry: succeeds cleanly.
+        std::fs::rename(&ws_moved, &ws_dir).expect("restore workspace");
+        let retried = gateway_mutate(
+            &services,
+            "respondBotChoice",
+            json!({
+                "sessionId": bot,
+                "sequence": 1,
+                "choiceId": "D1",
+                "selectedOptionIds": ["full"]
+            }),
+        )
+        .await;
+        assert_eq!(retried["kind"], "resolved", "{retried}");
+        assert_eq!(retried["resolution"]["selectedOptionIds"], json!(["full"]));
+        wait_bot_run_completed(&services, &bot, retried["messageId"].as_str().unwrap()).await;
 
         retire(&host).await;
         h.finish(mock).await;

@@ -1081,7 +1081,7 @@ pub enum CompletionRegistration {
     /// The notification watch was persisted; delivery remains best effort.
     Registered,
 }
-#[derive(Serialize, JsonSchema, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "AgentSendRejection")]
 pub enum SendRejection {
@@ -2526,6 +2526,10 @@ pub fn contract() -> Contract {
                 (
                     "markBotRead".into(),
                     method::<BotMarkRead, BotOutbox>(MethodMode::Mutation),
+                ),
+                (
+                    "respondBotChoice".into(),
+                    method::<BotChoiceRespond, BotChoiceRespondResult>(MethodMode::Mutation),
                 ),
                 (
                     "botOutbox".into(),
