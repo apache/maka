@@ -6541,7 +6541,7 @@ export function Conversation(props: ConversationProps) {
   const promptPreviews = new Map<string, Promise<string>>();
   const rail = () => (
     <TurnNavigation
-      sections={leftTurnRail() && turnToc.mode().kind !== 'docked' ? sections : undefined}
+      sections={leftTurnRail() ? sections : undefined}
       items={navigationItems}
       active={visibleTurn}
       visible={visibleTurns}
