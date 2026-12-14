@@ -291,14 +291,10 @@ function MainTabShell() {
     if (mirrorGeneration === generation) return;
     mirrorGeneration = generation;
     const routes = untracked(() => chatsNav.routes());
-    const index = routes.findIndex(
-      (route) => route.name === 'mirror' || route.name === 'mirrorDetail',
+    const remaining = routes.filter(
+      (route) => route.name !== 'mirror' && route.name !== 'mirrorDetail',
     );
-    if (index >= 0)
-      chatsNav.setRoutes([
-        ...routes.slice(0, index),
-        ...routes.slice(index).filter((route) => route.name === 'server'),
-      ]);
+    if (remaining.length !== routes.length) chatsNav.setRoutes(remaining);
   });
 
   const tabItems = (): TabBarItem[] => {

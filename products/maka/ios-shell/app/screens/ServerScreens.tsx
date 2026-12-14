@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { List, openUrl, safeAreaInsets, Scroll, signal, Text, token, View, type JSX } from 'nsh';
+import { List, openUrl, safeAreaInsets, Scroll, Text, token, View, type JSX } from 'nsh';
 import { NavPage, TextView } from 'nsh/base';
 import {
   MirrorBrowser,
@@ -37,14 +37,12 @@ import {
   configureServer,
   connectSavedHost,
   directoryStatus,
-  discoverServer,
   joinedServer,
-  showToast,
   hostById,
   manualHostConnection,
 } from '../state/hostPool';
 import { spacing, type } from '../theme/tokens';
-import { ActionButton, GroupDivider, GroupRow, Icon, InsetGroup, ScreenHeader } from '../ui';
+import { ActionButton, GroupRow, Icon, InsetGroup, ScreenHeader } from '../ui';
 
 function iosServerTheme(surface: 'grouped' | 'canvas' = 'grouped'): ServerUiTheme<JSX.Element> {
   return {
@@ -86,19 +84,6 @@ function iosServerTheme(surface: 'grouped' | 'canvas' = 'grouped'): ServerUiThem
 
 export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
   const insets = safeAreaInsets();
-  const refreshing = signal(false);
-  const refresh = async () => {
-    if (refreshing()) return;
-    refreshing.set(true);
-    try {
-      await discoverServer();
-    } catch (cause) {
-      console.warn('Could not refresh Maka Server directory', cause);
-      showToast(tr('Could not sync computers'));
-    } finally {
-      refreshing.set(false);
-    }
-  };
   return (
     <NavPage
       style={{ flex: 1 }}
@@ -127,13 +112,6 @@ export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
               {directoryStatus() ?? tr('Computers up to date')}
             </Text>
           </View>
-          <GroupDivider />
-          <GroupRow
-            title={refreshing() ? tr('Syncing…') : tr('Refresh')}
-            disabled={refreshing()}
-            tone="primary"
-            onPress={() => void refresh()}
-          />
         </InsetGroup>
         <InsetGroup>
           <GroupRow title={tr('Use a new invitation')} chevron onPress={props.replace} />

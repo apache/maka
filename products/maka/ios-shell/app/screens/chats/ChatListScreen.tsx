@@ -968,7 +968,7 @@ export function ChatListScreen(props: {
                   title={status()}
                   subtitle={
                     joinedServer()?.sync === 'accessDenied'
-                      ? tr('Use a new invitation in Settings → Maka Server.')
+                      ? tr('Check your access with the server administrator.')
                       : undefined
                   }
                 />

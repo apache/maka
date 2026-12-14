@@ -676,7 +676,7 @@ function syncHostReconnect(rootId: string, immediate = false) {
 
 let directoryFlight: { generation: number; done: Promise<void> } | undefined;
 
-export function discoverServer() {
+function discoverServer() {
   const { generation } = joinedServer()!;
   if (directoryFlight?.generation === generation) return directoryFlight.done;
   const done = refreshServer(generation)
